@@ -490,6 +490,63 @@ impl GenerationTargetReasonCounters {
 	}
 }
 
+/// Wendelon ADR 0739 D12: the coordinator's Settle step at this node. Diagnostics only:
+/// `unconfirmed` is never "not applied", and a committed reply is split by `dec` against
+/// its log index.
+#[derive(Default)]
+struct ParentSettlementCounters {
+	events: [Counter; 9],
+	skips: [Counter; 4],
+}
+
+impl ParentSettlementCounters {
+	const EVENTS: [&'static str; 9] = [
+		"visited",
+		"proposed",
+		"not_submitted",
+		"unconfirmed",
+		"committed_transition",
+		"committed_existing_terminal",
+		"committed_no_effect",
+		"lap_completed",
+		"skipped",
+	];
+	const SKIPS: [&'static str; 4] = ["not_reserved", "lineage_closed", "not_yet_due", "not_own"];
+
+	fn event(&self, event: &str) -> Option<&Counter> {
+		Self::EVENTS
+			.iter()
+			.position(|known| *known == event)
+			.map(|at| &self.events[at])
+	}
+
+	fn skip(&self, reason: &str) -> Option<&Counter> {
+		let at = Self::SKIPS.iter().position(|known| *known == reason)?;
+		Some(&self.skips[at])
+	}
+
+	fn render(&self, out: &mut String) {
+		let name = "wendelon_parent_settlement_events_total";
+		render_counter_family_header(
+			out,
+			name,
+			"This node's parent settlement step as coordinator, by event (diagnostics only).",
+		);
+		for (event, counter) in Self::EVENTS.iter().zip(&self.events) {
+			render_counter_with_labels(out, name, &[("event", event)], counter.get());
+		}
+		let name = "wendelon_parent_settlement_skips_total";
+		render_counter_family_header(
+			out,
+			name,
+			"Parent settlement visits whose check did not pass, by reason.",
+		);
+		for (reason, counter) in Self::SKIPS.iter().zip(&self.skips) {
+			render_counter_with_labels(out, name, &[("reason", reason)], counter.get());
+		}
+	}
+}
+
 /// Wendelon ADR 0125: where this node's certified tier work stands (DC-289): steps by outcome
 /// (counters), and one coherent snapshot of the observed step and the last observed step, set
 /// and rendered whole (a short lock around a copy; formatting outside it).
@@ -3363,6 +3420,8 @@ pub struct MetricsRegistry {
 	pub storage_table_retention_l1_bytes_reclaimed_total: Counter,
 	storage_table_retention_l2_rows_pruned: TableRetentionRowKindCounters,
 	decision_generation_targets_proposed: GenerationTargetReasonCounters,
+	/// Wendelon ADR 0739 D12: the coordinator's Settle step, by event and by skip reason.
+	parent_settlement: ParentSettlementCounters,
 	certified_tier_observer: CertifiedTierObserverSeries,
 	/// DC-292: each lifecycle service's last drain-timeout capture, by service.
 	lifecycle_drain_timeouts:
@@ -3735,6 +3794,7 @@ impl Default for MetricsRegistry {
 			storage_table_retention_l1_bytes_reclaimed_total: Counter::default(),
 			storage_table_retention_l2_rows_pruned: TableRetentionRowKindCounters::default(),
 			decision_generation_targets_proposed: GenerationTargetReasonCounters::default(),
+			parent_settlement: ParentSettlementCounters::default(),
 			certified_tier_observer: CertifiedTierObserverSeries::default(),
 			lifecycle_drain_timeouts: Default::default(),
 			wal_append_slowest: Default::default(),
@@ -4599,6 +4659,21 @@ impl MetricsRegistry {
 
 	pub fn observe_decision_generation_target_proposed(&self, reason: &str) {
 		if let Some(counter) = self.decision_generation_targets_proposed.counter(reason) {
+			counter.add(1);
+		}
+	}
+
+	/// Wendelon ADR 0739 D12: one Settle step event at this node (diagnostics only).
+	pub fn observe_parent_settlement(&self, event: &str) {
+		if let Some(counter) = self.parent_settlement.event(event) {
+			counter.add(1);
+		}
+	}
+
+	/// Wendelon ADR 0739 D12: one skipped Settle visit, by reason.
+	pub fn observe_parent_settlement_skip(&self, reason: &str) {
+		self.observe_parent_settlement("skipped");
+		if let Some(counter) = self.parent_settlement.skip(reason) {
 			counter.add(1);
 		}
 	}
@@ -6691,6 +6766,7 @@ impl MetricsRegistry {
 			"wendelon_decision_generation_targets_proposed_total",
 			"Generation targets this node attempted to propose as leader, by the one reason named; attempts, not commits.",
 		);
+		self.parent_settlement.render(&mut out);
 		render_counter(
 			&mut out,
 			"wendelon_storage_table_retention_l2_bytes_reclaimed_total",

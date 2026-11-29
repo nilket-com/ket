@@ -904,8 +904,75 @@ fn the_maintenance_step_is_one_word_cleared_by_its_owner() {
 		.iter()
 		.map(|step| step.code())
 		.collect();
-	assert_eq!(codes, (1..=21).collect(), "codes 1..=21, 0 being none");
+	assert_eq!(codes, (1..=22).collect(), "codes 1..=22, 0 being none");
 	assert_eq!(word.trace_for_test(), MaintenanceStep::ALL.to_vec());
 	drop(clear);
 	assert_eq!(word.selected(), None, "cleared when the task ends");
+}
+
+/// Wendelon ADR 0739 control 16 (frames): a version-29 decision answer, as the previous build
+/// (8b3607913) encodes a recorded parent (its record without the reservation clock and
+/// admission), is refused by its version before its body is read; this build's own
+/// decode of that body does not yield a record, so the body is never trusted.
+#[test]
+fn a_previous_version_lookup_answer_is_refused_before_its_body() {
+	use crate::consensus::decisions::{Lookup, ParentRecord};
+	/// The previous build's record shape, field for field.
+	#[derive(serde::Serialize)]
+	struct ParentRecordV36<'a> {
+		rsv: u64,
+		claim: &'a crate::consensus::decisions::Claim,
+		claim_digest: [u8; 32],
+		claim_bytes: u64,
+		status: crate::consensus::decisions::ParentStatus,
+	}
+	let (state, _, rsv) = crate::consensus::decisions::tests::reserved_parent(1);
+	let record: ParentRecord = state.decisions.as_ref().unwrap().body(rsv).unwrap().clone();
+	// `LookupResponse::Found` (0), `Lookup::Recorded` (1), then the previous record.
+	let mut previous = vec![0u8, 1u8];
+	previous.extend(
+		postcard::to_stdvec(&ParentRecordV36 {
+			rsv: record.rsv,
+			claim: &record.claim,
+			claim_digest: record.claim_digest,
+			claim_bytes: record.claim_bytes,
+			status: record.status,
+		})
+		.unwrap(),
+	);
+	let current = postcard::to_stdvec(&LookupResponse::Found(Lookup::Recorded {
+		record: record.clone(),
+	}))
+	.unwrap();
+	assert_ne!(previous, current, "premise: the encodings differ");
+	assert!(
+		current.starts_with(&previous),
+		"premise: this build appends the two fields"
+	);
+	assert!(
+		decode_bounded::<LookupResponse>(&previous).is_err(),
+		"this build cannot read the previous record as one of its own"
+	);
+	let envelope = DecisionMode::ParentDecisions.raft_frame_version();
+	assert_eq!(envelope, 30);
+	let header = FrameHeader {
+		magic: HRFT_MAGIC,
+		version: envelope - 1,
+		msg_type: MsgType::DECISION_LOOKUP_RESP.0,
+		flags: 0,
+		stream_id: 0,
+		meta_len: previous.len() as u32,
+		arrow_len: 0,
+		trailing_len: 0,
+	};
+	assert!(
+		check_response_frame(&header, MsgType::DECISION_LOOKUP_RESP, envelope).is_err(),
+		"the previous version's answer is refused before its body"
+	);
+	// A Raft or forwarded-proposal frame of the previous version is refused the same way.
+	assert!(
+		DecisionMode::ParentDecisions
+			.check_raft_frame(envelope - 1)
+			.is_err()
+	);
 }

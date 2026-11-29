@@ -15705,7 +15705,7 @@ async fn repair_guard_run(
 #[tokio::test]
 async fn repair_refuses_a_foreign_marker_with_no_candidate_and_changes_nothing() {
 	let (dir, io) = repair_guard_fixture("repair-guard-foreign-idle", false).await;
-	std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v27\n").unwrap();
+	std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v28\n").unwrap();
 	let (result, unchanged, lock) =
 		repair_guard_run("foreign marker, no candidate", &dir, io).await;
 	let error = result.expect_err("a store of another marker version is not repaired");
@@ -15727,7 +15727,7 @@ async fn repair_refuses_a_foreign_marker_with_no_candidate_and_changes_nothing()
 #[tokio::test]
 async fn repair_refuses_a_foreign_marker_and_keeps_a_removable_slab() {
 	let (dir, io) = repair_guard_fixture("repair-guard-foreign-litter", true).await;
-	std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v27\n").unwrap();
+	std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v28\n").unwrap();
 	let (result, unchanged, lock) =
 		repair_guard_run("foreign marker, removable slab", &dir, io).await;
 	let error = result.expect_err("a store of another marker version is not repaired");
@@ -15880,7 +15880,7 @@ async fn open_under_a_raw_owner(
 #[tokio::test]
 async fn open_with_a_raw_owner_refuses_a_foreign_marker_before_the_index_is_opened() {
 	let (dir, io) = repair_guard_fixture("marker-open-foreign", false).await;
-	std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v27\n").unwrap();
+	std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v28\n").unwrap();
 	let (result, by_owner, by_open) =
 		open_under_a_raw_owner("foreign marker, raw owner", &dir, io).await;
 	let error = result.expect_err("a store of another marker version is not opened");
@@ -15926,7 +15926,7 @@ async fn open_with_a_raw_owner_refuses_a_malformed_marker_before_the_index_is_op
 #[tokio::test]
 async fn an_unowned_open_refuses_a_foreign_marker_and_changes_nothing() {
 	let (dir, io) = repair_guard_fixture("marker-open-unowned", false).await;
-	std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v27\n").unwrap();
+	std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v28\n").unwrap();
 	let before = repair_guard_snapshot(&dir);
 	let result = SlabManager::open(marker_open_config(&dir, io)).await;
 	let changed = snapshot_delta(&before, &repair_guard_snapshot(&dir));

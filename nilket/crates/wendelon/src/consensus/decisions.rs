@@ -60,6 +60,12 @@ pub(crate) const MAX_ROWS_PER_CHILD: u32 = 1 << 20;
 pub(crate) const MAX_CLAIM_BYTES: u64 = 64 * 1024;
 /// Parents reserved and not yet terminal: a concurrency limit, not a lifetime one.
 pub(crate) const LIVE_PARENT_SLOTS: u32 = 4096;
+/// Wendelon ADR 0739 D3: `G`, how long after its reservation's admission clock an ordinary
+/// Reserved parent stays unsettleable. A fixed product policy, not a measured optimum, and
+/// not a client retry limit: the SDK's retries are unchanged.
+pub(crate) const PARENT_SETTLEMENT_GRACE_MS: u64 = 360_000;
+const _: () =
+	assert!(PARENT_SETTLEMENT_GRACE_MS >= DECISION_ATTEMPT_HORIZON_MS + DECISION_CLOCK_SKEW_MS);
 /// Encoded claim bytes of every retained body. Bodies are reclaimed only by S5,
 /// so until then this limit can legitimately stop admission.
 pub(crate) const MAX_RETAINED_CLAIM_BYTES: u64 = 256 * 1024 * 1024;
@@ -698,6 +704,13 @@ pub enum DecisionCommand {
 	BindRetention {
 		window_ms: u64,
 	},
+	/// Wendelon ADR 0739 D4: the recorded coordinator's settlement of an ordinary
+	/// Reserved parent whose grace elapsed on the ring clock, signed in its own
+	/// evidence domain and stamped by the leader. Appended.
+	SettleReserved {
+		settlement: Signed<settlement::SettlementBody>,
+		stamp_ms: u64,
+	},
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -711,6 +724,19 @@ pub enum RefusalCause {
 	/// Wendelon ADR 0120 D7: a CTAS chunk concluded by its chain's abandonment
 	/// (or publication conflict) while still Reserved. Appended.
 	CtasAbandoned,
+	/// Wendelon ADR 0739 D4: an ordinary parent settled by its recorded
+	/// coordinator once the ring clock reached its reservation's clock plus `G`,
+	/// every bound lineage still open. Appended.
+	GraceElapsed,
+}
+
+/// Wendelon ADR 0739 D2: the branch a parent's first Reserve took at admission,
+/// recorded once and never re-derived: `ctas::is_chunk` routes admission and is
+/// not stable under a live reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Admission {
+	Ordinary,
+	CtasChunk,
 }
 
 /// A parent's status. A terminal status carries `dec`, the Raft log index of
@@ -883,6 +909,13 @@ pub enum DecisionRefusal {
 	/// `clock - window`, or an age-only floor that hides no agreed visible row.
 	/// Appended.
 	RetentionCutInadmissible,
+	/// Wendelon ADR 0739 D4: a settlement of a parent admitted as a CTAS chunk;
+	/// nothing changed. Appended.
+	OutOfScope,
+	/// Wendelon ADR 0739 D4: a settlement applied while the ring clock with its
+	/// stamp is below the parent's reservation clock plus `G`; nothing changed.
+	/// Appended.
+	NotYetSettleable,
 }
 
 /// Wendelon ADR 0121 D1: whether a store configured with `configured_ms` may
@@ -1195,6 +1228,11 @@ pub struct ParentRecord {
 	pub claim_digest: [u8; 32],
 	pub claim_bytes: u64,
 	pub status: ParentStatus,
+	/// Wendelon ADR 0739 D2: the replicated clock its Reserve was admitted at (the
+	/// entry's `max(clock_ms, stamp_ms)`), fixed at Reserve.
+	pub reserved_ms: u64,
+	/// Wendelon ADR 0739 D2: the admission branch its Reserve took, fixed at Reserve.
+	pub admission: Admission,
 }
 
 impl ParentRecord {
@@ -1392,6 +1430,12 @@ pub struct DecisionState {
 	/// bucket is removed, so its size is bounded by the live parents.
 	#[serde(skip)]
 	live_by_table: BTreeMap<(TenantId, crate::schema::TableObjectId), BTreeSet<u64>>,
+	/// Wendelon ADR 0739 D10: the Reserved bodies admitted `Ordinary`, by their recorded
+	/// coordinator, reservation clock and reservation. Derived from `bodies`: never
+	/// serialized, rebuilt and checked on every decode, inserted at Reserve and removed at
+	/// every terminal transition. At most [`LIVE_PARENT_SLOTS`] entries.
+	#[serde(skip)]
+	settleable: BTreeSet<(Signer, u64, u64)>,
 	/// Test-only (wendelon ADR 0123 L3): a fixture-local scaled claim cap and pressure
 	/// thresholds (cap, P, R), set on every voter by the fixture. Never serialized.
 	#[cfg(test)]
@@ -1422,6 +1466,7 @@ impl Default for DecisionState {
 			retention: None,
 			table_operations: BTreeMap::new(),
 			live_by_table: BTreeMap::new(),
+			settleable: BTreeSet::new(),
 			#[cfg(test)]
 			pressure_fixture: None,
 		}
@@ -1582,7 +1627,52 @@ impl DecisionState {
 	pub(crate) fn restore_table_operations(&mut self) -> Result<(), String> {
 		self.table_operations = derive_table_operations(&self.keys)?;
 		self.live_by_table = derive_live_by_table(&self.bodies);
+		// Wendelon ADR 0739 D10: from the recorded fields only, as at Reserve.
+		self.settleable = settlement::derive_settleable(&self.bodies);
 		Ok(())
+	}
+
+	/// Wendelon ADR 0739 D10: the settleable index.
+	#[cfg(test)]
+	pub(crate) fn settleable(&self) -> &BTreeSet<(Signer, u64, u64)> {
+		&self.settleable
+	}
+
+	/// Test-only (wendelon ADR 0739 control 15): the in-memory index, to make it
+	/// intentionally inconsistent; it is never serialized.
+	#[cfg(test)]
+	pub(crate) fn settleable_mut_for_test(&mut self) -> &mut BTreeSet<(Signer, u64, u64)> {
+		&mut self.settleable
+	}
+
+	/// Test-only (wendelon ADR 0739 control 11): moves a Reserved body's reservation clock,
+	/// its index entry with it, so an overflowing threshold can be presented.
+	#[cfg(test)]
+	pub(crate) fn set_reserved_ms_for_test(&mut self, rsv: u64, reserved_ms: u64) {
+		self.forget_live(rsv);
+		self.bodies.get_mut(&rsv).unwrap().reserved_ms = reserved_ms;
+		let key = self.bodies[&rsv].claim.key;
+		self.note_live(&key, rsv);
+		if let Some(entry) = settlement::settleable_entry(&self.bodies[&rsv]) {
+			self.settleable.insert(entry);
+		}
+	}
+
+	/// Test-only (wendelon ADR 0739 control 13): erases a Reserved body as a generation
+	/// would a terminal one, its key keeping `receipt`.
+	#[cfg(test)]
+	pub(crate) fn settle_key_for_test(&mut self, key: &ParentKey, receipt: Settlement) {
+		let entry = self.keys[key];
+		self.forget_live(entry.reservation);
+		self.bodies.remove(&entry.reservation);
+		self.live -= 1;
+		self.keys.get_mut(key).unwrap().record = RecordKind::Settled(receipt);
+	}
+
+	/// Test-only (wendelon ADR 0739 control 13): makes a key name a noop.
+	#[cfg(test)]
+	pub(crate) fn noop_key_for_test(&mut self, key: &ParentKey) {
+		self.keys.get_mut(key).unwrap().record = RecordKind::Noop;
 	}
 
 	/// ADR 0114: notes a Reserved table body.
@@ -1600,6 +1690,10 @@ impl DecisionState {
 		let Some(body) = self.bodies.get(&reservation) else {
 			return;
 		};
+		// Wendelon ADR 0739 D10: beside the table bucket, from the same recorded fields.
+		if let Some(entry) = settlement::settleable_entry(body) {
+			self.settleable.remove(&entry);
+		}
 		if let ParentNamespace::Table(table) = body.claim.key.namespace {
 			let bucket = (body.claim.key.tenant, table);
 			if let Some(live) = self.live_by_table.get_mut(&bucket) {
@@ -1970,6 +2064,11 @@ impl DecisionState {
 		}
 		if derive_live_by_table(&self.bodies) != self.live_by_table {
 			return Err("decisions: the live-by-table index does not match the bodies".into());
+		}
+		// Wendelon ADR 0739 D2, I2, I7: the immutable admission facts, then the index they imply.
+		settlement::validate_recorded(self)?;
+		if settlement::derive_settleable(&self.bodies) != self.settleable {
+			return Err("decisions: the settleable index does not match the bodies".into());
 		}
 		Ok(())
 	}
@@ -3182,6 +3281,10 @@ fn reduce(
 		),
 		DecisionCommand::CtasPrune { tenant, op } => ctas::prune(decisions, tenant, op),
 		DecisionCommand::BindRetention { window_ms } => bind_retention(decisions, window_ms),
+		DecisionCommand::SettleReserved {
+			settlement,
+			stamp_ms,
+		} => settlement::settle_reserved(state, decisions, &settlement, stamp_ms, log_index),
 	};
 	outcome.unwrap_or_else(DecisionResult::Refused)
 }
@@ -3315,7 +3418,8 @@ fn reserve(
 		return Err(DecisionRefusal::SlotBeingReplaced);
 	}
 	commit_hlc_not_ahead(claim, stamp_ms)?;
-	validate_claim(state, decisions, claim)?;
+	// Wendelon ADR 0739 D2: the branch admission takes is recorded, never re-derived.
+	let admission = validate_claim(state, decisions, claim)?;
 	if let Operation::Delete { selection, .. } = &claim.operation {
 		if selection.cut >= log_index {
 			return Err(DecisionRefusal::MalformedClaim);
@@ -3383,9 +3487,16 @@ fn reserve(
 			claim_digest: claim_digest(claim),
 			claim_bytes,
 			status: ParentStatus::Reserved,
+			// Wendelon ADR 0739 D2: the admission clock this entry commits.
+			reserved_ms: clock_ms,
+			admission,
 		},
 	);
 	decisions.note_live(&claim.key, reservation);
+	// Wendelon ADR 0739 D10: beside `note_live`, from the recorded fields.
+	if let Some(entry) = settlement::settleable_entry(&decisions.bodies[&reservation]) {
+		decisions.settleable.insert(entry);
+	}
 	Ok(DecisionResult::Reserved { reservation })
 }
 
@@ -3636,12 +3747,14 @@ fn record_noop(
 	})
 }
 
+/// Wendelon ADR 0739 D2: on success, the admission branch taken.
 fn validate_claim(
 	state: &SmState,
 	decisions: &DecisionState,
 	claim: &Claim,
-) -> Result<(), DecisionRefusal> {
+) -> Result<Admission, DecisionRefusal> {
 	use DecisionRefusal::*;
+	let mut admission = Admission::Ordinary;
 	let children = &claim.children;
 	if children.is_empty() || children.len() > MAX_CHILDREN {
 		return Err(MalformedClaim);
@@ -3679,6 +3792,7 @@ fn validate_claim(
 		// is that operation's chunk in every phase, never an ordinary write.
 		ParentNamespace::Table(table) if ctas::is_chunk(decisions, claim, table) => {
 			ctas::admit_first_reserve(decisions, claim, table)?;
+			admission = Admission::CtasChunk;
 		}
 		ParentNamespace::Table(table) => {
 			if table == crate::schema::TableObjectId::DEFAULT_KV
@@ -3836,7 +3950,7 @@ fn validate_claim(
 			return Err(MigrationActive);
 		}
 	}
-	Ok(())
+	Ok(admission)
 }
 
 /// Moves a reserved parent to its one terminal status, decided at `log_index`.
@@ -4271,6 +4385,7 @@ pub(crate) mod tests;
 pub mod ctas;
 pub mod generations;
 pub mod instances;
+pub mod settlement;
 pub use generations::{Certificate, ChunkSum, Generations, ReportBody, Target};
 
 /// Wendelon ADR 0113: what the applied decisions say about a TABLE operation

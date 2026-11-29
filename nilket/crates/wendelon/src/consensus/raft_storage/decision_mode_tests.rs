@@ -119,14 +119,14 @@ fn a_new_mode_snapshot_is_refused_by_today_before_its_body_is_trusted() {
 }
 
 /// Wendelon ADR 0119 D6, then ADR 0120 D9, ADR 0121 D1, ADR 0122 D2 and ADR 0123 D6: a ParentDecisions build
-/// refuses a ParentDecisions snapshot of the previous format (35, ADR 0122's) and of a later one before
+/// refuses a ParentDecisions snapshot of the previous format (wendelon ADR 0739: 36) and of a later one before
 /// its body is trusted; snapshot install decodes through this same reader
 /// (`decode_snapshot_file`), so an install of either is refused before anything
 /// is published.
 #[test]
 fn a_parent_decisions_snapshot_of_another_format_is_refused_before_its_body_is_trusted() {
 	let new = DecisionMode::ParentDecisions;
-	assert_eq!(new.snapshot_format(), 36);
+	assert_eq!(new.snapshot_format(), 37);
 	let state = SmState {
 		decisions: Some(Default::default()),
 		..SmState::default()
@@ -247,6 +247,11 @@ async fn a_new_mode_store_writes_its_own_format_and_reopens() {
 
 use crate::consensus::decisions::tests as fixture;
 
+const PARENT_DECISIONS_V37_MANIFEST: &str =
+	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v37.txt");
+/// Wendelon ADR 0123 to ADR 0738's format-36 bodies, retained. Wendelon ADR 0739 moved only the
+/// decision state (each parent record gained its reservation clock and admission, appended)
+/// and added the settlement command and a parent refused by an elapsed grace.
 const PARENT_DECISIONS_V36_MANIFEST: &str =
 	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v36.txt");
 /// Wendelon ADR 0122's format-35 bodies, retained. Wendelon ADR 0123 moved only the
@@ -348,7 +353,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn manifest() -> BTreeMap<String, String> {
-	parse(PARENT_DECISIONS_V36_MANIFEST)
+	parse(PARENT_DECISIONS_V37_MANIFEST)
 }
 
 /// ADR 0725: the three owner-signed operation kinds pinned in the format-18
@@ -517,7 +522,7 @@ fn entry(index: u64, request: WendelonRequest) -> Entry<WendelonTypeConfig> {
 }
 
 #[test]
-fn the_format_36_bodies_match_their_goldens_and_round_trip() {
+fn the_format_37_bodies_match_their_goldens_and_round_trip() {
 	let stored = manifest();
 	let state = golden_state();
 	let body = encode_state_body(DecisionMode::ParentDecisions, &state).unwrap();
@@ -776,6 +781,10 @@ fn the_format_36_bodies_match_their_goldens_and_round_trip() {
 	for (name, bytes) in golden_settled_shapes() {
 		actual.push((name.to_owned(), hex(&bytes)));
 	}
+	// Wendelon ADR 0739: the settlement command, and a parent refused by an elapsed grace.
+	for (name, bytes) in golden_settlement_shapes() {
+		actual.push((name.to_owned(), hex(&bytes)));
+	}
 	let moved: Vec<String> = actual
 		.iter()
 		.filter(|(name, hex)| stored.get(name) != Some(hex))
@@ -783,7 +792,7 @@ fn the_format_36_bodies_match_their_goldens_and_round_trip() {
 		.collect();
 	assert!(
 		moved.is_empty(),
-		"format-36 bodies moved or are missing; expected lines:\n{}",
+		"format-37 bodies moved or are missing; expected lines:\n{}",
 		moved.join("\n")
 	);
 	assert_eq!(stored.len(), actual.len());
@@ -810,6 +819,48 @@ fn the_format_36_bodies_match_their_goldens_and_round_trip() {
 		"report_retention",
 		"certificate_retention",
 	];
+	// Wendelon ADR 0739: against the format-36 corpus only the decision state moved: each
+	// parent record gained its reservation clock and admission, appended (pinned record by
+	// record against the format-36 record shape, and in total length); the settlement
+	// command and a parent refused by an elapsed grace were added.
+	const ADDED_0739: [&str; 2] = ["settle_reserved", "parent_refused_grace_elapsed"];
+	let retained_v36 = parse(PARENT_DECISIONS_V36_MANIFEST);
+	assert_eq!(stored.len(), retained_v36.len() + ADDED_0739.len());
+	let mut appended = 0usize;
+	for body in decisions.bodies().values() {
+		let now = postcard::to_stdvec(body).unwrap();
+		let mut before = postcard::to_stdvec(&ParentRecordV36 {
+			rsv: body.rsv,
+			claim: body.claim.clone(),
+			claim_digest: body.claim_digest,
+			claim_bytes: body.claim_bytes,
+			status: body.status,
+		})
+		.unwrap();
+		before.extend(postcard::to_stdvec(&(body.reserved_ms, body.admission)).unwrap());
+		assert_eq!(now, before, "rsv {}: the two fields are appended", body.rsv);
+		appended += postcard::to_stdvec(&(body.reserved_ms, body.admission))
+			.unwrap()
+			.len();
+		assert_eq!(
+			body.admission,
+			crate::consensus::decisions::Admission::Ordinary
+		);
+	}
+	assert!(
+		!decisions.bodies().is_empty(),
+		"premise: the history holds parents"
+	);
+	for (name, hex) in &retained_v36 {
+		if name == "decisions_golden_history" {
+			assert_eq!(stored[name].len(), hex.len() + 2 * appended, "{name}");
+		} else {
+			assert_eq!(stored.get(name), Some(hex), "{name}");
+		}
+	}
+	for name in ADDED_0739 {
+		assert!(stored.contains_key(name), "{name}");
+	}
 	// Wendelon ADR 0123: against the format-35 corpus only the decision state moved, by
 	// exactly two inserted zero bytes (its key charge, 0 at the Disabled window, and its
 	// generations' settlement watermark, 0 with no sampled commit); the settled shapes
@@ -821,7 +872,7 @@ fn the_format_36_bodies_match_their_goldens_and_round_trip() {
 		"lookup_settled",
 	];
 	let retained_v35 = parse(PARENT_DECISIONS_V35_MANIFEST);
-	assert_eq!(stored.len(), retained_v35.len() + ADDED_0123.len());
+	assert_eq!(retained_v36.len(), retained_v35.len() + ADDED_0123.len());
 	for (name, hex) in &retained_v35 {
 		if name == "decisions_golden_history" {
 			let bytes = |hex: &str| {
@@ -830,7 +881,7 @@ fn the_format_36_bodies_match_their_goldens_and_round_trip() {
 					.map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
 					.collect::<Vec<u8>>()
 			};
-			let (before, now) = (bytes(hex), bytes(&stored[name]));
+			let (before, now) = (bytes(hex), bytes(&retained_v36[name]));
 			assert_eq!(now.len(), before.len() + 2, "two bytes inserted");
 			// `before` is `now` with exactly two zero bytes removed (a greedy match: every
 			// unmatched byte of `now` is a zero).
@@ -848,11 +899,11 @@ fn the_format_36_bodies_match_their_goldens_and_round_trip() {
 				"exactly two inserted zero bytes: {extra:?}"
 			);
 		} else {
-			assert_eq!(stored.get(name), Some(hex), "{name}");
+			assert_eq!(retained_v36.get(name), Some(hex), "{name}");
 		}
 	}
 	for name in ADDED_0123 {
-		assert!(stored.contains_key(name), "{name}");
+		assert!(retained_v36.contains_key(name), "{name}");
 	}
 	// Wendelon ADR 0122: against the format-34 corpus no body moved; a target carrying
 	// the aged survivor policy was added.
@@ -3171,4 +3222,219 @@ fn golden_settled_shapes() -> Vec<(&'static str, Vec<u8>)> {
 			.unwrap(),
 		),
 	]
+}
+
+/// Wendelon ADR 0739: the format-36 parent record shape (before its reservation clock and
+/// admission were appended), to pin that the two fields are appended and nothing else moved.
+#[derive(serde::Serialize)]
+struct ParentRecordV36 {
+	rsv: u64,
+	claim: crate::consensus::decisions::Claim,
+	claim_digest: [u8; 32],
+	claim_bytes: u64,
+	status: crate::consensus::decisions::ParentStatus,
+}
+
+/// Wendelon ADR 0739: the signed settlement command, stamped, and a parent refused by an
+/// elapsed grace. Ed25519 signatures are deterministic.
+fn golden_settlement_shapes() -> Vec<(&'static str, Vec<u8>)> {
+	use crate::consensus::decisions::settlement::SettlementBody;
+	use crate::consensus::decisions::{
+		DecisionCommand, LineageRef, ParentKey, ParentNamespace, ParentStatus, RefusalCause,
+	};
+	let body = SettlementBody {
+		key: ParentKey {
+			tenant: crate::schema::TenantId::new(7),
+			namespace: ParentNamespace::Table(crate::schema::TableObjectId::new([0x39; 16])),
+			client_uuid: [0x07; 16],
+			sequence_no: 0x0739,
+		},
+		reservation: 0x0739,
+		claim_digest: [0x39; 32],
+		coordinator: fixture::signer(1),
+		lineage: LineageRef {
+			range_start: 0x0700,
+			generation: 3,
+		},
+		reserved_ms: 1_795_000_000_000,
+	};
+	vec![
+		(
+			"settle_reserved",
+			postcard::to_stdvec(&WendelonRequest::Decision(
+				DecisionCommand::SettleReserved {
+					settlement: fixture::sign_for_test(body, fixture::signer(1)),
+					stamp_ms: 1_795_000_360_000,
+				},
+			))
+			.unwrap(),
+		),
+		(
+			"parent_refused_grace_elapsed",
+			postcard::to_stdvec(&ParentStatus::Refused {
+				cause: RefusalCause::GraceElapsed,
+				dec: 0x073a,
+			})
+			.unwrap(),
+		),
+	]
+}
+
+/// Wendelon ADR 0739 control 15: a snapshot holding Reserved bodies of both admissions, read
+/// through the snapshot reader that install and reopen use, restores both recorded fields
+/// from its bytes and rebuilds the settleable index; the rebuilt membership equals the set
+/// computed independently from the expected records, `{Reserved, Ordinary}` by
+/// `(Signer, reserved_ms, rsv)`.
+#[test]
+fn a_snapshot_restores_the_admission_facts_and_rebuilds_the_settleable_index() {
+	use crate::consensus::decisions::Admission;
+	let (state, a_claim, a, b) =
+		crate::consensus::decisions::settlement::tests::two_admissions_state();
+	let new = DecisionMode::ParentDecisions;
+	let body = encode_state_body(new, &state).unwrap();
+	let header = SnapshotHeader {
+		state_sha256: control_artifact_digest_32(&body),
+		..snapshot_header_template_as(&state, new.snapshot_format())
+	};
+	let mut bytes = bytemuck::bytes_of(&header).to_vec();
+	bytes.extend_from_slice(&body);
+	let (_, restored, _, _) = decode_snapshot_reader_as(new, bytes.as_slice()).unwrap();
+	let decisions = restored.decisions.as_ref().unwrap();
+	decisions.validate().unwrap();
+	let (ordinary, chunk) = (decisions.body(a).unwrap(), decisions.body(b).unwrap());
+	assert_eq!(
+		(ordinary.reserved_ms, ordinary.admission),
+		(fixture::T0, Admission::Ordinary)
+	);
+	assert_eq!(
+		(chunk.reserved_ms, chunk.admission),
+		(fixture::T0, Admission::CtasChunk)
+	);
+	let coordinator = a_claim.children[usize::from(a_claim.coordinator)].holder;
+	let expected: std::collections::BTreeSet<_> = [(coordinator, fixture::T0, a)].into();
+	assert_eq!(decisions.settleable(), &expected);
+	assert_eq!(decisions, state.decisions.as_ref().unwrap());
+}
+
+/// Wendelon ADR 0739 control 16: a previous-format (36) ParentDecisions control log is
+/// refused by this build's open, and no file changes.
+#[tokio::test]
+async fn a_previous_format_parent_decisions_log_refuses_to_open_without_mutation() {
+	let new = DecisionMode::ParentDecisions;
+	assert_eq!(new.wal_format(), 37);
+	let dir = crate::test_support::TestDir::new("adr0739-previous-format-log");
+	let page = serialize_entry_page_as(&blank(1), new.wal_format() - 1).unwrap();
+	write_segment(&dir, &[page]);
+	let before = file_bytes(&dir);
+	let error = open_store(&dir, new).await.err().unwrap();
+	assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+	assert_eq!(file_bytes(&dir), before, "no file changed");
+}
+
+/// Wendelon ADR 0739 C-1 (Codex 01a22918-ff99): one reservation tells a settlement from an
+/// Abort. After a real current-format round trip of the whole state (this build's snapshot
+/// body codec), on the same reservation:
+/// 1. an early settlement (the ring clock with its stamp below `T`) is refused
+///    NotYetSettleable, and the encoded decision state is byte-identical;
+/// 2. on the still-Reserved body, crossed signatures fail verification both ways (an Abort's
+///    signature carried by a settlement, a settlement's by an Abort), with no change;
+/// 3. an immediate, authorized Abort of that reservation concludes Aborted at once;
+/// 4. the terminal replay: a settlement (now past `T`), a settlement carrying a crossed
+///    signature, and the Abort again each answer the existing Aborted with no change: the
+///    terminal answer returns before signature verification.
+///
+/// Only the decision state is compared; Raft's applied index advances with every entry.
+#[test]
+fn one_reservation_tells_a_settlement_from_an_abort_after_a_format_round_trip() {
+	use crate::consensus::decisions::settlement::tests::{body_for, settle_command};
+	use crate::consensus::decisions::{
+		AbortBody, DecisionCommand, DecisionRefusal, DecisionResult, PARENT_SETTLEMENT_GRACE_MS,
+		ParentStatus, RefusalCause, Signed,
+	};
+	let (state, claim, rsv) = fixture::reserved_parent(1);
+	let new = DecisionMode::ParentDecisions;
+	let mut state = decode_state_body(new, &encode_state_body(new, &state).unwrap()).unwrap();
+	let encoded = |state: &SmState| postcard::to_stdvec(state.decisions.as_ref().unwrap()).unwrap();
+	let unchanged = |state: &mut SmState, command: DecisionCommand, expected: DecisionResult| {
+		let before = encoded(state);
+		assert_eq!(fixture::decide(state, command), expected);
+		assert_eq!(
+			encoded(state),
+			before,
+			"{expected:?} changed the decision state"
+		);
+	};
+	let body = body_for(&state, rsv);
+	assert_eq!(body.reserved_ms, fixture::T0);
+	let threshold = body.reserved_ms + PARENT_SETTLEMENT_GRACE_MS;
+	// 1. Early settlement: no effect.
+	unchanged(
+		&mut state,
+		settle_command(body.clone(), threshold - 1),
+		DecisionResult::Refused(DecisionRefusal::NotYetSettleable),
+	);
+	// 2. Crossed signatures on the still-Reserved body.
+	let abort = AbortBody {
+		key: body.key,
+		reservation: body.reservation,
+		claim_digest: body.claim_digest,
+		coordinator: body.coordinator,
+		lineage: body.lineage,
+	};
+	let abort_signed = fixture::sign_for_test(abort.clone(), body.coordinator);
+	let settlement_signed = fixture::sign_for_test(body.clone(), body.coordinator);
+	let crossed_settlement = Signed {
+		body: body.clone(),
+		signer: body.coordinator,
+		signature: abort_signed.signature.clone(),
+	};
+	let crossed_abort = Signed {
+		body: abort.clone(),
+		signer: body.coordinator,
+		signature: settlement_signed.signature.clone(),
+	};
+	unchanged(
+		&mut state,
+		DecisionCommand::SettleReserved {
+			settlement: crossed_settlement.clone(),
+			stamp_ms: threshold,
+		},
+		DecisionResult::Refused(DecisionRefusal::Unverifiable),
+	);
+	unchanged(
+		&mut state,
+		DecisionCommand::Abort {
+			abort: crossed_abort,
+		},
+		DecisionResult::Refused(DecisionRefusal::Unverifiable),
+	);
+	assert_eq!(
+		state.decisions.as_ref().unwrap().body(rsv).unwrap().status,
+		ParentStatus::Reserved
+	);
+	// 3. The immediate, authorized Abort concludes at once, before the horizon.
+	let at = fixture::peek_index();
+	let aborted = DecisionResult::Terminal {
+		reservation: rsv,
+		status: ParentStatus::Refused {
+			cause: RefusalCause::Aborted,
+			dec: at,
+		},
+	};
+	assert_eq!(
+		fixture::decide(&mut state, fixture::abort_command(&claim, rsv)),
+		aborted
+	);
+	// 4. The terminal replay, each with no change.
+	unchanged(&mut state, settle_command(body, threshold), aborted);
+	unchanged(
+		&mut state,
+		DecisionCommand::SettleReserved {
+			settlement: crossed_settlement,
+			stamp_ms: threshold,
+		},
+		aborted,
+	);
+	unchanged(&mut state, fixture::abort_command(&claim, rsv), aborted);
+	state.decisions.as_ref().unwrap().validate().unwrap();
 }

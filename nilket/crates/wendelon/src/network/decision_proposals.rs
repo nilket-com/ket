@@ -109,6 +109,11 @@ pub enum ForwardedDecision {
 		expected: StoreIncarnation,
 		incarnation: StoreIncarnation,
 	},
+	/// Wendelon ADR 0739 D4: the sender's settlement of a Reserved parent it coordinates;
+	/// the leader supplies its time from its gated clock. Appended.
+	SettleReserved {
+		settlement: Signed<crate::consensus::decisions::settlement::SettlementBody>,
+	},
 }
 
 /// ADR 0700: a time-bearing command before the leader stamps it. It becomes a
@@ -160,6 +165,10 @@ pub(crate) enum Unstamped {
 		tenant: crate::schema::TenantId,
 		op: [u8; 16],
 		epoch: u64,
+	},
+	/// Wendelon ADR 0739 D4.
+	SettleReserved {
+		settlement: Signed<crate::consensus::decisions::settlement::SettlementBody>,
 	},
 }
 
@@ -234,6 +243,10 @@ impl Unstamped {
 				tenant,
 				op,
 				epoch,
+				stamp_ms,
+			},
+			Self::SettleReserved { settlement } => DecisionCommand::SettleReserved {
+				settlement,
 				stamp_ms,
 			},
 		})
@@ -703,6 +716,16 @@ pub(crate) fn admission(
 				},
 			)));
 		}
+		// Wendelon ADR 0739 D4: only the settlement's coordinator node asks; the stamp is
+		// the leader's, and apply binds the signer to the recorded coordinator.
+		ForwardedDecision::SettleReserved { settlement } => {
+			if settlement.body.coordinator.node != sender {
+				return Err(ProposalRefusal::NotTheSender);
+			}
+			return Ok(Admitted::Unstamped(Unstamped::SettleReserved {
+				settlement,
+			}));
+		}
 	};
 	Ok(Admitted::Ready(WendelonRequest::Decision(command)))
 }
@@ -864,6 +887,126 @@ pub struct DecisionProposals {
 	/// Wendelon ADR 0123 D7: the targets this node proposed as leader, counted by
 	/// reason, and the most recent (gid, reason) pairs, bounded. Proposer policy only.
 	proposed_reasons: std::sync::Mutex<ProposedReasons>,
+	/// Wendelon ADR 0739 D12: this node's Settle step counts, as the coordinator saw them.
+	/// Diagnostics only, never an input to a decision.
+	settlement_counts: std::sync::Mutex<SettlementCounts>,
+	/// Test-only (wendelon ADR 0739): every Settle proposal's record, in order.
+	#[cfg(test)]
+	settlement_proposals: std::sync::Mutex<Vec<SettlementProposal>>,
+	/// Test-only (wendelon ADR 0739 controls 9, 14): reservations whose settlement forward
+	/// is dropped before it is sent (an unconfirmed visit).
+	#[cfg(test)]
+	pub(crate) settle_drops: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+	/// Test-only (wendelon ADR 0739 control 2): holds the Settle step after a passing check
+	/// of a reservation, before its proposal, once per queued hold.
+	#[cfg(test)]
+	settle_holds: std::sync::Mutex<Vec<SettleHold>>,
+	/// Test-only (wendelon ADR 0739): the Settle step does nothing while set, so a control
+	/// can advance the clock past a threshold and choose when a visit runs.
+	#[cfg(test)]
+	pub(crate) settle_paused: std::sync::atomic::AtomicBool,
+	/// Test-only (wendelon ADR 0739 control 5): how far this coordinator's hint leads its
+	/// local clock (its local clock running fast); never the leader's stamp.
+	#[cfg(test)]
+	pub(crate) settle_hint_lead_ms: std::sync::atomic::AtomicU64,
+}
+
+/// Wendelon ADR 0739 D12: one node's Settle step counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SettlementCounts {
+	/// Checked.
+	pub(crate) visited: u64,
+	/// Visited and not passing, by reason.
+	pub(crate) skipped: BTreeMap<&'static str, u64>,
+	/// The check passed and a proposal was sent.
+	pub(crate) proposed: u64,
+	/// Outcomes directly known to precede the log write (an admission refusal at the
+	/// leader, its clock wait included).
+	pub(crate) not_submitted: u64,
+	/// `Indeterminate`, a lost reply, a stop and any `NotLeader`: never "not applied".
+	pub(crate) unconfirmed: u64,
+	/// Committed, the first applied transition (`dec == log_index`), by cause.
+	pub(crate) transitions: BTreeMap<&'static str, u64>,
+	/// Committed, an existing terminal record (`dec < log_index`).
+	pub(crate) existing_terminal: u64,
+	/// Committed, a no-effect refusal, by refusal.
+	pub(crate) no_effect: BTreeMap<String, u64>,
+	/// Laps that closed.
+	pub(crate) laps_completed: u64,
+}
+
+/// Wendelon ADR 0739 D12: how a settlement proposal's reply is classed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SettlementReply {
+	NotSubmitted(String),
+	/// A transition whose reply was lost is "confirmation missing", never applied.
+	Unconfirmed(String),
+	Transition {
+		dec: u64,
+		status: crate::consensus::decisions::ParentStatus,
+	},
+	ExistingTerminal {
+		log_index: u64,
+		status: crate::consensus::decisions::ParentStatus,
+	},
+	NoEffect {
+		log_index: u64,
+		result: DecisionResult,
+	},
+}
+
+/// Wendelon ADR 0739 D12: one proposal: its reservation, full key, lap and reply class.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SettlementProposal {
+	pub(crate) rsv: u64,
+	pub(crate) key: ParentKey,
+	pub(crate) lap: u64,
+	pub(crate) reply: SettlementReply,
+}
+
+/// Test-only (wendelon ADR 0739 control 2): the Settle step held before proposing `rsv`.
+#[cfg(test)]
+pub(crate) struct SettleHold {
+	pub(crate) rsv: u64,
+	pub(crate) reached: Arc<tokio::sync::Notify>,
+	pub(crate) release: Arc<tokio::sync::Notify>,
+}
+
+/// Wendelon ADR 0739 D10: the most visits one Settle step makes.
+pub(crate) const SETTLE_VISITS: usize = 16;
+
+/// Wendelon ADR 0739 D10: the Settle step's lap, owned by the maintenance loop. A restart
+/// starts with none, so the next lap begins before the lowest entry.
+#[derive(Debug, Default)]
+pub(crate) struct SettleLaps {
+	lap: Option<SettleLap>,
+	begun: u64,
+}
+
+/// Test-only: the open lap, as `(number, end, cursor)`, and the laps begun.
+#[cfg(test)]
+impl SettleLaps {
+	pub(crate) fn open_lap_for_test(&self) -> Option<(u64, (u64, u64), Option<(u64, u64)>)> {
+		self.lap
+			.as_ref()
+			.map(|lap| (lap.number, lap.end, lap.after))
+	}
+
+	pub(crate) fn begun_for_test(&self) -> u64 {
+		self.begun
+	}
+}
+
+#[derive(Debug)]
+struct SettleLap {
+	number: u64,
+	/// `(reserved_ms, rsv)` of the lap's end `e`, fixed at capture.
+	end: (u64, u64),
+	/// The cursor: the last visited entry; `None` is before the lowest.
+	after: Option<(u64, u64)>,
+	visits: u64,
+	proposals: u64,
 }
 
 /// Wendelon ADR 0123 D7: proposals by reason, and the recent ones by gid.
@@ -969,7 +1112,59 @@ impl DecisionProposals {
 			#[cfg(test)]
 			generations_paused: std::sync::atomic::AtomicBool::new(false),
 			proposed_reasons: Default::default(),
+			settlement_counts: Default::default(),
+			#[cfg(test)]
+			settlement_proposals: Default::default(),
+			#[cfg(test)]
+			settle_drops: Default::default(),
+			#[cfg(test)]
+			settle_holds: Default::default(),
+			#[cfg(test)]
+			settle_paused: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(test)]
+			settle_hint_lead_ms: std::sync::atomic::AtomicU64::new(0),
 		}
+	}
+
+	/// Wendelon ADR 0739: whether the maintenance loop skips its Settle step (test-only: a
+	/// control drives the step itself); always false in production.
+	pub(crate) fn settle_loop_paused(&self) -> bool {
+		#[cfg(test)]
+		return self
+			.settle_paused
+			.load(std::sync::atomic::Ordering::Acquire);
+		#[cfg(not(test))]
+		false
+	}
+
+	/// Wendelon ADR 0739 D8: the local clock's half of the Settle step's hint: this node's
+	/// clock (test-only: led by a control's offset). A scheduling input, never a stamp.
+	fn settle_local_ms(&self) -> u64 {
+		#[cfg(test)]
+		return self.clock.now_ms().saturating_add(
+			self.settle_hint_lead_ms
+				.load(std::sync::atomic::Ordering::Acquire),
+		);
+		#[cfg(not(test))]
+		self.clock.now_ms()
+	}
+
+	/// Wendelon ADR 0739 D12: this node's Settle step counts.
+	#[cfg(test)]
+	pub(crate) fn settlement_counts(&self) -> SettlementCounts {
+		self.settlement_counts.lock().unwrap().clone()
+	}
+
+	/// Test-only (wendelon ADR 0739): every Settle proposal so far, in order.
+	#[cfg(test)]
+	pub(crate) fn settlement_proposals_for_test(&self) -> Vec<SettlementProposal> {
+		self.settlement_proposals.lock().unwrap().clone()
+	}
+
+	/// Test-only (wendelon ADR 0739 control 2): holds the Settle step before proposing `rsv`.
+	#[cfg(test)]
+	pub(crate) fn hold_settlement_for_test(&self, hold: SettleHold) {
+		self.settle_holds.lock().unwrap().push(hold);
 	}
 
 	/// Wendelon ADR 0121 D1: the window this node binds when it leads an unbound
@@ -1768,11 +1963,14 @@ pub(crate) enum MaintenanceStep {
 	Cleanup,
 	DebtSweep,
 	PassEnd,
+	/// Wendelon ADR 0739 D10: the Settle step, after Resolve in the pass. Appended, so every
+	/// earlier code is unchanged.
+	Settle,
 }
 
 impl MaintenanceStep {
 	/// Every step, in its code order: the code is the 1-based position (0: none selected).
-	pub(crate) const ALL: [Self; 21] = [
+	pub(crate) const ALL: [Self; 22] = [
 		Self::Head,
 		Self::ProbeStop,
 		Self::ClockProbe,
@@ -1794,6 +1992,7 @@ impl MaintenanceStep {
 		Self::Cleanup,
 		Self::DebtSweep,
 		Self::PassEnd,
+		Self::Settle,
 	];
 	const TIME_BITS: u32 = 56;
 
@@ -2142,6 +2341,225 @@ impl<'a> MaintenanceProposals<'a> {
 		proposed
 	}
 
+	/// Wendelon ADR 0739 D10: one Settle step for this store's own range of the settleable
+	/// index: at most [`SETTLE_VISITS`] visits, continuing the current lap from its cursor, or
+	/// capturing a new lap (whose end is fixed now) when none is open. An empty capture starts
+	/// no lap and logs nothing. A visit runs [`SettlementAuthority::check`] on one entry and
+	/// the cursor passes it whatever the result. The lap closes when the cursor consumes its
+	/// end, or when no entry remains after the cursor at or below it. The stop is observed
+	/// between visits. Returns the visits made.
+	///
+	/// [`SettlementAuthority::check`]: crate::consensus::decisions::settlement::SettlementAuthority::check
+	pub(crate) async fn settle_step(
+		&self,
+		laps: &mut SettleLaps,
+		key: &ed25519_dalek::SigningKey,
+		signer: Signer,
+	) -> usize {
+		use crate::consensus::decisions::settlement::{SettlementAuthority, lap_end, next_in_lap};
+		let proposals = self.proposals;
+		if proposals.mode != DecisionMode::ParentDecisions {
+			return 0;
+		}
+		let mut visits = 0;
+		if laps.lap.is_none() {
+			// The hint is a scheduling input only: the applied clock covers a slow local
+			// clock while entries apply, the local clock an idle log (D8).
+			let local_ms = proposals.settle_local_ms();
+			let Some(end) = proposals
+				.state_machine
+				.read_state(|state| {
+					let decisions = state.decisions.as_ref()?;
+					lap_end(decisions, signer, decisions.clock_ms().max(local_ms))
+				})
+				.await
+			else {
+				return 0;
+			};
+			laps.begun += 1;
+			laps.lap = Some(SettleLap {
+				number: laps.begun,
+				end,
+				after: None,
+				visits: 0,
+				proposals: 0,
+			});
+		}
+		while visits < SETTLE_VISITS {
+			if *self.stop.borrow() {
+				break;
+			}
+			let lap = laps.lap.as_mut().expect("a lap is open");
+			let (after, end) = (lap.after, lap.end);
+			let local_ms = proposals.settle_local_ms();
+			// One applied-state read per visit: the entry after the cursor, and its check.
+			let visit = proposals
+				.state_machine
+				.read_state(|state| {
+					let decisions = state.decisions.as_ref()?;
+					let entry = next_in_lap(decisions, signer, after, end)?;
+					let hint = decisions.clock_ms().max(local_ms);
+					Some((
+						entry,
+						SettlementAuthority::check(state, signer, key, hint, entry.1),
+					))
+				})
+				.await;
+			let Some((entry, checked)) = visit else {
+				Self::close_lap(proposals, laps, signer);
+				return visits;
+			};
+			visits += 1;
+			lap.after = Some(entry);
+			lap.visits += 1;
+			let lap_number = lap.number;
+			proposals.settlement_counts.lock().unwrap().visited += 1;
+			crate::metrics::global().observe_parent_settlement("visited");
+			match checked {
+				Err(skip) => {
+					*proposals
+						.settlement_counts
+						.lock()
+						.unwrap()
+						.skipped
+						.entry(skip.label())
+						.or_default() += 1;
+					crate::metrics::global().observe_parent_settlement_skip(skip.label());
+					tracing::debug!(
+						rsv = entry.1,
+						lap = lap_number,
+						reason = skip.label(),
+						"parent settlement visit skipped"
+					);
+				}
+				Ok(authority) => {
+					lap.proposals += 1;
+					if self.propose_settlement(authority, lap_number).await {
+						// Stopped: the caller stopped waiting; nothing more this step.
+						break;
+					}
+				}
+			}
+			if entry == end {
+				Self::close_lap(proposals, laps, signer);
+				return visits;
+			}
+		}
+		visits
+	}
+
+	/// Wendelon ADR 0739 D12: one log line per non-empty lap, and its count.
+	fn close_lap(proposals: &DecisionProposals, laps: &mut SettleLaps, signer: Signer) {
+		let Some(lap) = laps.lap.take() else {
+			return;
+		};
+		proposals.settlement_counts.lock().unwrap().laps_completed += 1;
+		crate::metrics::global().observe_parent_settlement("lap_completed");
+		tracing::info!(
+			node = signer.node,
+			lap = lap.number,
+			end_reserved_ms = lap.end.0,
+			end_rsv = lap.end.1,
+			visits = lap.visits,
+			proposals = lap.proposals,
+			"parent settlement lap completed"
+		);
+	}
+
+	/// Wendelon ADR 0739 D12: proposes one passing check's settlement and classes its reply.
+	/// True when the node is stopping.
+	async fn propose_settlement(
+		&self,
+		authority: crate::consensus::decisions::settlement::SettlementAuthority,
+		lap: u64,
+	) -> bool {
+		let proposals = self.proposals;
+		let (rsv, key) = (authority.reservation(), authority.key());
+		#[cfg(test)]
+		{
+			let hold = {
+				let mut holds = proposals.settle_holds.lock().unwrap();
+				holds
+					.iter()
+					.position(|hold| hold.rsv == rsv)
+					.map(|at| holds.remove(at))
+			};
+			if let Some(hold) = hold {
+				hold.reached.notify_one();
+				hold.release.notified().await;
+			}
+		}
+		proposals.settlement_counts.lock().unwrap().proposed += 1;
+		crate::metrics::global().observe_parent_settlement("proposed");
+		#[cfg(test)]
+		let dropped = proposals.settle_drops.lock().unwrap().contains(&rsv);
+		#[cfg(not(test))]
+		let dropped = false;
+		let (reply, stopped) = if dropped {
+			(
+				SettlementReply::Unconfirmed("forward dropped by a test hook".into()),
+				false,
+			)
+		} else {
+			match self.propose(authority.into_forwarded()).await {
+				MaintenanceProposalResult::Stopped => (
+					SettlementReply::Unconfirmed("the node stopped waiting".into()),
+					true,
+				),
+				MaintenanceProposalResult::Response(response) => {
+					(settlement_reply(response), false)
+				}
+			}
+		};
+		{
+			let mut counts = proposals.settlement_counts.lock().unwrap();
+			match &reply {
+				SettlementReply::NotSubmitted(_) => counts.not_submitted += 1,
+				SettlementReply::Unconfirmed(_) => counts.unconfirmed += 1,
+				SettlementReply::Transition { status, .. } => {
+					*counts
+						.transitions
+						.entry(settlement_cause_label(*status))
+						.or_default() += 1;
+				}
+				SettlementReply::ExistingTerminal { .. } => counts.existing_terminal += 1,
+				SettlementReply::NoEffect { result, .. } => {
+					*counts.no_effect.entry(format!("{result:?}")).or_default() += 1;
+				}
+			}
+		}
+		crate::metrics::global().observe_parent_settlement(match &reply {
+			SettlementReply::NotSubmitted(_) => "not_submitted",
+			SettlementReply::Unconfirmed(_) => "unconfirmed",
+			SettlementReply::Transition { .. } => "committed_transition",
+			SettlementReply::ExistingTerminal { .. } => "committed_existing_terminal",
+			SettlementReply::NoEffect { .. } => "committed_no_effect",
+		});
+		match &reply {
+			SettlementReply::Unconfirmed(why) => tracing::info!(
+				rsv,
+				?key,
+				lap,
+				reply = "unconfirmed",
+				why = why.as_str(),
+				"parent settlement proposed; confirmation missing"
+			),
+			reply => tracing::info!(rsv, ?key, lap, ?reply, "parent settlement proposed"),
+		}
+		#[cfg(test)]
+		proposals
+			.settlement_proposals
+			.lock()
+			.unwrap()
+			.push(SettlementProposal {
+				rsv,
+				key,
+				lap,
+				reply,
+			});
+		stopped
+	}
+
 	/// ADR 0729: proposes a takeover of each range this store should now take:
 	/// held by another node, lapsed as this store's applied state and clock see
 	/// it, and past this store's stagger. The reducer decides; a refusal (not
@@ -2256,6 +2674,55 @@ impl<'a> MaintenanceProposals<'a> {
 		report: Signed<crate::consensus::decisions::ReportBody>,
 	) -> MaintenanceProposalResult {
 		self.propose(ForwardedDecision::Report { report }).await
+	}
+}
+
+/// Wendelon ADR 0739 D12: a settlement reply's class. Only an admission refusal is known to
+/// precede the log write; any `NotLeader` may follow a `client_write` that leadership moved
+/// under, so it is unconfirmed with the rest. A committed reply is told apart by `dec`
+/// against its own `log_index`.
+fn settlement_reply(response: ProposalResponse) -> SettlementReply {
+	use crate::consensus::decisions::ParentStatus;
+	match response {
+		ProposalResponse::Refused(refusal) => {
+			SettlementReply::NotSubmitted(format!("refused at admission: {refusal:?}"))
+		}
+		ProposalResponse::Applied {
+			outcome: ProposalOutcome::Decision(DecisionResult::Terminal { status, .. }),
+			log_index,
+		} if status.dec() == Some(log_index) => SettlementReply::Transition {
+			dec: log_index,
+			status,
+		},
+		ProposalResponse::Applied {
+			outcome: ProposalOutcome::Decision(DecisionResult::Terminal { status, .. }),
+			log_index,
+		} if status != ParentStatus::Reserved => SettlementReply::ExistingTerminal { log_index, status },
+		ProposalResponse::Applied {
+			outcome: ProposalOutcome::Decision(result),
+			log_index,
+		} => SettlementReply::NoEffect { log_index, result },
+		ProposalResponse::NotLeader { leader_hint } => {
+			SettlementReply::Unconfirmed(format!("not leader (hint {leader_hint:?})"))
+		}
+		ProposalResponse::Indeterminate(message) => SettlementReply::Unconfirmed(message),
+		other => SettlementReply::Unconfirmed(format!("unexpected answer: {other:?}")),
+	}
+}
+
+/// Wendelon ADR 0739 D12: a settlement transition's cause, as a label.
+fn settlement_cause_label(status: crate::consensus::decisions::ParentStatus) -> &'static str {
+	use crate::consensus::decisions::{ParentStatus, RefusalCause};
+	match status {
+		ParentStatus::Refused {
+			cause: RefusalCause::GraceElapsed,
+			..
+		} => "grace_elapsed",
+		ParentStatus::Refused {
+			cause: RefusalCause::LineageClosed,
+			..
+		} => "lineage_closed",
+		_ => "other",
 	}
 }
 

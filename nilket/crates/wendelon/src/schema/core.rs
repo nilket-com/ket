@@ -2649,7 +2649,10 @@ pub const SNAPSHOT_FORMAT_VERSION: u8 = 21;
 ///
 /// Wendelon ADR 0123: 36, whose decision state charges each live key and whose
 /// keys may hold settled receipts (35 was wendelon ADR 0122's).
-pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 36;
+///
+/// Wendelon ADR 0739: 37, whose parent records carry their reservation clock and admission
+/// (36 was wendelon ADR 0123 to ADR 0738's).
+pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 37;
 
 /// Shape of the Control Ring WAL record bodies this build writes, including the
 /// `postcard(Entry<..>)` payload of a log record. ADR 0697 version 6 carries
@@ -2724,7 +2727,11 @@ pub const WAL_FORMAT_VERSION: u8 = 21;
 /// Wendelon ADR 0123: 36. A generation commit settles live keys and a cut on a
 /// positive window crosses them; an earlier log is refused whole (35 was
 /// wendelon ADR 0122's).
-pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 36;
+///
+/// Wendelon ADR 0739: 37. A Reserve records its admission clock and branch, and a
+/// coordinator's settlement of a Reserved parent is a decision; an earlier log is refused
+/// whole (36 was wendelon ADR 0123 to ADR 0738's).
+pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 37;
 
 // Static assertions to ensure all our size calculations remain exactly correct
 const _: () = assert!(std::mem::size_of::<HybridTimestamp>() == 16);

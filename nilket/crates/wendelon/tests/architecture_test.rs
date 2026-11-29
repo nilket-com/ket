@@ -12523,6 +12523,10 @@ fn parent_decisions_have_no_producer_and_one_codec() {
 	assert!(stamp.contains("DecisionCommand::RecordNoop { noop, stamp_ms }"));
 	// ADR 0729: a takeover is time-bearing too, stamped in the same place.
 	assert!(stamp.contains("DecisionCommand::TakeOverLineage { takeover, stamp_ms }"));
+	// Wendelon ADR 0739 D4: a settlement is time-bearing too, stamped in the same place.
+	assert!(stamp.contains(
+		"DecisionCommand::SettleReserved {\n\t\t\t\tsettlement,\n\t\t\t\tstamp_ms,\n\t\t\t},"
+	));
 	assert_eq!(
 		proposals.matches("stamp_ms }").count(),
 		3,
@@ -12600,6 +12604,122 @@ fn parent_decisions_have_no_producer_and_one_codec() {
 	assert!(brace_body(&raft, "pub struct SmState").contains(
 		"#[serde(skip)]\n\tpub decisions: Option<crate::consensus::decisions::DecisionState>,"
 	));
+}
+
+/// Wendelon ADR 0739 D5 (control 17): Abort has no production producer; a settlement
+/// (`SettlementBody`, `ForwardedDecision::SettleReserved`) is constructed in production only
+/// by a `SettlementAuthority`; and the authority has no public constructor: its one field is
+/// private and its one `Self` construction is its check.
+#[test]
+fn a_settlement_comes_only_from_its_authority_and_abort_has_no_producer() {
+	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+	let src = root.join("src");
+	// Production text by file: test files, test directories and inline test modules excluded.
+	let mut production = std::collections::BTreeMap::new();
+	walk_dir(&src, &mut |path| {
+		let relative = path
+			.strip_prefix(&src)
+			.unwrap()
+			.to_string_lossy()
+			.into_owned();
+		let test_only = relative.ends_with("tests.rs")
+			|| relative.ends_with("_test.rs")
+			|| relative
+				.split('/')
+				.rev()
+				.skip(1)
+				.any(|dir| dir == "tests" || dir.ends_with("_tests"));
+		if path.extension().is_none_or(|ext| ext != "rs") || test_only {
+			return;
+		}
+		let source = fs::read_to_string(path).unwrap();
+		let text = source
+			.split("#[cfg(test)]\nmod tests")
+			.next()
+			.unwrap()
+			.split("#[cfg(test)]\n#[path")
+			.next()
+			.unwrap()
+			.to_owned();
+		production.insert(relative, text);
+	});
+	let sites = |needle: &str| -> std::collections::BTreeMap<String, usize> {
+		production
+			.iter()
+			.filter_map(|(file, text)| {
+				let count = text.matches(needle).count();
+				(count > 0).then(|| (file.clone(), count))
+			})
+			.collect()
+	};
+	let one =
+		|file: &str, count: usize| std::collections::BTreeMap::from([(file.to_owned(), count)]);
+	// Abort: its body is only defined (and given its evidence domain); a forwarded Abort is
+	// only matched where the leader admits one.
+	assert_eq!(
+		sites("AbortBody {"),
+		one("consensus/decisions.rs", 2),
+		"AbortBody is only defined and given its domain"
+	);
+	assert_eq!(
+		sites("ForwardedDecision::Abort {"),
+		one("network/decision_proposals.rs", 1)
+	);
+	let proposals = &production["network/decision_proposals.rs"];
+	assert!(
+		proposals
+			.contains("ForwardedDecision::Abort { abort } => DecisionCommand::Abort { abort },")
+	);
+	// A settlement body is built only in the authority's check.
+	let settlement = &production["consensus/decisions/settlement.rs"];
+	assert_eq!(
+		sites("SettlementBody {"),
+		one("consensus/decisions/settlement.rs", 3),
+		"defined, given its domain, and built once"
+	);
+	let check = source_region(settlement, "\tpub(crate) fn check(", "\n\t}\n");
+	assert!(check.contains("SettlementBody {") && check.contains("evidence::sign("));
+	assert_eq!(settlement.matches("evidence::sign(").count(), 1);
+	// The forwarded settlement is built only by the authority, and matched once at admission.
+	assert_eq!(
+		sites("ForwardedDecision::SettleReserved {"),
+		std::collections::BTreeMap::from([
+			("consensus/decisions/settlement.rs".to_owned(), 1),
+			("network/decision_proposals.rs".to_owned(), 1),
+		])
+	);
+	let into = source_region(
+		settlement,
+		"\tpub(crate) fn into_forwarded(self)",
+		"\n\t}\n",
+	);
+	assert!(
+		into.contains("ForwardedDecision::SettleReserved {\n\t\t\tsettlement: self.settlement,")
+	);
+	assert!(proposals.contains(
+		"ForwardedDecision::SettleReserved { settlement } => {\n\t\t\tif settlement.body.coordinator.node != sender {"
+	));
+	// The command is built only by `stamp`, and matched once by the reducer.
+	assert_eq!(
+		sites("DecisionCommand::SettleReserved {"),
+		std::collections::BTreeMap::from([
+			("consensus/decisions.rs".to_owned(), 1),
+			("network/decision_proposals.rs".to_owned(), 1),
+		])
+	);
+	// The authority: one private field, no public constructor, one `Self` construction.
+	assert!(settlement.contains(
+		"pub(crate) struct SettlementAuthority {\n\tsettlement: Signed<SettlementBody>,\n}"
+	));
+	let authority = brace_body(settlement, "impl SettlementAuthority");
+	assert_eq!(authority.matches("Self {").count(), 1, "one construction");
+	assert!(check.contains("Ok(Self { settlement })"));
+	assert!(!authority.contains("pub fn") && !authority.contains("fn new("));
+	assert_eq!(
+		authority.matches("-> Result<Self").count(),
+		1,
+		"its check is its only constructor"
+	);
 }
 
 /// ADR 0706 (Decision 5): who keeps a production lifecycle permit across

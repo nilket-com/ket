@@ -413,6 +413,10 @@ pub struct NodeBootstrapConfig {
 	/// pass, so a reopen keeps the hold.
 	#[cfg(test)]
 	pub(crate) hold_certification_at_start_for_test: bool,
+	/// Test-only (wendelon ADR 0739 control 3): this node starts with its maintenance loop's
+	/// Settle step paused, before its first pass, so a restart proposes no settlement.
+	#[cfg(test)]
+	pub(crate) hold_settlement_at_start_for_test: bool,
 	#[cfg(test)]
 	pub(crate) startup_probe: Option<startup_ownership_tests::StartupProbe>,
 	#[cfg(test)]
@@ -576,6 +580,8 @@ impl std::fmt::Debug for NodeBootstrapConfig {
 			#[cfg(test)]
 			hold_certification_at_start_for_test,
 			#[cfg(test)]
+			hold_settlement_at_start_for_test,
+			#[cfg(test)]
 			startup_probe,
 			#[cfg(test)]
 			startup_fault,
@@ -654,6 +660,11 @@ impl std::fmt::Debug for NodeBootstrapConfig {
 		d.field(
 			"hold_certification_at_start_for_test",
 			hold_certification_at_start_for_test,
+		);
+		#[cfg(test)]
+		d.field(
+			"hold_settlement_at_start_for_test",
+			hold_settlement_at_start_for_test,
 		);
 		#[cfg(test)]
 		d.field("startup_probe", startup_probe);
@@ -797,6 +808,8 @@ impl NodeBootstrapConfig {
 			hold_cleanup_at_start_for_test: false,
 			#[cfg(test)]
 			hold_certification_at_start_for_test: false,
+			#[cfg(test)]
+			hold_settlement_at_start_for_test: false,
 			decision_mode: Default::default(),
 			decision_signing_secret: None,
 			trusted_decision_signers: BTreeMap::new(),
@@ -3187,12 +3200,21 @@ impl WendelonNode {
 		if let Some(proposals) = decision_proposals {
 			let incarnation = slab.owner_ref()?.incarnation();
 			let data_server = data_server.clone();
+			// Wendelon ADR 0739 D10: the coordinator's Settle step signs as this store.
+			let settle_signer = decision_signer.clone();
 			// Test-only (DC-276 controls): cleanup and the debt sweep held from start.
 			#[cfg(test)]
 			if cfg.hold_cleanup_at_start_for_test {
 				data_server
 					.decision_peer_for_test()
 					.pause_cleanup
+					.store(true, std::sync::atomic::Ordering::Release);
+			}
+			// Test-only (wendelon ADR 0739 control 3): the Settle step held from start.
+			#[cfg(test)]
+			if cfg.hold_settlement_at_start_for_test {
+				proposals
+					.settle_paused
 					.store(true, std::sync::atomic::Ordering::Release);
 			}
 			// Test-only (wendelon ADR 0118): certification held from start.
@@ -3228,6 +3250,8 @@ impl WendelonNode {
 						stop.clone(),
 						task_step_word,
 					);
+					// Wendelon ADR 0739 D10: this lifetime's laps; a restart begins before the lowest entry.
+					let mut settle_laps = crate::network::decision_proposals::SettleLaps::default();
 					loop {
 						maintenance.select(Step::Head);
 						// ADR 0707: a ready stop wins over a ready tick.
@@ -3266,6 +3290,15 @@ impl WendelonNode {
 						let _ = maintenance
 							.resolve_closed_once(DECISION_RESOLVE_BATCH)
 							.await;
+						// Wendelon ADR 0739 D10: settle this store's own eligible Reserved parents.
+						maintenance.select(Step::Settle);
+						if let Some(signer) = settle_signer.as_deref()
+							&& !proposals.settle_loop_paused()
+						{
+							let _ = maintenance
+								.settle_step(&mut settle_laps, &signer.key, signer.signer)
+								.await;
+						}
 						// Wendelon ADR 0120 D9: CTAS recovery, conclusion and prune.
 						maintenance.select(Step::Ctas);
 						let _ = maintenance.ctas_step(DECISION_RESOLVE_BATCH).await;

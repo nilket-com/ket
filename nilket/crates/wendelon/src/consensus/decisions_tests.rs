@@ -279,7 +279,7 @@ fn grant(state: &mut SmState, lease: LeaseDescriptor) -> WendelonResponse {
 /// Closes `range`'s generation the way this mode does without a takeover: its
 /// holder's regrant after its lease lapsed opens a new one (ADR 0729 keeps
 /// that boundary; `ReleaseLease` is denied in the mode).
-fn close_by_gap_regrant(state: &mut SmState, holder: u32, range: (u64, u64)) {
+pub(crate) fn close_by_gap_regrant(state: &mut SmState, holder: u32, range: (u64, u64)) {
 	let expiry = state.leases[&range.0].lease_expiry.physical_ms;
 	let before = decisions(state).lineages[&range.0].generation;
 	assert_eq!(
