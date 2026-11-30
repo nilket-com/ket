@@ -11,7 +11,7 @@ use crate::consensus::{WendelonRequest, WendelonResponse};
 use fixture::{T0, TENANT};
 
 /// The state's decision bytes, as a snapshot would encode them.
-fn encoded(state: &SmState) -> Vec<u8> {
+pub(crate) fn encoded(state: &SmState) -> Vec<u8> {
 	postcard::to_stdvec(state.decisions.as_ref().unwrap()).unwrap()
 }
 

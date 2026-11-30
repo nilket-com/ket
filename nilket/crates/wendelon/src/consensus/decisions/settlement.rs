@@ -310,3 +310,7 @@ pub(crate) fn next_in_lap(
 #[cfg(test)]
 #[path = "settlement_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "settlement_model_tests.rs"]
+mod model_tests;
