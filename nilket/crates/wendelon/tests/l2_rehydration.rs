@@ -281,7 +281,12 @@ impl TierCommitter for DirectApplyCommitter {
 		match ticket.command() {
 			wendelon::consensus::SlabCommand::Tier(op) => {
 				self.observer
-					.on_slab_tiered(&op.tier, &current_registry(owner), 0)
+					.on_slab_tiered(
+						&op.tier,
+						&current_registry(owner),
+						0,
+						wendelon::consensus::TierEventWitness::unbound(),
+					)
 					.await?
 			}
 			wendelon::consensus::SlabCommand::Retire(op) => {

@@ -164,27 +164,230 @@ impl DeferralOutcome {
 	}
 }
 
-/// A committed tier pointer this node has not published.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Who applied a committed pointer, and with what evidence (ADR 0740). A deferral's index and
+/// witness come only from here: no other writer can make callback evidence.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ApplyOrigin {
+	/// The state machine's dispatch of the TierSlab event that applied at `index`.
+	Observed {
+		index: u64,
+		witness: crate::consensus::TierEventWitness,
+	},
+	/// A replay of a recorded deferral: that record's own index, its witness copied unchanged (it
+	/// still names the original event), and its held state (a replay never lifts the restriction
+	/// a local write put on that evidence).
+	Replayed {
+		index: u64,
+		witness: Option<crate::consensus::TierEventWitness>,
+		held: Option<HeldOutcome>,
+	},
+	/// A committed index known without its event: op recovery, or a caller that passes one.
+	Indexed { index: u64 },
+	/// An index-less apply by a caller that names itself.
+	Local(LocalCaller),
+	/// An index-less apply by a caller that does not name itself. Never `Local`.
+	Unattributed,
+}
+
+impl ApplyOrigin {
+	/// `Indexed` for a committed index, `Unattributed` for none.
+	pub(crate) fn from_index(index: Option<u64>) -> Self {
+		index.map_or(Self::Unattributed, |index| Self::Indexed { index })
+	}
+
+	/// The committed index this apply carries, if any.
+	pub(crate) fn index(self) -> Option<u64> {
+		match self {
+			Self::Observed { index, .. }
+			| Self::Replayed { index, .. }
+			| Self::Indexed { index } => Some(index),
+			Self::Local(_) | Self::Unattributed => None,
+		}
+	}
+
+	fn witness(self) -> Option<crate::consensus::TierEventWitness> {
+		match self {
+			Self::Observed { witness, .. } => Some(witness),
+			Self::Replayed { witness, .. } => witness,
+			Self::Indexed { .. } | Self::Local(_) | Self::Unattributed => None,
+		}
+	}
+
+	fn held(self) -> Option<DeferralOutcome> {
+		match self {
+			Self::Replayed { held, .. } => held.map(|held| held.0),
+			_ => None,
+		}
+	}
+
+	/// ADR 0740: a named local apply's claim on a callback's record (T1), made only for `Local`, and
+	/// only with the canonical lease the writer holds.
+	pub(super) fn local_claim<'a>(
+		self,
+		lease: Option<&'a crate::consensus::TierSnapshotLease>,
+	) -> Option<LocalClaim<'a>> {
+		match (self, lease) {
+			(Self::Local(caller), Some(lease)) => Some(LocalClaim { caller, lease }),
+			_ => None,
+		}
+	}
+}
+
+/// ADR 0740: a held record's latest local fallback outcome, carried opaquely by a replay.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldOutcome(DeferralOutcome);
+
+/// The callers of an index-less local apply, each named at its call site (ADR 0740).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalCaller {
+	/// A certified tier step's own delivery of its committed candidate.
+	CertifiedDelivery,
+	/// The sweeper's re-apply after its own first-tier commit.
+	SweeperFirstTier,
+	/// The sweeper's plaintext rewrite.
+	SweeperRewrite,
+	/// The sweeper's rewrap.
+	SweeperRewrap,
+	/// The sweeper's retention rewrite.
+	SweeperRetention,
+	/// The sweeper's supersession metadata backfill.
+	SweeperBackfill,
+	/// The sweeper's reconcile of local tier state from committed authority.
+	SweeperReconcile,
+	/// Op recovery's reconcile of a superseded tier operation.
+	SupersededReconcile,
+}
+
+/// A named local apply's claim, with the lease it holds.
+#[derive(Clone, Copy)]
+pub(super) struct LocalClaim<'a> {
+	caller: LocalCaller,
+	lease: &'a crate::consensus::TierSnapshotLease,
+}
+
+impl LocalClaim<'_> {
+	/// T1: the old record is a committed callback's own `Fenced(LsmScope)` record of exactly this
+	/// pointer, whose event this lease still is at, and the local write reports the same fence.
+	fn keeps(&self, old: &TierDeferral, new: &TierDeferral) -> bool {
+		old.pointer == new.pointer
+			&& old.witness.is_some_and(|w| self.lease.is_at(w))
+			&& old.outcome == DeferralOutcome::Fenced(FenceCause::LsmScope)
+			&& new.outcome == DeferralOutcome::Fenced(FenceCause::LsmScope)
+	}
+}
+
+/// What recording a deferral did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Recorded {
+	Inserted,
+	Replaced,
+	/// ADR 0740 T1: the callback's record stands; only its held state changes.
+	Kept,
+	/// An if-vacant write found the slab occupied.
+	Occupied,
+}
+
+/// A committed tier pointer this node has not published. Product code compares records only by
+/// their whole authority-bearing state (`same_authority`); equality is for tests.
+#[derive(Clone, Debug)]
 pub(super) struct TierDeferral {
 	pub(super) pointer: TieredSlabPointer,
 	pub(super) outcome: DeferralOutcome,
-	/// The index of the `Some(index)` TierSlab callback that applied
-	/// `pointer`. Metadata and comparison refusals never invent one.
-	pub(super) provenance: Option<u64>,
+	/// The index of the committed apply that deferred `pointer`, from its `ApplyOrigin` only.
+	/// Metadata and comparison refusals never invent one.
+	provenance: Option<u64>,
+	/// ADR 0740: the tier event that index came from, when it came from one.
+	witness: Option<crate::consensus::TierEventWitness>,
+	/// ADR 0740: set when a local write kept this record (T1): the latest local fallback outcome.
+	/// Its index is then usable only by the replay path under a lease at `witness` on a store not
+	/// awaiting; everywhere else the record is effectively `(pointer, held, no index)`.
+	held: Option<DeferralOutcome>,
 }
 
 impl TierDeferral {
+	/// A deferral of `pointer` by the apply `origin`, which supplies its index and witness.
+	pub(super) fn applied(
+		pointer: TieredSlabPointer,
+		outcome: DeferralOutcome,
+		origin: ApplyOrigin,
+	) -> Self {
+		let deferral = Self {
+			pointer,
+			outcome,
+			provenance: origin.index(),
+			witness: origin.witness(),
+			held: origin.held(),
+		};
+		// ADR 0740: held evidence's index never outlives its replayable fence. A replay of held
+		// evidence that ends otherwise (structural, certified, failed, a plain fence) leaves what
+		// the local write's baseline would: that newer outcome, with no index and nothing held.
+		if deferral.held.is_some() && deferral.replayable_index().is_none() {
+			return Self {
+				provenance: None,
+				witness: None,
+				held: None,
+				..deferral
+			};
+		}
+		deferral
+	}
+
 	pub(super) fn fenced(
+		pointer: TieredSlabPointer,
+		cause: FenceCause,
+		origin: ApplyOrigin,
+	) -> Self {
+		Self::applied(pointer, DeferralOutcome::Fenced(cause), origin)
+	}
+
+	/// A deferral no committed apply made (a metadata observation, an unproven local
+	/// generation, a snapshot conflict): no index, no witness.
+	pub(super) fn unindexed(pointer: TieredSlabPointer, cause: FenceCause) -> Self {
+		Self {
+			pointer,
+			outcome: DeferralOutcome::Fenced(cause),
+			provenance: None,
+			witness: None,
+			held: None,
+		}
+	}
+
+	/// A fenced deferral with any index, for fixtures and expected values.
+	#[cfg(test)]
+	pub(super) fn fenced_for_test(
 		pointer: TieredSlabPointer,
 		cause: FenceCause,
 		provenance: Option<u64>,
 	) -> Self {
+		Self::for_test(pointer, DeferralOutcome::Fenced(cause), provenance)
+	}
+
+	/// A deferral with any fields, for fixtures that stand one in directly.
+	#[cfg(test)]
+	pub(super) fn for_test(
+		pointer: TieredSlabPointer,
+		outcome: DeferralOutcome,
+		provenance: Option<u64>,
+	) -> Self {
 		Self {
 			pointer,
-			outcome: DeferralOutcome::Fenced(cause),
+			outcome,
 			provenance,
+			witness: None,
+			held: None,
 		}
+	}
+
+	/// The committed index that deferred this pointer, if one did.
+	#[cfg(test)]
+	pub(super) fn provenance(&self) -> Option<u64> {
+		self.provenance
+	}
+
+	/// Whether this record names a tier event (ADR 0740), for assertions.
+	#[cfg(test)]
+	pub(super) fn has_witness(&self) -> bool {
+		self.witness.is_some()
 	}
 
 	pub(super) fn is_fenced(&self) -> bool {
@@ -205,12 +408,150 @@ impl TierDeferral {
 		}
 	}
 
+	/// ADR 0740: whether the authorized replay path may use this record's index: always for
+	/// evidence no local write kept alive; for held evidence, only on a store not awaiting the
+	/// cluster, under a canonical lease at its witness.
+	pub(super) fn valid_for_replay(
+		&self,
+		lease: Option<&crate::consensus::TierSnapshotLease>,
+		awaiting: bool,
+	) -> bool {
+		self.held.is_none()
+			|| (!awaiting
+				&& lease
+					.zip(self.witness)
+					.is_some_and(|(lease, witness)| lease.is_at(witness)))
+	}
+
+	/// The index the worker or reconcile replay may re-run (`valid_for_replay`).
+	pub(super) fn replay_index(
+		&self,
+		lease: Option<&crate::consensus::TierSnapshotLease>,
+		awaiting: bool,
+	) -> Option<u64> {
+		self.replayable_index()
+			.filter(|_| self.valid_for_replay(lease, awaiting))
+	}
+
+	/// ADR 0740: the index any reader outside replay sees: complete replacement (in every view),
+	/// snapshot retirement, everything else. Held evidence has none there: it is what the local
+	/// write left.
+	pub(super) fn index_outside_replay(&self) -> Option<u64> {
+		self.provenance.filter(|_| self.held.is_none())
+	}
+
+	/// What this record is where its held evidence does not hold: the latest local fallback
+	/// outcome, with no index and no witness.
+	pub(super) fn demoted(&self) -> Self {
+		Self {
+			pointer: self.pointer.clone(),
+			outcome: self.held.unwrap_or(self.outcome),
+			provenance: None,
+			witness: None,
+			held: None,
+		}
+	}
+
+	/// ADR 0740: the whole authority-bearing state, as product code compares records.
+	pub(super) fn same_authority(&self, other: &Self) -> bool {
+		self.pointer == other.pointer
+			&& self.outcome == other.outcome
+			&& self.provenance == other.provenance
+			&& self.witness == other.witness
+			&& self.held == other.held
+	}
+
+	/// Whether a local write keeps this record (ADR 0740), for assertions.
+	#[cfg(test)]
+	pub(super) fn is_held(&self) -> bool {
+		self.held.is_some()
+	}
+
+	/// The origin a replay of this deferral applies with: its own index, witness and held state.
+	pub(super) fn replay_origin(&self, index: u64) -> ApplyOrigin {
+		ApplyOrigin::Replayed {
+			index,
+			witness: self.witness,
+			held: self.held.map(HeldOutcome),
+		}
+	}
+
 	/// The fields of the tuple this deferral replaced, for assertions.
 	#[cfg(test)]
 	pub(super) fn parts(&self) -> (TieredSlabPointer, Option<StaleLocationReason>, Option<u64>) {
 		(self.pointer.clone(), self.outcome.reason(), self.provenance)
 	}
 }
+
+/// The committed tier pointers this node has not published, one per slab (ADR 0740: the only
+/// owner of the map). A record is replaced only through `record_tier_deferral` and inserted
+/// where vacant only through `record_tier_deferral_if_vacant`; there is no other write.
+#[derive(Debug, Default)]
+pub(super) struct UnappliedTierPointers(DashMap<SlabId, TierDeferral>);
+
+impl UnappliedTierPointers {
+	pub(super) fn get(
+		&self,
+		slab_id: &SlabId,
+	) -> Option<dashmap::mapref::one::Ref<'_, SlabId, TierDeferral>> {
+		self.0.get(slab_id)
+	}
+
+	pub(super) fn contains_key(&self, slab_id: &SlabId) -> bool {
+		self.0.contains_key(slab_id)
+	}
+
+	pub(super) fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	#[cfg(test)]
+	pub(super) fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	pub(super) fn iter(
+		&self,
+	) -> impl Iterator<Item = dashmap::mapref::multiple::RefMulti<'_, SlabId, TierDeferral>> {
+		self.0.iter()
+	}
+
+	/// Removes the slab's record: it published, or the slab retired.
+	pub(super) fn remove(&self, slab_id: &SlabId) -> Option<(SlabId, TierDeferral)> {
+		self.0.remove(slab_id)
+	}
+
+	/// Removes the slab's record only when `matches` holds for it.
+	pub(super) fn remove_if(
+		&self,
+		slab_id: &SlabId,
+		matches: impl FnOnce(&SlabId, &TierDeferral) -> bool,
+	) -> Option<(SlabId, TierDeferral)> {
+		self.0.remove_if(slab_id, matches)
+	}
+
+	/// Stands a record in directly, for fixtures; no wake.
+	#[cfg(test)]
+	pub(super) fn insert_for_test(
+		&self,
+		slab_id: SlabId,
+		deferral: TierDeferral,
+	) -> Option<TierDeferral> {
+		self.0.insert(slab_id, deferral)
+	}
+}
+
+#[cfg(test)]
+impl PartialEq for TierDeferral {
+	fn eq(&self, other: &Self) -> bool {
+		self.pointer == other.pointer
+			&& self.outcome == other.outcome
+			&& self.provenance == other.provenance
+	}
+}
+
+#[cfg(test)]
+impl Eq for TierDeferral {}
 
 /// What one replay attempt did (`replay_tier_deferral_under_publication_lock`).
 #[derive(Debug)]
@@ -238,23 +579,75 @@ impl TierReplay {
 }
 
 impl SlabManager {
-	/// Record `deferral` for `slab_id`. A replayable one schedules the
-	/// authority worker once it is visible, so a committed fence never waits
-	/// on an unrelated authority change or a sweeper pass to be replayed.
-	pub(super) fn record_tier_deferral(&self, slab_id: SlabId, deferral: TierDeferral) {
+	/// Record `deferral` for `slab_id`, replacing any record there except as `claim` keeps it
+	/// (ADR 0740 T1: a named local apply never takes away the committed callback's own record of
+	/// exactly this pointer while the lease it holds is still at that callback's event; a kept
+	/// record changes only its held state, and wakes nothing). A replayable record schedules the
+	/// authority worker once it is visible, so a committed fence never waits on an unrelated
+	/// authority change or a sweeper pass to be replayed.
+	pub(super) fn record_tier_deferral(
+		&self,
+		slab_id: SlabId,
+		deferral: TierDeferral,
+		claim: Option<LocalClaim<'_>>,
+	) -> Recorded {
 		let replayable = deferral.replayable_index().is_some();
-		self.unapplied_tier_pointers.insert(slab_id, deferral);
+		let recorded = match self.unapplied_tier_pointers.0.entry(slab_id) {
+			dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+				if let Some(claim) = claim
+					&& claim.keeps(entry.get(), &deferral)
+				{
+					tracing::debug!(
+						slab_id = slab_id.get(),
+						caller = ?claim.caller,
+						"a local re-deferral kept the committed callback's own record"
+					);
+					// Only the held state changes: the latest local fallback outcome.
+					entry.get_mut().held = Some(deferral.outcome);
+					return Recorded::Kept;
+				}
+				entry.insert(deferral);
+				Recorded::Replaced
+			}
+			dashmap::mapref::entry::Entry::Vacant(entry) => {
+				entry.insert(deferral);
+				Recorded::Inserted
+			}
+		};
 		if replayable {
 			self.tier_authority.start();
 			self.tier_authority.notify_changed();
 		}
+		recorded
+	}
+
+	/// ADR 0740: where `read`'s held evidence does not hold, replace exactly that record (by its
+	/// whole authority-bearing state) with what it effectively is there. Not replayable: no wake.
+	pub(super) fn demote_held_tier_deferral(&self, slab_id: SlabId, read: &TierDeferral) -> bool {
+		match self.unapplied_tier_pointers.0.entry(slab_id) {
+			dashmap::mapref::entry::Entry::Occupied(mut entry)
+				if entry.get().same_authority(read)
+					&& read.held.is_some()
+					&& read.replayable_index().is_some() =>
+			{
+				entry.insert(read.demoted());
+				true
+			}
+			_ => false,
+		}
 	}
 
 	/// ADR 0704: record `deferral` only where the slab has none. An unknown standing never
-	/// replaces another state's deferral; any deferral already fences the store's reads.
-	pub(super) fn record_tier_deferral_if_vacant(&self, slab_id: SlabId, deferral: TierDeferral) {
+	/// replaces another state's deferral; any deferral already fences the store's reads. The
+	/// insertion policy says nothing of the record's source: an observed callback's record keeps
+	/// its index and witness here too (ADR 0740).
+	pub(super) fn record_tier_deferral_if_vacant(
+		&self,
+		slab_id: SlabId,
+		deferral: TierDeferral,
+	) -> Recorded {
 		let replayable = deferral.replayable_index().is_some();
-		let inserted = match self.unapplied_tier_pointers.entry(slab_id) {
+		let inserted = match self.unapplied_tier_pointers.0.entry(slab_id) {
 			dashmap::mapref::entry::Entry::Vacant(entry) => {
 				entry.insert(deferral);
 				true
@@ -264,6 +657,11 @@ impl SlabManager {
 		if inserted && replayable {
 			self.tier_authority.start();
 			self.tier_authority.notify_changed();
+		}
+		if inserted {
+			Recorded::Inserted
+		} else {
+			Recorded::Occupied
 		}
 	}
 
@@ -374,15 +772,24 @@ impl SlabManager {
 		else {
 			return TierReplay::NotReplayable;
 		};
+		// Eligibility of the record read now, under the lease and the slab lock: the worker's
+		// candidate list is no authority for it.
 		let Some(index) = deferral.replayable_index() else {
 			return TierReplay::NotReplayable;
 		};
+		// ADR 0740: evidence a local write kept alive carries callback authority only while this
+		// lease is still at its witness, and never while awaiting; otherwise it is what that write
+		// left, and nothing replays.
+		if !deferral.valid_for_replay(lease, self.is_awaiting_cluster()) {
+			self.demote_held_tier_deferral(slab_id, &deferral);
+			return TierReplay::NotReplayable;
+		}
 		if self.observer_is_superseded(Some(index)) {
 			if self.tier_authority.snapshot_reconciliation_pending() {
 				return TierReplay::Unchanged;
 			}
 			self.unapplied_tier_pointers
-				.remove_if(&slab_id, |_, current| *current == deferral);
+				.remove_if(&slab_id, |_, current| current.same_authority(&deferral));
 			self.tier_authority.notify_changed();
 			return TierReplay::Superseded;
 		}
@@ -392,11 +799,12 @@ impl SlabManager {
 		if self.retired_tier_slabs.contains(&slab_id) {
 			return TierReplay::KeptFenced;
 		}
+		let origin = deferral.replay_origin(index);
 		let prepared = match prepared {
 			Some((pointer, prepared)) if pointer == deferral.pointer => match prepared {
 				Ok(prepared) => Some(prepared),
 				Err(error) => {
-					self.defer_unprepared_tier_delivery(&deferral.pointer, &error, index)
+					self.defer_unprepared_tier_delivery(&deferral.pointer, &error, origin)
 						.await;
 					return TierReplay::Replayed(Err(error));
 				}
@@ -406,7 +814,7 @@ impl SlabManager {
 		let result = self
 			.apply_tier_slab_under_publication_lock_as(
 				deferral.pointer,
-				Some(index),
+				origin,
 				epoch,
 				true,
 				lease,
@@ -477,6 +885,15 @@ fn replay_backoff(attempts: u32) -> std::time::Duration {
 	std::time::Duration::from_millis(200)
 		.saturating_mul(1 << attempts.min(8))
 		.min(std::time::Duration::from_secs(30))
+}
+
+/// Whether two reads of a slab's record are the same record, by its whole authority-bearing state.
+fn same_record(a: Option<&TierDeferral>, b: Option<&TierDeferral>) -> bool {
+	match (a, b) {
+		(Some(a), Some(b)) => a.same_authority(b),
+		(None, None) => true,
+		_ => false,
+	}
 }
 
 fn fenced_on_budget(deferral: Option<&TierDeferral>) -> bool {
@@ -612,7 +1029,7 @@ impl SlabManager {
 				.unapplied_tier_pointers
 				.get(&slab_id)
 				.map(|entry| entry.value().clone());
-			if outcome.resolved() && current != before {
+			if outcome.resolved() && !same_record(current.as_ref(), before.as_ref()) {
 				schedule.remove(&slab_id);
 				round.progressed = true;
 				continue;

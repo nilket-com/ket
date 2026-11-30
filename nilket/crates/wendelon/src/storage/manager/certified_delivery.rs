@@ -354,7 +354,7 @@ impl SlabManager {
 		&self,
 		pointer: &TieredSlabPointer,
 		fault: CertifiedEvidenceFault,
-		last_control_log_index: Option<u64>,
+		origin: super::tier_deferral::ApplyOrigin,
 	) -> Error {
 		tracing::error!(
 			slab_id = pointer.slab_id.get(),
@@ -367,11 +367,8 @@ impl SlabManager {
 		eprintln!("CERTIFIED FENCE {fault:?}");
 		self.record_tier_deferral(
 			pointer.slab_id,
-			TierDeferral::fenced(
-				pointer.clone(),
-				FenceCause::CertifiedEvidence,
-				last_control_log_index,
-			),
+			TierDeferral::fenced(pointer.clone(), FenceCause::CertifiedEvidence, origin),
+			None,
 		);
 		fenced_error(
 			ErrorKind::PermissionDenied,
@@ -397,10 +394,17 @@ impl SlabManager {
 		#[cfg(test)]
 		eprintln!("CERTIFIED FENCE {fault:?}");
 		match self.tier_pointer(slab_id).await {
-			Some(local) => self.record_tier_deferral(
-				slab_id,
-				TierDeferral::fenced(local, FenceCause::CertifiedEvidence, last_control_log_index),
-			),
+			Some(local) => {
+				self.record_tier_deferral(
+					slab_id,
+					TierDeferral::fenced(
+						local,
+						FenceCause::CertifiedEvidence,
+						super::tier_deferral::ApplyOrigin::from_index(last_control_log_index),
+					),
+					None,
+				);
+			}
 			None => self.fence_unapplied_tier_retirement(slab_id, last_control_log_index),
 		}
 		fenced_error(

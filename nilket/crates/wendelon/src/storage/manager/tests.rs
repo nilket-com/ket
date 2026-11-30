@@ -27476,9 +27476,10 @@ impl crate::consensus::TierObserver for PausedRetirementObserver {
 		tier: &crate::consensus::TieredSlab,
 		registry: &crate::consensus::IncarnationRegistry,
 		applied_log_index: u64,
+		witness: crate::consensus::TierEventWitness,
 	) -> std::io::Result<()> {
 		self.inner
-			.on_slab_tiered(tier, registry, applied_log_index)
+			.on_slab_tiered(tier, registry, applied_log_index, witness)
 			.await
 	}
 
@@ -39761,9 +39762,12 @@ async fn sweeper_recovery_of_a_fenced_republication_supersedes_an_older_snapshot
 
 	let observed = mgr.capture_snapshot_epoch();
 	let authoritative = pointer.clone();
-	mgr.reconcile_tier_slab_at_snapshot_epoch(slab_id, observed, |_| {
-		Ok(Some(authoritative.clone()))
-	})
+	mgr.reconcile_tier_slab_at_snapshot_epoch(
+		slab_id,
+		observed,
+		super::tier_deferral::ApplyOrigin::Unattributed,
+		|_| Ok(Some(authoritative.clone())),
+	)
 	.await
 	.unwrap();
 	assert!(
@@ -39838,9 +39842,12 @@ async fn sweeper_recovery_of_a_fenced_replacement_cancels_an_obsolete_snapshot_r
 	let observed = mgr.capture_snapshot_epoch();
 	let authoritative = replacement.clone();
 	let retry = mgr
-		.reconcile_tier_slab_at_snapshot_epoch(old.slab_id, observed, |_| {
-			Ok(Some(authoritative.clone()))
-		})
+		.reconcile_tier_slab_at_snapshot_epoch(
+			old.slab_id,
+			observed,
+			super::tier_deferral::ApplyOrigin::Unattributed,
+			|_| Ok(Some(authoritative.clone())),
+		)
 		.await;
 	let marks = mgr
 		.persistent_index
@@ -40047,7 +40054,7 @@ async fn real_sm_fenced_pointer_for_a_retired_slab_stays_typed_fenced_while_cano
 				manager
 					.unapplied_tier_pointers
 					.get(&slab_id)
-					.map(|entry| (entry.value().outcome, entry.value().provenance)),
+					.map(|entry| (entry.value().outcome, entry.value().provenance())),
 				manager.retired_tier_slabs.contains(&slab_id),
 				manager.tier_authority_readiness_reason(),
 			);
@@ -40069,7 +40076,12 @@ async fn real_sm_fenced_pointer_for_a_retired_slab_stays_typed_fenced_while_cano
 
 	let observed_epoch = manager.capture_snapshot_epoch();
 	let retry = manager
-		.reconcile_tier_slab_at_snapshot_epoch(slab_id, observed_epoch, canonical)
+		.reconcile_tier_slab_at_snapshot_epoch(
+			slab_id,
+			observed_epoch,
+			super::tier_deferral::ApplyOrigin::Unattributed,
+			canonical,
+		)
 		.await;
 	eprintln!("sweeper retry: {retry:?}");
 	let (missing_after_retry, read_after_retry) = observe("after sweeper retry").await;
@@ -40093,7 +40105,7 @@ async fn real_sm_fenced_pointer_for_a_retired_slab_stays_typed_fenced_while_cano
 			.unapplied_tier_pointers
 			.get(&slab_id)
 			.map(|entry| entry.value().clone()),
-		Some(super::tier_deferral::TierDeferral::fenced(
+		Some(super::tier_deferral::TierDeferral::fenced_for_test(
 			replacement,
 			super::tier_deferral::FenceCause::IndexGate,
 			Some(823)
@@ -42023,9 +42035,13 @@ async fn b6_stale_local_pointer_completion_does_not_poison_newer_authority() {
 		.unwrap();
 	let prior = b6_advance_snapshot(&mgr, &pointer).await;
 	assert!(
-		mgr.apply_tier_slab_at_snapshot_epoch(pointer.clone(), prior)
-			.await
-			.is_err()
+		mgr.apply_tier_slab_at_snapshot_epoch(
+			pointer.clone(),
+			prior,
+			super::tier_deferral::LocalCaller::SweeperFirstTier,
+		)
+		.await
+		.is_err()
 	);
 	let location = mgr
 		.lookup(tenant(), key)
@@ -42859,15 +42875,13 @@ async fn b6c_complete_replay_preserves_structural_refusal() {
 	assert!(marker.exists());
 	assert!(target.is_awaiting_cluster());
 	assert!(target.lookup(tenant(), key).is_err());
-	target.unapplied_tier_pointers.insert(
+	target.unapplied_tier_pointers.insert_for_test(
 		pointer.slab_id,
-		super::tier_deferral::TierDeferral {
-			pointer: pointer.clone(),
-			outcome: super::tier_deferral::DeferralOutcome::Refused(
-				StaleLocationReason::LayoutCollision,
-			),
-			provenance: None,
-		},
+		super::tier_deferral::TierDeferral::for_test(
+			pointer.clone(),
+			super::tier_deferral::DeferralOutcome::Refused(StaleLocationReason::LayoutCollision),
+			None,
+		),
 	);
 	assert!(
 		target
@@ -44844,6 +44858,7 @@ impl crate::consensus::TierObserver for B10UnknownObserver {
 		_tier: &crate::consensus::TieredSlab,
 		_registry: &crate::consensus::IncarnationRegistry,
 		_index: u64,
+		_witness: crate::consensus::TierEventWitness,
 	) -> std::io::Result<()> {
 		Ok(())
 	}
@@ -48034,8 +48049,13 @@ async fn sweep_with_committed(
 	committed: Option<TieredSlabPointer>,
 ) -> std::io::Result<(bool, Option<TieredSlabPointer>)> {
 	let observed = mgr.capture_snapshot_epoch();
-	mgr.reconcile_tier_slab_at_snapshot_epoch(slab_id, observed, |_| Ok(committed.clone()))
-		.await
+	mgr.reconcile_tier_slab_at_snapshot_epoch(
+		slab_id,
+		observed,
+		super::tier_deferral::ApplyOrigin::Unattributed,
+		|_| Ok(committed.clone()),
+	)
+	.await
 }
 
 /// The first-tier form of the fenced-replacement recovery: a sealed local
@@ -48060,7 +48080,7 @@ async fn replay_of_a_fenced_first_tier_publishes_it_through_its_callback() {
 	let deferral = fence_committed_apply(&mgr, &pointer, 830).await;
 	assert_eq!(
 		deferral,
-		super::tier_deferral::TierDeferral::fenced(
+		super::tier_deferral::TierDeferral::fenced_for_test(
 			pointer.clone(),
 			super::tier_deferral::FenceCause::IndexGate,
 			Some(830)
@@ -48228,9 +48248,9 @@ async fn retirement_is_declined_only_for_a_fenced_callback_newer_than_its_mark()
 		tokio::time::timeout(Duration::from_secs(60), pause.reached.notified())
 			.await
 			.unwrap();
-		mgr.unapplied_tier_pointers.insert(
+		mgr.unapplied_tier_pointers.insert_for_test(
 			old.slab_id,
-			super::tier_deferral::TierDeferral::fenced(
+			super::tier_deferral::TierDeferral::fenced_for_test(
 				replacement,
 				super::tier_deferral::FenceCause::IndexGate,
 				provenance,
@@ -48266,7 +48286,7 @@ async fn a_replay_that_fails_again_records_the_new_cause() {
 	};
 	assert_eq!(
 		fence_committed_apply(&mgr, &replacement, 840).await,
-		TierDeferral::fenced(replacement.clone(), FenceCause::IndexGate, Some(840))
+		TierDeferral::fenced_for_test(replacement.clone(), FenceCause::IndexGate, Some(840))
 	);
 	let floor = mgr.tier_budget.used();
 	mgr.tier_budget.set_limit_for_test(floor);
@@ -48279,7 +48299,7 @@ async fn a_replay_that_fails_again_records_the_new_cause() {
 		mgr.unapplied_tier_pointers
 			.get(&old.slab_id)
 			.map(|entry| entry.value().clone()),
-		Some(TierDeferral::fenced(
+		Some(TierDeferral::fenced_for_test(
 			replacement.clone(),
 			FenceCause::NoScratch,
 			Some(840)
@@ -48392,7 +48412,7 @@ fn replay_diagnostics(manager: &SlabManager, slab_id: SlabId) -> String {
 		manager
 			.unapplied_tier_pointers
 			.get(&slab_id)
-			.map(|entry| (entry.value().outcome, entry.value().provenance)),
+			.map(|entry| (entry.value().outcome, entry.value().provenance())),
 		manager.tier_authority.task_running_for_test(),
 	)
 }
@@ -48422,18 +48442,18 @@ async fn recording_a_replayable_fence_wakes_the_parked_authority_worker() {
 	*manager.replay_probe.backoff.lock().unwrap() = Some(Duration::from_secs(3600));
 	manager.wait_tier_authority_ready().await.unwrap();
 	let other = SlabId::new(old.slab_id.get() + 1000);
-	let structural = TierDeferral {
-		pointer: TieredSlabPointer {
+	let structural = TierDeferral::for_test(
+		TieredSlabPointer {
 			slab_id: other,
 			..old.clone()
 		},
-		outcome: DeferralOutcome::Refused(StaleLocationReason::LayoutCollision),
-		provenance: None,
-	};
+		DeferralOutcome::Refused(StaleLocationReason::LayoutCollision),
+		None,
+	);
 	// Inserted directly: no wake. The worker stays parked.
 	manager
 		.unapplied_tier_pointers
-		.insert(other, structural.clone());
+		.insert_for_test(other, structural.clone());
 
 	let gate = manager.hold_index_write_gate_for_test().await;
 	commit_tier_entry(&mut target, &manager, &replacement, 900).await;
@@ -48442,7 +48462,7 @@ async fn recording_a_replayable_fence_wakes_the_parked_authority_worker() {
 			.unapplied_tier_pointers
 			.get(&old.slab_id)
 			.map(|entry| entry.value().clone()),
-		Some(TierDeferral::fenced(
+		Some(TierDeferral::fenced_for_test(
 			replacement.clone(),
 			FenceCause::IndexGate,
 			Some(900)
@@ -49380,7 +49400,7 @@ async fn an_l2_outage_fences_the_committed_publication_until_l2_recovers() {
 			.unapplied_tier_pointers
 			.get(&old.slab_id)
 			.map(|entry| entry.value().clone()),
-		Some(TierDeferral::fenced(
+		Some(TierDeferral::fenced_for_test(
 			replacement.clone(),
 			FenceCause::L2Unavailable,
 			Some(920)
@@ -50017,7 +50037,7 @@ async fn a_followers_apply_funds_itself_fences_on_its_budget_and_publishes_on_re
 		deferral
 			.as_ref()
 			.is_some_and(|deferral| deferral.pointer == replacement
-				&& deferral.provenance == Some(index)
+				&& deferral.provenance() == Some(index)
 				&& matches!(deferral.outcome, DeferralOutcome::Fenced(cause) if cause.waits_for_budget())),
 		"the follower fences typed on its own budget: {deferral:?}"
 	);
@@ -50145,7 +50165,7 @@ async fn across_a_leader_change_an_older_replay_never_publishes_over_newer_autho
 		mgr.unapplied_tier_pointers
 			.get(&old.slab_id)
 			.is_some_and(
-				|entry| entry.value().fences(&p1) && entry.value().provenance == Some(p1_index)
+				|entry| entry.value().fences(&p1) && entry.value().provenance() == Some(p1_index)
 			),
 		"premise: node 2 fenced P1"
 	);
@@ -51119,7 +51139,12 @@ async fn an_obsolete_owner_delivery_never_fences_the_current_store() {
 		.unwrap();
 	assert_eq!(owner_fence(&mgr), None, "a delayed registry event fenced");
 	observer
-		.on_slab_tiered(&tier(old_owner, SlabId::ZERO), &stale, 11)
+		.on_slab_tiered(
+			&tier(old_owner, SlabId::ZERO),
+			&stale,
+			11,
+			crate::consensus::TierEventWitness::unbound(),
+		)
 		.await
 		.unwrap();
 	assert_eq!(owner_fence(&mgr), None, "a delayed tier event fenced");
@@ -51270,6 +51295,7 @@ async fn an_obsolete_snapshot_callback_never_fences_and_a_superseded_store_stays
 			&tier(own, SlabId::ZERO),
 			&registry(own.incarnation(), &[]),
 			10,
+			crate::consensus::TierEventWitness::unbound(),
 		)
 		.await
 		.unwrap();
@@ -51563,6 +51589,7 @@ async fn observer_classifies_ring_events_by_owner_and_registry() {
 			&tier(foreign, SlabId::ZERO),
 			&registry(foreign.incarnation(), &[]),
 			7,
+			crate::consensus::TierEventWitness::unbound(),
 		)
 		.await
 		.unwrap();
@@ -51572,6 +51599,7 @@ async fn observer_classifies_ring_events_by_owner_and_registry() {
 			&tier(retired, SlabId::ZERO),
 			&registry(own.incarnation(), &[retired.incarnation()]),
 			8,
+			crate::consensus::TierEventWitness::unbound(),
 		)
 		.await
 		.unwrap();
@@ -51589,6 +51617,7 @@ async fn observer_classifies_ring_events_by_owner_and_registry() {
 			&tier(stranger, SlabId::ZERO),
 			&registry(own.incarnation(), &[]),
 			9,
+			crate::consensus::TierEventWitness::unbound(),
 		)
 		.await
 		.unwrap();
@@ -51615,6 +51644,7 @@ async fn observer_classifies_ring_events_by_owner_and_registry() {
 			&tier(own, SlabId::ZERO),
 			&registry(own.incarnation(), &[]),
 			9,
+			crate::consensus::TierEventWitness::unbound(),
 		)
 		.await
 		.unwrap();
@@ -52589,9 +52619,10 @@ impl crate::consensus::TierObserver for HeldRegistryDelivery {
 		tier: &crate::consensus::TieredSlab,
 		registry: &crate::consensus::IncarnationRegistry,
 		applied_log_index: u64,
+		witness: crate::consensus::TierEventWitness,
 	) -> std::io::Result<()> {
 		self.inner
-			.on_slab_tiered(tier, registry, applied_log_index)
+			.on_slab_tiered(tier, registry, applied_log_index, witness)
 			.await
 	}
 	async fn on_incarnation_registry(
@@ -70222,7 +70253,12 @@ async fn an_observer_event_for_an_older_generation_installs_nothing_over_a_newer
 	let registry = own_node_registry(&f.cluster, &f.mgr).await;
 	let observer = crate::storage::sweeper::ManagerTierObserver::new(f.mgr.clone());
 	observer
-		.on_slab_tiered(&b10_tier(&f.mgr, &f.old), &registry, f.first_index)
+		.on_slab_tiered(
+			&b10_tier(&f.mgr, &f.old),
+			&registry,
+			f.first_index,
+			crate::consensus::TierEventWitness::unbound(),
+		)
 		.await
 		.expect("the observer skips a superseded event");
 	assert_eq!(
@@ -70233,7 +70269,12 @@ async fn an_observer_event_for_an_older_generation_installs_nothing_over_a_newer
 	assert!(f.mgr.unapplied_tier_pointers.get(&slab_id).is_none());
 	// The newer event is current: it still applies, idempotently.
 	observer
-		.on_slab_tiered(&b10_tier(&f.mgr, &f.replacement), &registry, f.second_index)
+		.on_slab_tiered(
+			&b10_tier(&f.mgr, &f.replacement),
+			&registry,
+			f.second_index,
+			crate::consensus::TierEventWitness::unbound(),
+		)
 		.await
 		.unwrap();
 	assert_eq!(f.mgr.tier_pointer(slab_id).await, Some(f.replacement));
@@ -70318,7 +70359,7 @@ async fn an_unknown_committed_standing_installs_nothing_and_hands_nothing_off() 
 	};
 	assert_eq!(
 		fenced(&mgr),
-		Some(super::tier_deferral::TierDeferral::fenced(
+		Some(super::tier_deferral::TierDeferral::fenced_for_test(
 			old.clone(),
 			super::tier_deferral::FenceCause::CommittedStanding,
 			None,
@@ -70355,9 +70396,14 @@ async fn an_unknown_committed_standing_installs_nothing_and_hands_nothing_off() 
 			.as_ref()
 			.map(TieredSlabPointer::from_ring))
 	};
-	mgr.reconcile_tier_slab_at_snapshot_epoch(slab_id, mgr.capture_snapshot_epoch(), committed)
-		.await
-		.unwrap();
+	mgr.reconcile_tier_slab_at_snapshot_epoch(
+		slab_id,
+		mgr.capture_snapshot_epoch(),
+		super::tier_deferral::ApplyOrigin::Unattributed,
+		committed,
+	)
+	.await
+	.unwrap();
 	assert_eq!(fenced(&mgr), None, "a provable generation clears the fence");
 	assert_eq!(mgr.tier_pointer(slab_id).await, Some(old.clone()));
 	for sm in &cluster.state_machines {
@@ -70573,8 +70619,8 @@ async fn a_failed_preparation_settles_under_fresh_authority_and_keeps_newer_defe
 		replaces: Some(TierGeneration::from(&a)),
 	}))
 	.await;
-	let b_deferral = TierDeferral::fenced(b.clone(), FenceCause::Staged, Some(b_index));
-	mgr.record_tier_deferral(slab_id, b_deferral.clone());
+	let b_deferral = TierDeferral::fenced_for_test(b.clone(), FenceCause::Staged, Some(b_index));
+	mgr.record_tier_deferral(slab_id, b_deferral.clone(), None);
 	release.add_permits(1);
 	let result = event.await.unwrap();
 	eprintln!("ADR0704-R2 A's event after its failed preparation: {result:?}");
@@ -70614,7 +70660,8 @@ async fn an_unknown_fence_of_a_local_generation_outlives_a_snapshot_covering_ano
 	assert!(!crate::storage::manager::is_tier_publication_superseded(
 		&error
 	));
-	let fence = TierDeferral::fenced(f.replacement.clone(), FenceCause::CommittedStanding, None);
+	let fence =
+		TierDeferral::fenced_for_test(f.replacement.clone(), FenceCause::CommittedStanding, None);
 	let deferral = |mgr: &SlabManager| {
 		mgr.unapplied_tier_pointers
 			.get(&slab_id)
@@ -70654,7 +70701,12 @@ async fn an_unknown_fence_of_a_local_generation_outlives_a_snapshot_covering_ano
 			.map(TieredSlabPointer::from_ring))
 	};
 	f.mgr
-		.reconcile_tier_slab_at_snapshot_epoch(slab_id, f.mgr.capture_snapshot_epoch(), committed)
+		.reconcile_tier_slab_at_snapshot_epoch(
+			slab_id,
+			f.mgr.capture_snapshot_epoch(),
+			super::tier_deferral::ApplyOrigin::Unattributed,
+			committed,
+		)
 		.await
 		.unwrap();
 	assert_eq!(deferral(&f.mgr), None, "a provable B clears its fence");
@@ -72434,9 +72486,9 @@ async fn a_rejected_pair_is_left_alone_while_anything_is_under_way_for_its_slab(
 	deferred("a snapshot install is in flight", 0).await;
 	store.mgr.snapshot_fence_for_test(false);
 	// A pointer of the slab unapplied: never looked up.
-	store.mgr.unapplied_tier_pointers.insert(
+	store.mgr.unapplied_tier_pointers.insert_for_test(
 		store.slab,
-		crate::storage::manager::tier_deferral::TierDeferral::fenced(
+		crate::storage::manager::tier_deferral::TierDeferral::fenced_for_test(
 			store.pointer.clone(),
 			crate::storage::manager::tier_deferral::FenceCause::Staged,
 			None,
@@ -72795,9 +72847,12 @@ async fn a_rejected_pair_is_not_resolved_between_a_recorded_transition_and_its_p
 			tokio::spawn(async move {
 				if direct {
 					let epoch = mgr.capture_snapshot_epoch();
-					mgr.reconcile_tier_slab_at_snapshot_epoch(slab, epoch, |_| {
-						Ok(Some(replacement.clone()))
-					})
+					mgr.reconcile_tier_slab_at_snapshot_epoch(
+						slab,
+						epoch,
+						super::tier_deferral::ApplyOrigin::Unattributed,
+						|_| Ok(Some(replacement.clone())),
+					)
 					.await
 					.map(drop)
 				} else {
@@ -72873,9 +72928,12 @@ async fn a_publication_after_a_rejected_pair_resolution_accounts_for_the_displac
 		if direct {
 			let epoch = mgr.capture_snapshot_epoch();
 			let committed = replacement.clone();
-			mgr.reconcile_tier_slab_at_snapshot_epoch(slab, epoch, move |_| {
-				Ok(Some(committed.clone()))
-			})
+			mgr.reconcile_tier_slab_at_snapshot_epoch(
+				slab,
+				epoch,
+				super::tier_deferral::ApplyOrigin::Unattributed,
+				move |_| Ok(Some(committed.clone())),
+			)
 			.await
 			.unwrap();
 		} else {
@@ -72935,9 +72993,12 @@ async fn publish_replacement(mgr: &SlabManager, replacement: &TieredSlabPointer,
 	if direct {
 		let epoch = mgr.capture_snapshot_epoch();
 		let committed = replacement.clone();
-		mgr.reconcile_tier_slab_at_snapshot_epoch(replacement.slab_id, epoch, move |_| {
-			Ok(Some(committed.clone()))
-		})
+		mgr.reconcile_tier_slab_at_snapshot_epoch(
+			replacement.slab_id,
+			epoch,
+			super::tier_deferral::ApplyOrigin::Unattributed,
+			move |_| Ok(Some(committed.clone())),
+		)
 		.await
 		.unwrap();
 	} else {
@@ -77235,4 +77296,2080 @@ async fn every_copy_removal_withdraws_its_registration_with_its_release() {
 	assert_eq!(g.f.mgr.local_files.phase_for_test(g.slab()), None);
 	assert!(!g.final_path().exists());
 	owner.close(Duration::from_secs(10)).await.unwrap();
+}
+
+/// DC-310 regression: a local apply that re-defers the same committed pointer must not take away
+/// the replayable deferral the observer's callback recorded for it. The fixture is `b6c`'s, as
+/// the DC-302 map-producer feasibility check built it: the observer
+/// (producer A) runs through a real Raft apply; the local apply (producer B) is a direct call of
+/// `apply_tier_slab_at_snapshot_epoch`, the function the certified step and the sweeper call. That
+/// direct call is this fixture's limitation; one test below drives a real certified step instead.
+/// Neither deferral map is written by these tests; the one staged dependency is an in-flight LSM
+/// scope, inserted as `b6c` inserts it (a disclosed control). Each step prints a `DC310` line.
+mod replayable_deferral_replacement {
+	use super::super::tier_authority::HolderAdmission;
+	use super::super::tier_deferral::{DeferralOutcome, FenceCause, fence_cause};
+	use super::*;
+	use crate::consensus::{TierObserver, WendelonStateMachine};
+	use openraft::storage::RaftStateMachine;
+	use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+
+	/// One returned error, by the fields a deferral and a refusal keep.
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct Returned {
+		kind: ErrorKind,
+		stale: Option<StaleLocationReason>,
+		cause: Option<FenceCause>,
+		text: String,
+	}
+
+	fn returned(result: &std::io::Result<()>) -> Option<Returned> {
+		result.as_ref().err().map(|error| Returned {
+			kind: error.kind(),
+			stale: stale_location(error).map(|stale| stale.reason),
+			cause: fence_cause(error),
+			text: error.to_string(),
+		})
+	}
+
+	fn lsm_scope_fence(returned: &Option<Returned>) -> bool {
+		returned.as_ref().is_some_and(|r| {
+			r.stale == Some(StaleLocationReason::Fenced) && r.cause == Some(FenceCause::LsmScope)
+		})
+	}
+
+	/// A plain fence of `slab`: no cause recorded.
+	fn plain_fence(slab: SlabId) -> Option<Returned> {
+		Some(Returned {
+			kind: ErrorKind::Other,
+			stale: Some(StaleLocationReason::Fenced),
+			cause: None,
+			text: format!("stale location in slab {}: fenced", slab.get()),
+		})
+	}
+
+	/// An object's name without its store's location, which differs between two fixtures, so a
+	/// case and its control compare equal when they name the same object.
+	fn object_name(uri: &str) -> String {
+		uri.rsplit('/').next().unwrap_or(uri).to_string()
+	}
+
+	/// Both maps at one key, by the value fields that identify an entry: the deferral's outcome,
+	/// provenance (the applied index), replayable index and object name; the pending entry's
+	/// index and object name; and both map lengths.
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct Maps {
+		unapplied: Option<(DeferralOutcome, Option<u64>, Option<u64>, String)>,
+		pending: Option<(Option<u64>, String)>,
+		unapplied_len: usize,
+		pending_len: usize,
+	}
+
+	fn maps(target: &SlabManager, key: SlabId) -> Maps {
+		Maps {
+			unapplied: target.unapplied_tier_pointers.get(&key).map(|entry| {
+				let deferral = entry.value();
+				(
+					deferral.outcome,
+					deferral.provenance(),
+					deferral.replayable_index(),
+					object_name(&deferral.pointer.l2_uri),
+				)
+			}),
+			pending: target.tier_authority.pending.get(&key).map(|entry| {
+				(
+					entry.value().last_control_log_index,
+					object_name(&entry.value().pointer.l2_uri),
+				)
+			}),
+			unapplied_len: target.unapplied_tier_pointers.len(),
+			pending_len: target.tier_authority.pending.len(),
+		}
+	}
+
+	fn deferral(outcome: DeferralOutcome, index: Option<u64>, uri: &str) -> Maps {
+		let replayable = match outcome {
+			DeferralOutcome::Fenced(cause) if cause.replayable() => index,
+			_ => None,
+		};
+		Maps {
+			unapplied: Some((outcome, index, replayable, object_name(uri))),
+			pending: None,
+			unapplied_len: 1,
+			pending_len: 0,
+		}
+	}
+
+	const EMPTY: Maps = Maps {
+		unapplied: None,
+		pending: None,
+		unapplied_len: 0,
+		pending_len: 0,
+	};
+
+	fn lsm_deferral(index: Option<u64>, uri: &str) -> Maps {
+		deferral(DeferralOutcome::Fenced(FenceCause::LsmScope), index, uri)
+	}
+
+	fn step(test: &str, step: &str, text: String) {
+		eprintln!("DC310 {test} {step}: {text}");
+	}
+
+	/// The test observer: the real `ManagerTierObserver`, every call delegated unchanged. It
+	/// keeps each `on_slab_tiered` result, which the state machine logs and drops, and, when
+	/// armed, runs producer B on the same store before delegating: the committed state already
+	/// holds the entry, and the observer's callback has not yet run.
+	struct Recording {
+		inner: Arc<crate::storage::ManagerTierObserver>,
+		target: Arc<SlabManager>,
+		tiered: std::sync::Mutex<Vec<(u64, Option<Returned>)>>,
+		/// Each `on_slab_tiered` call's index and witness, in dispatch order.
+		witnesses: std::sync::Mutex<Vec<(u64, crate::consensus::TierEventWitness)>>,
+		b_first: std::sync::Mutex<Option<TieredSlabPointer>>,
+		b_first_seen: std::sync::Mutex<Option<(Option<Returned>, Maps)>>,
+		/// Inside the window, before B: the canonical lease's tier revision and the key's maps.
+		b_first_before: std::sync::Mutex<Option<(u64, Maps)>>,
+	}
+
+	#[async_trait::async_trait]
+	impl TierObserver for Recording {
+		fn bind_tier_snapshot_source(&self, source: crate::consensus::TierSnapshotSource) {
+			self.inner.bind_tier_snapshot_source(source);
+		}
+		fn before_slab_retired(
+			&self,
+			slab: crate::consensus::SlabRef,
+			registry: &crate::consensus::IncarnationRegistry,
+			applied_log_index: u64,
+		) {
+			self.inner
+				.before_slab_retired(slab, registry, applied_log_index);
+		}
+		fn before_tier_snapshot_install(
+			&self,
+			index: Option<u64>,
+			registries: &std::collections::BTreeMap<u32, crate::consensus::IncarnationRegistry>,
+		) -> std::io::Result<u64> {
+			self.inner.before_tier_snapshot_install(index, registries)
+		}
+		async fn on_tier_snapshot_installed(
+			&self,
+			tiers: &[crate::consensus::TieredSlab],
+			registries: &std::collections::BTreeMap<u32, crate::consensus::IncarnationRegistry>,
+			index: Option<u64>,
+			snapshot_epoch: u64,
+		) -> std::io::Result<()> {
+			self.inner
+				.on_tier_snapshot_installed(tiers, registries, index, snapshot_epoch)
+				.await
+		}
+		async fn on_slab_tiered(
+			&self,
+			tier: &crate::consensus::TieredSlab,
+			registry: &crate::consensus::IncarnationRegistry,
+			applied_log_index: u64,
+			witness: crate::consensus::TierEventWitness,
+		) -> std::io::Result<()> {
+			let b_first = self.b_first.lock().unwrap().take();
+			self.witnesses
+				.lock()
+				.unwrap()
+				.push((applied_log_index, witness));
+			if let Some(pointer) = b_first {
+				let key = pointer.slab_id;
+				let revision = lease_revision(&self.target).await;
+				*self.b_first_before.lock().unwrap() =
+					Some((revision, maps(&self.target, pointer.slab_id)));
+				let epoch = self.target.capture_snapshot_epoch();
+				let result = self
+					.target
+					.apply_tier_slab_at_snapshot_epoch(
+						pointer,
+						epoch,
+						super::super::tier_deferral::LocalCaller::CertifiedDelivery,
+					)
+					.await;
+				*self.b_first_seen.lock().unwrap() =
+					Some((returned(&result), maps(&self.target, key)));
+			}
+			let result = self
+				.inner
+				.on_slab_tiered(tier, registry, applied_log_index, witness)
+				.await;
+			self.tiered
+				.lock()
+				.unwrap()
+				.push((applied_log_index, returned(&result)));
+			result
+		}
+		async fn on_slab_retired(
+			&self,
+			slab: crate::consensus::SlabRef,
+			registry: &crate::consensus::IncarnationRegistry,
+			applied_log_index: u64,
+		) -> std::io::Result<()> {
+			self.inner
+				.on_slab_retired(slab, registry, applied_log_index)
+				.await
+		}
+		async fn on_gc_removed(
+			&self,
+			remove: &crate::consensus::slab_ops::GcRemove,
+			op_seq: u64,
+			registry: &crate::consensus::IncarnationRegistry,
+			applied_log_index: u64,
+		) -> std::io::Result<()> {
+			self.inner
+				.on_gc_removed(remove, op_seq, registry, applied_log_index)
+				.await
+		}
+		async fn on_incarnation_registry(
+			&self,
+			node: u32,
+			registry: &crate::consensus::IncarnationRegistry,
+			applied_log_index: u64,
+		) -> std::io::Result<()> {
+			self.inner
+				.on_incarnation_registry(node, registry, applied_log_index)
+				.await
+		}
+		async fn on_migrated_range_tombstone(
+			&self,
+			tombstone: &crate::consensus::MigratedRangeTombstone,
+			applied_log_index: u64,
+		) -> std::io::Result<()> {
+			self.inner
+				.on_migrated_range_tombstone(tombstone, applied_log_index)
+				.await
+		}
+		async fn on_lsm_compaction_committed(
+			&self,
+			commit: &crate::storage::CompactionCommit,
+			registry: &crate::consensus::IncarnationRegistry,
+			applied_log_index: u64,
+		) -> std::io::Result<()> {
+			self.inner
+				.on_lsm_compaction_committed(commit, registry, applied_log_index)
+				.await
+		}
+	}
+
+	struct Fx {
+		_dirs: [crate::test_support::TestDir; 2],
+		_dst: crate::test_support::TestDir,
+		source: Arc<SlabManager>,
+		l2: Arc<dyn ObjectStore>,
+		target: Arc<SlabManager>,
+		sm: WendelonStateMachine,
+		observer: Arc<Recording>,
+		pointer: TieredSlabPointer,
+		marker: std::path::PathBuf,
+	}
+
+	impl Fx {
+		fn key(&self) -> SlabId {
+			self.pointer.slab_id
+		}
+
+		fn maps(&self) -> Maps {
+			maps(&self.target, self.key())
+		}
+
+		fn uri(&self) -> &str {
+			&self.pointer.l2_uri
+		}
+
+		/// Another generation of the same slab: the same object bytes under another URI, so
+		/// the slab key is equal and the pointer is not.
+		async fn second_generation(&self, tag: &str) -> TieredSlabPointer {
+			let bytes = self.l2.get(&self.pointer.l2_uri).await.unwrap();
+			let uri = self
+				.l2
+				.put(&format!("{tag}/second.wnd"), &bytes)
+				.await
+				.unwrap();
+			let second = tiered_pointer_from_blob(&self.source, self.key(), uri, &bytes);
+			assert_eq!(second.slab_id, self.key());
+			assert_ne!(second, self.pointer);
+			second
+		}
+	}
+
+	/// `b6c`'s source, target and state machine. `awaiting`: the replacement marker as `b6c`
+	/// writes it; otherwise an ordinary new store.
+	async fn fixture(tag: &str, awaiting: bool) -> Fx {
+		let (dirs, source, l2) = fresh_manager_with_l2_serving(tag, FIXTURE_NODE).await;
+		source
+			.append_durable(tenant(), id(0xd301), hlc(70), b"producer-tier")
+			.await
+			.unwrap();
+		let pointer = tier_kv_slab(&source, &l2, &format!("{tag}/object.wnd")).await;
+		let dst = fresh_dir(&format!("{tag}-target"));
+		let marker = dst.join("TIER_AUTHORITY_AWAITING_CLUSTER");
+		if awaiting {
+			std::fs::write(&marker, b"awaiting-cluster-v1\n").unwrap();
+		}
+		let target = SlabManager::initialize_new_store(SlabManagerConfig {
+			tier_history_budget_bytes: crate::storage::DEFAULT_TIER_HISTORY_BUDGET_BYTES,
+			dir: dst.to_path_buf(),
+			max_slab_bytes: 1 << 20,
+			io: spawn_io_thread(64).unwrap(),
+			l2: Some(l2.clone()),
+			rehydration: RehydrationPolicy::default(),
+			l2_column_fetch: Default::default(),
+			row_group_writer: Default::default(),
+			l2_row_group_fetch: Default::default(),
+			encoding_writer: Default::default(),
+			l2_chunk_layout: Default::default(),
+			l2_encoding_fetch: Default::default(),
+			encoding_compute: Default::default(),
+			group_commit: GroupCommitConfig::default(),
+			crypto: source.config.crypto.clone(),
+		})
+		.await
+		.unwrap();
+		target.bind_control_node(FIXTURE_NODE).unwrap();
+		assert_eq!(target.is_awaiting_cluster(), awaiting);
+		let observer = Arc::new(Recording {
+			inner: Arc::new(crate::storage::ManagerTierObserver::new(target.clone())),
+			target: target.clone(),
+			tiered: std::sync::Mutex::new(Vec::new()),
+			witnesses: std::sync::Mutex::new(Vec::new()),
+			b_first: std::sync::Mutex::new(None),
+			b_first_seen: std::sync::Mutex::new(None),
+			b_first_before: std::sync::Mutex::new(None),
+		});
+		let sm = WendelonStateMachine::new().with_tier_observer(observer.clone());
+		sm.seed_registration_for_test(target.owner_ref().unwrap())
+			.await;
+		seed_ring_keysets(std::slice::from_ref(&sm), &[&target]).await;
+		Fx {
+			_dirs: dirs,
+			_dst: dst,
+			source,
+			l2,
+			target,
+			sm,
+			observer,
+			pointer,
+			marker,
+		}
+	}
+
+	/// The disclosed control: an in-flight LSM scope naming `slab`, inserted as `b6c` inserts it.
+	fn stage_lsm(target: &SlabManager, job: u64, slab: SlabId) -> CompactionJobId {
+		let job = CompactionJobId::new(job);
+		target.lsm_install_unresolved.insert(
+			job,
+			lsm_driver::UnresolvedLsmScope {
+				control_legacy: None,
+				control_metric: None,
+				slabs: HashSet::from([slab]),
+				keys_unknown: false,
+				in_flight: true,
+				owner_token: Arc::new(()),
+				gc_lifecycle: false,
+			},
+		);
+		job
+	}
+
+	/// Producer A: one committed TierSlab entry for `pointer` at `index`, through the state
+	/// machine's apply. Returns the observer callbacks that apply made.
+	async fn commit_tier(
+		fx: &mut Fx,
+		pointer: &TieredSlabPointer,
+		index: u64,
+	) -> Vec<(u64, Option<Returned>)> {
+		let before = fx.observer.tiered.lock().unwrap().len();
+		let request = fx
+			.target
+			.tier_request_for_test(b6_control_tier(&fx.target, pointer))
+			.await;
+		RaftStateMachine::apply(
+			&mut fx.sm,
+			[Entry {
+				log_id: LogId::new(CommittedLeaderId::new(3, 1), index),
+				payload: EntryPayload::Normal(request),
+			}],
+		)
+		.await
+		.unwrap();
+		fx.observer.tiered.lock().unwrap()[before..].to_vec()
+	}
+
+	async fn producer_a(fx: &mut Fx, index: u64) -> Vec<(u64, Option<Returned>)> {
+		let pointer = fx.pointer.clone();
+		commit_tier(fx, &pointer, index).await
+	}
+
+	/// Producer B: the local apply of `pointer` at a fresh snapshot epoch, as the certified step
+	/// calls it (`certified_tier.rs` 1392-1396).
+	async fn local_apply(target: &SlabManager, pointer: &TieredSlabPointer) -> Option<Returned> {
+		let epoch = target.capture_snapshot_epoch();
+		returned(
+			&target
+				.apply_tier_slab_at_snapshot_epoch(
+					pointer.clone(),
+					epoch,
+					super::super::tier_deferral::LocalCaller::CertifiedDelivery,
+				)
+				.await,
+		)
+	}
+
+	async fn producer_b(fx: &Fx) -> Option<Returned> {
+		local_apply(&fx.target, &fx.pointer).await
+	}
+
+	/// A holder's admission: `Admitted`, or the refusal's text and the slab it names. (The
+	/// refusal's branch is private to the authority; its text identifies the awaiting refusal,
+	/// and the fallback is the plain fence of the lowest deferred slab.)
+	fn holder(target: &SlabManager) -> (String, Option<u64>) {
+		match target.holder_location_admission() {
+			HolderAdmission::Admitted => ("Admitted".to_string(), None),
+			HolderAdmission::Refused { error, .. } => (
+				error.to_string(),
+				stale_location(&error).map(|stale| stale.slab_id.get()),
+			),
+		}
+	}
+
+	const AWAITING: &str = "TierAuthorityAwaitingCluster";
+
+	fn fallback(slab: SlabId) -> (String, Option<u64>) {
+		(
+			format!("stale location in slab {}: fenced", slab.get()),
+			Some(slab.get()),
+		)
+	}
+
+	/// Whether the deferral at `key` is gone within `millis`, by whatever real path resolves it (on an
+	/// ordinary store, the authority worker's replay); a bounded check of the map, every 20 ms.
+	async fn resolved_within(target: &SlabManager, key: SlabId, millis: u64) -> bool {
+		let deadline = tokio::time::Instant::now() + Duration::from_millis(millis);
+		loop {
+			if target.unapplied_tier_pointers.get(&key).is_none() {
+				return true;
+			}
+			if tokio::time::Instant::now() >= deadline {
+				return false;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	}
+
+	/// `b6c`'s readiness wait, for the awaiting-cluster store after its complete replay.
+	async fn ready_within(target: &SlabManager, millis: u64) -> bool {
+		tokio::time::timeout(
+			Duration::from_millis(millis),
+			target.wait_tier_authority_ready(),
+		)
+		.await
+		.is_ok_and(|ready| ready.is_ok())
+	}
+
+	/// The authority worker's replay attempts so far (a test-only product counter, read only).
+	fn replays(target: &SlabManager) -> u64 {
+		target
+			.replay_probe
+			.attempts
+			.load(std::sync::atomic::Ordering::Acquire)
+	}
+
+	/// How the replay ended. A deferral's replay is the authority worker's on an ordinary store,
+	/// and the complete replay of a replacement on an awaiting one.
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	enum Replay {
+		/// Whether the deferral was gone within the bound.
+		Worker { resolved: bool },
+		/// The complete replay's error, if any, and readiness after it.
+		Complete { error: Option<String>, ready: bool },
+	}
+
+	/// What became of a key's deferral and its store's obligations once the LSM scope cleared:
+	/// the replay, the key and the holder's admission after it, and then one more local apply of
+	/// the committed pointer, as a later sweeper or certified pass would make.
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct Disposition {
+		replay: Replay,
+		after_replay: Maps,
+		holder_after_replay: (String, Option<u64>),
+		awaiting_after_replay: bool,
+		next_local: Option<Returned>,
+		after_next_local: Maps,
+		holder_final: (String, Option<u64>),
+	}
+
+	/// Clears the scope `job` (if any), replays as the store does, then applies `committed`
+	/// locally once more. `applied` is the index of `committed`'s commit.
+	async fn settle(
+		test: &str,
+		fx: &Fx,
+		job: Option<CompactionJobId>,
+		committed: &TieredSlabPointer,
+		applied: u64,
+	) -> Disposition {
+		if let Some(job) = job {
+			fx.target.clear_registered_lsm_intent(job).await;
+		}
+		let replay = if fx.target.is_awaiting_cluster() {
+			let error = fx
+				.target
+				.finish_replacement_log_replay(vec![committed.clone()], applied, applied)
+				.await
+				.err()
+				.map(|error| error.to_string());
+			let ready = error.is_none() && ready_within(&fx.target, 30_000).await;
+			Replay::Complete { error, ready }
+		} else {
+			Replay::Worker {
+				resolved: resolved_within(&fx.target, committed.slab_id, 30_000).await,
+			}
+		};
+		let after_replay = maps(&fx.target, committed.slab_id);
+		let holder_after_replay = holder(&fx.target);
+		let awaiting_after_replay = fx.target.is_awaiting_cluster();
+		let next_local = local_apply(&fx.target, committed).await;
+		let disposition = Disposition {
+			replay,
+			after_replay,
+			holder_after_replay,
+			awaiting_after_replay,
+			next_local,
+			after_next_local: maps(&fx.target, committed.slab_id),
+			holder_final: holder(&fx.target),
+		};
+		step(
+			test,
+			"disposition",
+			format!(
+				"{disposition:?}; marker {}; worker replay attempts {}",
+				fx.marker.exists(),
+				replays(&fx.target)
+			),
+		);
+		disposition
+	}
+
+	/// The control every order is compared with: the observer's deferral alone, under the
+	/// same scope, then settled.
+	async fn observer_alone(test: &str, awaiting: bool) -> (Maps, Disposition) {
+		let mut fx = fixture(&format!("dc310-{test}-alone-{awaiting}"), awaiting).await;
+		let job = stage_lsm(&fx.target, 0xd310, fx.key());
+		let a = producer_a(&mut fx, 901).await;
+		assert!(lsm_scope_fence(&a[0].1), "{a:?}");
+		let observed = fx.maps();
+		assert_eq!(observed, lsm_deferral(Some(901), fx.uri()));
+		let pointer = fx.pointer.clone();
+		let disposition = settle(&format!("{test}[control]"), &fx, Some(job), &pointer, 901).await;
+		(observed, disposition)
+	}
+
+	/// The regression: A's deferral (LsmScope, Some(901)), then B's local apply of the same
+	/// pointer under the same scope, a compatible outcome. B's re-deferral must leave the key and
+	/// everything after exactly as A alone leaves them.
+	async fn same_pointer_compatible_re_deferral(awaiting: bool) {
+		let test = format!("same_pointer_compatible[awaiting={awaiting}]");
+		let (observed, control) = observer_alone("same", awaiting).await;
+		let mut fx = fixture(&format!("dc310-same-{awaiting}"), awaiting).await;
+		let job = stage_lsm(&fx.target, 0xd311, fx.key());
+		let a = producer_a(&mut fx, 901).await;
+		assert!(lsm_scope_fence(&a[0].1), "{a:?}");
+		assert_eq!(fx.maps(), observed);
+		let b = producer_b(&fx).await;
+		let after_b = fx.maps();
+		step(
+			&test,
+			"B",
+			format!("returned {b:?}; {after_b:?}; observer's deferral was {observed:?}"),
+		);
+		assert!(lsm_scope_fence(&b), "a compatible outcome: {b:?}");
+		let pointer = fx.pointer.clone();
+		let disposition = settle(&test, &fx, Some(job), &pointer, 901).await;
+		assert_eq!(
+			(after_b, disposition),
+			(observed, control),
+			"DC-310: a local re-deferral of the same pointer with a compatible outcome must keep \
+			 the observer's replayable deferral, and the replay it allows"
+		);
+	}
+
+	#[tokio::test]
+	async fn a_same_pointer_local_re_deferral_keeps_the_observers_replay_on_an_ordinary_store() {
+		same_pointer_compatible_re_deferral(false).await;
+	}
+
+	/// The reverse order: B inside A's commit-to-callback window, then A. A's own deferral
+	/// replaces B's; the key and everything after are as A alone leaves them.
+	#[tokio::test]
+	async fn the_observers_deferral_after_a_local_one_keeps_its_own_replay() {
+		for awaiting in [false, true] {
+			let test = format!("reverse[awaiting={awaiting}]");
+			let (observed, control) = observer_alone("reverse", awaiting).await;
+			let mut fx = fixture(&format!("dc310-reverse-{awaiting}"), awaiting).await;
+			let job = stage_lsm(&fx.target, 0xd312, fx.key());
+			*fx.observer.b_first.lock().unwrap() = Some(fx.pointer.clone());
+			let a = producer_a(&mut fx, 901).await;
+			let (b, after_b) = fx.observer.b_first_seen.lock().unwrap().clone().unwrap();
+			let after_a = fx.maps();
+			step(
+				&test,
+				"B then A",
+				format!("B returned {b:?} -> {after_b:?}; A {a:?} -> {after_a:?}"),
+			);
+			assert!(lsm_scope_fence(&b), "{b:?}");
+			assert_eq!(after_b, lsm_deferral(None, fx.uri()));
+			assert!(lsm_scope_fence(&a[0].1), "{a:?}");
+			assert_eq!(after_a, observed);
+			let pointer = fx.pointer.clone();
+			let disposition = settle(&test, &fx, Some(job), &pointer, 901).await;
+			assert_eq!(disposition, control);
+		}
+	}
+
+	/// The same slab key with another pointer: A's deferral of the first generation at 901, then
+	/// the second generation committed at 902, with B's local apply of it inside that commit's
+	/// callback window. B's deferral is its own: nothing of 901 is carried to the second pointer.
+	/// Then the observer's own callback for 902; then the case where that callback is lost.
+	#[tokio::test]
+	async fn a_local_deferral_of_another_pointer_carries_nothing_of_the_first() {
+		for awaiting in [false, true] {
+			let test = format!("other_pointer[awaiting={awaiting}]");
+			// The control: the first generation's deferral, then the second's commit alone.
+			let control = {
+				let mut fx = fixture(&format!("dc310-other-alone-{awaiting}"), awaiting).await;
+				let job = stage_lsm(&fx.target, 0xd313, fx.key());
+				assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+				let second = fx.second_generation("dc310-other-alone").await;
+				let a2 = commit_tier(&mut fx, &second, 902).await;
+				assert!(lsm_scope_fence(&a2[0].1), "{a2:?}");
+				assert_eq!(fx.maps(), lsm_deferral(Some(902), &second.l2_uri));
+				settle(&format!("{test}[control]"), &fx, Some(job), &second, 902).await
+			};
+			let mut fx = fixture(&format!("dc310-other-{awaiting}"), awaiting).await;
+			let job = stage_lsm(&fx.target, 0xd314, fx.key());
+			assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+			assert_eq!(fx.maps(), lsm_deferral(Some(901), fx.uri()));
+			let second = fx.second_generation("dc310-other").await;
+			*fx.observer.b_first.lock().unwrap() = Some(second.clone());
+			let a2 = commit_tier(&mut fx, &second, 902).await;
+			let (b, after_b) = fx.observer.b_first_seen.lock().unwrap().clone().unwrap();
+			let after_a2 = fx.maps();
+			step(
+				&test,
+				"A@901 first, then 902 committed with B inside its window",
+				format!("B returned {b:?} -> {after_b:?}; A@902 {a2:?} -> {after_a2:?}"),
+			);
+			assert!(lsm_scope_fence(&b), "{b:?}");
+			assert_eq!(
+				after_b,
+				lsm_deferral(None, &second.l2_uri),
+				"nothing of 901 is carried to another pointer"
+			);
+			assert!(lsm_scope_fence(&a2[0].1), "{a2:?}");
+			assert_eq!(after_a2, lsm_deferral(Some(902), &second.l2_uri));
+			let disposition = settle(&test, &fx, Some(job), &second, 902).await;
+			assert_eq!(disposition, control);
+
+			// The second generation's callback lost (the product's test hook fails it once).
+			let test = format!("other_pointer_lost_callback[awaiting={awaiting}]");
+			let mut fx = fixture(&format!("dc310-other-lost-{awaiting}"), awaiting).await;
+			let job = stage_lsm(&fx.target, 0xd315, fx.key());
+			assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+			let second = fx.second_generation("dc310-other-lost").await;
+			crate::storage::sweeper::tier_apply_failure::arm(fx.target.owner_ref().unwrap());
+			let a2 = commit_tier(&mut fx, &second, 902).await;
+			let after_a2 = fx.maps();
+			let b = local_apply(&fx.target, &second).await;
+			let after_b = fx.maps();
+			step(
+				&test,
+				"A@901, 902 committed with its callback lost, then B",
+				format!("A@902 {a2:?} -> {after_a2:?}; B returned {b:?} -> {after_b:?}"),
+			);
+			assert_eq!(
+				after_a2,
+				lsm_deferral(Some(901), fx.uri()),
+				"the lost callback changed nothing"
+			);
+			assert!(lsm_scope_fence(&b), "{b:?}");
+			assert_eq!(
+				after_b,
+				lsm_deferral(None, &second.l2_uri),
+				"nothing of 901 is carried to another pointer"
+			);
+			let disposition = settle(&test, &fx, Some(job), &second, 902).await;
+			// Nothing replays the second pointer: its own callback is lost and 901 is not its.
+			// The next local apply resolves an ordinary store; an awaiting one stays awaiting.
+			if awaiting {
+				assert_eq!(
+					disposition,
+					Disposition {
+						replay: Replay::Complete {
+							error: Some(
+								"replacement comparison is missing an expected committed pointer"
+									.to_string()
+							),
+							ready: false,
+						},
+						after_replay: lsm_deferral(None, &second.l2_uri),
+						holder_after_replay: (AWAITING.to_string(), None),
+						awaiting_after_replay: true,
+						next_local: plain_fence(fx.key()),
+						after_next_local: deferral(
+							DeferralOutcome::Fenced(FenceCause::Unclassified),
+							None,
+							&second.l2_uri
+						),
+						holder_final: (AWAITING.to_string(), None),
+					}
+				);
+			} else {
+				assert_eq!(
+					disposition,
+					Disposition {
+						replay: Replay::Worker { resolved: false },
+						after_replay: lsm_deferral(None, &second.l2_uri),
+						holder_after_replay: fallback(fx.key()),
+						awaiting_after_replay: false,
+						next_local: None,
+						after_next_local: EMPTY,
+						holder_final: ("Admitted".to_string(), None),
+					}
+				);
+			}
+		}
+	}
+
+	/// An incompatible outcome for the same pointer: while a snapshot install is in flight B is
+	/// refused with a plain fence before any deferral site, so A's deferral stands, on both stores.
+	/// (The private apply authority's refusal on an awaiting store is d2, `d2_a_private_authority_refusal_on_an_awaiting_store_stays_fenced_as_before`.)
+	#[tokio::test]
+	async fn an_incompatible_local_outcome_never_takes_the_observers_index() {
+		for awaiting in [false, true] {
+			let test = format!("incompatible_snapshot_fence[awaiting={awaiting}]");
+			let (observed, control) = observer_alone("snapshot", awaiting).await;
+			let mut fx = fixture(&format!("dc310-snapshot-{awaiting}"), awaiting).await;
+			let job = stage_lsm(&fx.target, 0xd316, fx.key());
+			assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+			fx.target.snapshot_fence_for_test(true);
+			let b = producer_b(&fx).await;
+			let after_b = fx.maps();
+			fx.target.snapshot_fence_for_test(false);
+			step(
+				&test,
+				"B under a snapshot fence",
+				format!("returned {b:?}; {after_b:?}"),
+			);
+			assert_eq!(b, plain_fence(fx.key()));
+			assert_eq!(after_b, observed, "nothing recorded: A's deferral stands");
+			let pointer = fx.pointer.clone();
+			let disposition = settle(&test, &fx, Some(job), &pointer, 901).await;
+			assert_eq!(disposition, control);
+		}
+	}
+
+	/// What a real certified step left at its slab's key and among its obligations.
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct CertifiedObserved {
+		/// The observer's deferral of the step's committed generation, before the step's own
+		/// local apply.
+		observer: Maps,
+		/// The step's result: its own local apply's refusal.
+		step: Option<Returned>,
+		after_step: Maps,
+		open_ops_after_step: usize,
+		/// Once the scope cleared: whether the authority worker's replay resolved the key.
+		resolved_by_replay: bool,
+	}
+
+	async fn open_ops(mgr: &SlabManager) -> usize {
+		mgr.require_op_index()
+			.unwrap()
+			.load_op_intents()
+			.await
+			.unwrap()
+			.len()
+	}
+
+	/// The real certified path on an observing ParentDecisions store (an awaiting store cannot
+	/// claim: the claim requires tier authority readiness). With an LSM scope naming the slab, the
+	/// step's commit fires the real observer, which defers the committed candidate at its applied
+	/// index; parked after acceptance, the step then makes its own local delivery of that same
+	/// pointer (`certified_tier.rs` 1392-1396). That re-deferral must keep the observer's
+	/// replayable deferral, so the worker's replay resolves the key once the scope clears. Either
+	/// way, one sweeper reconcile and one op driver pass leave the slab published and the
+	/// operation handed off.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_certified_steps_own_delivery_keeps_the_observers_replay() {
+		use crate::storage::manager::certified_tier::CertifiedTierCut;
+		let test = "certified";
+		let (obsolete, unlisted) = (id(0x7531), id(0x7532));
+		let store = certified_tier_store_with(
+			"dc310-certified",
+			&[(obsolete, 10, 1), (obsolete, 20, 2), (unlisted, 12, 3)],
+			&[(obsolete, 10)],
+			&[],
+			obsolete,
+			true,
+		)
+		.await;
+		let k = store.slab;
+		assert_eq!(maps(&store.mgr, k).unapplied, None);
+		let job = stage_lsm(&store.mgr, 0xd318, k);
+		let (reached, release) = store
+			.mgr
+			.hold_next_certified_tier_step(CertifiedTierCut::AfterAcceptance);
+		let mut worker = {
+			let (mgr, plain) = (store.mgr.clone(), store.plain.clone());
+			let decider = store.decider(None, false);
+			tokio::spawn(async move {
+				mgr.run_certified_tier_step(
+					plain.as_ref(),
+					&decider,
+					&TableSchemaCatalog::default(),
+				)
+				.await
+			})
+		};
+		tokio::select! {
+			parked = tokio::time::timeout(Duration::from_secs(60), reached.acquire()) => {
+				parked.expect("the step parks after acceptance").unwrap().forget();
+			}
+			ended = &mut worker => panic!("the step ended before its hold: {:?}", ended.unwrap()),
+		}
+		let committed = store.committed().await.expect("the candidate is committed");
+		assert!(
+			committed.certified.is_some(),
+			"a certified generation: {committed:?}"
+		);
+		// The observer's callback may still be running: wait, bounded, for its deferral.
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+		while maps(&store.mgr, k).unapplied.is_none() && tokio::time::Instant::now() < deadline {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		let observer = maps(&store.mgr, k);
+		step(
+			test,
+			"1 committed; parked after acceptance",
+			format!(
+				"committed {}; {observer:?}; open ops {}",
+				committed.l2_uri,
+				open_ops(&store.mgr).await
+			),
+		);
+		let applied = observer
+			.unapplied
+			.as_ref()
+			.and_then(|(_, provenance, _, _)| *provenance)
+			.expect("the observer deferred at its applied index");
+		release.add_permits(1);
+		let result = tokio::time::timeout(Duration::from_secs(60), &mut worker)
+			.await
+			.expect("the released step ends")
+			.unwrap();
+		let after_step = maps(&store.mgr, k);
+		let open_ops_after_step = open_ops(&store.mgr).await;
+		step(
+			test,
+			"2 the step's own delivery",
+			format!("{result:?}; {after_step:?}; open ops {open_ops_after_step}"),
+		);
+		store.mgr.clear_registered_lsm_intent(job).await;
+		let resolved_by_replay = resolved_within(&store.mgr, k, 30_000).await;
+		let after_replay = maps(&store.mgr, k);
+		let open_ops_after_replay = open_ops(&store.mgr).await;
+		step(
+			test,
+			"3 scope cleared; replay",
+			format!(
+				"resolved {resolved_by_replay}; {after_replay:?}; open ops {open_ops_after_replay}; worker replay attempts {}; holder {:?}",
+				replays(&store.mgr),
+				holder(&store.mgr)
+			),
+		);
+		// The op driver redelivers an applied operation at its index, but leaves a slab with any
+		// deferral to "that path" (`op_recovery.rs` 1777-1779), the replay.
+		let first_drive = store.drive().await.err().map(|error| error.to_string());
+		let after_first_drive = maps(&store.mgr, k);
+		let open_ops_after_first_drive = open_ops(&store.mgr).await;
+		step(
+			test,
+			"4 one op driver pass",
+			format!(
+				"{first_drive:?}; {after_first_drive:?}; open ops {open_ops_after_first_drive}; holder {:?}",
+				holder(&store.mgr)
+			),
+		);
+		// One sweeper reconcile of the slab, as the sweeper's pass makes it (`sweeper.rs` 2787-2802):
+		// under the slab's rewrite claim, against the lease's committed pointer.
+		let reconcile = {
+			let _claim = store.mgr.acquire_slab_rewrite_exclusive_claim(k).await;
+			let owner = store.mgr.owner_ref().unwrap();
+			store
+				.mgr
+				.reconcile_tier_slab_at_snapshot_epoch(
+					k,
+					store.mgr.capture_snapshot_epoch(),
+					super::super::tier_deferral::ApplyOrigin::Local(
+						super::super::tier_deferral::LocalCaller::SweeperReconcile,
+					),
+					|lease: Option<&crate::consensus::TierSnapshotLease>| {
+						Ok(lease
+							.and_then(|lease| lease.committed_tier(owner.slab(k)))
+							.as_ref()
+							.map(TieredSlabPointer::from_ring))
+					},
+				)
+				.await
+				.map(|(changed, retired)| {
+					(changed, retired.map(|pointer| object_name(&pointer.l2_uri)))
+				})
+				.map_err(|error| error.to_string())
+		};
+		let after_reconcile = maps(&store.mgr, k);
+		let second_drive = store.drive().await.err().map(|error| error.to_string());
+		let end = (
+			maps(&store.mgr, k),
+			open_ops(&store.mgr).await,
+			store
+				.mgr
+				.tier_pointer(k)
+				.await
+				.is_some_and(|pointer| pointer.l2_uri == committed.l2_uri),
+			holder(&store.mgr),
+		);
+		step(
+			test,
+			"5 one sweeper reconcile, then one op driver pass",
+			format!(
+				"reconcile {reconcile:?} -> {after_reconcile:?}; drive {second_drive:?}; end (key, open ops, published, holder) {end:?}; unresolved cleanup refused {}",
+				store.mgr.refuse_unresolved_cleanup(k).is_err()
+			),
+		);
+		assert_eq!(observer, lsm_deferral(Some(applied), &committed.l2_uri));
+		assert_eq!(
+			end,
+			(EMPTY, 0, true, ("Admitted".to_string(), None)),
+			"the slab ends published and its operation handed off"
+		);
+		assert_eq!(
+			CertifiedObserved {
+				observer: observer.clone(),
+				step: returned(&result.map(|_| ())),
+				after_step,
+				open_ops_after_step,
+				resolved_by_replay,
+			},
+			CertifiedObserved {
+				observer: observer.clone(),
+				step: Some(Returned {
+					kind: ErrorKind::Other,
+					stale: Some(StaleLocationReason::Fenced),
+					cause: Some(FenceCause::LsmScope),
+					text: format!("stale location in slab {}: fenced (LsmScope)", k.get()),
+				}),
+				after_step: observer,
+				open_ops_after_step: 1,
+				resolved_by_replay: true,
+			},
+			"DC-310: the certified step's own delivery of the committed pointer must keep the \
+			 observer's replayable deferral, and the replay it allows"
+		);
+		store.close().await;
+	}
+
+	/// The canonical lease's process-local tier revision: raised once for every applied entry that
+	/// carries a tier event, before that event is dispatched (`raft_storage.rs` 5710-5716), and
+	/// on a snapshot install.
+	async fn lease_revision(target: &SlabManager) -> u64 {
+		target
+			.canonical_tier_lease()
+			.await
+			.unwrap()
+			.expect("a bound canonical source")
+			.revision()
+	}
+
+	/// How a later returning occurrence of the first pointer reaches the store.
+	#[derive(Clone, Copy, Debug)]
+	enum Returning {
+		/// Its callback is delayed: B applies the pointer locally inside its commit-to-callback
+		/// window, then the callback runs.
+		Delayed,
+		/// Its callback is lost (the product's hook fails it once); then B applies it locally.
+		MissedThenLocal,
+		/// Its callback is lost, and no local apply follows.
+		MissedAlone,
+	}
+
+	/// Continuity-witness feasibility (test-only, the current tree): what a continuity witness must
+	/// distinguish at the real boundary. P is deferred by its callback at 901 under an LSM scope;
+	/// P2 (another object of the same slab) is committed at 902 with its callback lost before the
+	/// manager; P is committed again at 903 and reaches the store as `Returning` says. The key
+	/// holds P's 901 record throughout, by full-pointer value; only the lease revision shows the
+	/// two commits in between. Then the scope clears and the store replays as it does.
+	#[tokio::test]
+	async fn a_returning_pointer_after_a_lost_generation_shows_only_in_the_lease_revision() {
+		for awaiting in [false, true] {
+			for returning in [
+				Returning::Delayed,
+				Returning::MissedThenLocal,
+				Returning::MissedAlone,
+			] {
+				let test = format!("returning[awaiting={awaiting},{returning:?}]");
+				let mut fx =
+					fixture(&format!("dc310-ret-{awaiting}-{returning:?}"), awaiting).await;
+				let k = fx.key();
+				let p = fx.pointer.clone();
+				let job = stage_lsm(&fx.target, 0xd330, k);
+				let r0 = lease_revision(&fx.target).await;
+				assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+				let r901 = lease_revision(&fx.target).await;
+				let at_901 = fx.maps();
+				assert_eq!(at_901, lsm_deferral(Some(901), &p.l2_uri));
+				let p2 = fx.second_generation(&format!("dc310-ret-{awaiting}")).await;
+				crate::storage::sweeper::tier_apply_failure::arm(fx.target.owner_ref().unwrap());
+				let a902 = commit_tier(&mut fx, &p2, 902).await;
+				let r902 = lease_revision(&fx.target).await;
+				assert_eq!(fx.maps(), at_901, "the lost 902 callback changed nothing");
+				let (a903, before_local, local, after_local) = match returning {
+					Returning::Delayed => {
+						*fx.observer.b_first.lock().unwrap() = Some(p.clone());
+						let a903 = commit_tier(&mut fx, &p, 903).await;
+						let before = fx.observer.b_first_before.lock().unwrap().clone().unwrap();
+						let (local, after) =
+							fx.observer.b_first_seen.lock().unwrap().clone().unwrap();
+						(a903, Some(before), Some(local), Some(after))
+					}
+					Returning::MissedThenLocal => {
+						crate::storage::sweeper::tier_apply_failure::arm(
+							fx.target.owner_ref().unwrap(),
+						);
+						let a903 = commit_tier(&mut fx, &p, 903).await;
+						let before = (lease_revision(&fx.target).await, fx.maps());
+						let local = local_apply(&fx.target, &p).await;
+						(a903, Some(before), Some(local), Some(fx.maps()))
+					}
+					Returning::MissedAlone => {
+						crate::storage::sweeper::tier_apply_failure::arm(
+							fx.target.owner_ref().unwrap(),
+						);
+						let a903 = commit_tier(&mut fx, &p, 903).await;
+						(a903, None, None, None)
+					}
+				};
+				let r903 = lease_revision(&fx.target).await;
+				let after_903 = fx.maps();
+				step(
+					&test,
+					"revisions and the key",
+					format!(
+						"r0 {r0}; A@901 r {r901} {at_901:?}; P2@902 callbacks {a902:?} r {r902}; P@903 callbacks {a903:?} r {r903}; local apply saw {before_local:?}, returned {local:?} -> {after_local:?}; key after 903 {after_903:?}"
+					),
+				);
+				// Each commit raised the revision once, its callback lost or not.
+				assert_eq!((r901, r902, r903), (r0 + 1, r0 + 2, r0 + 3));
+				if let Some((seen, maps)) = &before_local {
+					// The local apply sees P's own 901 record by full-pointer value, at a lease
+					// two tier events past 901's.
+					assert_eq!(*seen, r903);
+					assert_eq!(*maps, at_901);
+				}
+				let disposition = settle(&test, &fx, Some(job), &p, 903).await;
+				let _ = disposition;
+			}
+		}
+	}
+
+	/// Continuity-witness feasibility: the lease revision around the real certified step, from before the
+	/// step, through its commit, to just before its own delivery (parked after acceptance).
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn the_lease_revision_around_a_certified_steps_commit_and_its_own_delivery() {
+		use crate::storage::manager::certified_tier::CertifiedTierCut;
+		let (obsolete, unlisted) = (id(0x7541), id(0x7542));
+		let store = certified_tier_store_with(
+			"dc310-certified-revision",
+			&[(obsolete, 10, 1), (obsolete, 20, 2), (unlisted, 12, 3)],
+			&[(obsolete, 10)],
+			&[],
+			obsolete,
+			true,
+		)
+		.await;
+		let k = store.slab;
+		let job = stage_lsm(&store.mgr, 0xd331, k);
+		let before_step = lease_revision(&store.mgr).await;
+		let (reached, release) = store
+			.mgr
+			.hold_next_certified_tier_step(CertifiedTierCut::AfterAcceptance);
+		let mut worker = {
+			let (mgr, plain) = (store.mgr.clone(), store.plain.clone());
+			let decider = store.decider(None, false);
+			tokio::spawn(async move {
+				mgr.run_certified_tier_step(
+					plain.as_ref(),
+					&decider,
+					&TableSchemaCatalog::default(),
+				)
+				.await
+			})
+		};
+		tokio::select! {
+			parked = tokio::time::timeout(Duration::from_secs(60), reached.acquire()) => {
+				parked.expect("the step parks after acceptance").unwrap().forget();
+			}
+			ended = &mut worker => panic!("the step ended before its hold: {:?}", ended.unwrap()),
+		}
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+		while maps(&store.mgr, k).unapplied.is_none() && tokio::time::Instant::now() < deadline {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		let at_hold = lease_revision(&store.mgr).await;
+		let observer = maps(&store.mgr, k);
+		let before_delivery = lease_revision(&store.mgr).await;
+		release.add_permits(1);
+		let result = tokio::time::timeout(Duration::from_secs(60), &mut worker)
+			.await
+			.expect("the released step ends")
+			.unwrap();
+		let after_delivery = lease_revision(&store.mgr).await;
+		step(
+			"certified_revision",
+			"revisions",
+			format!(
+				"before step {before_step}; at the hold {at_hold} with {observer:?}; just before its own delivery {before_delivery}; after it {after_delivery}; step {:?}; key {:?}",
+				result.map(|_| ()),
+				maps(&store.mgr, k)
+			),
+		);
+		assert!(observer.unapplied.is_some(), "the observer deferred");
+		assert_eq!(before_delivery, at_hold);
+		store.mgr.clear_registered_lsm_intent(job).await;
+		store.close().await;
+	}
+
+	/// Each term of the private apply authority (`tier_authority.rs` 2099-2109), read separately;
+	/// `true` means the term fails (refuses). The four authority-internal terms come from one
+	/// `readiness_blocks()` read.
+	fn private_authority_terms(target: &SlabManager, slab: SlabId) -> String {
+		use std::sync::atomic::Ordering;
+		let own_dirty = target
+			.pending_index_publications
+			.iter()
+			.any(|entry| entry.key().0 == slab);
+		format!(
+			"awaiting_cluster {}, index_authority_unavailable {}, own_dirty {own_dirty}, lsm_names_slab {}, lsm_keys_unknown {}, pending_contains {}, unverified_contains {}, readiness_blocks {:?} (integrity, snapshot_fence, not_ready, closed)",
+			target.awaiting_cluster.load(Ordering::Acquire),
+			target.index_authority_unavailable.load(Ordering::Acquire),
+			target.lsm_intent_names_slab(slab),
+			target.lsm_intent_keys_unknown(),
+			target.tier_authority.pending.contains_key(&slab),
+			target.unverified_tier_slabs.contains(&slab),
+			target.tier_authority.readiness_blocks(),
+		)
+	}
+
+	/// Continuity-witness feasibility: which private-authority terms fail in the d2 state (the
+	/// observer's LSM deferral, the scope cleared, before B), on an awaiting store and, for
+	/// comparison, an ordinary one; and the lease revision there against the observer's.
+	#[tokio::test]
+	async fn the_private_authority_terms_that_fail_in_the_d2_state() {
+		for awaiting in [true, false] {
+			let test = format!("d2_terms[awaiting={awaiting}]");
+			let mut fx = fixture(&format!("dc310-terms-{awaiting}"), awaiting).await;
+			let k = fx.key();
+			let job = stage_lsm(&fx.target, 0xd332, k);
+			assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+			let r901 = lease_revision(&fx.target).await;
+			let under_scope = private_authority_terms(&fx.target, k);
+			fx.target.clear_registered_lsm_intent(job).await;
+			let cleared = private_authority_terms(&fx.target, k);
+			let r_before_b = lease_revision(&fx.target).await;
+			let private = returned(&fx.target.require_private_tier_apply_authority(k));
+			step(
+				&test,
+				"terms",
+				format!(
+					"A@901 r {r901} {:?}; under the scope: {under_scope}; scope cleared, before B: {cleared}; r {r_before_b}; private authority {private:?}",
+					fx.maps()
+				),
+			);
+			assert_eq!(r_before_b, r901, "nothing committed between A and B");
+			assert_eq!(private.is_some(), awaiting);
+		}
+	}
+
+	/// Another slab of the fixture's source, sealed and uploaded: its tier pointer.
+	async fn other_slab(fx: &Fx, tag: &str) -> TieredSlabPointer {
+		fx.source
+			.append_durable(tenant(), id(0xd3f1), hlc(80), b"another-slab")
+			.await
+			.unwrap();
+		let other = upload_kv_slab(&fx.source, &fx.l2, &format!("{tag}/other.wnd")).await;
+		assert_ne!(other.slab_id, fx.key());
+		other
+	}
+
+	/// The ordering control (Codex 01a22cd7-f1c8), the same body on the old tree and this one: A
+	/// defers P at 901; B, a named local apply of P at the same lease (W = L), writes over it
+	/// (T1 under the scope on an ordinary store, T2 with the scope cleared on an awaiting one);
+	/// then P2 at 902 and P again at 903 commit with both callbacks lost (the product's hook);
+	/// then the consumer is released (the worker on the ordinary store, the complete replay at 903
+	/// on the awaiting one). It records the stored index each consumer sees and what it did with
+	/// it; it asserts only the schedule.
+	#[tokio::test]
+	async fn ordering_control_a_kept_record_then_two_missed_commits_of_its_slab() {
+		for awaiting in [false, true] {
+			let test = format!("ordering[awaiting={awaiting}]");
+			let mut fx = fixture(&format!("dc310-order-{awaiting}"), awaiting).await;
+			let k = fx.key();
+			let p = fx.pointer.clone();
+			let job = stage_lsm(&fx.target, 0xd340, k);
+			assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+			let r901 = lease_revision(&fx.target).await;
+			let at_901 = fx.maps();
+			if awaiting {
+				fx.target.clear_registered_lsm_intent(job).await;
+			}
+			let r_b = lease_revision(&fx.target).await;
+			let b = producer_b(&fx).await;
+			let after_b = fx.maps();
+			let p2 = fx
+				.second_generation(&format!("dc310-order-{awaiting}"))
+				.await;
+			crate::storage::sweeper::tier_apply_failure::arm(fx.target.owner_ref().unwrap());
+			let a902 = commit_tier(&mut fx, &p2, 902).await;
+			crate::storage::sweeper::tier_apply_failure::arm(fx.target.owner_ref().unwrap());
+			let a903 = commit_tier(&mut fx, &p, 903).await;
+			let r903 = lease_revision(&fx.target).await;
+			let before_consumer = fx.maps();
+			let attempts_before = replays(&fx.target);
+			step(
+				&test,
+				"schedule",
+				format!(
+					"A@901 r {r901} {at_901:?}; B at r {r_b} returned {b:?} -> {after_b:?}; P2@902 {a902:?}; P@903 {a903:?}; r {r903}; the consumer sees {before_consumer:?} (stored index {:?}); worker attempts so far {attempts_before}",
+					before_consumer.unapplied.as_ref().map(|u| u.1)
+				),
+			);
+			assert_eq!(r_b, r901, "B wrote at the lease of A's own event");
+			assert_eq!(r903, r901 + 2);
+			let job = (!awaiting).then_some(job);
+			let disposition = settle(&test, &fx, job, &p, 903).await;
+			let published = fx
+				.target
+				.tier_pointer(k)
+				.await
+				.map(|pointer| object_name(&pointer.l2_uri));
+			step(
+				&test,
+				"consumer",
+				format!(
+					"stored index {:?} -> {disposition:?}; published {published:?}; worker attempts {}",
+					before_consumer.unapplied.as_ref().map(|u| u.1),
+					replays(&fx.target)
+				),
+			);
+			assert_eq!(
+				disposition,
+				pre_repair_disposition(awaiting, k, fx.uri()),
+				"the consumer acts as the pre-repair tree does on this schedule"
+			);
+		}
+	}
+
+	/// What the pre-repair tree's consumers did after a local write over the observer's record and
+	/// later commits of the slab whose callbacks were lost (the f405c56a0 lane, recorded): the
+	/// worker replays nothing and the next local apply publishes; the complete replay reports the
+	/// missing row and the store stays awaiting.
+	fn pre_repair_disposition(awaiting: bool, k: SlabId, uri: &str) -> Disposition {
+		if awaiting {
+			let plain = deferral(DeferralOutcome::Fenced(FenceCause::Unclassified), None, uri);
+			Disposition {
+				replay: Replay::Complete {
+					error: Some(
+						"replacement comparison is missing an expected committed pointer"
+							.to_string(),
+					),
+					ready: false,
+				},
+				after_replay: plain.clone(),
+				holder_after_replay: (AWAITING.to_string(), None),
+				awaiting_after_replay: true,
+				next_local: plain_fence(k),
+				after_next_local: plain,
+				holder_final: (AWAITING.to_string(), None),
+			}
+		} else {
+			Disposition {
+				replay: Replay::Worker { resolved: false },
+				after_replay: lsm_deferral(None, uri),
+				holder_after_replay: fallback(k),
+				awaiting_after_replay: false,
+				next_local: None,
+				after_next_local: EMPTY,
+				holder_final: ("Admitted".to_string(), None),
+			}
+		}
+	}
+
+	/// Each tier event names its own revision at apply, though dispatch follows the whole batch:
+	/// two tier events in one batch get distinct witnesses, the lease is at the later one only, a
+	/// non-tier entry advances nothing, and a later tier event moves the lease past both.
+	#[tokio::test]
+	async fn each_tier_event_names_its_own_revision_even_in_one_batch() {
+		let mut fx = fixture("dc310-witness", false).await;
+		let p = fx.pointer.clone();
+		let q = other_slab(&fx, "dc310-witness").await;
+		let mut entries = Vec::new();
+		for (pointer, index) in [(&p, 901), (&q, 902)] {
+			let request = fx
+				.target
+				.tier_request_for_test(b6_control_tier(&fx.target, pointer))
+				.await;
+			entries.push(Entry {
+				log_id: LogId::new(CommittedLeaderId::new(3, 1), index),
+				payload: EntryPayload::Normal(request),
+			});
+		}
+		RaftStateMachine::apply(&mut fx.sm, entries).await.unwrap();
+		let witnesses = fx.observer.witnesses.lock().unwrap().clone();
+		step("witness", "one batch", format!("{witnesses:?}"));
+		assert_eq!(witnesses.len(), 2);
+		let (w901, w902) = (witnesses[0].1, witnesses[1].1);
+		assert_eq!((witnesses[0].0, witnesses[1].0), (901, 902));
+		assert_ne!(w901, w902);
+		let lease_target = fx.target.clone();
+		let at = |w| {
+			let target = lease_target.clone();
+			async move {
+				target
+					.canonical_tier_lease()
+					.await
+					.unwrap()
+					.unwrap()
+					.is_at(w)
+			}
+		};
+		assert!(at(w902).await && !at(w901).await);
+		RaftStateMachine::apply(
+			&mut fx.sm,
+			[Entry {
+				log_id: LogId::new(CommittedLeaderId::new(3, 1), 903),
+				payload: EntryPayload::Blank,
+			}],
+		)
+		.await
+		.unwrap();
+		assert!(at(w902).await, "a non-tier entry advances nothing");
+		let p2 = fx.second_generation("dc310-witness").await;
+		commit_tier(&mut fx, &p2, 904).await;
+		let w904 = fx.observer.witnesses.lock().unwrap()[2].1;
+		assert!(at(w904).await && !at(w902).await && !at(w901).await);
+	}
+
+	/// An if-vacant insertion is an insertion policy, not a source: an observed callback's record
+	/// inserted where vacant keeps its index and witness (and, replayable, is worker-eligible); an
+	/// occupied slab is left alone; an unindexed record has neither.
+	#[tokio::test]
+	async fn a_vacant_only_insertion_keeps_its_observed_source() {
+		use super::super::tier_deferral::{ApplyOrigin, Recorded, TierDeferral};
+		let mut fx = fixture("dc310-vacant", false).await;
+		let q = other_slab(&fx, "dc310-vacant").await;
+		commit_tier(&mut fx, &q, 901).await;
+		let (index, witness) = fx.observer.witnesses.lock().unwrap()[0];
+		let k = fx.key();
+		let observed = TierDeferral::applied(
+			fx.pointer.clone(),
+			DeferralOutcome::Fenced(FenceCause::CommittedStanding),
+			ApplyOrigin::Observed { index, witness },
+		);
+		assert_eq!(
+			fx.target.record_tier_deferral_if_vacant(k, observed),
+			Recorded::Inserted
+		);
+		let stored = |slab| {
+			fx.target
+				.unapplied_tier_pointers
+				.get(&slab)
+				.map(|entry| entry.value().clone())
+		};
+		let first = stored(k).unwrap();
+		assert_eq!(
+			(
+				first.provenance(),
+				first.has_witness(),
+				first.replayable_index()
+			),
+			(Some(901), true, Some(901))
+		);
+		assert_eq!(
+			fx.target.record_tier_deferral_if_vacant(
+				k,
+				TierDeferral::unindexed(fx.pointer.clone(), FenceCause::CommittedStanding)
+			),
+			Recorded::Occupied
+		);
+		assert!(stored(k).unwrap().has_witness());
+		let vacant = SlabId::new(k.get() + 77);
+		assert_eq!(
+			fx.target.record_tier_deferral_if_vacant(
+				vacant,
+				TierDeferral::unindexed(fx.pointer.clone(), FenceCause::CommittedStanding)
+			),
+			Recorded::Inserted
+		);
+		let unindexed = stored(vacant).unwrap();
+		assert_eq!(
+			(unindexed.provenance(), unindexed.has_witness()),
+			(None, false)
+		);
+	}
+
+	/// The conservative witness: a tier event of another slab between A's event and B moves the
+	/// lease past A's witness, so B replaces as before (on an ordinary store; on an awaiting one B
+	/// never keeps), though nothing about P changed.
+	#[tokio::test]
+	async fn an_unrelated_slabs_tier_event_between_makes_a_local_write_replace() {
+		for awaiting in [false, true] {
+			let test = format!("unrelated[awaiting={awaiting}]");
+			let mut fx = fixture(&format!("dc310-unrelated-{awaiting}"), awaiting).await;
+			let k = fx.key();
+			let uri = fx.uri().to_string();
+			let job = stage_lsm(&fx.target, 0xd342, k);
+			assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+			if awaiting {
+				fx.target.clear_registered_lsm_intent(job).await;
+			}
+			let q = other_slab(&fx, &format!("dc310-unrelated-{awaiting}")).await;
+			let a902 = commit_tier(&mut fx, &q, 902).await;
+			let b = producer_b(&fx).await;
+			let after_b = fx.maps();
+			step(
+				&test,
+				"B after another slab's event",
+				format!("Q@902 {a902:?}; returned {b:?}; {after_b:?}"),
+			);
+			if awaiting {
+				assert_eq!(b, plain_fence(k));
+				assert_eq!(
+					after_b.unapplied,
+					deferral(
+						DeferralOutcome::Fenced(FenceCause::Unclassified),
+						None,
+						&uri
+					)
+					.unapplied
+				);
+			} else {
+				assert!(lsm_scope_fence(&b), "{b:?}");
+				// The key only: another slab's own record may stand beside it.
+				assert_eq!(after_b.unapplied, lsm_deferral(None, &uri).unapplied);
+			}
+		}
+	}
+
+	/// Through the central writer, with a claim that would keep (a named local apply at the
+	/// lease of the observer's event): a structural, failed or certified outcome, and a metadata
+	/// observation, replace the callback's record; only the same LSM fence (T1) keeps it. (The
+	/// writer itself does not gate on awaiting; the LSM site does.) The structural outcome is a disclosed
+	/// synthetic one (no index-less apply reaches one organically). On the awaiting store the
+	/// structural record then blocks the complete replay as a discrepancy.
+	#[tokio::test]
+	async fn newer_structural_certified_and_metadata_evidence_replaces_through_the_writer() {
+		use super::super::tier_deferral::{ApplyOrigin, LocalCaller, Recorded, TierDeferral};
+		for awaiting in [false, true] {
+			let test = format!("writer[awaiting={awaiting}]");
+			let mut fx = fixture(&format!("dc310-writer-{awaiting}"), awaiting).await;
+			let k = fx.key();
+			let p = fx.pointer.clone();
+			let job = stage_lsm(&fx.target, 0xd343, k);
+			assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+			let observed_record = fx
+				.target
+				.unapplied_tier_pointers
+				.get(&k)
+				.map(|entry| entry.value().clone())
+				.unwrap();
+			fx.target.clear_registered_lsm_intent(job).await;
+			let local = ApplyOrigin::Local(LocalCaller::CertifiedDelivery);
+			let mut outcomes = Vec::new();
+			for (name, new) in [
+				(
+					"same LSM fence",
+					DeferralOutcome::Fenced(FenceCause::LsmScope),
+				),
+				(
+					"structural",
+					DeferralOutcome::Refused(StaleLocationReason::LayoutCollision),
+				),
+				("failed", DeferralOutcome::Failed),
+				(
+					"certified",
+					DeferralOutcome::Fenced(FenceCause::CertifiedEvidence),
+				),
+				(
+					"private authority plain fence",
+					DeferralOutcome::Fenced(FenceCause::Unclassified),
+				),
+			] {
+				// Each case starts from the observer's own record.
+				fx.target
+					.unapplied_tier_pointers
+					.insert_for_test(k, observed_record.clone());
+				let lease = fx.target.canonical_tier_lease().await.unwrap().unwrap();
+				let recorded = fx.target.record_tier_deferral(
+					k,
+					TierDeferral::applied(p.clone(), new, local),
+					local.local_claim(Some(&lease)),
+				);
+				drop(lease);
+				outcomes.push((name, recorded));
+			}
+			fx.target
+				.unapplied_tier_pointers
+				.insert_for_test(k, observed_record.clone());
+			let metadata = fx.target.record_tier_deferral(
+				k,
+				TierDeferral::unindexed(p.clone(), FenceCause::Staged),
+				None,
+			);
+			outcomes.push(("metadata Staged", metadata));
+			step(&test, "writer", format!("{outcomes:?}"));
+			assert_eq!(
+				outcomes,
+				vec![
+					("same LSM fence", Recorded::Kept),
+					("structural", Recorded::Replaced),
+					("failed", Recorded::Replaced),
+					("certified", Recorded::Replaced),
+					("private authority plain fence", Recorded::Replaced),
+					("metadata Staged", Recorded::Replaced),
+				]
+			);
+			if awaiting {
+				fx.target
+					.unapplied_tier_pointers
+					.insert_for_test(k, observed_record.clone());
+				let lease = fx.target.canonical_tier_lease().await.unwrap().unwrap();
+				assert_eq!(
+					fx.target.record_tier_deferral(
+						k,
+						TierDeferral::applied(
+							p.clone(),
+							DeferralOutcome::Refused(StaleLocationReason::LayoutCollision),
+							local,
+						),
+						local.local_claim(Some(&lease)),
+					),
+					Recorded::Replaced
+				);
+				drop(lease);
+				let disposition = settle(&test, &fx, None, &p, 901).await;
+				assert_eq!(
+					disposition.replay,
+					Replay::Complete {
+						error: Some("replacement committed-pointer discrepancy".to_string()),
+						ready: false,
+					},
+					"structural evidence keeps blocking the complete replay"
+				);
+			}
+		}
+	}
+
+	/// An unattributed index-less apply (the public `apply_tier_slab`) is never a local claim: it
+	/// replaces the observer's record, as today.
+	#[tokio::test]
+	async fn an_unattributed_apply_replaces_the_observers_record() {
+		let mut fx = fixture("dc310-unattributed", false).await;
+		let k = fx.key();
+		let uri = fx.uri().to_string();
+		let _job = stage_lsm(&fx.target, 0xd344, k);
+		assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+		let b = returned(&fx.target.apply_tier_slab(fx.pointer.clone()).await);
+		assert!(lsm_scope_fence(&b), "{b:?}");
+		assert_eq!(fx.maps(), lsm_deferral(None, &uri));
+	}
+
+	fn stored(fx: &Fx) -> Option<super::super::tier_deferral::TierDeferral> {
+		fx.target
+			.unapplied_tier_pointers
+			.get(&fx.key())
+			.map(|entry| entry.value().clone())
+	}
+
+	/// Check (d): the worker replays the held record while the lease is still at its witness and
+	/// the scope still stands, so the replay re-defers; the re-deferral stays held with the same
+	/// index (it never becomes an unrestricted 901). Then 902 and 903 commit with their callbacks
+	/// lost, and the consumer acts as the pre-repair tree does.
+	#[tokio::test]
+	async fn a_replay_that_re_defers_a_held_record_keeps_it_held() {
+		let test = "held_replay_redefers";
+		let mut fx = fixture("dc310-heldreplay", false).await;
+		let k = fx.key();
+		let p = fx.pointer.clone();
+		let job = stage_lsm(&fx.target, 0xd351, k);
+		assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+		producer_b(&fx).await;
+		assert!(stored(&fx).unwrap().is_held());
+		let before = replays(&fx.target);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+		while replays(&fx.target) == before && tokio::time::Instant::now() < deadline {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		// The attempt re-defers under the scope; give it its write before reading.
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		let after_replay = stored(&fx).unwrap();
+		step(
+			test,
+			"replay under the scope",
+			format!(
+				"attempts {before} -> {}; {after_replay:?}",
+				replays(&fx.target)
+			),
+		);
+		assert!(replays(&fx.target) > before, "the worker replayed");
+		assert!(after_replay.is_held(), "the re-deferral stays held");
+		assert_eq!(after_replay.provenance(), Some(901));
+		let p2 = fx.second_generation("dc310-heldreplay").await;
+		crate::storage::sweeper::tier_apply_failure::arm(fx.target.owner_ref().unwrap());
+		commit_tier(&mut fx, &p2, 902).await;
+		crate::storage::sweeper::tier_apply_failure::arm(fx.target.owner_ref().unwrap());
+		commit_tier(&mut fx, &p, 903).await;
+		let disposition = settle(test, &fx, Some(job), &p, 903).await;
+		assert_eq!(disposition, pre_repair_disposition(false, k, fx.uri()));
+	}
+
+	/// The durable `TIERED_SLABS_TABLE` row of `slab`, if any (`load_snapshot`).
+	async fn durable_tier_row(target: &SlabManager, slab: SlabId) -> Option<String> {
+		target
+			.persistent_index()
+			.unwrap()
+			.load_snapshot()
+			.await
+			.unwrap()
+			.tiered_slabs
+			.into_iter()
+			.find(|pointer| pointer.slab_id == slab)
+			.map(|pointer| object_name(&pointer.l2_uri))
+	}
+
+	/// On an awaiting store: the complete replay, then a retry of it, each with its outcome and
+	/// what stands afterwards (the durable row, the marker, awaiting, the holder, the key).
+	async fn replacement_and_retry(
+		fx: &Fx,
+		pointers: Vec<TieredSlabPointer>,
+		applied: u64,
+	) -> Vec<(
+		Option<String>,
+		Option<String>,
+		bool,
+		bool,
+		(String, Option<u64>),
+		Maps,
+	)> {
+		let mut seen = Vec::new();
+		for _attempt in 0..2 {
+			let error = fx
+				.target
+				.finish_replacement_log_replay(pointers.clone(), applied, applied)
+				.await
+				.err()
+				.map(|error| error.to_string());
+			seen.push((
+				error,
+				durable_tier_row(&fx.target, fx.key()).await,
+				fx.marker.exists(),
+				fx.target.is_awaiting_cluster(),
+				holder(&fx.target),
+				fx.maps(),
+			));
+		}
+		seen
+	}
+
+	/// The agreed fenced outcome for one attempt: no missing row authorized, the marker and the
+	/// awaiting state kept, the holder fenced, the key as the local write left it.
+	fn stays_fenced(
+		key: Maps,
+	) -> (
+		Option<String>,
+		Option<String>,
+		bool,
+		bool,
+		(String, Option<u64>),
+		Maps,
+	) {
+		(
+			Some("replacement comparison is missing an expected committed pointer".to_string()),
+			None,
+			true,
+			true,
+			(AWAITING.to_string(), None),
+			key,
+		)
+	}
+
+	/// Check (iv), a2: on an awaiting store a same-pointer local re-deferral under the LSM scope is
+	/// NOT kept (worker-only scope; the replacement half of DC-310 stays open). The store stays as
+	/// the pre-repair tree leaves it, on the comparison and on a retry: no durable row for P, the
+	/// marker and awaiting kept, the holder fenced. The original desired-recovery assertion is
+	/// kept in the archived red evidence (3b8b185dd, DC310-REGRESSION.md); the residual is
+	/// ADR0740-DEPENDENCY.md.
+	#[tokio::test]
+	async fn a2_a_same_pointer_local_re_deferral_on_an_awaiting_store_stays_fenced_as_before() {
+		let test = "a2_awaiting_control";
+		let mut fx = fixture("dc310-a2-control", true).await;
+		let k = fx.key();
+		let p = fx.pointer.clone();
+		let uri = fx.uri().to_string();
+		let job = stage_lsm(&fx.target, 0xd360, k);
+		assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+		let b = producer_b(&fx).await;
+		let after_b = stored(&fx).unwrap();
+		assert!(lsm_scope_fence(&b), "{b:?}");
+		assert!(
+			!after_b.is_held(),
+			"no keep on an awaiting store: {after_b:?}"
+		);
+		assert_eq!(fx.maps(), lsm_deferral(None, &uri));
+		fx.target.clear_registered_lsm_intent(job).await;
+		let seen = replacement_and_retry(&fx, vec![p.clone()], 901).await;
+		step(test, "comparison and retry", format!("{seen:?}"));
+		let fenced = stays_fenced(lsm_deferral(None, &uri));
+		assert_eq!(seen, vec![fenced.clone(), fenced]);
+		assert_eq!(fx.target.tier_pointer(k).await, None, "P unpublished");
+	}
+
+	/// Check (iv), d2: on an awaiting store with the scope cleared, the private apply authority
+	/// refuses B, which records its plain fence as before (no T2). On the comparison and on a
+	/// retry: no durable row, marker and awaiting kept, holder fenced. The original
+	/// desired-recovery assertion is kept in 3b8b185dd; the residual is ADR0740-DEPENDENCY.md.
+	#[tokio::test]
+	async fn d2_a_private_authority_refusal_on_an_awaiting_store_stays_fenced_as_before() {
+		let test = "d2_awaiting_control";
+		let mut fx = fixture("dc310-d2-control", true).await;
+		let k = fx.key();
+		let p = fx.pointer.clone();
+		let uri = fx.uri().to_string();
+		let job = stage_lsm(&fx.target, 0xd361, k);
+		assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+		fx.target.clear_registered_lsm_intent(job).await;
+		let b = producer_b(&fx).await;
+		assert_eq!(b, plain_fence(k));
+		let plain = deferral(
+			DeferralOutcome::Fenced(FenceCause::Unclassified),
+			None,
+			&uri,
+		);
+		assert_eq!(fx.maps(), plain);
+		let seen = replacement_and_retry(&fx, vec![p.clone()], 901).await;
+		step(test, "comparison and retry", format!("{seen:?}"));
+		let fenced = stays_fenced(plain);
+		assert_eq!(seen, vec![fenced.clone(), fenced]);
+		assert_eq!(fx.target.tier_pointer(k).await, None, "P unpublished");
+	}
+
+	/// Check (i), in flight: on the awaiting store, A at 901, B (as the pre-repair tree: no keep),
+	/// then 902 and 903 with their callbacks lost, then the complete replay of the cut at 901. At
+	/// parity with the pre-repair tree's lane (11103bbc9): with the local write the missing row is
+	/// refused, the store stays awaiting, the holder fenced and P unpublished; without it (an
+	/// observer record no local write touched) the pre-existing value-only result is unchanged.
+	#[tokio::test]
+	async fn in_flight_replacement_at_parity_with_the_pre_repair_tree() {
+		for local_write in [true, false] {
+			let test = format!("in_flight_parity[local_write={local_write}]");
+			let mut fx = fixture(&format!("dc310-inflight-r2-{local_write}"), true).await;
+			let k = fx.key();
+			let p = fx.pointer.clone();
+			let uri = fx.uri().to_string();
+			let job = stage_lsm(&fx.target, 0xd362, k);
+			assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+			fx.target.clear_registered_lsm_intent(job).await;
+			if local_write {
+				producer_b(&fx).await;
+			}
+			let p2 = fx
+				.second_generation(&format!("dc310-inflight-r2-{local_write}"))
+				.await;
+			crate::storage::sweeper::tier_apply_failure::arm(fx.target.owner_ref().unwrap());
+			commit_tier(&mut fx, &p2, 902).await;
+			crate::storage::sweeper::tier_apply_failure::arm(fx.target.owner_ref().unwrap());
+			commit_tier(&mut fx, &p, 903).await;
+			let before = fx.maps();
+			let finish = fx
+				.target
+				.finish_replacement_log_replay(vec![p.clone()], 901, 901)
+				.await
+				.err()
+				.map(|error| error.to_string());
+			let ready = finish.is_none() && ready_within(&fx.target, 30_000).await;
+			let published = fx
+				.target
+				.tier_pointer(k)
+				.await
+				.map(|pointer| object_name(&pointer.l2_uri));
+			let line = (
+				finish.clone(),
+				ready,
+				fx.target.is_awaiting_cluster(),
+				holder(&fx.target),
+				published.clone(),
+			);
+			step(
+				&test,
+				"comparison",
+				format!("record before {before:?}; {line:?}; after {:?}", fx.maps()),
+			);
+			if local_write {
+				assert_eq!(
+					before,
+					deferral(
+						DeferralOutcome::Fenced(FenceCause::Unclassified),
+						None,
+						&uri
+					)
+				);
+				assert_eq!(
+					line,
+					(
+						Some(
+							"replacement comparison is missing an expected committed pointer"
+								.to_string()
+						),
+						false,
+						true,
+						(AWAITING.to_string(), None),
+						None
+					)
+				);
+			}
+			// With no local write, the line is evidence only (DC-313, registered separately).
+		}
+	}
+
+	/// Held evidence carries no index in the complete replacement, in any view, an exact match
+	/// included. A held record cannot meet an awaiting store in production (the keep is made only
+	/// while not awaiting; awaiting is set only at open, from the marker, and the map is in-memory),
+	/// so this control raises awaiting with the test-only setter after a keep: the comparison at
+	/// the very cut and revision of the keep still refuses the missing row, and the replay path
+	/// refuses the held index while awaiting.
+	#[tokio::test]
+	async fn held_evidence_has_no_index_in_the_complete_replacement() {
+		let test = "held_in_replacement";
+		let mut fx = fixture("dc310-held-replacement", false).await;
+		let k = fx.key();
+		let p = fx.pointer.clone();
+		let job = stage_lsm(&fx.target, 0xd363, k);
+		assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+		producer_b(&fx).await;
+		let held = stored(&fx).unwrap();
+		assert!(held.is_held());
+		assert_eq!(held.index_outside_replay(), None);
+		let lease = fx.target.canonical_tier_lease().await.unwrap().unwrap();
+		assert_eq!(held.replay_index(Some(&lease), false), Some(901));
+		assert_eq!(
+			held.replay_index(Some(&lease), true),
+			None,
+			"never while awaiting"
+		);
+		drop(lease);
+		// Awaiting first: from here the worker does not replay, so it cannot publish P once the
+		// scope clears.
+		fx.target.set_awaiting_cluster_for_test(true);
+		fx.target.clear_registered_lsm_intent(job).await;
+		let finish = fx
+			.target
+			.finish_replacement_log_replay(vec![p.clone()], 901, 901)
+			.await
+			.err()
+			.map(|error| error.to_string());
+		step(
+			test,
+			"exact cut",
+			format!(
+				"{finish:?}; durable {:?}",
+				durable_tier_row(&fx.target, k).await
+			),
+		);
+		assert_eq!(
+			finish.as_deref(),
+			Some("replacement comparison is missing an expected committed pointer")
+		);
+		assert_eq!(durable_tier_row(&fx.target, k).await, None);
+		fx.target.set_awaiting_cluster_for_test(false);
+	}
+
+	/// Check (iii), an unrelated tier event after the keep (ordinary store): the worker's lease is
+	/// no longer at the witness, so it demotes the held record to the local write's outcome and
+	/// replays nothing, as the pre-repair tree.
+	#[tokio::test]
+	async fn an_unrelated_tier_event_after_the_keep_falls_back_at_the_worker() {
+		let test = "after_keep_unrelated";
+		let mut fx = fixture("dc310-afterkeep-r2", false).await;
+		let k = fx.key();
+		let p = fx.pointer.clone();
+		let uri = fx.uri().to_string();
+		let job = stage_lsm(&fx.target, 0xd364, k);
+		assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+		producer_b(&fx).await;
+		let kept = stored(&fx).unwrap();
+		assert!(kept.is_held(), "the local write kept it: {kept:?}");
+		let q = other_slab(&fx, "dc310-afterkeep-r2").await;
+		let a902 = commit_tier(&mut fx, &q, 902).await;
+		let disposition = settle(test, &fx, Some(job), &p, 901).await;
+		step(test, "worker", format!("Q@902 {a902:?}; {disposition:?}"));
+		assert_eq!(disposition.replay, Replay::Worker { resolved: false });
+		assert_eq!(
+			disposition.after_replay.unapplied,
+			lsm_deferral(None, &uri).unapplied,
+			"demoted to the local write's own outcome"
+		);
+	}
+
+	/// Check (vi), a stale worker (Codex 01a22d5b-9ebf). The worker is held before its lease with
+	/// the kept record queued. Meanwhile the scope clears and a real sweeper reconcile replays that
+	/// record under a lease still at its witness; its on-demand preparation fails because the
+	/// object under P's URI no longer has P's bytes (`validate_tiered_blob`), so the replay ends in
+	/// `defer_unprepared_tier_delivery` with a fresh `Failed` outcome. The object's bytes are the
+	/// only thing the fixture damages; the reconcile, the preparation, the classification and the
+	/// record are the product's. Then an unrelated tier event moves the lease off the witness and
+	/// the worker is released: it reads the record now standing and leaves it exactly as it is.
+	#[tokio::test]
+	async fn a_stale_worker_leaves_a_fresh_non_replayable_outcome_as_it_is() {
+		let test = "stale_worker";
+		let tag = "dc310-staleworker";
+		let mut fx = fixture(tag, false).await;
+		let k = fx.key();
+		let p = fx.pointer.clone();
+		let job = stage_lsm(&fx.target, 0xd366, k);
+		assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+		producer_b(&fx).await;
+		assert!(stored(&fx).unwrap().is_held());
+		let entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*fx.target.replay_probe.before_replay_apply.lock().unwrap() =
+			Some((entered.clone(), release.clone()));
+		tokio::time::timeout(Duration::from_secs(30), entered.acquire())
+			.await
+			.expect("the worker reaches its hold with the kept record queued")
+			.unwrap()
+			.forget();
+		let outcome_entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let outcome_release = Arc::new(tokio::sync::Semaphore::new(0));
+		*fx.target.replay_probe.after_outcome.lock().unwrap() =
+			Some((outcome_entered.clone(), outcome_release.clone()));
+		let queued = stored(&fx).unwrap();
+		assert!(queued.is_held());
+		fx.target.clear_registered_lsm_intent(job).await;
+		let mut damaged = fx.l2.get(fx.uri()).await.unwrap();
+		damaged[0] ^= 0x80;
+		assert_eq!(
+			fx.l2
+				.put(&format!("{tag}/object.wnd"), &damaged)
+				.await
+				.unwrap(),
+			p.l2_uri
+		);
+		// One sweeper reconcile of the slab, as the sweeper's pass makes it.
+		let reconcile = {
+			let _claim = fx.target.acquire_slab_rewrite_exclusive_claim(k).await;
+			let owner = fx.target.owner_ref().unwrap();
+			fx.target
+				.reconcile_tier_slab_at_snapshot_epoch(
+					k,
+					fx.target.capture_snapshot_epoch(),
+					super::super::tier_deferral::ApplyOrigin::Local(
+						super::super::tier_deferral::LocalCaller::SweeperReconcile,
+					),
+					|lease: Option<&crate::consensus::TierSnapshotLease>| {
+						Ok(lease
+							.and_then(|lease| lease.committed_tier(owner.slab(k)))
+							.as_ref()
+							.map(TieredSlabPointer::from_ring))
+					},
+				)
+				.await
+				.map_err(|error| error.to_string())
+		};
+		let fresh = stored(&fx).unwrap();
+		step(
+			test,
+			"reconcile",
+			format!("queued {queued:?}; {reconcile:?}; fresh {fresh:?}"),
+		);
+		assert!(
+			reconcile
+				.as_ref()
+				.is_err_and(|error| error.contains("L2 payload hash mismatch")),
+			"{reconcile:?}"
+		);
+		assert_eq!(fresh.outcome, DeferralOutcome::Failed);
+		assert!(!fresh.is_held(), "a non-replayable outcome is never held");
+		assert_eq!(fresh.provenance(), None);
+		assert!(!fresh.has_witness());
+		let q = other_slab(&fx, tag).await;
+		let a902 = commit_tier(&mut fx, &q, 902).await;
+		release.add_permits(1);
+		tokio::time::timeout(Duration::from_secs(30), outcome_entered.acquire())
+			.await
+			.expect("the released worker's attempt reaches its outcome")
+			.unwrap()
+			.forget();
+		*fx.target.replay_probe.after_outcome.lock().unwrap() = None;
+		let after = stored(&fx);
+		outcome_release.add_permits(1);
+		step(
+			test,
+			"worker",
+			format!(
+				"Q@902 {a902:?}; after the worker {after:?}; attempts {}",
+				replays(&fx.target)
+			),
+		);
+		assert_eq!(
+			after.as_ref(),
+			Some(&fresh),
+			"the fresh outcome survives the stale worker unchanged"
+		);
+	}
+
+	/// Check (v): genuine fresh callback authority. With P's held record standing, a new
+	/// generation P2 committed at 902 whose callback IS delivered writes its own unrestricted
+	/// record (no held state, its own index and witness); the worker replays it once the scope
+	/// clears and P2 is published.
+	#[tokio::test]
+	async fn a_fresh_callback_completes_recovery_past_a_held_record() {
+		let test = "fresh_callback";
+		let mut fx = fixture("dc310-fresh", false).await;
+		let k = fx.key();
+		let job = stage_lsm(&fx.target, 0xd365, k);
+		assert!(lsm_scope_fence(&producer_a(&mut fx, 901).await[0].1));
+		producer_b(&fx).await;
+		assert!(stored(&fx).unwrap().is_held());
+		let p2 = fx.second_generation("dc310-fresh").await;
+		let a902 = commit_tier(&mut fx, &p2, 902).await;
+		let fresh = stored(&fx).unwrap();
+		step(test, "P2@902", format!("{a902:?}; {fresh:?}"));
+		assert!(lsm_scope_fence(&a902[0].1), "{a902:?}");
+		assert!(!fresh.is_held());
+		assert!(fresh.has_witness());
+		assert_eq!(fresh.provenance(), Some(902));
+		let disposition = settle(test, &fx, Some(job), &p2, 902).await;
+		let published = fx
+			.target
+			.tier_pointer(k)
+			.await
+			.map(|pointer| object_name(&pointer.l2_uri));
+		step(
+			test,
+			"recovery",
+			format!("{disposition:?}; published {published:?}"),
+		);
+		assert_eq!(disposition.replay, Replay::Worker { resolved: true });
+		assert_eq!(published.as_deref(), Some("second.wnd"));
+	}
 }

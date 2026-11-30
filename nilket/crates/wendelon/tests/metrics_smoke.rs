@@ -183,7 +183,12 @@ impl CommandCommitter for DirectApplyCommitter {
 	) -> std::io::Result<()> {
 		let tier = proposal.tier().clone();
 		self.observer
-			.on_slab_tiered(&tier, &current_registry(tier.slab.owner()), 0)
+			.on_slab_tiered(
+				&tier,
+				&current_registry(tier.slab.owner()),
+				0,
+				wendelon::consensus::TierEventWitness::unbound(),
+			)
 			.await
 	}
 

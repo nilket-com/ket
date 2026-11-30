@@ -1850,7 +1850,12 @@ impl SlabManager {
 				Some(crate::consensus::TierStanding::Unknown) => {
 					// Never prepared: the rule refuses, and fences what it must.
 					return self
-						.apply_prepared_tier_delivery(pointer, Some(applied), None, lease.as_ref())
+						.apply_prepared_tier_delivery(
+							pointer,
+							super::tier_deferral::ApplyOrigin::Indexed { index: applied },
+							None,
+							lease.as_ref(),
+						)
 						.await;
 				}
 				Some(crate::consensus::TierStanding::Current) | None => {}
@@ -1887,7 +1892,12 @@ impl SlabManager {
 			Some(crate::consensus::TierStanding::Current) | None => Some(prepared),
 		};
 		let delivered = self
-			.apply_prepared_tier_delivery(pointer, Some(applied), prepared, lease.as_ref())
+			.apply_prepared_tier_delivery(
+				pointer,
+				super::tier_deferral::ApplyOrigin::Indexed { index: applied },
+				prepared,
+				lease.as_ref(),
+			)
 			.await;
 		drop(lease);
 		match delivered {
@@ -1932,6 +1942,9 @@ impl SlabManager {
 		self.reconcile_tier_slab_at_snapshot_epoch(
 			slab_id,
 			self.capture_snapshot_epoch(),
+			super::tier_deferral::ApplyOrigin::Local(
+				super::tier_deferral::LocalCaller::SupersededReconcile,
+			),
 			|lease| {
 				let lease = lease.ok_or_else(|| {
 					Error::new(

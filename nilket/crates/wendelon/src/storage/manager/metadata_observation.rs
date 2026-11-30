@@ -292,13 +292,14 @@ impl SlabManager {
 				// An obsolete local observation cannot become unapplied committed
 				// authority over the newer snapshot. A log callback still defers.
 				if last_control_log_index.is_some() {
-					self.unapplied_tier_pointers.insert(
+					// ADR 0740: a metadata observation records no TierSlab index; it replaces.
+					self.record_tier_deferral(
 						slab_id,
-						super::tier_deferral::TierDeferral::fenced(
+						super::tier_deferral::TierDeferral::unindexed(
 							pointer.clone(),
 							super::tier_deferral::FenceCause::Staged,
-							None,
 						),
+						None,
 					);
 				}
 				publication.complete();

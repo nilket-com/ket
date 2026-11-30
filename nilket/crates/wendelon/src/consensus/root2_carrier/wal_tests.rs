@@ -181,6 +181,7 @@ impl TierObserver for NoTier {
 		_: &TieredSlab,
 		_: &IncarnationRegistry,
 		_: u64,
+		_: crate::consensus::TierEventWitness,
 	) -> std::io::Result<()> {
 		self.0.fetch_add(1, Ordering::SeqCst);
 		Ok(())

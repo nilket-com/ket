@@ -3747,6 +3747,22 @@ pub struct TierSnapshotSource(std::sync::Weak<RwLock<SmInner>>);
 
 pub(crate) struct TierSnapshotLease(tokio::sync::OwnedRwLockReadGuard<SmInner>);
 
+/// The canonical tier revision one applied tier event raised (ADR 0740). Made only here, at
+/// apply, for that event, so it names that occurrence: a later tier event of any slab, or a
+/// snapshot install, raises the revision past it. Never serialized; process-local like the
+/// revision itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierEventWitness(Option<u64>);
+
+impl TierEventWitness {
+	/// A witness of no applied event, for a caller that delivers a tier event outside the state
+	/// machine (a direct-apply committer). No lease is ever at it, so it can never support an
+	/// ADR 0740 keep.
+	pub fn unbound() -> Self {
+		Self(None)
+	}
+}
+
 /// ADR 0704: `TierSnapshotLease::certified_retirement` over one coherent state.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn certified_retirement_in(
@@ -3868,6 +3884,11 @@ impl TierSnapshotSource {
 impl TierSnapshotLease {
 	pub(crate) fn revision(&self) -> u64 {
 		self.0.tier_revision
+	}
+	/// ADR 0740: whether this state is exactly the one `witness`'s event left: no tier event of
+	/// any slab, and no snapshot install, has applied since.
+	pub(crate) fn is_at(&self, witness: TierEventWitness) -> bool {
+		witness.0 == Some(self.0.tier_revision)
 	}
 	/// ADR 0704: where installing tier generation `want` for `slab` stands in
 	/// this one coherent state. `applied_at` is the log index at which the
@@ -4151,12 +4172,14 @@ pub trait TierObserver: Send + Sync {
 		Ok(())
 	}
 
-	/// Every slab event carries its owner node's registry as of apply.
+	/// Every slab event carries its owner node's registry as of apply. `witness` names this
+	/// event's own occurrence (ADR 0740), not the batch it was dispatched after.
 	async fn on_slab_tiered(
 		&self,
 		tier: &TieredSlab,
 		registry: &IncarnationRegistry,
 		applied_log_index: u64,
+		witness: TierEventWitness,
 	) -> std::io::Result<()>;
 
 	async fn on_slab_retired(
@@ -5582,7 +5605,7 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 		// the L1 slab file) and must not block apply progress for
 		// other entries in the batch.
 		let mut pending_audit_events: Vec<AuditEvent> = Vec::new();
-		let mut pending_tier_events: Vec<(TierObserverEvent, u64)> = Vec::new();
+		let mut pending_tier_events: Vec<(TierObserverEvent, u64, TierEventWitness)> = Vec::new();
 		let mut pending_key_authority: Option<crate::crypto::KeyAuthority> = None;
 		let mut pending_finalizations: Vec<FinalizationMarker> = Vec::new();
 		let mut pending_drop_settlements: Vec<TableDropSettlementRequest> = Vec::new();
@@ -5713,7 +5736,12 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 							"canonical tier revision exhausted",
 						))
 					})?;
-					pending_tier_events.push((t, entry.log_id.index));
+					// ADR 0740: the revision this event raised names it, though dispatch follows the batch.
+					pending_tier_events.push((
+						t,
+						entry.log_id.index,
+						TierEventWitness(Some(guard.tier_revision)),
+					));
 				}
 				// ADR 0726: fence before this batch's state becomes visible, then
 				// deliver the root check and the keysets of one state together.
@@ -5769,14 +5797,14 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 			}
 		}
 		if let Some(observer) = self.tier_observer.as_ref() {
-			for (event, applied_log_index) in &pending_tier_events {
+			for (event, applied_log_index, witness) in &pending_tier_events {
 				// An observer error is surfaced through logs but
 				// must not tear the state machine down — the SM
 				// has already committed the pivot and followers
 				// must not diverge on a local filesystem hiccup.
 				let result = match event {
 					TierObserverEvent::Tiered(tier, registry) => observer
-						.on_slab_tiered(tier, registry, *applied_log_index)
+						.on_slab_tiered(tier, registry, *applied_log_index, *witness)
 						.await
 						.map_err(|error| (tier.slab.local_id(), error)),
 					TierObserverEvent::Retired(slab, registry) => observer

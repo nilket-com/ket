@@ -222,7 +222,7 @@ mod redirect_store;
 mod relocation;
 pub(crate) mod tier_authority;
 mod tier_budget;
-mod tier_deferral;
+pub(crate) mod tier_deferral;
 mod tier_generation;
 #[cfg(any(test, feature = "test-support"))]
 mod tier_measure;
@@ -861,7 +861,7 @@ pub struct SlabManager {
 	tier_tokens: Arc<tier_tokens::TierTokenRegistry>,
 	/// Committed tier pointers this node failed to publish, with the outcome
 	/// of the apply that could not (`tier_deferral`).
-	unapplied_tier_pointers: DashMap<SlabId, tier_deferral::TierDeferral>,
+	unapplied_tier_pointers: tier_deferral::UnappliedTierPointers,
 	/// The committed tier state this manager observes, once bound
 	/// (`TierObserver::bind_tier_snapshot_source`); the replay revalidates
 	/// against it.

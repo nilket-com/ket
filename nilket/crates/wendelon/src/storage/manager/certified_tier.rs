@@ -1392,8 +1392,12 @@ impl SlabManager {
 		let observed_epoch = self.capture_snapshot_epoch();
 		let (_, committed) = self.committed_certified_tier(slab_id).await?;
 		if let Some(pointer) = committed.map(|tier| TieredSlabPointer::from_ring(&tier)) {
-			self.apply_tier_slab_at_snapshot_epoch(pointer, observed_epoch)
-				.await?;
+			self.apply_tier_slab_at_snapshot_epoch(
+				pointer,
+				observed_epoch,
+				super::tier_deferral::LocalCaller::CertifiedDelivery,
+			)
+			.await?;
 		}
 		self.certified_observer
 			.enter(step, super::certified_observer::TierJobStage::Crediting);

@@ -1165,7 +1165,7 @@ impl SlabManager {
 			retired_tier_slabs: DashSet::new(),
 			tier_budget: tier_budget.clone(),
 			tier_tokens,
-			unapplied_tier_pointers: DashMap::new(),
+			unapplied_tier_pointers: Default::default(),
 			canonical_tier_source: std::sync::OnceLock::new(),
 			#[cfg(test)]
 			replay_probe: Default::default(),

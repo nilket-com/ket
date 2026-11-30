@@ -852,8 +852,28 @@ impl SlabManager {
 		pointer: TieredSlabPointer,
 		last_control_log_index: Option<u64>,
 	) -> std::io::Result<()> {
-		self.apply_tier_slab_with_epoch(pointer, last_control_log_index, None)
-			.await
+		self.apply_tier_slab_with_epoch(
+			pointer,
+			super::tier_deferral::ApplyOrigin::from_index(last_control_log_index),
+			None,
+		)
+		.await
+	}
+
+	/// ADR 0740: the observer's delivery of the TierSlab event that applied at `index`, named by
+	/// that event's own `witness`.
+	pub(crate) async fn apply_tier_slab_observed(
+		&self,
+		pointer: TieredSlabPointer,
+		index: u64,
+		witness: crate::consensus::TierEventWitness,
+	) -> std::io::Result<()> {
+		self.apply_tier_slab_with_epoch(
+			pointer,
+			super::tier_deferral::ApplyOrigin::Observed { index, witness },
+			None,
+		)
+		.await
 	}
 
 	/// Re-read control authority after acquiring the same slab lock as log
@@ -868,6 +888,7 @@ impl SlabManager {
 		&self,
 		slab_id: SlabId,
 		observed_epoch: u64,
+		origin: super::tier_deferral::ApplyOrigin,
 		authoritative: F,
 	) -> std::io::Result<(bool, Option<TieredSlabPointer>)>
 	where
@@ -886,6 +907,7 @@ impl SlabManager {
 					.reconcile_tier_slab_under_publication_lock(
 						slab_id,
 						observed_epoch,
+						origin,
 						pointer.clone(),
 						lease.as_ref(),
 						prepared.take(),
@@ -914,6 +936,7 @@ impl SlabManager {
 		&self,
 		slab_id: SlabId,
 		observed_epoch: u64,
+		origin: super::tier_deferral::ApplyOrigin,
 		pointer: Option<TieredSlabPointer>,
 		lease: Option<&crate::consensus::TierSnapshotLease>,
 		prepared: Option<(TieredSlabPointer, std::io::Result<PreparedTierDelivery>)>,
@@ -941,7 +964,11 @@ impl SlabManager {
 					.unapplied_tier_pointers
 					.get(&slab_id)
 					.is_some_and(|entry| {
-						entry.value().fences(&pointer) && entry.value().replayable_index().is_some()
+						entry.value().fences(&pointer)
+							&& entry
+								.value()
+								.replay_index(lease, self.is_awaiting_cluster())
+								.is_some()
 					});
 				if replayable {
 					return match self
@@ -970,7 +997,7 @@ impl SlabManager {
 				};
 				self.apply_tier_slab_under_publication_lock(
 					pointer,
-					None,
+					origin,
 					observed_epoch,
 					lease,
 					prepared,
@@ -1011,17 +1038,23 @@ impl SlabManager {
 		&self,
 		pointer: TieredSlabPointer,
 		epoch: u64,
+		caller: super::tier_deferral::LocalCaller,
 	) -> std::io::Result<()> {
-		self.apply_tier_slab_with_epoch(pointer, None, Some(epoch))
-			.await
+		self.apply_tier_slab_with_epoch(
+			pointer,
+			super::tier_deferral::ApplyOrigin::Local(caller),
+			Some(epoch),
+		)
+		.await
 	}
 
 	async fn apply_tier_slab_with_epoch(
 		&self,
 		pointer: TieredSlabPointer,
-		last_control_log_index: Option<u64>,
+		origin: super::tier_deferral::ApplyOrigin,
 		observed_epoch: Option<u64>,
 	) -> std::io::Result<()> {
+		let last_control_log_index = origin.index();
 		if last_control_log_index.is_none() {
 			self.require_cleanup_authority()?;
 		}
@@ -1040,7 +1073,7 @@ impl SlabManager {
 				let _tier_guard = tier_lock.lock().await;
 				self.apply_tier_slab_under_publication_lock(
 					pointer.clone(),
-					last_control_log_index,
+					origin,
 					control_epoch,
 					lease.as_ref(),
 					prepared.take(),
@@ -1066,7 +1099,7 @@ impl SlabManager {
 							let _tier_guard = tier_lock.lock().await;
 							self.settle_unprepared_tier_delivery(
 								&pointer,
-								last_control_log_index,
+								origin,
 								&error,
 								lease.as_ref(),
 							)
@@ -1149,18 +1182,15 @@ impl SlabManager {
 		&self,
 		pointer: &TieredSlabPointer,
 		error: &Error,
-		provenance: u64,
+		origin: super::tier_deferral::ApplyOrigin,
 	) {
 		if self.tier_pointer(pointer.slab_id).await.as_ref() == Some(pointer) {
 			return;
 		}
 		self.record_tier_deferral(
 			pointer.slab_id,
-			TierDeferral {
-				pointer: pointer.clone(),
-				outcome: DeferralOutcome::of(error),
-				provenance: Some(provenance),
-			},
+			TierDeferral::applied(pointer.clone(), DeferralOutcome::of(error), origin),
+			None,
 		);
 	}
 
@@ -1215,7 +1245,7 @@ impl SlabManager {
 		}
 		self.record_tier_deferral_if_vacant(
 			slab_id,
-			TierDeferral::fenced(local, FenceCause::CommittedStanding, None),
+			TierDeferral::unindexed(local, FenceCause::CommittedStanding),
 		);
 		Ok(true)
 	}
@@ -1243,19 +1273,15 @@ impl SlabManager {
 		&self,
 		lease: &crate::consensus::TierSnapshotLease,
 		pointer: &TieredSlabPointer,
-		last_control_log_index: Option<u64>,
+		origin: super::tier_deferral::ApplyOrigin,
 	) -> std::io::Result<()> {
 		let fenced_local = self
 			.fence_unproven_local_tier(lease, pointer.slab_id)
 			.await?;
-		if !fenced_local && last_control_log_index.is_some() {
+		if !fenced_local && origin.index().is_some() {
 			self.record_tier_deferral_if_vacant(
 				pointer.slab_id,
-				TierDeferral::fenced(
-					pointer.clone(),
-					FenceCause::CommittedStanding,
-					last_control_log_index,
-				),
+				TierDeferral::fenced(pointer.clone(), FenceCause::CommittedStanding, origin),
 			);
 		}
 		Ok(())
@@ -1268,10 +1294,11 @@ impl SlabManager {
 	async fn settle_unprepared_tier_delivery(
 		&self,
 		pointer: &TieredSlabPointer,
-		last_control_log_index: Option<u64>,
+		origin: super::tier_deferral::ApplyOrigin,
 		error: &Error,
 		lease: Option<&crate::consensus::TierSnapshotLease>,
 	) -> std::io::Result<()> {
+		let last_control_log_index = origin.index();
 		// A callback an installed snapshot covers defers nothing, as under the lock.
 		if self.observer_is_superseded(last_control_log_index) {
 			return Ok(());
@@ -1282,13 +1309,13 @@ impl SlabManager {
 				crate::consensus::TierStanding::Superseded => return Ok(()),
 				crate::consensus::TierStanding::Unknown => {
 					return self
-						.record_unknown_tier_standing(lease, pointer, last_control_log_index)
+						.record_unknown_tier_standing(lease, pointer, origin)
 						.await;
 				}
 			}
 		}
-		if let Some(index) = last_control_log_index {
-			self.defer_unprepared_tier_delivery(pointer, error, index)
+		if last_control_log_index.is_some() {
+			self.defer_unprepared_tier_delivery(pointer, error, origin)
 				.await;
 		}
 		Ok(())
@@ -1300,7 +1327,7 @@ impl SlabManager {
 	pub(super) async fn apply_prepared_tier_delivery(
 		&self,
 		pointer: TieredSlabPointer,
-		last_control_log_index: Option<u64>,
+		origin: super::tier_deferral::ApplyOrigin,
 		prepared: Option<PreparedTierDelivery>,
 		lease: Option<&crate::consensus::TierSnapshotLease>,
 	) -> std::io::Result<()> {
@@ -1309,7 +1336,7 @@ impl SlabManager {
 		let _tier_guard = tier_lock.lock().await;
 		self.apply_tier_slab_under_publication_lock_prepared(
 			pointer,
-			last_control_log_index,
+			origin,
 			control_epoch,
 			false,
 			prepared,
@@ -1323,14 +1350,14 @@ impl SlabManager {
 	async fn apply_tier_slab_under_publication_lock(
 		&self,
 		pointer: TieredSlabPointer,
-		last_control_log_index: Option<u64>,
+		origin: super::tier_deferral::ApplyOrigin,
 		control_epoch: u64,
 		lease: Option<&crate::consensus::TierSnapshotLease>,
 		prepared: Option<PreparedTierDelivery>,
 	) -> std::io::Result<()> {
 		self.apply_tier_slab_under_publication_lock_as(
 			pointer,
-			last_control_log_index,
+			origin,
 			control_epoch,
 			false,
 			lease,
@@ -1347,7 +1374,7 @@ impl SlabManager {
 	pub(super) async fn apply_tier_slab_under_publication_lock_as(
 		&self,
 		pointer: TieredSlabPointer,
-		last_control_log_index: Option<u64>,
+		origin: super::tier_deferral::ApplyOrigin,
 		control_epoch: u64,
 		replay: bool,
 		lease: Option<&crate::consensus::TierSnapshotLease>,
@@ -1355,7 +1382,7 @@ impl SlabManager {
 	) -> std::io::Result<()> {
 		self.apply_tier_slab_under_publication_lock_prepared(
 			pointer,
-			last_control_log_index,
+			origin,
 			control_epoch,
 			replay,
 			prepared,
@@ -1369,12 +1396,13 @@ impl SlabManager {
 	async fn apply_tier_slab_under_publication_lock_prepared(
 		&self,
 		pointer: TieredSlabPointer,
-		last_control_log_index: Option<u64>,
+		origin: super::tier_deferral::ApplyOrigin,
 		control_epoch: u64,
 		replay: bool,
 		prepared: Option<PreparedTierDelivery>,
 		lease: Option<&crate::consensus::TierSnapshotLease>,
 	) -> std::io::Result<()> {
+		let last_control_log_index = origin.index();
 		if last_control_log_index.is_none() {
 			self.require_cleanup_authority()?;
 		}
@@ -1399,7 +1427,7 @@ impl SlabManager {
 					return Err(tier_publication_superseded(pointer.slab_id));
 				}
 				crate::consensus::TierStanding::Unknown => {
-					self.record_unknown_tier_standing(lease, &pointer, last_control_log_index)
+					self.record_unknown_tier_standing(lease, &pointer, origin)
 						.await?;
 					return Err(committed_standing_unknown(pointer.slab_id));
 				}
@@ -1408,11 +1436,7 @@ impl SlabManager {
 			certified = match self.classify_certified_publication(lease, &pointer).await? {
 				Ok(class) => class,
 				Err(fault) => {
-					return Err(self.fence_certified_publication(
-						&pointer,
-						fault,
-						last_control_log_index,
-					));
+					return Err(self.fence_certified_publication(&pointer, fault, origin));
 				}
 			};
 		} else {
@@ -1433,11 +1457,8 @@ impl SlabManager {
 			Err(_) => {
 				self.record_tier_deferral(
 					pointer.slab_id,
-					TierDeferral::fenced(
-						pointer.clone(),
-						FenceCause::IndexGate,
-						last_control_log_index,
-					),
+					TierDeferral::fenced(pointer.clone(), FenceCause::IndexGate, origin),
+					None,
 				);
 				return Err(fenced_error(
 					ErrorKind::Other,
@@ -1495,11 +1516,8 @@ impl SlabManager {
 			}
 			self.record_tier_deferral(
 				pointer.slab_id,
-				TierDeferral::fenced(
-					pointer.clone(),
-					FenceCause::SnapshotInstall,
-					last_control_log_index,
-				),
+				TierDeferral::fenced(pointer.clone(), FenceCause::SnapshotInstall, origin),
+				None,
 			);
 			return Err(fenced_error(
 				ErrorKind::Other,
@@ -1526,7 +1544,15 @@ impl SlabManager {
 			let error = fenced_error(ErrorKind::Other, pointer.slab_id, FenceCause::LsmScope);
 			self.record_tier_deferral(
 				pointer.slab_id,
-				TierDeferral::fenced(pointer, FenceCause::LsmScope, last_control_log_index),
+				TierDeferral::fenced(pointer, FenceCause::LsmScope, origin),
+				// ADR 0740 T1: on a store not awaiting the cluster, a named local apply reporting
+				// the same LSM fence keeps the callback's own record while its lease is still at
+				// that callback's event. Awaiting, the baseline local write stands.
+				if self.is_awaiting_cluster() {
+					None
+				} else {
+					origin.local_claim(lease)
+				},
 			);
 			return Err(error);
 		}
@@ -1602,11 +1628,7 @@ impl SlabManager {
 		if let super::certified_delivery::CertifiedPublication::Publish(expected) = &certified {
 			let rows = prepared.as_ref().and_then(PreparedTierDelivery::plan_rows);
 			if let Err(fault) = self.verify_certified_rows(expected, rows).await? {
-				return Err(self.fence_certified_publication(
-					&pointer,
-					fault,
-					last_control_log_index,
-				));
+				return Err(self.fence_certified_publication(&pointer, fault, origin));
 			}
 		}
 		let already_published = old_pointer.as_ref() == Some(&pointer);
@@ -1641,11 +1663,8 @@ impl SlabManager {
 			Err(error) => {
 				self.record_tier_deferral(
 					pointer.slab_id,
-					TierDeferral {
-						pointer: pointer.clone(),
-						outcome: DeferralOutcome::of(error),
-						provenance: last_control_log_index,
-					},
+					TierDeferral::applied(pointer.clone(), DeferralOutcome::of(error), origin),
+					None,
 				);
 			}
 		}
@@ -2412,7 +2431,7 @@ impl SlabManager {
 				deferral.is_fenced()
 					&& !deferral.pointer.same_object_generation(&mark.pointer)
 					&& deferral
-						.provenance
+						.index_outside_replay()
 						.is_some_and(|index| mark.snapshot_index.is_none_or(|mark| index > mark))
 			}) {
 			return Ok(false);

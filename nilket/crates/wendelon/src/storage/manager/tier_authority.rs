@@ -2857,7 +2857,8 @@ impl SlabManager {
 								entry.value().fences(pointer)
 									&& entry
 										.value()
-										.provenance
+										// ADR 0740: held evidence carries no index here, in any view.
+										.index_outside_replay()
 										.zip(index)
 										.is_some_and(|(callback, applied)| callback <= applied)
 							}))
@@ -2987,11 +2988,11 @@ impl SlabManager {
 				.cancel_older_snapshot_retirement(id, snapshot_epoch);
 		}
 		for (id, pointer) in conflicts {
-			self.unapplied_tier_pointers.entry(id).or_insert(
-				super::tier_deferral::TierDeferral::fenced(
+			self.record_tier_deferral_if_vacant(
+				id,
+				super::tier_deferral::TierDeferral::unindexed(
 					pointer,
 					super::tier_deferral::FenceCause::Staged,
-					None,
 				),
 			);
 		}
@@ -3512,7 +3513,7 @@ impl SlabManager {
 			self.tier_authority.invalidate_locked(&mut status);
 			if let Some(expected) = superseded_deferral {
 				self.unapplied_tier_pointers
-					.remove_if(&pointer.slab_id, |_, value| *value == expected);
+					.remove_if(&pointer.slab_id, |_, value| value.same_authority(&expected));
 			}
 		}
 		self.tier_authority.start();

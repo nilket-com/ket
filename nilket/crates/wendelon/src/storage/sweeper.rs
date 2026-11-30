@@ -1663,7 +1663,11 @@ impl SlabSweeper {
 		let observed_epoch = self.slab.capture_snapshot_epoch();
 		if let Some(pointer) = self.sm_tier_pointer(info.slab_id).await {
 			self.slab
-				.apply_tier_slab_at_snapshot_epoch(pointer, observed_epoch)
+				.apply_tier_slab_at_snapshot_epoch(
+					pointer,
+					observed_epoch,
+					crate::storage::manager::tier_deferral::LocalCaller::SweeperFirstTier,
+				)
 				.await?;
 		}
 
@@ -1907,7 +1911,11 @@ impl SlabSweeper {
 		let observed_epoch = self.slab.capture_snapshot_epoch();
 		if let Some(pointer) = self.sm_tier_pointer(pointer.slab_id).await {
 			self.slab
-				.apply_tier_slab_at_snapshot_epoch(pointer, observed_epoch)
+				.apply_tier_slab_at_snapshot_epoch(
+					pointer,
+					observed_epoch,
+					crate::storage::manager::tier_deferral::LocalCaller::SweeperRewrite,
+				)
 				.await?;
 		}
 
@@ -2054,7 +2062,11 @@ impl SlabSweeper {
 			let observed_epoch = self.slab.capture_snapshot_epoch();
 			if let Some(pointer) = self.sm_tier_pointer(pointer.slab_id).await {
 				self.slab
-					.apply_tier_slab_at_snapshot_epoch(pointer, observed_epoch)
+					.apply_tier_slab_at_snapshot_epoch(
+						pointer,
+						observed_epoch,
+						crate::storage::manager::tier_deferral::LocalCaller::SweeperRewrap,
+					)
 					.await?;
 			}
 			return Ok(TenantKekRewrapOutcome::MetadataBackfilled);
@@ -2187,7 +2199,11 @@ impl SlabSweeper {
 		let observed_epoch = self.slab.capture_snapshot_epoch();
 		if let Some(pointer) = self.sm_tier_pointer(pointer.slab_id).await {
 			self.slab
-				.apply_tier_slab_at_snapshot_epoch(pointer, observed_epoch)
+				.apply_tier_slab_at_snapshot_epoch(
+					pointer,
+					observed_epoch,
+					crate::storage::manager::tier_deferral::LocalCaller::SweeperRewrap,
+				)
 				.await?;
 		}
 
@@ -2455,7 +2471,11 @@ impl SlabSweeper {
 				let observed_epoch = self.slab.capture_snapshot_epoch();
 				if let Some(pointer) = self.sm_tier_pointer(slab_id).await {
 					self.slab
-						.apply_tier_slab_at_snapshot_epoch(pointer, observed_epoch)
+						.apply_tier_slab_at_snapshot_epoch(
+							pointer,
+							observed_epoch,
+							crate::storage::manager::tier_deferral::LocalCaller::SweeperRetention,
+						)
 						.await?;
 				}
 				self.slab
@@ -2789,17 +2809,24 @@ impl SlabSweeper {
 				.await;
 			let retired = match self
 				.slab
-				.reconcile_tier_slab_at_snapshot_epoch(slab_id, observed_epoch, |lease| {
-					// ADR 0704: the committed pointer from the lease the reconcile holds; the
-					// state machine is read directly only for a manager with no bound source.
-					match lease {
-						Some(lease) => Ok(lease
-							.committed_tier(self.slab.owner_ref()?.slab(slab_id))
-							.as_ref()
-							.map(TieredSlabPointer::from_ring)),
-						None => self.try_sm_tier_pointer(slab_id),
-					}
-				})
+				.reconcile_tier_slab_at_snapshot_epoch(
+					slab_id,
+					observed_epoch,
+					crate::storage::manager::tier_deferral::ApplyOrigin::Local(
+						crate::storage::manager::tier_deferral::LocalCaller::SweeperReconcile,
+					),
+					|lease| {
+						// ADR 0704: the committed pointer from the lease the reconcile holds; the
+						// state machine is read directly only for a manager with no bound source.
+						match lease {
+							Some(lease) => Ok(lease
+								.committed_tier(self.slab.owner_ref()?.slab(slab_id))
+								.as_ref()
+								.map(TieredSlabPointer::from_ring)),
+							None => self.try_sm_tier_pointer(slab_id),
+						}
+					},
+				)
 				.await
 			{
 				Ok((changed, retired)) => {
@@ -2956,7 +2983,11 @@ impl SlabSweeper {
 		let observed_epoch = self.slab.capture_snapshot_epoch();
 		if let Some(pointer) = self.sm_tier_pointer(pointer.slab_id).await {
 			self.slab
-				.apply_tier_slab_at_snapshot_epoch(pointer, observed_epoch)
+				.apply_tier_slab_at_snapshot_epoch(
+					pointer,
+					observed_epoch,
+					crate::storage::manager::tier_deferral::LocalCaller::SweeperBackfill,
+				)
 				.await?;
 		}
 		tracing::info!(
@@ -3332,6 +3363,7 @@ impl TierObserver for ManagerTierObserver {
 		tier: &TieredSlab,
 		registry: &crate::consensus::IncarnationRegistry,
 		applied_log_index: u64,
+		witness: crate::consensus::TierEventWitness,
 	) -> std::io::Result<()> {
 		// ADR 0697: only this store's own slab reaches the manager.
 		if !matches!(
@@ -3352,7 +3384,11 @@ impl TierObserver for ManagerTierObserver {
 		}
 		match self
 			.slab
-			.apply_tier_slab_committed(TieredSlabPointer::from_ring(tier), Some(applied_log_index))
+			.apply_tier_slab_observed(
+				TieredSlabPointer::from_ring(tier),
+				applied_log_index,
+				witness,
+			)
 			.await
 		{
 			// ADR 0704: a newer committed generation, or a retirement in force, replaced this
@@ -3558,7 +3594,12 @@ mod tests {
 				sm.seed_tiered_slab_for_test(tier.clone()).await;
 			}
 			self.observer
-				.on_slab_tiered(&tier, &current_registry(tier.slab.owner()), 0)
+				.on_slab_tiered(
+					&tier,
+					&current_registry(tier.slab.owner()),
+					0,
+					crate::consensus::TierEventWitness::unbound(),
+				)
 				.await?;
 			submission.applied();
 			Ok(())
