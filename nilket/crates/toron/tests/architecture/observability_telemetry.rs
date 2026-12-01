@@ -256,25 +256,71 @@ pub(crate) fn adr067_http_and_grpc_export_paths_remain_feature_gated() {
 	}
 }
 
+fn forbidden_telemetry_dependencies(metadata: &serde_json::Value) -> Vec<String> {
+	let mut violations = Vec::new();
+	for package in metadata["packages"].as_array().expect("workspace packages") {
+		let member = package["name"].as_str().expect("workspace package name");
+		for dependency in package["dependencies"]
+			.as_array()
+			.expect("direct dependencies")
+		{
+			// Cargo exposes the original package name even for renamed or inherited dependencies.
+			let name = dependency["name"]
+				.as_str()
+				.expect("dependency package name");
+			if matches!(
+				name,
+				"opentelemetry" | "opentelemetry-otlp" | "opentelemetry_sdk" | "prost" | "tonic"
+			) || name.starts_with("tonic-")
+			{
+				violations.push(format!("{member} depends on {name}"));
+			}
+		}
+	}
+	violations
+}
+
 #[test]
 pub(crate) fn adr067_no_new_opentelemetry_sdk_or_tonic_dependency() {
-	let manifests = workspace_cargo_tomls()
-		.into_iter()
-		.map(|path| std::fs::read_to_string(path).expect("read manifest"))
-		.collect::<Vec<_>>()
-		.join("\n");
-	for forbidden in [
-		"opentelemetry-otlp",
-		"opentelemetry_sdk",
-		"opentelemetry =",
-		"tonic",
-		"prost =",
-	] {
-		assert!(
-			!manifests.contains(forbidden),
-			"manifest gained {forbidden}"
-		);
-	}
+	let output = std::process::Command::new(env!("CARGO"))
+		.current_dir(workspace_root_dir())
+		.args([
+			"metadata",
+			"--format-version",
+			"1",
+			"--no-deps",
+			"--offline",
+		])
+		.output()
+		.expect("read workspace dependency metadata");
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	let metadata = serde_json::from_slice(&output.stdout).expect("Cargo metadata JSON");
+	let violations = forbidden_telemetry_dependencies(&metadata);
+	assert!(violations.is_empty(), "{}", violations.join(", "));
+}
+
+#[test]
+fn adr067_dependency_guard_uses_package_names_including_renamed_dependencies() {
+	let metadata = serde_json::json!({ "packages": [{
+		"name": "consumer",
+		"description": "monotonic clock",
+		"dependencies": [
+			{"name": "monotonic"},
+			{"name": "tonic", "rename": "rpc"},
+			{"name": "tonic-build", "kind": "build"}
+		]
+	}]});
+	assert_eq!(
+		forbidden_telemetry_dependencies(&metadata),
+		[
+			"consumer depends on tonic",
+			"consumer depends on tonic-build"
+		]
+	);
 }
 
 #[test]
