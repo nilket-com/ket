@@ -1,0 +1,24 @@
+{
+  "labels": [
+    "20261201snw-bigfoot-pd"
+  ],
+  "mode": "serial-default",
+  "pair": [
+    "20261201snw-bigfoot-pd",
+    "20261201snx-bigfoot-pd"
+  ],
+  "serial_id": "f3a039027fdb3282368200a4ef884269",
+  "pins": {
+    "20261201snw-bigfoot-pd": "7440e11f66d1903c4d4aea1030ce258978dd356d1b0966c0cb13cbdfde223845",
+    "20261201snx-bigfoot-pd": "048bdb176371e18463fe1a94bf8d945d0160e2f07b45a5063e706fa13b5bf5d2"
+  },
+  "admitted": "2026-12-01T08:44:44.634238208Z",
+  "preflight_sha256": "1849b01f745893365aa6b6d9adf4f163b80465dd6b10029ee10b4551d2fc9dca",
+  "meminfo_kib_at_admission": {
+    "MemAvailable": 125324588,
+    "Cached": 69212060,
+    "Dirty": 3356,
+    "Writeback": 0
+  },
+  "note": "the serial default arm A (Codex 01a22f69): first and alone; B only after the stop-before-treatment gate on A's sealed outputs is GO"
+}

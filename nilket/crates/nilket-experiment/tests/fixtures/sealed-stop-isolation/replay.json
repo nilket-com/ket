@@ -1,0 +1,10 @@
+{
+  "summary": "summary.json",
+  "arm_exit": "arm.exit",
+  "barrier_dir": "barrier",
+  "barrier_path_on_host": "/measured-host/logs/dc301-pair/serial-20261201snw-snx/A",
+  "arm_recorded_barrier": "expected-pair.json",
+  "isolation": "isolation.json",
+  "cleanup": "cleanup.json",
+  "recorded_gate": "gate.json"
+}

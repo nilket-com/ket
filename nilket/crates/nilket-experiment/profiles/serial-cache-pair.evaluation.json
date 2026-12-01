@@ -1,0 +1,86 @@
+{
+  "format_version": 1,
+  "name": "serial-cache-pair",
+  "timestamps": "as-frozen-reader",
+  "interference": {
+    "work_dev": "252:1",
+    "dm_name": "ubuntu--vg-ubuntu--lv",
+    "dm_parent_dev": "252:0",
+    "disk": "nvme0n1",
+    "disk_dev": "259:0",
+    "heavy_units": [
+      "fstrim", "e2scrub", "e2scrub_all", "e2scrub_reap", "plocate-updatedb", "man-db",
+      "logrotate", "apt-daily", "apt-daily-upgrade", "unattended-upgrades", "dpkg-db-backup",
+      "update-notifier-download", "sysstat-summary", "sysstat-rotate", "snapd.snap-repair",
+      "apport-autoreport", "ua-timer", "packagekit"
+    ],
+    "heavy_messages": [
+      "fstrim", "e2scrub", "plocate-updatedb", "man-db", "logrotate", "apt-daily",
+      "unattended-upgrades", "dpkg-db-backup", "update-notifier-download", "sysstat-summary",
+      "sysstat-rotate"
+    ],
+    "build_commands": ["cargo", "rustc", "cargo-nextest", "s7-measure", "perf", "nilket", "cargo-cgroup"],
+    "interval_ratio_max": 0.10,
+    "flagged_intervals_max_fraction": 0.10,
+    "window_ratio_max": 0.01,
+    "coverage_min_fraction": 0.9
+  },
+  "gate": {
+    "rss_predicate": "rss median last/first window < limit",
+    "rss_ratio_limit": 1.10,
+    "margin_min_kib": 5120,
+    "payload_delta_min_kib": 16384,
+    "payload_late_min_kib": 40960,
+    "window_min_samples": 29,
+    "coverage_min_fraction": 0.9,
+    "max_non_advancing_ticks": 2,
+    "isolation_clear": "screen clear within observed scope",
+    "isolation_reader_sha256": "e56fb8f9fd268b62829b263e7aad88e0e24a01783f9ff763007c985ae4598f54",
+    "census_kind": "serial-census",
+    "census_counts": ["units", "cgroups", "store_l2_tmp", "s7_processes"],
+    "census_sources": 4,
+    "screens": {
+      "foreign_cpu_mean_max_cores": 0.10,
+      "foreign_cpu_run_cores": 0.50,
+      "foreign_cpu_run_intervals": 3,
+      "host_memory_full_fraction": 0.05,
+      "host_memory_full_intervals_max_fraction": 0.10
+    }
+  },
+  "decision": {
+    "tolerance_kib": 5120,
+    "treatment_payload_late_max_kib": 25600,
+    "payload_between_arms_min_kib": 16384,
+    "rows_within_fraction": 0.01,
+    "generation_within_fraction": 0.05,
+    "large_windows_max_difference": 1,
+    "rows_pruned_within_fraction": 0.15,
+    "rewritten_within_fraction": 0.10,
+    "cost_rate_min": 225,
+    "cost_p99_max_ratio": 1.5,
+    "cost_median_max_ratio": 1.2,
+    "cost_memory_peak_max_ratio": 1.05
+  },
+  "default": {
+    "node_binary_sha256": "cae328f7ad3748ca31b21ecd1ea8ccd12bc26108d3073cdcb76100329088ece5",
+    "pair_arm": "default",
+    "cache_budget": "None",
+    "manifest_label": "DIAG",
+    "manifest_sha256": "d69359fbb7d1d4332c79d911453bcfc59b7eb849301ae9f219fbc27e3adf01af",
+    "arm_cpus": [16, 17, 18, 19],
+    "block_device": "nvme0n1",
+    "node_memory_max": "805306368",
+    "node_memory_swap_max": "0"
+  },
+  "treatment": {
+    "node_binary_sha256": "3629ab2f060afb92fac611531ff022bf191a2e25e50968001beac6b3dac03b12",
+    "pair_arm": "idx24",
+    "cache_budget": "Some(25165824)",
+    "manifest_label": "DIAG",
+    "manifest_sha256": "d69359fbb7d1d4332c79d911453bcfc59b7eb849301ae9f219fbc27e3adf01af",
+    "arm_cpus": [16, 17, 18, 19],
+    "block_device": "nvme0n1",
+    "node_memory_max": "805306368",
+    "node_memory_swap_max": "0"
+  }
+}

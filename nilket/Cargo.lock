@@ -2591,6 +2591,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilket-experiment"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "nilket-local"
 version = "0.1.0"
 dependencies = [

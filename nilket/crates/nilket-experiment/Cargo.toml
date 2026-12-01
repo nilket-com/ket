@@ -1,0 +1,17 @@
+[package]
+name = "nilket-experiment"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Diagnostic A/B runner: pins, admission, a stop-before-treatment gate, a sealed decision and a local progress view."
+
+# Diagnostic only. The frozen Section 8 campaign path (scripts/s7-measure) is separate and is not
+# driven from here. This crate links no database code, so it builds and tests in seconds.
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+# A monotonic clock reading and the clock tick rate for the sampler's lines, and the
+# termination signal a database node is stopped with.
+rustix = { version = "1", default-features = false, features = ["std", "time", "param", "process"] }
