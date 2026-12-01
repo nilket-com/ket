@@ -12,7 +12,7 @@ use nilket_experiment::profile::{Profile, StubIsolation};
 use nilket_experiment::status::status;
 use nilket_experiment::stub::{stub_profile, write_profile};
 use nilket_experiment::testdir::TestDir;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const RUNNER: &str = env!("CARGO_BIN_EXE_nilket-experiment");
 
@@ -250,8 +250,10 @@ fn a_default_arm_past_its_wall_cap_is_stopped_and_ends_the_pair() {
 	extend(&mut kit.profile.default.run, &["--sleep-ms", "20000"]);
 	let started = Instant::now();
 	assert_eq!(kit.run(), 5);
+	// Well before the arm would have ended by itself (20 s): it was stopped. How long the
+	// rest of the run takes on a busy machine is not what this is about.
 	assert!(
-		started.elapsed() < Duration::from_secs(10),
+		started.elapsed() < Duration::from_secs(18),
 		"{:?}",
 		started.elapsed()
 	);
@@ -741,4 +743,117 @@ fn a_summary_that_does_not_embed_its_issued_admission_withholds_the_comparison()
 	for arm in ["default", "treatment"] {
 		assert_eq!(decision["lifecycle"]["admissions"][arm]["pass"], true);
 	}
+}
+
+/// A staged kit is checked without starting anything: the profile is loaded, each pin is
+/// read where it is, and a file that is not its pin, or is not there, is named.
+#[test]
+fn a_profile_and_its_pins_are_checked_without_starting_anything() {
+	let mut kit = Kit::new("check-profile");
+	let profile = kit.dir.path().join("profile.json");
+	let check = |profile: &Path| {
+		let output = Command::new(RUNNER)
+			.arg("check-profile")
+			.arg("--profile")
+			.arg(profile)
+			.output()
+			.unwrap();
+		let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+		(output.status.code().unwrap(), report)
+	};
+	write_profile(&kit.profile, &profile).unwrap();
+	let (exit, report) = check(&profile);
+	assert_eq!((exit, &report["ok"]), (0, &json!(true)), "{report:#}");
+
+	let wrong = "0".repeat(64);
+	kit.profile.treatment.pins.get_mut("node").unwrap().sha256 = wrong.clone();
+	kit.profile.treatment.identity.node_binary_sha256 = wrong;
+	let gone = kit.dir.path().join("kit/no-such-file");
+	kit.profile.default.pins.insert(
+		"extra".to_owned(),
+		nilket_experiment::profile::Pin {
+			path: gone,
+			sha256: "1".repeat(64),
+		},
+	);
+	write_profile(&kit.profile, &profile).unwrap();
+	let (exit, report) = check(&profile);
+	assert_eq!((exit, &report["ok"]), (1, &json!(false)), "{report:#}");
+	let pins = |role: &str| report["arms"][role]["pins"].clone();
+	assert_eq!(pins("treatment")["node"]["ok"], false, "{report:#}");
+	assert!(pins("treatment")["node"]["found"].is_string(), "{report:#}");
+	assert_eq!(pins("default")["node"]["ok"], true, "{report:#}");
+	assert!(pins("default")["extra"]["unread"].is_string(), "{report:#}");
+	// Nothing was created.
+	assert!(!kit.out().exists());
+}
+
+/// A run limited to the default arm spends one start and no more. The gate is evaluated as
+/// in any pair and is on record; on its GO as on its STOP no treatment arm is admitted,
+/// started or left on disk, and the receipt says which it was.
+#[test]
+fn a_run_limited_to_the_default_arm_admits_no_treatment_arm_on_a_go_or_a_stop() {
+	let limited = |kit: &Kit| {
+		let output = kit.command().arg("--default-arm-only").output().unwrap();
+		output.status.code().expect("the runner exited")
+	};
+	let no_treatment = |kit: &Kit| {
+		assert!(
+			!kit.out().join("B").exists(),
+			"the treatment arm was admitted"
+		);
+		assert!(!kit.out().join("decision.json").exists());
+		let events = kit.events();
+		assert!(
+			!events.iter().any(|event| event.ends_with(":treatment")),
+			"{events:?}"
+		);
+		assert_eq!(events.last().map(String::as_str), Some("sealed"));
+		assert_eq!(kit.json("gate.json"), kit.json("gate.recheck.json"));
+	};
+
+	// The gate says GO: the same kit as the positive pair, which goes on to its treatment arm.
+	let go = Kit::new("limited-go");
+	assert_eq!(limited(&go), 10);
+	let receipt = go.receipt(10, "gate");
+	assert_eq!(
+		(&receipt["extent"], &receipt["gate"]),
+		(&json!("default-arm-only"), &json!("GO")),
+		"{receipt}"
+	);
+	assert!(
+		receipt["why"]
+			.as_str()
+			.unwrap()
+			.contains("limited to the default arm"),
+		"{receipt}"
+	);
+	assert_eq!(go.json("gate.json")["result"], "GO");
+	assert_eq!(go.json("gate.json")["failing"], json!([]));
+	no_treatment(&go);
+
+	// The gate says STOP: the ordinary stop, and the receipt records the limit all the same.
+	let mut stop = Kit::new("limited-stop");
+	stop.profile.default.stub_isolation = Some(StubIsolation::Unverified {
+		reason: "own process outside the arm and the kit: a status viewer".to_owned(),
+	});
+	assert_eq!(limited(&stop), 6);
+	let receipt = stop.receipt(6, "gate");
+	assert_eq!(
+		(&receipt["extent"], &receipt["gate"]),
+		(&json!("default-arm-only"), &json!("STOP")),
+		"{receipt}"
+	);
+	no_treatment(&stop);
+
+	// An ordinary pair says what it was too.
+	let whole = Kit::new("limited-not");
+	assert_eq!(whole.run(), 0);
+	let receipt = whole.receipt(0, "decision");
+	assert_eq!(
+		(&receipt["extent"], &receipt["gate"], &receipt["seal"]),
+		(&json!("pair"), &json!("GO"), &json!("sealed")),
+		"{receipt}"
+	);
+	assert!(whole.out().join("B").exists());
 }

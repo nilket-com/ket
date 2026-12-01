@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use nilket_experiment::cgroup::{
 	ArmGroup, ArmProcess, ArmProcessRecord, CgroupFs, Delegated, DelegationCheck, Limits,
-	check_delegation, finish_in_group, run_in_arm, start_in_group,
+	RoleStart, check_delegation, finish_in_group, run_in_arm, start_in_group,
 };
 use nilket_experiment::digest::Sha256Hex;
 use nilket_experiment::testdir::TestDir;
@@ -422,11 +422,7 @@ fn a_process_that_would_enter_after_the_cap_never_runs_the_program() {
 			other => break other.unwrap(),
 		}
 	};
-	assert!(
-		started.elapsed() < Duration::from_millis(300),
-		"the wait was not bounded by the cap: {:?}",
-		started.elapsed()
-	);
+	let waited = started.elapsed();
 	assert!(record.timed_out);
 	assert!(!record.entered);
 	assert_eq!(record.exit, "exit=signal-9");
@@ -435,11 +431,19 @@ fn a_process_that_would_enter_after_the_cap_never_runs_the_program() {
 	assert_eq!(record.wait_error, None);
 	assert!(!record.clean());
 
-	// Well past the time the slow process would have entered and run the program.
+	// Well past the time the slow process would have entered and run the program. This is
+	// what the test is for, and it is checked whatever the wait above took.
 	std::thread::sleep(Duration::from_millis(800));
 	assert!(!ran.exists(), "the program ran after the cap");
 	assert_eq!(group.processes(), Ok(Vec::new()));
 	group.remove().unwrap();
+	// Separately: the wait itself ended with the cap and not with the slow process's own
+	// start. On a machine that is busy enough this bound has been missed (312 ms, once, at a
+	// load of about sixty on twenty-four CPUs) while the program still never ran.
+	assert!(
+		waited < Duration::from_millis(300),
+		"the wait was not bounded by the cap: {waited:?} (the program did not run)"
+	);
 }
 
 /// A delegated scope with this test process in it, as a host hands one over.
@@ -659,8 +663,19 @@ fn a_program_records_the_file_it_executes_and_one_that_is_not_its_pin_never_runs
 	let ran = dir.join("ran");
 	let program = shell(&format!("echo ran > {}", ran.display()));
 	let run = |name: &str, program: &[OsString], pinned: Option<&str>| {
-		let started =
-			start_in_group(&group, Path::new(RUNNER), program, dir, name, pinned).unwrap();
+		let started = start_in_group(
+			&group,
+			Path::new(RUNNER),
+			&RoleStart {
+				program,
+				dir,
+				name,
+				pinned,
+				env: &[],
+				log: None,
+			},
+		)
+		.unwrap();
 		finish_in_group(
 			&group,
 			started,

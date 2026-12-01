@@ -26,14 +26,41 @@ pub enum ArmKind {
 	Host,
 }
 
-/// The commands of a host arm's three roles. A word `@name` is the pinned file of that name
-/// and `{block}` is the arm's block directory; each command's program must be a pinned file.
+/// The commands of a host arm's three roles. A word `@name` is the pinned file of that name;
+/// inside any word `{block}` is the arm's block directory and `{node_pid}` the process the
+/// runner started as the node. Each command's program must be a pinned file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Roles {
 	pub node: Vec<String>,
 	pub drive: Vec<String>,
 	pub evaluate: Vec<String>,
+	/// Variables the node's program alone is executed with, beside the environment every role
+	/// gets. A value `@name` is the pinned file of that name, and the node must then be found
+	/// with that file loaded before the arm is released.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub node_env: BTreeMap<String, String>,
+	/// Inputs the roles read from the block that say nothing the runner knows itself: each is
+	/// written into the block, as this JSON, before the node starts. Only a name of the
+	/// launcher's own input namespace, `expected-<words>.json`, and not the runner's
+	/// `expected-pair.json`: a profile cannot write a file a role signals with (the node's
+	/// ready file), a piece of evidence (a verdict, the observations) or a seal.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub block_files: BTreeMap<String, serde_json::Value>,
+}
+
+/// Whether a profile may place a file of this name in a block: `expected-<words>.json`, the
+/// words lower-case letters, digits and hyphens, and not the runner's own `expected-pair.json`.
+pub fn is_block_input_name(name: &str) -> bool {
+	name.strip_prefix("expected-")
+		.and_then(|rest| rest.strip_suffix(".json"))
+		.is_some_and(|words| {
+			!words.is_empty()
+				&& words != "pair"
+				&& words
+					.bytes()
+					.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+		})
 }
 
 /// A role group's placement and limits.
@@ -79,6 +106,10 @@ pub struct HostProfile {
 	pub node: RoleLimits,
 	pub support: RoleLimits,
 	pub sampler: RoleLimits,
+	/// The CPUs the runner's own process is kept on while the pair runs, as the kernel writes
+	/// the list back: off the node's. Not given, the runner stays where it was started.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub runner_cpus: Option<String>,
 	pub sample_interval_ms: u64,
 	/// The sampler records thread placement on every this-many-th line; every tenth by default.
 	#[serde(default = "every_tenth")]
@@ -408,19 +439,56 @@ impl ArmProfile {
 				}
 				pinned_command("node", &roles.node)?;
 				pinned_command("drive", &roles.drive)?;
-				pinned_command("evaluate", &roles.evaluate)
+				pinned_command("evaluate", &roles.evaluate)?;
+				// Only the driver is started after the node's process is known to the roles.
+				if [&roles.node, &roles.evaluate]
+					.iter()
+					.any(|command| command.iter().any(|word| word.contains("{node_pid}")))
+				{
+					return Err("only the drive command can name {node_pid}".to_owned());
+				}
+				for (name, value) in &roles.node_env {
+					let plain = !name.is_empty()
+						&& name
+							.bytes()
+							.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+						&& !name.as_bytes()[0].is_ascii_digit();
+					if !plain {
+						return Err(format!("node_env: {name:?} is not a variable's name"));
+					}
+					if ["PATH", "TMPDIR"].contains(&name.as_str()) {
+						return Err(format!("node_env: {name} is set by the runner"));
+					}
+					if let Some(pin) = value.strip_prefix('@')
+						&& !self.pins.contains_key(pin)
+					{
+						return Err(format!("node_env: {name} names an unpinned file {pin:?}"));
+					}
+				}
+				for name in roles.block_files.keys() {
+					if !is_block_input_name(name) {
+						return Err(format!(
+							"block_files: {name:?} is not an input a profile can place in a \
+							 block (expected-<words>.json, and not expected-pair.json)"
+						));
+					}
+				}
+				Ok(())
 			}
 		}
 	}
 
-	/// A command with each `@name` replaced by its pinned path and `{block}` by the block
-	/// directory.
+	/// A command with each `@name` replaced by its pinned path and, inside any other word,
+	/// `{block}` by the block directory.
 	pub fn resolve(&self, command: &[String], block: Option<&Path>) -> Vec<PathBuf> {
 		command
 			.iter()
 			.map(|word| match (word.strip_prefix('@'), block) {
 				(Some(name), _) => self.pins[name].path.clone(),
 				(None, Some(block)) if word == "{block}" => block.to_owned(),
+				(None, Some(block)) if word.contains("{block}") => {
+					PathBuf::from(word.replace("{block}", &block.display().to_string()))
+				}
 				_ => PathBuf::from(word),
 			})
 			.collect()

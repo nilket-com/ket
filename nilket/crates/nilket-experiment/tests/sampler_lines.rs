@@ -240,6 +240,7 @@ fn host(name: &str) -> Host {
 		node_pid: Some(500),
 		parent: this,
 		placement_every: 10,
+		clock: None,
 	};
 	Host { dir, plan }
 }
@@ -481,10 +482,13 @@ fn the_isolation_reader_reads_the_samplers_lines() {
 		.iter()
 		.filter_map(Value::as_str)
 		.collect();
-	assert!(
-		reasons.contains(&"coverage 0 of 4 expected intervals usable (< 90 %)"),
-		"{reasons:?}"
+	// One interval per tick after the first; how many lines the sampler wrote before its stop
+	// file was seen is not fixed.
+	let none_usable = format!(
+		"coverage 0 of {} expected intervals usable (< 90 %)",
+		walls.len() - 1
 	);
+	assert!(reasons.contains(&none_usable.as_str()), "{reasons:?}");
 	assert!(reasons.contains(&"no journal extract"), "{reasons:?}");
 	// Whether the scratch directory's own device is the pinned one depends on the machine
 	// the test runs on, so the device-mapping reason is not asserted either way.

@@ -29,6 +29,14 @@ pub trait CgroupFs {
 	fn read(&self, path: &Path) -> io::Result<String>;
 	/// Writes to an interface file that already exists; it is never created.
 	fn write(&self, path: &Path, text: &str) -> io::Result<()>;
+	/// Whether an arm's sampler takes its samples on the node's request, stamped with the
+	/// node's times, instead of pacing itself (see the sampler's plan). Only an imitation of
+	/// the kernel can say so, for a fixture whose node asks. The kernel's own file system
+	/// never does, and nothing in a profile can make it: a real arm is sampled on the
+	/// sampler's own clock.
+	fn samples_on_request(&self) -> bool {
+		false
+	}
 }
 
 /// The kernel's cgroup filesystem.
@@ -153,6 +161,34 @@ impl<F: CgroupFs> Delegated<F> {
 	/// The subtree's own directory.
 	pub fn root(&self) -> &Path {
 		&self.root
+	}
+
+	/// Keeps the runner's own leaf (the `runner` group beside this subtree, which
+	/// `adopt_scope` made) on the given CPUs, read back from the kernel as the effective set.
+	/// The runner polls its roles while an arm runs; this keeps that off the node's CPUs.
+	pub fn place_runner(&self, cpus: &str) -> Result<(), String> {
+		let runner = self
+			.root
+			.parent()
+			.ok_or("the arms' subtree has no parent")?
+			.join("runner");
+		let path = runner.join("cpuset.cpus");
+		self.fs
+			.write(&path, cpus)
+			.map_err(|e| failed("writing", &path, e))?;
+		let effective_path = runner.join("cpuset.cpus.effective");
+		let effective = self
+			.fs
+			.read(&effective_path)
+			.map_err(|e| failed("reading", &effective_path, e))?;
+		if effective.trim() == cpus {
+			Ok(())
+		} else {
+			Err(format!(
+				"the runner's cpuset.cpus.effective is {:?} after writing {cpus:?}",
+				effective.trim()
+			))
+		}
 	}
 
 	/// Removes the subtree's directory, which must hold no group any more.
@@ -394,6 +430,21 @@ pub struct Entry<'a> {
 	pub executed: Option<&'a Path>,
 	/// The digest the program's file must have. Another file is not executed.
 	pub pinned_sha256: Option<&'a str>,
+	/// Variables set for the program alone, at its execution: this process does not run
+	/// with them itself.
+	pub env: &'a [(OsString, OsString)],
+}
+
+/// The names of the variables a program is executed with: this process's own and `env`'s.
+fn environment_names(env: &[(OsString, OsString)]) -> Vec<String> {
+	let mut names: Vec<String> = std::env::vars_os()
+		.map(|(name, _)| name)
+		.chain(env.iter().map(|(name, _)| name.clone()))
+		.map(|name| name.to_string_lossy().into_owned())
+		.collect();
+	names.sort();
+	names.dedup();
+	names
 }
 
 /// What the arm's process does first: it writes itself into the group, records that it did,
@@ -435,7 +486,10 @@ pub fn enter_and_exec(entry: &Entry<'_>, program: &[OsString]) -> (i32, String) 
 				format!("{} is pinned and must be named by its path", path.display()),
 			);
 		}
-		let error = Command::new(first).args(rest).exec();
+		let error = Command::new(first)
+			.args(rest)
+			.envs(entry.env.iter().map(|(name, value)| (name, value)))
+			.exec();
 		return (EXIT_NOT_EXECUTED, failed("executing", path, error));
 	}
 	let file = match File::open(path) {
@@ -458,8 +512,13 @@ pub fn enter_and_exec(entry: &Entry<'_>, program: &[OsString]) -> (i32, String) 
 		);
 	}
 	if let Some(executed) = entry.executed {
-		let record =
-			json!({"pid": pid, "program": path.display().to_string(), "sha256": digest.as_str()});
+		// The environment is the one the program gets: nothing is added after this line.
+		let record = json!({
+			"pid": pid,
+			"program": path.display().to_string(),
+			"sha256": digest.as_str(),
+			"environment": environment_names(entry.env),
+		});
 		if let Err(error) = std::fs::write(executed, format!("{record}\n")) {
 			return (
 				EXIT_NOT_EXECUTED,
@@ -475,6 +534,7 @@ pub fn enter_and_exec(entry: &Entry<'_>, program: &[OsString]) -> (i32, String) 
 	let error = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
 		.arg0(first)
 		.args(rest)
+		.envs(entry.env.iter().map(|(name, value)| (name, value)))
 		.exec();
 	(EXIT_NOT_EXECUTED, failed("executing", path, error))
 }
@@ -509,6 +569,8 @@ pub struct ArmProcessRecord {
 	/// The digest of the file the process executed, as it recorded it before executing that
 	/// same file. `None` when the program was a bare command name or never ran.
 	pub executed_sha256: Option<String>,
+	/// The names of the variables that file was executed with, from the same record.
+	pub environment: Option<Vec<String>>,
 	pub accounting: Value,
 }
 
@@ -564,10 +626,14 @@ pub fn run_in_arm<F: CgroupFs>(
 	let started = start_in_group(
 		group,
 		process.runner,
-		process.program,
-		process.dir,
-		"arm",
-		None,
+		&RoleStart {
+			program: process.program,
+			dir: process.dir,
+			name: "arm",
+			pinned: None,
+			env: &[],
+			log: None,
+		},
 	)?;
 	Ok(finish_in_group(
 		group,
@@ -617,26 +683,69 @@ fn exit_of(status: std::process::ExitStatus) -> String {
 	}
 }
 
+/// One program to start in a group.
+pub struct RoleStart<'a> {
+	pub program: &'a [OsString],
+	/// The program's working directory, and where the records of its entry go.
+	pub dir: &'a Path,
+	/// What the records are named after.
+	pub name: &'a str,
+	/// The digest the program's file must have, when it is pinned.
+	pub pinned: Option<&'a str>,
+	/// Variables the program alone is executed with.
+	pub env: &'a [(OsString, OsString)],
+	/// One file for both of the program's output streams, in the order it writes them. Without
+	/// it they go to `<name>.out` and `<name>.err` in `dir`.
+	pub log: Option<&'a Path>,
+}
+
+/// What every started program finds for its commands, whoever started the runner.
+const ROLE_PATH: &str = "/usr/bin:/bin";
+
 /// Starts one process in the group: this runner's executable enters the group, records that
-/// in `<name>.entered`, and executes the program. Its output goes to `<name>.out` and
-/// `<name>.err` in `dir`, and its scratch directory is `dir`'s `tmp`, so what it leaves there
-/// is counted with the arm. With `pinned`, the program's file must have that digest or it is
-/// not executed; either way the digest of the executed file is recorded in
-/// `<name>.executed`. `Err` means it could not be started at all.
+/// in `<name>.entered`, and executes the program. Its scratch directory is `dir`'s `tmp`, so
+/// what it leaves there is counted with the arm. With `pinned`, the program's file must have
+/// that digest or it is not executed; either way the digest of the executed file is recorded
+/// in `<name>.executed`, with the names of the variables it was executed with.
+///
+/// The program inherits nothing of this runner's environment: it gets a fixed search path,
+/// its scratch directory and the start's own variables, so a variable that happens to be set
+/// where the runner was started (an allocator setting, a preload) reaches no role. `Err`
+/// means it could not be started at all.
 pub fn start_in_group<F: CgroupFs>(
 	group: &ArmGroup<'_, F>,
 	runner: &Path,
-	program: &[OsString],
-	dir: &Path,
-	name: &str,
-	pinned: Option<&str>,
+	start: &RoleStart<'_>,
 ) -> Result<Started, String> {
+	let RoleStart {
+		program,
+		dir,
+		name,
+		pinned,
+		env,
+		log,
+	} = *start;
 	let scratch = dir.join("tmp");
 	std::fs::create_dir_all(&scratch).map_err(|e| failed("creating", &scratch, e))?;
 	let entered_file = dir.join(format!("{name}.entered"));
 	let executed_file = dir.join(format!("{name}.executed"));
-	let output = |suffix: &str| {
-		File::create(dir.join(format!("{name}.{suffix}"))).map_err(|e| failed("creating", dir, e))
+	let (out, err) = match log {
+		Some(log) => {
+			let file = File::options()
+				.write(true)
+				.create_new(true)
+				.open(log)
+				.map_err(|e| failed("creating", log, e))?;
+			let second = file.try_clone().map_err(|e| failed("creating", log, e))?;
+			(file, second)
+		}
+		None => {
+			let output = |suffix: &str| {
+				File::create(dir.join(format!("{name}.{suffix}")))
+					.map_err(|e| failed("creating", dir, e))
+			};
+			(output("out")?, output("err")?)
+		}
 	};
 	let mut command = Command::new(runner);
 	command
@@ -650,16 +759,24 @@ pub fn start_in_group<F: CgroupFs>(
 	if let Some(pinned) = pinned {
 		command.arg("--sha256").arg(pinned);
 	}
+	for (variable, value) in env {
+		let mut setting = variable.clone();
+		setting.push("=");
+		setting.push(value);
+		command.arg("--env").arg(setting);
+	}
 	let child = command
 		.arg("--")
 		.args(program)
 		.current_dir(dir)
+		.env_clear()
+		.env("PATH", ROLE_PATH)
 		.env("TMPDIR", &scratch)
 		.stdin(Stdio::null())
 		// Its own process group, so a terminal's signals do not reach an arm.
 		.process_group(0)
-		.stdout(output("out")?)
-		.stderr(output("err")?)
+		.stdout(out)
+		.stderr(err)
 		.spawn()
 		.map_err(|error| failed("starting", runner, error))?;
 	Ok(Started {
@@ -730,6 +847,7 @@ pub fn finish_in_group<F: CgroupFs>(
 		kill,
 		left,
 		executed_sha256: executed_by(&executed_file, child.id()),
+		environment: environment_of(&executed_file, child.id()),
 		accounting: group.accounting(),
 	}
 }
@@ -739,6 +857,14 @@ fn executed_by(record: &Path, pid: u32) -> Option<String> {
 	let record = crate::json::read(record).ok()?;
 	(record["pid"].as_u64() == Some(u64::from(pid)))
 		.then(|| record["sha256"].as_str().map(str::to_owned))
+		.flatten()
+}
+
+/// The names of the variables a started process recorded for the file it executed.
+fn environment_of(record: &Path, pid: u32) -> Option<Vec<String>> {
+	let record = crate::json::read(record).ok()?;
+	(record["pid"].as_u64() == Some(u64::from(pid)))
+		.then(|| serde_json::from_value(record["environment"].clone()).ok())
 		.flatten()
 }
 

@@ -21,6 +21,9 @@ pub struct Faults {
 	pub processes_unreadable: AtomicBool,
 	/// The group's kill switch refuses the write.
 	pub kill_refused: bool,
+	/// Not a fault: this imitation's sampler serves the node's requests for samples instead
+	/// of pacing itself, which only an imitation can ask of the runner.
+	pub samples_on_request: bool,
 }
 
 /// The kernel's side of a cgroup tree, over a plain directory. A group's members are the
@@ -123,6 +126,10 @@ impl CgroupFs for FakeKernel {
 			return Ok(members.join("\n"));
 		}
 		std::fs::read_to_string(path)
+	}
+
+	fn samples_on_request(&self) -> bool {
+		self.faults.samples_on_request
 	}
 
 	fn write(&self, path: &Path, text: &str) -> io::Result<()> {

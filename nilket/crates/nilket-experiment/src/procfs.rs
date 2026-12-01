@@ -15,17 +15,23 @@ pub struct ProcessStat {
 	/// The state letter; `Z` is a process that has exited and is waiting to be reaped.
 	pub state: char,
 	pub process_group: u32,
+	/// When the process started, in clock ticks since boot: with its id, what tells it from a
+	/// later process that was given the same id. `None` when the line ends before the field.
+	pub start_time: Option<u64>,
 }
 
 /// Parses a stat line. The command name is in parentheses and may itself hold spaces and
-/// parentheses, so the fields are read after the last closing one: state, parent, group.
+/// parentheses, so the fields are read after the last closing one: state, parent, group, and
+/// the start time seventeen fields on.
 pub fn parse_stat(line: &str) -> Option<ProcessStat> {
 	let mut fields = line[line.rfind(')')? + 1..].split_ascii_whitespace();
 	let state = fields.next()?.chars().next()?;
 	let process_group = fields.nth(1)?.parse().ok()?;
+	let start_time = fields.nth(16).and_then(|ticks| ticks.parse().ok());
 	Some(ProcessStat {
 		state,
 		process_group,
+		start_time,
 	})
 }
 
@@ -120,8 +126,15 @@ mod tests {
 			parse_stat(line),
 			Some(ProcessStat {
 				state: 'S',
-				process_group: 4200
+				process_group: 4200,
+				start_time: None,
 			})
+		);
+		// The start time is the twenty-second field of a whole line.
+		let whole = "7 (a b) R 1 7 7 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 468327499 1000 10";
+		assert_eq!(
+			parse_stat(whole).and_then(|stat| stat.start_time),
+			Some(468_327_499)
 		);
 		assert_eq!(parse_stat("garbage"), None);
 		// The joined halves of two lines can still parse, as another process's group. That is
@@ -130,7 +143,8 @@ mod tests {
 			parse_stat("4242 (sh) S 1 42(sleep) S 1 4300 4300"),
 			Some(ProcessStat {
 				state: 'S',
-				process_group: 4300
+				process_group: 4300,
+				start_time: None,
 			})
 		);
 		assert_eq!(parse_stat("4242 (sh) S 1 x"), None);

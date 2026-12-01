@@ -31,6 +31,28 @@ pub const EXIT_GATE_STOP: i32 = 6;
 pub const EXIT_TREATMENT_NOT_ADMITTED: i32 = 7;
 pub const EXIT_TREATMENT_ABORT: i32 = 8;
 pub const EXIT_TREATMENT_EXIT: i32 = 9;
+/// The gate is GO and the run was limited to the default arm: no treatment arm was admitted.
+pub const EXIT_DEFAULT_ARM_ONLY: i32 = 10;
+
+/// How far a run may go. The limit is the launch's, not the profile's: the same profile runs
+/// as a whole pair or as its default arm alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extent {
+	/// The whole pair: the treatment arm follows a reproduced GO.
+	Pair,
+	/// The default arm and its real gate, and nothing after. No treatment arm is admitted
+	/// whatever the gate says, so the run can spend one start and no more.
+	DefaultArmOnly,
+}
+
+impl Extent {
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Pair => "pair",
+			Self::DefaultArmOnly => "default-arm-only",
+		}
+	}
+}
 
 /// How a pair ended. `exit_code` is the process's exit and the receipt's `launcher_exit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +97,39 @@ fn verify_pins(arm: &ArmProfile) -> Result<VerifiedPins, String> {
 	})
 }
 
+/// Each pin of both arms against the file that is there now, without starting anything: what
+/// `pair` would verify at its entry, for a kit that is being staged. `ok` is true only when
+/// every pin's file was read and has its digest.
+pub fn check_pins(profile: &Profile) -> Value {
+	let mut ok = true;
+	let mut arms = serde_json::Map::new();
+	for (role, arm) in [
+		("default", &profile.default),
+		("treatment", &profile.treatment),
+	] {
+		let mut pins = serde_json::Map::new();
+		for (name, pin) in &arm.pins {
+			let found = Sha256Hex::of_file(&pin.path);
+			let matches = found
+				.as_ref()
+				.is_ok_and(|actual| actual.as_str() == pin.sha256);
+			ok &= matches;
+			pins.insert(
+				name.clone(),
+				json!({
+					"path": pin.path.display().to_string(),
+					"pinned": pin.sha256,
+					"found": found.as_ref().ok().map(Sha256Hex::as_str),
+					"unread": found.as_ref().err().map(ToString::to_string),
+					"ok": matches,
+				}),
+			);
+		}
+		arms.insert(role.to_owned(), json!({"label": arm.label, "pins": pins}));
+	}
+	json!({"profile": profile.name, "ok": ok, "arms": arms})
+}
+
 /// An arm's admission, written to its directory before anything of the arm runs. Only the
 /// pair's own admission step makes one, so an arm cannot be run without it.
 pub struct Admission {
@@ -99,6 +154,10 @@ struct Pair<'a> {
 	profile: &'a Profile,
 	out: &'a Path,
 	runner: &'a Path,
+	extent: Extent,
+	/// The arms this runner admitted, by letter, as it admitted them: what finalization
+	/// goes by, whatever has become of an arm's files since.
+	admitted: std::cell::RefCell<Vec<String>>,
 	serial_id: String,
 	runner_sha256: Sha256Hex,
 }
@@ -118,6 +177,9 @@ impl Pair<'_> {
 	) -> Result<Admission, String> {
 		let dir = self.out.join(letter);
 		std::fs::create_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+		// From here the arm has a directory and may come to have a block: it counts as
+		// admitted for the run's seal even if the admission file is never read again.
+		self.admitted.borrow_mut().push(letter.to_owned());
 		let mut admission = json!({
 			"labels": [arm.label],
 			"mode": mode,
@@ -378,6 +440,11 @@ impl<F: CgroupFs> ArmHost for HostArms<F> {
 			shape: &call.profile.shape,
 			timestamps: call.profile.timestamps,
 			dir: call.admission.dir(),
+			block_id: &format!(
+				"{}-{}",
+				call.arm.label,
+				call.admission.issued()["serial_id"].as_str().unwrap_or("")
+			),
 			kit_cgroup: &self.kit_cgroup,
 			kit_session: self.kit_session,
 			uid: self.uid,
@@ -536,6 +603,17 @@ fn run_admitted_pair(
 		}
 	};
 
+	// A run limited to the default arm ends here, on the gate's own GO as on its STOP: the
+	// gate was evaluated unchanged and is on record, and nothing of a treatment arm exists.
+	if pair.extent == Extent::DefaultArmOnly {
+		return Ok(PairOutcome::new(
+			EXIT_DEFAULT_ARM_ONLY,
+			"gate",
+			"the gate is GO; this run is limited to the default arm, so no treatment arm was \
+			 admitted",
+		));
+	}
+
 	// The treatment arm: its pins as they are now, and the gate file as it is now.
 	let treatment_pins = match verify_pins(&profile.treatment) {
 		Ok(pins) => pins,
@@ -641,10 +719,15 @@ fn run_admitted_pair(
 /// Runs the pair into `out`, which must not exist: an evidence directory is never reused.
 /// `Err` means the runner refused before it created anything (a guard); every other end is a
 /// sealed directory with a receipt in `result.json`.
-pub fn run_pair(profile: &Profile, out: &Path, echo_events: bool) -> Result<PairOutcome, String> {
+pub fn run_pair(
+	profile: &Profile,
+	out: &Path,
+	echo_events: bool,
+	extent: Extent,
+) -> Result<PairOutcome, String> {
 	let runner = std::env::current_exe().map_err(|error| format!("this executable: {error}"))?;
 	if profile.arm_kind == ArmKind::Stub {
-		return run_pair_with(profile, out, echo_events, &runner, &mut StubArms);
+		return run_pair_to(profile, out, echo_events, &runner, &mut StubArms, extent);
 	}
 	// Host arms: this process must be alone in a delegated scope, which it takes over before
 	// anything of the run exists. The scope is the kit.
@@ -662,6 +745,18 @@ pub fn run_pair(profile: &Profile, out: &Path, echo_events: bool) -> Result<Pair
 		.map(|relative| format!("/{}", relative.display()))
 		.map_err(|_| format!("{} is not under {}", scope.display(), mount.display()))?;
 	let tree = Delegated::adopt_scope(crate::cgroup::KernelFs, &scope, std::process::id())?;
+	// The runner's own placement, before anything of the run exists.
+	if let Some(cpus) = profile
+		.host
+		.as_ref()
+		.and_then(|host| host.runner_cpus.as_deref())
+		&& let Err(why) = tree.place_runner(cpus)
+	{
+		return Err(match tree.close() {
+			Ok(()) => why,
+			Err(left) => format!("{why}; and {left}"),
+		});
+	}
 	let mut arms = HostArms {
 		tree,
 		kit_cgroup,
@@ -670,7 +765,7 @@ pub fn run_pair(profile: &Profile, out: &Path, echo_events: bool) -> Result<Pair
 			.and_then(|session| u32::try_from(session.as_raw_nonzero().get()).ok()),
 		uid: rustix::process::getuid().as_raw(),
 	};
-	let outcome = run_pair_with(profile, out, echo_events, &runner, &mut arms);
+	let outcome = run_pair_to(profile, out, echo_events, &runner, &mut arms, extent);
 	// Every arm removed its own groups and recorded that; the subtree they lived in goes last.
 	if let Err(why) = arms.tree.close() {
 		use std::io::Write;
@@ -682,14 +777,97 @@ pub fn run_pair(profile: &Profile, out: &Path, echo_events: bool) -> Result<Pair
 	outcome
 }
 
-/// Runs the pair with the given kind of arms; `runner` is this crate's executable, which
-/// starts every role and the sampler. See `run_pair`.
+/// Runs the whole pair with the given kind of arms. See `run_pair_to`.
 pub fn run_pair_with(
 	profile: &Profile,
 	out: &Path,
 	echo_events: bool,
 	runner: &Path,
 	arms: &mut dyn ArmHost,
+) -> Result<PairOutcome, String> {
+	run_pair_to(profile, out, echo_events, runner, arms, Extent::Pair)
+}
+
+/// Why the run's directory cannot be sealed, or nothing.
+///
+/// Three things are honoured independently, and none of them can be cleared by a file that
+/// is missing or cannot be read:
+/// - **What is on disk.** A record of an arm's working data (see `hostarm`) that does not say
+///   the arm's groups were shown quiescent, or that lists something left, refuses the seal
+///   wherever it is found, whether or not the arm's block or its admission file is still
+///   there. So does a record that cannot be read as one, and so does a subdirectory in an
+///   arm's block or a block that cannot be listed.
+/// - **What the runner did.** A host arm that this runner admitted (`admitted`, kept in the
+///   runner as the admissions were made, not read back from the arm's directory) must have
+///   left such a record. Without one it is not known what became of its working data.
+/// - A stub arm makes no block and leaves no record, and an arm that was never admitted has
+///   no directory: neither has anything on disk to honour and neither is asked for a record.
+fn unsealable(out: &Path, arm_kind: ArmKind, admitted: &[String]) -> Vec<String> {
+	let mut why = Vec::new();
+	for arm in ["A", "B"] {
+		let dir = out.join(arm);
+		let record_file = dir.join("working-data.json");
+		match std::fs::read(&record_file) {
+			Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+				Ok(record) => {
+					if record["quiescent"] != true {
+						why.push(format!(
+							"{arm}: its groups were not shown empty and removed"
+						));
+					}
+					if record["left"]
+						.as_array()
+						.is_none_or(|left| !left.is_empty())
+					{
+						why.push(format!(
+							"{arm}: its record lists working data left in the block"
+						));
+					}
+				}
+				Err(error) => why.push(format!(
+					"{arm}: the record of its working data cannot be read ({error})"
+				)),
+			},
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+				if arm_kind == ArmKind::Host && admitted.iter().any(|letter| letter == arm) {
+					why.push(format!(
+						"{arm}: admitted, and no record of its working data"
+					));
+				}
+			}
+			Err(error) => why.push(format!(
+				"{arm}: the record of its working data cannot be read ({error})"
+			)),
+		}
+		let block = Path::new(arm).join("block");
+		match std::fs::read_dir(out.join(&block)) {
+			Ok(entries) => {
+				for entry in entries {
+					match entry.and_then(|entry| Ok((entry.file_type()?, entry.file_name()))) {
+						Ok((kind, _)) if !kind.is_dir() => {}
+						Ok((_, name)) => why.push(block.join(name).display().to_string()),
+						Err(error) => why.push(format!("{} ({error})", block.display())),
+					}
+				}
+			}
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+			Err(error) => why.push(format!("{} ({error})", block.display())),
+		}
+	}
+	why.sort();
+	why.dedup();
+	why
+}
+
+/// Runs the pair with the given kind of arms, as far as `extent` allows; `runner` is this
+/// crate's executable, which starts every role and the sampler. See `run_pair`.
+pub fn run_pair_to(
+	profile: &Profile,
+	out: &Path,
+	echo_events: bool,
+	runner: &Path,
+	arms: &mut dyn ArmHost,
+	extent: Extent,
 ) -> Result<PairOutcome, String> {
 	// A profile that does not hold together is refused before anything is created.
 	profile.check()?;
@@ -701,6 +879,8 @@ pub fn run_pair_with(
 		profile,
 		out: &out,
 		runner,
+		extent,
+		admitted: std::cell::RefCell::new(Vec::new()),
 		serial_id: serial_id()?,
 		runner_sha256: Sha256Hex::of_file(runner)
 			.map_err(|error| format!("{}: {error}", runner.display()))?,
@@ -723,6 +903,7 @@ pub fn run_pair_with(
 				"serial_id": pair.serial_id,
 				"runner_sha256": pair.runner_sha256.as_str(),
 				"timestamps": profile.timestamps,
+				"extent": extent.name(),
 				"plan": {"default": plan(&profile.default), "treatment": plan(&profile.treatment)},
 			}),
 		)
@@ -732,19 +913,37 @@ pub fn run_pair_with(
 		Ok(outcome) => outcome,
 		Err(why) => PairOutcome::new(EXIT_GUARD, "runner", format!("the runner failed: {why}")),
 	};
+	// Working data that an arm could not take out of its block is never sealed: the receipt
+	// says so and the run's directory stays without a seal.
+	let unsealable = unsealable(&out, profile.arm_kind, &pair.admitted.borrow());
 	let receipt = json!({
 		"name": profile.name,
 		"pair": pair.labels(),
 		"serial_id": pair.serial_id,
 		"runner_sha256": pair.runner_sha256.as_str(),
 		"timestamps": profile.timestamps,
+		"extent": extent.name(),
+		// The gate as it was evaluated, when the run reached it.
+		"gate": read_optional(&out.join("gate.json")).map(|gate| gate["result"].clone()),
 		"launcher_exit": outcome.exit_code,
 		"stage": outcome.stage,
 		"why": outcome.why,
+		"seal": if unsealable.is_empty() {
+			json!("sealed")
+		} else {
+			json!({
+				"refused": "an arm's working data is left in its block, or its groups were not \
+							shown quiescent",
+				"left": unsealable,
+			})
+		},
 	});
 	let finish = |events: &mut Events| -> std::io::Result<()> {
 		write_json_new(&out.join("result.json"), &receipt)?;
 		events.emit("result", receipt.clone())?;
+		if !unsealable.is_empty() {
+			return events.emit("seal_refused", json!({"left": unsealable}));
+		}
 		let sealed = evidence::seal(&out)?;
 		events.emit("sealed", json!({"sha256": sealed.as_str()}))
 	};
@@ -756,6 +955,59 @@ pub fn run_pair_with(
 mod tests {
 	use super::*;
 	use crate::testdir::TestDir;
+
+	/// The seal decision goes by what the runner admitted and by what is on disk, each on its
+	/// own: neither a missing block nor a missing admission file clears a failed record, and
+	/// a stub arm or an arm never admitted is asked for nothing.
+	#[test]
+	fn the_seal_is_refused_on_a_failed_record_whatever_else_is_missing() {
+		let dir = TestDir::new("pair-unsealable");
+		let out = dir.path();
+		let arm = out.join("A");
+		std::fs::create_dir_all(&arm).unwrap();
+		let record = |text: &str| std::fs::write(arm.join("working-data.json"), text).unwrap();
+		let (nobody, a): (Vec<String>, Vec<String>) = (Vec::new(), vec!["A".to_owned()]);
+		let none: Vec<String> = Vec::new();
+		// Nothing on disk and nothing admitted, of either kind.
+		assert_eq!(unsealable(out, ArmKind::Host, &nobody), none);
+		// A stub arm the runner admitted leaves no record and is asked for none.
+		assert_eq!(unsealable(out, ArmKind::Stub, &a), none);
+		// A host arm the runner admitted, with no record: refused, with or without the
+		// admission file, which this decision does not read.
+		assert_eq!(
+			unsealable(out, ArmKind::Host, &a),
+			["A: admitted, and no record of its working data"]
+		);
+		// A failed teardown on record refuses on its own: with no block, with no admission
+		// file, and even for a runner that does not remember admitting the arm.
+		record(r#"{"quiescent": false, "left": [{"directory": "store"}]}"#);
+		let failed = [
+			"A: its groups were not shown empty and removed",
+			"A: its record lists working data left in the block",
+		];
+		assert_eq!(unsealable(out, ArmKind::Host, &a), failed);
+		assert_eq!(unsealable(out, ArmKind::Host, &nobody), failed);
+		assert_eq!(unsealable(out, ArmKind::Stub, &nobody), failed);
+		// A record that is not one, and one that cannot be read at all.
+		record(r#"{"quiescent": true}"#);
+		assert_eq!(
+			unsealable(out, ArmKind::Host, &a),
+			["A: its record lists working data left in the block"]
+		);
+		record("not json");
+		assert!(
+			unsealable(out, ArmKind::Host, &nobody)[0]
+				.starts_with("A: the record of its working data cannot be read"),
+		);
+		// A clean record: sealable without a block; a directory in the block refuses again,
+		// whoever admitted the arm.
+		record(r#"{"quiescent": true, "left": []}"#);
+		assert_eq!(unsealable(out, ArmKind::Host, &a), none);
+		std::fs::create_dir_all(arm.join("block/store")).unwrap();
+		std::fs::write(arm.join("block/verdict.json"), "{}").unwrap();
+		assert_eq!(unsealable(out, ArmKind::Host, &a), ["A/block/store"]);
+		assert_eq!(unsealable(out, ArmKind::Stub, &nobody), ["A/block/store"]);
+	}
 
 	/// The census of an arm whose process group cannot be counted for certain is not complete,
 	/// whichever way it fails; a process that merely exited during the listing changes nothing.

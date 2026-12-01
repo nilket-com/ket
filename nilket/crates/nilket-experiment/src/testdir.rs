@@ -1,4 +1,5 @@
-//! Test support: a scratch directory that is removed when it goes out of scope.
+//! Test support: a scratch directory that is removed when it goes out of scope, unless
+//! `NILKET_EXPERIMENT_KEEP_TESTDIR` is set.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +28,12 @@ impl TestDir {
 
 impl Drop for TestDir {
 	fn drop(&mut self) {
+		// `NILKET_EXPERIMENT_KEEP_TESTDIR` keeps the directory, for looking at what a failing
+		// test left; its path is printed.
+		if std::env::var_os("NILKET_EXPERIMENT_KEEP_TESTDIR").is_some() {
+			eprintln!("kept {}", self.0.display());
+			return;
+		}
 		let _ = std::fs::remove_dir_all(&self.0);
 	}
 }

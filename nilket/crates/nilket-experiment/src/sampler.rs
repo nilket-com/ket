@@ -81,6 +81,44 @@ pub struct Plan {
 	/// The role lines carry the placement of every thread on every this-many-th line.
 	#[serde(default = "every_tenth")]
 	pub placement_every: u64,
+	/// An imitation's clock. With it the sampler does not pace itself: it takes one sample
+	/// each time this file names a new request, stamps that sample's lines with the request's
+	/// times, and writes the request's number to `<file>.served`. A fixture whose node asks
+	/// for a sample just before each of its ticks gets ticks and samples on one clock of its
+	/// own, so what its readers find does not depend on how the machine schedules either
+	/// process. The runner sets this only for an imitation backend; a real arm has no such
+	/// file and no profile can ask for one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub clock: Option<PathBuf>,
+}
+
+/// A request on an imitation's clock: its number and the times its sample is stamped with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleRequest {
+	pub seq: u64,
+	pub t_unix_ns: u64,
+	pub mono_ns: u64,
+}
+
+impl SampleRequest {
+	/// Publishes the request: written beside the clock file and renamed onto it, so the
+	/// sampler reads a whole request or the one before.
+	pub fn publish(&self, clock: &Path) -> io::Result<()> {
+		let mut pending = clock.as_os_str().to_owned();
+		pending.push(".pending");
+		std::fs::write(
+			&pending,
+			serde_json::to_vec(self).map_err(io::Error::other)?,
+		)?;
+		std::fs::rename(&pending, clock)
+	}
+
+	/// The number of the last request the sampler served, when it has served one.
+	pub fn served(clock: &Path) -> Option<u64> {
+		let mut served = clock.as_os_str().to_owned();
+		served.push(".served");
+		std::fs::read_to_string(served).ok()?.trim().parse().ok()
+	}
 }
 
 /// One read of a small kernel file. `Ok(None)` is a file that is not there (the process
@@ -750,6 +788,7 @@ pub fn run(plan: &Plan) -> io::Result<Ended> {
 	let interval = Duration::from_millis(plan.interval_ms);
 	let parent = plan.roots.proc.join(plan.parent.to_string());
 	let mut samples = 0u64;
+	let mut served = None;
 	let stopped_by = loop {
 		if plan.stop_file.exists() {
 			break "stop-file";
@@ -760,10 +799,44 @@ pub fn run(plan: &Plan) -> io::Result<Ended> {
 		if !parent.exists() {
 			break "parent-gone";
 		}
-		append(&mut host, &sampler.host_line(samples))?;
-		append(&mut roles, &sampler.role_line(samples))?;
-		append(&mut cgroup, &sampler.cgroup_line())?;
+		// On an imitation's clock a sample is taken when one is asked for, and only then.
+		let request = match &plan.clock {
+			None => None,
+			Some(clock) => {
+				let asked = std::fs::read(clock)
+					.ok()
+					.and_then(|bytes| serde_json::from_slice::<SampleRequest>(&bytes).ok())
+					.filter(|request| Some(request.seq) != served);
+				let Some(request) = asked else {
+					std::thread::sleep(Duration::from_millis(1));
+					continue;
+				};
+				Some((clock, request))
+			}
+		};
+		let (mut host_line, mut role_line, mut cgroup_line) = (
+			sampler.host_line(samples),
+			sampler.role_line(samples),
+			sampler.cgroup_line(),
+		);
+		if let Some((_, request)) = &request {
+			host_line["t"] = json!(request.t_unix_ns);
+			role_line["t_unix_ns"] = json!(request.t_unix_ns);
+			cgroup_line["t_unix_ns"] = json!(request.t_unix_ns);
+			cgroup_line["mono_ns"] = json!(request.mono_ns);
+		}
+		append(&mut host, &host_line)?;
+		append(&mut roles, &role_line)?;
+		append(&mut cgroup, &cgroup_line)?;
 		samples += 1;
+		if let Some((clock, request)) = request {
+			// The lines are written before the request counts as served.
+			served = Some(request.seq);
+			let mut record = clock.as_os_str().to_owned();
+			record.push(".served");
+			std::fs::write(record, format!("{}\n", request.seq))?;
+			continue;
+		}
 		// The next line is due one interval after this one was due, whatever the lines cost.
 		let due = interval * u32::try_from(samples).unwrap_or(u32::MAX);
 		std::thread::sleep(due.saturating_sub(started.elapsed()));

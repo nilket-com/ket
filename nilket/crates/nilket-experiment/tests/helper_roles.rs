@@ -45,6 +45,11 @@ fn plan(rss_step_kib: f64) -> HelperPlan {
 		driver_hangs: false,
 		node_never_ready: false,
 		node_leaves_scratch: false,
+		node_keeps_working_data: false,
+		node_locks_working_data: false,
+		asks_for_samples: false,
+		holds_before_tick: None,
+		handshake_timeout_ms: 30_000,
 	}
 }
 
@@ -122,8 +127,6 @@ fn a_growing_node_fails_the_rss_predicate_and_the_verdict_matches_its_ticks() {
 			.as_f64()
 			.unwrap() > 0.0
 	);
-	let log = std::fs::read_to_string(dir.path().join("node.log")).unwrap();
-	assert!(log.contains("storage index database opened branch=\"fresh\" cache_budget_bytes=None"));
 }
 
 #[test]

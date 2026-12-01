@@ -1,5 +1,6 @@
 //! ```text
-//! nilket-experiment pair --profile <json> --out <new dir> [--echo-events]   one serial A/B pair
+//! nilket-experiment pair --profile <json> --out <new dir> [--echo-events] [--default-arm-only]   one serial A/B pair
+//! nilket-experiment check-profile --profile <json>                          the profile and its pins, nothing started
 //! nilket-experiment replay-gate --profile <evaluation json> --evidence <dir>   the gate over sealed evidence
 //! nilket-experiment decide --profile <evaluation json> --default <summary> --treatment <summary>
 //!                [--isolation-default <json>] [--isolation-treatment <json>] [--gate-sha256 <hex>]
@@ -14,7 +15,9 @@
 //! `pair` exits with the launcher exit it records: 0 both arms exited 0 and the decision is
 //! written; 2 refused before anything was created; 3 the default arm was not admitted; 4 or 5
 //! the default arm aborted or exited nonzero; 6 the gate is STOP; 7 the treatment arm was not
-//! admitted; 8 or 9 the treatment arm aborted or exited nonzero.
+//! admitted; 8 or 9 the treatment arm aborted or exited nonzero. With `--default-arm-only` the
+//! run ends after the default arm's gate whatever it says: 6 on its STOP, 10 on its GO, and no
+//! treatment arm is admitted.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -27,7 +30,8 @@ use nilket_experiment::{
 	cgroup, helper, interference, json, pair, replay, sampler, status, stub, summarize,
 };
 
-const USAGE: &str = "usage: nilket-experiment pair --profile P --out DIR [--echo-events]\n\
+const USAGE: &str = "usage: nilket-experiment pair --profile P --out DIR [--echo-events] [--default-arm-only]\n\
+                     \x20      nilket-experiment check-profile --profile P\n\
                      \x20      nilket-experiment replay-gate --profile P --evidence DIR\n\
                      \x20      nilket-experiment decide --profile P --default D --treatment T\n\
                      \x20      nilket-experiment summarize --block B --record X [--profile P] [--compare S]\n\
@@ -53,12 +57,25 @@ fn run(command: &str, args: &[String]) -> Result<u8, String> {
 			let profile = Profile::load(Path::new(required(args, "--profile")?))?;
 			let out = PathBuf::from(required(args, "--out")?);
 			let echo = args.iter().any(|arg| arg == "--echo-events");
-			let outcome = pair::run_pair(&profile, &out, echo)?;
+			let extent = if args.iter().any(|arg| arg == "--default-arm-only") {
+				pair::Extent::DefaultArmOnly
+			} else {
+				pair::Extent::Pair
+			};
+			let outcome = pair::run_pair(&profile, &out, echo, extent)?;
 			note(&format!(
 				"nilket-experiment pair: launcher exit {} at {}: {}",
 				outcome.exit_code, outcome.stage, outcome.why
 			));
 			Ok(outcome.exit_code as u8)
+		}
+		// A staged kit's check: the profile holds together and every pinned file is its pin.
+		// Nothing is created and nothing is started.
+		"check-profile" => {
+			let profile = Profile::load(Path::new(required(args, "--profile")?))?;
+			let report = pair::check_pins(&profile);
+			println!("{report}");
+			Ok(u8::from(report["ok"] != true))
 		}
 		"replay-gate" => {
 			let profile = EvaluationProfile::load(Path::new(required(args, "--profile")?))?;
@@ -327,6 +344,17 @@ fn run(command: &str, args: &[String]) -> Result<u8, String> {
 					entered: Path::new(required(options, "--entered")?),
 					executed: option(options, "--executed").map(Path::new),
 					pinned_sha256: option(options, "--sha256"),
+					env: &options
+						.windows(2)
+						.filter(|pair| pair[0] == "--env")
+						.map(|pair| {
+							pair[1]
+								.split_once('=')
+								.map(|(name, value)| (name.into(), value.into()))
+								.ok_or_else(|| format!("--env {} is not NAME=VALUE", pair[1]))
+						})
+						.collect::<Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String>>(
+						)?,
 				},
 				&program,
 			);
@@ -334,13 +362,17 @@ fn run(command: &str, args: &[String]) -> Result<u8, String> {
 			Ok(code as u8)
 		}
 		"stub-arm" => Ok(StubArm::parse(args)?.run()? as u8),
-		// A stand-in for an arm's node, driver or evaluator: `helper-role ROLE --block D --plan F`.
+		// A stand-in for an arm's node, driver or evaluator:
+		// `helper-role ROLE --block D --plan F [--node-pid P]`.
 		"helper-role" => {
 			let role = args.first().ok_or(USAGE)?;
 			let code = helper::run(
 				role,
 				Path::new(required(args, "--block")?),
 				Path::new(required(args, "--plan")?),
+				option(args, "--node-pid")
+					.map(|pid| pid.parse().map_err(|_| "--node-pid is not a process id"))
+					.transpose()?,
 			)?;
 			Ok(code as u8)
 		}

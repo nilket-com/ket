@@ -21,6 +21,10 @@ use serde_json::{Value, json};
 
 use crate::exact;
 use crate::profile::Shape;
+use crate::sampler::SampleRequest;
+
+/// The clock file of an arm whose sampler samples on request, in the arm's directory.
+pub const SAMPLE_CLOCK: &str = "sample-clock.json";
 
 pub const RSS_PREDICATE: &str = "rss median last/first window < limit";
 
@@ -55,6 +59,36 @@ pub struct HelperPlan {
 	/// A node that leaves a file in its scratch directory.
 	#[serde(default)]
 	pub node_leaves_scratch: bool,
+	/// A node that keeps working data in a directory of its own in the block.
+	#[serde(default)]
+	pub node_keeps_working_data: bool,
+	/// A node whose working data cannot be removed: a directory in it that nothing can list.
+	#[serde(default)]
+	pub node_locks_working_data: bool,
+	/// The node asks the arm's sampler for a sample before each tick (which an imitation
+	/// backend makes the sampler serve), so its ticks and their samples are on the node's own
+	/// clock. A
+	/// test that is about something other than sampling uses this, so that whether its ticks
+	/// are covered does not depend on how the machine schedules the sampler; a test of the
+	/// live sampler leaves it off.
+	#[serde(default)]
+	pub asks_for_samples: bool,
+	/// The node stops before this tick, says so in the arm's `hold` file, and goes on when
+	/// `hold.release` appears there. A test that does something to the host at a known point
+	/// of the arm (shows a process, say) does it while the node holds, so that it falls
+	/// between two samples whatever the machine's pace.
+	#[serde(default)]
+	pub holds_before_tick: Option<u64>,
+	/// How long the node waits for a sample it asked for, or for a hold's release. A wait
+	/// that expires ends the node with an error that names the request or the tick, before
+	/// the tick is written: a fixture whose other side never answered must not go on as if
+	/// it had.
+	#[serde(default = "thirty_seconds")]
+	pub handshake_timeout_ms: u64,
+}
+
+fn thirty_seconds() -> u64 {
+	30_000
 }
 
 impl HelperPlan {
@@ -77,6 +111,39 @@ fn unix_ms() -> u64 {
 		.duration_since(UNIX_EPOCH)
 		.unwrap_or_default();
 	u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Asks the arm's sampler for a sample stamped just before a tick and waits until its lines
+/// are written. The clock file is the arm's, beside its block. A request that is not served
+/// within the plan's handshake timeout is an error that names it.
+fn ask_for_sample(
+	block: &Path,
+	seq: u64,
+	tick_mono_ns: u64,
+	tick_wall_ms: u64,
+	timeout: Duration,
+) -> Result<(), String> {
+	let clock = block.parent().unwrap_or(block).join(SAMPLE_CLOCK);
+	// One millisecond before the tick: the last sample at or before it, and its own.
+	SampleRequest {
+		seq,
+		t_unix_ns: (tick_wall_ms * 1_000_000).saturating_sub(1_000_000),
+		mono_ns: tick_mono_ns.saturating_sub(1_000_000),
+	}
+	.publish(&clock)
+	.map_err(|error| format!("{}: {error}", clock.display()))?;
+	let give_up = Instant::now() + timeout;
+	while SampleRequest::served(&clock) != Some(seq) {
+		if Instant::now() >= give_up {
+			return Err(format!(
+				"sample request {seq} (for tick {}) was not served within {} ms",
+				seq - 1,
+				timeout.as_millis()
+			));
+		}
+		std::thread::sleep(Duration::from_millis(1));
+	}
+	Ok(())
 }
 
 fn monotonic_ns() -> u64 {
@@ -123,21 +190,41 @@ fn scrape(plan: &HelperPlan, tick: u64) -> String {
 /// until its stop file appears, then writes its final observation and exits. Each tick is
 /// stamped with the time it was due, a whole number of ticks after the first.
 pub fn node(block: &Path, plan: &HelperPlan) -> Result<i32, String> {
-	std::fs::write(
-		block.join("node.log"),
-		format!(
-			"2099-01-01T00:00:00Z  INFO helper node started\n2099-01-01T00:00:00Z  INFO storage index \
-			 database opened branch=\"fresh\" cache_budget_bytes={}\n",
+	// The node's log is its output, which the runner keeps as the block's `node.log`.
+	{
+		use std::io::Write;
+		let mut out = std::io::stdout().lock();
+		writeln!(
+			out,
+			"2099-01-01T00:00:00Z  INFO helper node started\n2099-01-01T00:00:00Z  INFO storage \
+			 index database opened branch=\"fresh\" cache_budget_bytes={}",
 			plan.cache_budget
-		),
-	)
-	.map_err(|error| format!("{}: {error}", block.display()))?;
+		)
+		.and_then(|()| out.flush())
+		.map_err(|error| format!("the node's output: {error}"))?;
+	}
 	let observations = block.join("observations.jsonl");
 	append(
 		&observations,
 		&json!({"kind": "start", "note": "readers skip this line"}),
 	)?;
 	let stop = block.join("stop");
+	if plan.node_keeps_working_data || plan.node_locks_working_data {
+		let store = block.join("store");
+		std::fs::create_dir(&store)
+			.and_then(|()| std::fs::write(store.join("data"), b"working data"))
+			.map_err(|error| format!("{}: {error}", store.display()))?;
+		if plan.node_locks_working_data {
+			use std::os::unix::fs::PermissionsExt;
+			let locked = store.join("locked");
+			std::fs::create_dir(&locked)
+				.and_then(|()| std::fs::write(locked.join("data"), b"locked"))
+				.and_then(|()| {
+					std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+				})
+				.map_err(|error| format!("{}: {error}", locked.display()))?;
+		}
+	}
 	if !plan.node_never_ready {
 		std::fs::write(block.join("node-ready.json"), "{\"ready\":true}\n")
 			.map_err(|error| format!("{}: {error}", block.display()))?;
@@ -150,6 +237,7 @@ pub fn node(block: &Path, plan: &HelperPlan) -> Result<i32, String> {
 	let (first_mono_ns, first_wall_ms) = (monotonic_ns(), unix_ms());
 	let tick_ns = plan.shape.tick_ns as u64;
 	let warmup = plan.shape.warmup_ticks as u64;
+	let handshake = Duration::from_millis(plan.handshake_timeout_ms);
 	let mut tick = 0u64;
 	loop {
 		if tick == warmup {
@@ -162,13 +250,36 @@ pub fn node(block: &Path, plan: &HelperPlan) -> Result<i32, String> {
 			json!({"state": "payload", "used_bytes": used as u64, "read_hits": tick * 1000,
 				"read_misses": tick, "evictions": 0})
 		};
+		// A tick is stamped with the time it was due, a whole number of ticks after the first.
+		let (t_mono_ns, t_wall_unix_ms) = (
+			first_mono_ns + tick * tick_ns,
+			first_wall_ms + tick * tick_ns / 1_000_000,
+		);
+		if plan.holds_before_tick == Some(tick) {
+			let arm = block.parent().unwrap_or(block);
+			std::fs::write(arm.join("hold"), format!("{tick}\n"))
+				.map_err(|error| format!("{}: {error}", arm.display()))?;
+			let give_up = Instant::now() + handshake;
+			while !arm.join("hold.release").exists() {
+				if Instant::now() >= give_up {
+					return Err(format!(
+						"the hold before tick {tick} was not released within {} ms",
+						handshake.as_millis()
+					));
+				}
+				std::thread::sleep(Duration::from_millis(1));
+			}
+		}
+		if plan.asks_for_samples {
+			ask_for_sample(block, tick + 1, t_mono_ns, t_wall_unix_ms, handshake)?;
+		}
 		append(
 			&observations,
 			&json!({
 				"kind": "tick",
 				"index": tick,
-				"t_mono_ns": first_mono_ns + tick * tick_ns,
-				"t_wall_unix_ms": first_wall_ms + tick * tick_ns / 1_000_000,
+				"t_mono_ns": t_mono_ns,
+				"t_wall_unix_ms": t_wall_unix_ms,
 				"rss_kib": (plan.rss_kib + tick as f64 * plan.rss_step_kib) as u64,
 				"decisions": {"current_gid": 100 + tick},
 				"redb_cache": {"stores": {
@@ -242,6 +353,13 @@ fn tick_times(observations: &Path) -> Result<Vec<u64>, String> {
 /// the measured interval, placing its batches inside each interval between two ticks, and
 /// ends when the last measured interval is done.
 pub fn drive(block: &Path, plan: &HelperPlan) -> Result<i32, String> {
+	drive_beside(block, plan, None)
+}
+
+/// The helper driver, told which process the node is: when that process ends before the
+/// driver has seen all its ticks, the driver ends with an error instead of waiting for ticks
+/// that will not come.
+pub fn drive_beside(block: &Path, plan: &HelperPlan, node: Option<u32>) -> Result<i32, String> {
 	let batches = block.join("driver-batches.jsonl");
 	let observations = block.join("observations.jsonl");
 	std::fs::write(block.join(DRIVER_STARTED), "")
@@ -270,6 +388,16 @@ pub fn drive(block: &Path, plan: &HelperPlan) -> Result<i32, String> {
 				)?;
 			}
 			done += 1;
+		}
+		// A node that has ended (or is only waiting to be reaped) writes no further tick.
+		if done < total
+			&& let Some(pid) = node
+			&& crate::procfs::read_stat(pid)
+				.is_ok_and(|stat| stat.is_none_or(|stat| stat.state == 'Z'))
+		{
+			return Err(format!(
+				"the node (process {pid}) ended after {done} of {total} tick intervals"
+			));
 		}
 		std::thread::sleep(Duration::from_millis(1));
 	}
@@ -365,6 +493,8 @@ pub fn evaluate(block: &Path, plan: &HelperPlan) -> Result<i32, String> {
 		"invalid_reasons": [],
 		"failed_predicates": failed,
 		"detail": {
+			// How the roles ended, as the evaluator found it written when it started.
+			"process": crate::json::read_optional(&block.join("process.json")),
 			"measured_start_ns": start,
 			"final_ns": end,
 			"rss": {
@@ -389,11 +519,21 @@ pub fn evaluate(block: &Path, plan: &HelperPlan) -> Result<i32, String> {
 }
 
 /// Runs one helper role: `node`, `drive` or `evaluate`, with `--block DIR --plan FILE`.
-pub fn run(role: &str, block: &Path, plan: &Path) -> Result<i32, String> {
+pub fn run(role: &str, block: &Path, plan: &Path, node_pid: Option<u32>) -> Result<i32, String> {
 	let plan = HelperPlan::load(plan)?;
 	match role {
 		"node" => node(block, &plan),
-		"drive" => drive(block, &plan),
+		"drive" => {
+			// A driver that was told which process the node is says so in its record.
+			if let Some(node_pid) = node_pid {
+				std::fs::write(
+					block.join("driver.json"),
+					format!("{}\n", json!({"node_pid": node_pid})),
+				)
+				.map_err(|error| format!("{}: {error}", block.display()))?;
+			}
+			drive_beside(block, &plan, node_pid)
+		}
 		"evaluate" => evaluate(block, &plan),
 		other => Err(format!("{other:?} is not a helper role")),
 	}

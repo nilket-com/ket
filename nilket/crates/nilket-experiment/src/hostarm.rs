@@ -18,13 +18,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::cgroup::{
-	ArmGroup, ArmProcessRecord, CgroupFs, Delegated, Limits, Started, finish_in_group,
+	ArmGroup, ArmProcessRecord, CgroupFs, Delegated, Limits, RoleStart, Started, finish_in_group,
 	start_in_group,
 };
 use crate::evidence::{self, Events, unix_ns, write_json_new, write_new};
 use crate::exact;
 use crate::interference::{self, Inputs};
-use crate::profile::{ArmProfile, HostProfile, NodeStop, RoleLimits, Shape, Timestamps};
+use crate::profile::{ArmProfile, HostProfile, NodeStop, RoleLimits, Roles, Shape, Timestamps};
 use crate::sampler::{Plan, Roots};
 use crate::summarize;
 
@@ -45,6 +45,8 @@ pub struct HostArm<'a, F> {
 	pub timestamps: Timestamps,
 	/// The arm's directory, which already holds its admission.
 	pub dir: &'a Path,
+	/// The block's identity for the roles: the arm's label and the run's serial id.
+	pub block_id: &'a str,
 	/// The kit: the adopted scope as a process's cgroup file shows it, and the launch session.
 	pub kit_cgroup: &'a str,
 	pub kit_session: Option<u32>,
@@ -87,6 +89,50 @@ fn words(arm: &ArmProfile, command: &[String], block: &Path) -> Vec<OsString> {
 		.into_iter()
 		.map(PathBuf::into_os_string)
 		.collect()
+}
+
+/// The driver's command, which may name the node's process.
+fn drive_words(arm: &ArmProfile, command: &[String], block: &Path, node_pid: u32) -> Vec<OsString> {
+	let named: Vec<String> = command
+		.iter()
+		.map(|word| word.replace("{node_pid}", &node_pid.to_string()))
+		.collect();
+	words(arm, &named, block)
+}
+
+/// The variables the node alone is executed with, a pinned file by its path.
+fn node_env(arm: &ArmProfile, roles: &Roles) -> Vec<(OsString, OsString)> {
+	roles
+		.node_env
+		.iter()
+		.map(|(name, value)| {
+			let value = match value.strip_prefix('@') {
+				Some(pin) => arm.pins[pin].path.clone().into_os_string(),
+				None => value.into(),
+			};
+			(name.into(), value)
+		})
+		.collect()
+}
+
+/// A role's start: its records in the arm's directory, both of its output streams in one
+/// file of the block.
+fn role_start<'a>(
+	arm: &'a HostArm<'_, impl CgroupFs>,
+	program: &'a [OsString],
+	name: &'a str,
+	command: &[String],
+	env: &'a [(OsString, OsString)],
+	log: &'a Path,
+) -> Result<RoleStart<'a>, String> {
+	Ok(RoleStart {
+		program,
+		dir: arm.dir,
+		name,
+		pinned: Some(pin_of(arm.arm, command)?),
+		env,
+		log: Some(log),
+	})
 }
 
 /// The three groups of one arm. Dropping them removes nothing: `close` does, explicitly.
@@ -179,11 +225,36 @@ pub fn run<F: CgroupFs>(arm: &HostArm<'_, F>, events: &mut Events) -> Result<Hos
 		&json!({"pair_barrier": dir.display().to_string()}),
 	)
 	.map_err(io(&block))?;
+	write_json_new(
+		&block.join("block-id.json"),
+		&json!({"block_id": arm.block_id}),
+	)
+	.map_err(io(&block))?;
+	let roles_profile = arm.arm.roles.as_ref().ok_or("a host arm without roles")?;
+	for (name, value) in &roles_profile.block_files {
+		write_json_new(&block.join(name), value).map_err(io(&block))?;
+	}
 
 	let group_name = |role: &str| format!("{}-{role}", arm.letter);
-	let node_group = arm
+	// An arm that ends before any of its groups held a process has written nothing into its
+	// block but the runner's own files, and says so in the same record every other end writes.
+	let nothing_ran = || {
+		write_json_new(
+			&dir.join("working-data.json"),
+			&dispose_working_data(&block, dir, Quiescence::NothingStarted),
+		)
+		.map_err(io(dir))
+	};
+	let node_group = match arm
 		.tree
-		.create_arm(&group_name("node"), &limits(&arm.host.node))?;
+		.create_arm(&group_name("node"), &limits(&arm.host.node))
+	{
+		Ok(group) => group,
+		Err(why) => {
+			nothing_ran()?;
+			return Err(why);
+		}
+	};
 	let support_group = match arm
 		.tree
 		.create_arm(&group_name("support"), &limits(&arm.host.support))
@@ -191,6 +262,7 @@ pub fn run<F: CgroupFs>(arm: &HostArm<'_, F>, events: &mut Events) -> Result<Hos
 		Ok(group) => group,
 		Err(why) => {
 			let undone = [node_group.remove()];
+			nothing_ran()?;
 			return Ok(HostArmEnd::Abort(with_removals(why, &undone)));
 		}
 	};
@@ -201,6 +273,7 @@ pub fn run<F: CgroupFs>(arm: &HostArm<'_, F>, events: &mut Events) -> Result<Hos
 		Ok(group) => group,
 		Err(why) => {
 			let undone = [node_group.remove(), support_group.remove()];
+			nothing_ran()?;
 			return Ok(HostArmEnd::Abort(with_removals(why, &undone)));
 		}
 	};
@@ -214,10 +287,24 @@ pub fn run<F: CgroupFs>(arm: &HostArm<'_, F>, events: &mut Events) -> Result<Hos
 	let outcome = roles(arm, &groups, &block, &samples, events);
 	// Whatever happened, the arm's groups are emptied and removed here, and what that found
 	// is written and carried whether the arm ran, aborted or failed.
-	let census = census_of(label, &groups.close(kill_wait), dir);
+	let closed = groups.close(kill_wait);
+	let census = census_of(label, &closed, dir);
 	let written = write_json_new(&dir.join("cleanup.json"), &census).map_err(io(dir));
+	// And whatever happened, the roles' working data leaves the block, once nothing of the
+	// arm can still be writing it: every group was read empty and removed. A node that
+	// aborted made its store and keys too. When the groups could not be shown empty, a writer
+	// may still run; then nothing is touched, and nothing here is sealed.
+	let quiescence = if closed["complete"] == true {
+		Quiescence::GroupsEmptyAndRemoved
+	} else {
+		Quiescence::NotShown
+	};
+	let working = dispose_working_data(&block, dir, quiescence);
+	let working_written = write_json_new(&dir.join("working-data.json"), &working).map_err(io(dir));
+	let quiescent = working["quiescent"] == true;
+	let left = working["left"].as_array().map_or(0, Vec::len);
 	let clean = census["complete"] == true && census["processes"] == 0 && census["scratch"] == 0;
-	let unclean = if clean {
+	let mut unclean = if clean {
 		String::new()
 	} else {
 		format!(
@@ -225,24 +312,45 @@ pub fn run<F: CgroupFs>(arm: &HostArm<'_, F>, events: &mut Events) -> Result<Hos
 			census["processes"], census["scratch"], census["complete"]
 		)
 	};
+	if !quiescent {
+		unclean.push_str(
+			"; the arm's groups were not shown empty and removed, so its block is not sealed",
+		);
+	}
+	if left > 0 {
+		unclean.push_str(&format!(
+			"; working data could not be taken out of the block ({}), so it is not sealed",
+			working["left"]
+		));
+	}
 	let ran = match outcome {
 		Ok(Ok(ran)) => {
 			written?;
+			working_written?;
 			ran
 		}
 		Ok(Err(abort)) => {
 			written?;
+			working_written?;
 			return Ok(HostArmEnd::Abort(format!("{abort}{unclean}")));
 		}
 		Err(why) => {
-			let unwritten = written.err().map_or_else(String::new, |error| {
-				format!("; and the cleanup census could not be written: {error}")
-			});
+			let unwritten = written
+				.and(working_written)
+				.err()
+				.map_or_else(String::new, |error| {
+					format!("; and the arm's cleanup record could not be written: {error}")
+				});
 			return Err(format!("{why}{unclean}{unwritten}"));
 		}
 	};
+	if left > 0 || !quiescent {
+		// The original outcome is the roles' own; what stops here is the seal.
+		return Err(format!("the arm ended with {}{unclean}", ran.exit));
+	}
 	// The record in the files the summary reads, then both seals.
 	write_record(arm, &ran, &block, &record, &samples)?;
+	write_json_new(&record.join("working-data.json"), &working).map_err(io(&record))?;
 	evidence::seal(&block).map_err(io(&block))?;
 	evidence::seal(&record).map_err(io(&record))?;
 
@@ -263,6 +371,139 @@ pub fn run<F: CgroupFs>(arm: &HostArm<'_, F>, events: &mut Events) -> Result<Hos
 		isolation,
 		census,
 	})
+}
+
+/// Disposes of the block's subdirectories and says what became of each. A block's evidence
+/// is the files directly in it. What a role keeps in a directory of its own there is its
+/// working data (a node's store, its object tier, its keys, its control files): large, never
+/// read by the summary, and in part secret, so it is never sealed.
+///
+/// This runs on every end of an arm that created its block, after its groups are gone:
+/// a node that made its store and keys and then failed its readiness or its preload leaves
+/// them just as a node that ran does. Each directory is counted and removed. One that cannot
+/// be removed is moved out of the evidence directory, beside it, where no seal reaches. One
+/// that can be neither removed nor moved is `left`, and a block with something left is not
+/// sealed, nor is the run's directory. Nothing here fails: what could not be done is in the
+/// report.
+///
+/// Disposal needs proof that nothing of the arm still writes: its groups were each read
+/// empty and removed. Without that proof a role's process may be alive in a group that could
+/// not be emptied, so the directories are listed as `left` and not touched, and the record
+/// says the arm was not shown quiescent, which alone refuses the seals.
+fn dispose_working_data(block: &Path, dir: &Path, quiescence: Quiescence) -> Value {
+	fn measure(dir: &Path, files: &mut u64, bytes: &mut u64) -> std::io::Result<()> {
+		for entry in std::fs::read_dir(dir)? {
+			let entry = entry?;
+			let kind = entry.file_type()?;
+			if kind.is_dir() {
+				measure(&entry.path(), files, bytes)?;
+			} else {
+				*files += 1;
+				// A link is counted as itself, not as what it names.
+				*bytes += entry.path().symlink_metadata()?.len();
+			}
+		}
+		Ok(())
+	}
+	// Beside the run's directory: `<run>.unsealed/<arm>/`.
+	let aside = dir.parent().and_then(|out| {
+		let mut name = out.file_name()?.to_owned();
+		name.push(".unsealed");
+		Some(out.parent()?.join(name).join(dir.file_name()?))
+	});
+	let (mut removed, mut moved, mut left) = (Vec::new(), Vec::new(), Vec::new());
+	let quiescent = quiescence != Quiescence::NotShown;
+	let entries = std::fs::read_dir(block).and_then(Iterator::collect::<std::io::Result<Vec<_>>>);
+	let mut entries = match entries {
+		Ok(entries) => entries,
+		Err(error) => {
+			// A block that cannot be listed may hold anything.
+			left.push(json!({"directory": ".", "why": format!("listing the block: {error}")}));
+			Vec::new()
+		}
+	};
+	entries.sort_by_key(std::fs::DirEntry::file_name);
+	for entry in entries {
+		let path = entry.path();
+		let name = entry.file_name().to_string_lossy().into_owned();
+		match entry.file_type() {
+			Ok(kind) if !kind.is_dir() => continue,
+			Ok(_) => {}
+			Err(error) => {
+				left.push(json!({"directory": name, "why": format!("its kind: {error}")}));
+				continue;
+			}
+		}
+		if !quiescent {
+			left.push(json!({
+				"directory": name,
+				"why": "the arm's groups were not shown empty and removed, so a process of \
+						the arm may still be writing; nothing was touched",
+			}));
+			continue;
+		}
+		let (mut files, mut bytes) = (0, 0);
+		let counted = measure(&path, &mut files, &mut bytes).is_ok();
+		let size = json!({
+			"directory": name,
+			"files": counted.then_some(files),
+			"bytes": counted.then_some(bytes),
+		});
+		let not_removed = match std::fs::remove_dir_all(&path) {
+			Ok(()) => {
+				removed.push(size);
+				continue;
+			}
+			Err(error) => error.to_string(),
+		};
+		let put_aside = aside
+			.as_ref()
+			.ok_or_else(|| "the run's directory has no place beside it".to_owned())
+			.and_then(|aside| {
+				std::fs::create_dir_all(aside).map_err(|error| error.to_string())?;
+				let to = aside.join(&name);
+				std::fs::rename(&path, &to).map_err(|error| error.to_string())?;
+				Ok(to)
+			});
+		let mut entry = size;
+		entry["not_removed"] = json!(not_removed);
+		match put_aside {
+			Ok(to) => {
+				entry["to"] = json!(to.display().to_string());
+				moved.push(entry);
+			}
+			Err(not_moved) => {
+				entry["why"] = json!(format!("not removed and not moved aside: {not_moved}"));
+				left.push(entry);
+			}
+		}
+	}
+	json!({
+		"quiescent": quiescent,
+		"quiescence": match quiescence {
+			Quiescence::NothingStarted => "no process of the arm was started",
+			Quiescence::GroupsEmptyAndRemoved => "each of the arm's groups was read empty and removed",
+			Quiescence::NotShown => "not shown: a group could not be read, emptied or removed",
+		},
+		"removed": removed,
+		"moved_aside": moved,
+		"left": left,
+		"rule": "a block's evidence is the files directly in it; a role's own directories there \
+				 are its working data: removed on every end of the arm once its groups are \
+				 shown empty, moved out of the evidence when they cannot be removed, and never \
+				 sealed",
+	})
+}
+
+/// What is known about an arm's processes when its working data is to be disposed of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quiescence {
+	/// The arm ended before any of its groups held a process.
+	NothingStarted,
+	/// Every group was read empty and removed.
+	GroupsEmptyAndRemoved,
+	/// A group could not be read, emptied or removed: something of the arm may still run.
+	NotShown,
 }
 
 /// The reason an arm was not started, with any group made before the failure that could not
@@ -330,11 +571,70 @@ fn node_build<F: CgroupFs>(group: &ArmGroup<'_, F>, pinned: &str) -> Result<Valu
 	))
 }
 
+/// The CPUs this process may run on, as the kernel lists them; `None` when that cannot be read.
+fn own_cpus_allowed() -> Option<String> {
+	std::fs::read_to_string("/proc/self/status")
+		.ok()?
+		.lines()
+		.find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+		.map(|list| list.trim().to_owned())
+}
+
+/// The pinned files the node's variables name, each found loaded in the node build's
+/// process: a line of its memory map names the pin's path and is the pin's own file (the
+/// same inode), and that file still has the pin's digest. `Err` names a file that is not
+/// loaded; a map that cannot be read is an error, not an empty one.
+fn loaded_pins(arm: &ArmProfile, roles: &Roles, pid: u32) -> Result<Value, String> {
+	use std::os::unix::fs::MetadataExt;
+	let pins: Vec<(&String, &str)> = roles
+		.node_env
+		.iter()
+		.filter_map(|(name, value)| value.strip_prefix('@').map(|pin| (name, pin)))
+		.collect();
+	if pins.is_empty() {
+		return Ok(json!([]));
+	}
+	let maps_file = PathBuf::from(format!("/proc/{pid}/maps"));
+	let maps = std::fs::read_to_string(&maps_file).map_err(io(&maps_file))?;
+	let mut loaded = Vec::new();
+	for (variable, name) in pins {
+		let pin = &arm.pins[name];
+		let path = pin.path.canonicalize().map_err(io(&pin.path))?;
+		let inode = std::fs::metadata(&path).map_err(io(&path))?.ino();
+		// address, permissions, offset, device, inode, path
+		let mapped = maps.lines().any(|line| {
+			let mut fields = line.splitn(6, ' ');
+			let line_inode = fields.nth(4).and_then(|inode| inode.parse::<u64>().ok());
+			line_inode == Some(inode) && fields.next().map(str::trim) == path.to_str()
+		});
+		if !mapped {
+			return Err(format!(
+				"the node (process {pid}) was started with {variable} naming {} and has not \
+				 loaded that file",
+				path.display()
+			));
+		}
+		let digest = crate::digest::Sha256Hex::of_file(&path).map_err(io(&path))?;
+		if digest.as_str() != pin.sha256 {
+			return Err(format!(
+				"{} is loaded in the node and is not its pin: its sha256 is {digest}",
+				path.display()
+			));
+		}
+		loaded.push(json!({
+			"variable": variable,
+			"pin": name,
+			"path": path.display().to_string(),
+			"sha256": digest.as_str(),
+		}));
+	}
+	Ok(Value::Array(loaded))
+}
+
 /// What the roles of a completed arm left.
 struct Ran {
 	exit: String,
 	node: ArmProcessRecord,
-	node_stop: String,
 	drive: ArmProcessRecord,
 	evaluate: ArmProcessRecord,
 	sampler: ArmProcessRecord,
@@ -360,14 +660,14 @@ fn roles<F: CgroupFs>(
 	let kill_wait = Duration::from_millis(host.kill_wait_ms);
 	let emit = |error: std::io::Error| format!("the progress log: {error}");
 
-	// The node, in its own group.
+	// The node, in its own group, with the variables that are the node's alone.
+	let node_words = words(arm.arm, &roles.node, block);
+	let node_env = node_env(arm.arm, roles);
+	let node_log = block.join("node.log");
 	let mut node = match start_in_group(
 		&groups.node,
 		arm.runner,
-		&words(arm.arm, &roles.node, block),
-		dir,
-		"node",
-		Some(pin_of(arm.arm, &roles.node)?),
+		&role_start(arm, &node_words, "node", &roles.node, &node_env, &node_log)?,
 	) {
 		Ok(node) => node,
 		Err(why) => return Ok(Err(why)),
@@ -392,6 +692,12 @@ fn roles<F: CgroupFs>(
 		node_pid: Some(node.pid()),
 		parent: std::process::id(),
 		placement_every: host.placement_every_samples,
+		// Only an imitation backend asks for this; the kernel's never does.
+		clock: arm
+			.tree
+			.fs()
+			.samples_on_request()
+			.then(|| dir.join(crate::helper::SAMPLE_CLOCK)),
 	};
 	let plan_file = dir.join("sampler-plan.json");
 	write_json_new(
@@ -410,10 +716,14 @@ fn roles<F: CgroupFs>(
 	let mut sampler = match start_in_group(
 		&groups.sampler,
 		arm.runner,
-		&sample_command,
-		dir,
-		"sampler",
-		Some(arm.runner_sha256),
+		&RoleStart {
+			program: &sample_command,
+			dir,
+			name: "sampler",
+			pinned: Some(arm.runner_sha256),
+			env: &[],
+			log: None,
+		},
 	) {
 		Ok(sampler) => sampler,
 		Err(why) => {
@@ -456,11 +766,31 @@ fn roles<F: CgroupFs>(
 	};
 	// And the pinned node build must be what runs in the node's group. An arm whose node
 	// cannot be shown to be its pin is not released: nothing would be attributable to it.
+	// So must every pinned file the node's variables name: a preload that the loader did not
+	// take leaves a node that is not the arm's treatment, and it says so nowhere else.
 	let verified = match not_ready {
 		Some(why) => Err(why),
-		None => node_build(&groups.node, &arm.arm.pins["node"].sha256),
+		None => node_build(&groups.node, &arm.arm.pins["node"].sha256).and_then(|mut found| {
+			let pid = found["pid"]
+				.as_u64()
+				.and_then(|pid| u32::try_from(pid).ok());
+			let loaded = loaded_pins(arm.arm, roles, pid.ok_or("the node build's process")?)?;
+			found["loaded"] = loaded;
+			Ok(found)
+		}),
 	};
-	let node_build = match verified {
+	// The node's start time, which with its id names this process and no later one.
+	let verified = verified.and_then(|found| {
+		match crate::procfs::read_stat(node.pid()) {
+			Ok(Some(stat)) => stat
+				.start_time
+				.ok_or_else(|| "the node's start time could not be read".to_owned()),
+			Ok(None) => Err("the node ended before its start time was read".to_owned()),
+			Err(error) => Err(format!("the node's start time: {error}")),
+		}
+		.map(|start_time| (found, start_time))
+	});
+	let (node_build, node_start_time) = match verified {
 		Ok(found) => found,
 		Err(why) => {
 			finish_in_group(&groups.node, node, Instant::now(), kill_wait);
@@ -501,13 +831,12 @@ fn roles<F: CgroupFs>(
 
 	// The driver, within the arm's wall cap.
 	let cap = Instant::now() + Duration::from_secs(arm.arm.wall_cap_secs);
+	let drive_words = drive_words(arm.arm, &roles.drive, block, node.pid());
+	let drive_log = block.join("drive.log");
 	let drive = match start_in_group(
 		&groups.support,
 		arm.runner,
-		&words(arm.arm, &roles.drive, block),
-		dir,
-		"drive",
-		Some(pin_of(arm.arm, &roles.drive)?),
+		&role_start(arm, &drive_words, "drive", &roles.drive, &[], &drive_log)?,
 	) {
 		Ok(drive) => finish_in_group(&groups.support, drive, cap, kill_wait),
 		Err(why) => {
@@ -555,14 +884,41 @@ fn roles<F: CgroupFs>(
 	.map(|file| (file, groups.node.setting(file)))
 	.into();
 
+	// What the evaluator reads of how the roles ended, written before it starts: the block
+	// and manifest it belongs to, the driver's and the node's exits, how the node was
+	// stopped, and which process the node was.
+	let manifest = block.join("manifest.json");
+	let manifest_sha256 = crate::digest::Sha256Hex::of_file(&manifest).map_err(io(&manifest))?;
+	write_json_new(
+		&block.join("process.json"),
+		&json!({
+			"block_id": arm.block_id,
+			"manifest_sha256": manifest_sha256.as_str(),
+			"drive_exit_code": exit_code(&drive.exit),
+			"drive_timed_out": drive.timed_out,
+			"driver_deadline_secs": arm.arm.wall_cap_secs,
+			"node_exit_code": exit_code(&node.exit),
+			"node_stop": node_stop,
+			"node_pid": node_pid,
+			"node_pid_start_time": node_start_time,
+		}),
+	)
+	.map_err(io(block))?;
+
 	// The evaluator, then the sampler's stop.
+	let evaluate_words = words(arm.arm, &roles.evaluate, block);
+	let evaluate_log = block.join("evaluate.log");
 	let evaluate = match start_in_group(
 		&groups.support,
 		arm.runner,
-		&words(arm.arm, &roles.evaluate, block),
-		dir,
-		"evaluate",
-		Some(pin_of(arm.arm, &roles.evaluate)?),
+		&role_start(
+			arm,
+			&evaluate_words,
+			"evaluate",
+			&roles.evaluate,
+			&[],
+			&evaluate_log,
+		)?,
 	) {
 		Ok(evaluate) => finish_in_group(
 			&groups.support,
@@ -611,7 +967,6 @@ fn roles<F: CgroupFs>(
 	Ok(Ok(Ran {
 		exit,
 		node,
-		node_stop,
 		drive,
 		evaluate,
 		sampler,
@@ -685,16 +1040,6 @@ fn write_record<F>(
 	let text =
 		|name: &str, text: &str| write_new(&record.join(name), text.as_bytes()).map_err(io(record));
 
-	write_json_new(
-		&block.join("process.json"),
-		&json!({
-			"drive_exit_code": exit_code(&ran.drive.exit),
-			"node_exit_code": exit_code(&ran.node.exit),
-			"node_stop": ran.node_stop,
-			"node_pid": ran.node_pid,
-		}),
-	)
-	.map_err(io(block))?;
 	let group = |role: &str| format!("{}/arms/{}-{role}", arm.kit_cgroup, arm.letter);
 	put(
 		"record.json",
@@ -703,6 +1048,12 @@ fn write_record<F>(
 			"block_device": arm.host.block_device,
 			"groups": {"node": group("node"), "support": group("support")},
 			"runner_sha256": arm.runner_sha256,
+			// Where the profile keeps the runner's own process, and where that process may
+			// run as the kernel reports it at the arm's end.
+			"runner_cpus": {
+				"profile": arm.host.runner_cpus,
+				"allowed": own_cpus_allowed(),
+			},
 			"timestamps": arm.timestamps,
 		}),
 	)?;
@@ -740,7 +1091,12 @@ fn write_record<F>(
 		roles_verified &= verified;
 		executed.insert(
 			name.to_owned(),
-			json!({"pinned": pinned, "executed": role.executed_sha256, "verified": verified}),
+			json!({
+				"pinned": pinned,
+				"executed": role.executed_sha256,
+				"verified": verified,
+				"environment": role.environment,
+			}),
 		);
 	}
 	put(
