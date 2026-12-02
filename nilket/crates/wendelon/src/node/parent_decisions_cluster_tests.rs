@@ -180,9 +180,20 @@ impl Cluster {
 		let node = self.nodes.remove(at);
 		self.network
 			.unpublish(crate::schema::NodeId { id, _reserved: 0 });
+		// Read only if the bound runs out: how far the close got, from handles that
+		// outlive the abandoned `shutdown`.
+		let (progress, lifecycle) = (
+			node.handles.close_progress_for_test(),
+			node.lifecycle.clone(),
+		);
 		let result = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown())
 			.await
-			.expect("a complete close");
+			.unwrap_or_else(|_| {
+				panic!(
+					"a complete close: none within 30 s; {}",
+					progress.report(id, lifecycle.in_flight())
+				)
+			});
 		(
 			result,
 			self.configs[&id].data_dir.join("CLEAN_SHUTDOWN").exists(),
@@ -5351,6 +5362,38 @@ async fn close_promptly(cluster: &mut Cluster, id: u32, what: &str) {
 	result.unwrap_or_else(|error| panic!("{what}: the close is orderly: {error}"));
 	assert!(took < PROMPT_CLOSE, "{what}: the close took {took:?}");
 	assert!(clean, "{what}: the close recorded the directory clean");
+}
+
+/// The report `close_with_result` panics with when its 30 s bound runs out: read from a
+/// clone taken before the close, it names the last step entered and the last one completed,
+/// the background task being joined, and the caller's own reading of the tracked requests.
+#[test]
+fn a_close_past_its_bound_reports_the_step_it_stopped_in() {
+	let progress = crate::node::CloseProgress::default();
+	let reader = progress.clone();
+	assert_eq!(
+		reader.report(41, 0),
+		"node 41: last close step entered none, last completed none, pending join none, in-flight 0"
+	);
+	progress.enter("lifecycle services");
+	progress.complete("lifecycle services");
+	progress.enter("background tasks");
+	progress.joining(Some("lease manager"));
+	let lifecycle = crate::network::server::ServerLifecycle::new();
+	let _work = lifecycle.track_work();
+	let report = reader.report(41, lifecycle.in_flight());
+	assert!(
+		report.starts_with("node 41: last close step entered `background tasks` at "),
+		"{report}"
+	);
+	assert!(
+		report.contains(", last completed `lifecycle services` at "),
+		"{report}"
+	);
+	assert!(
+		report.ends_with(", pending join `lease manager`, in-flight 1"),
+		"{report}"
+	);
 }
 
 /// Waits until `id` applied at least `index`.

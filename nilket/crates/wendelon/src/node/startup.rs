@@ -1160,6 +1160,8 @@ impl NodeHandlesBuilder {
 			lifecycle_drain_bound: crate::node::LIFECYCLE_SERVICES_DRAIN,
 			#[cfg(test)]
 			drain_captures: Default::default(),
+			#[cfg(test)]
+			close_progress: Default::default(),
 		})
 	}
 	fn into_named(mut self) -> Vec<(&'static str, JoinHandle<()>)> {

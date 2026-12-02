@@ -1305,6 +1305,64 @@ pub struct NodeHandles {
 	/// Test-only (DC-292): each drain timeout's capture, as published, by service.
 	#[cfg(test)]
 	drain_captures: Arc<std::sync::Mutex<Vec<(&'static str, DrainCapture)>>>,
+	/// Test-only: how far this node's close has got, for a caller whose bound on the close
+	/// ran out before `shutdown` returned.
+	#[cfg(test)]
+	close_progress: CloseProgress,
+}
+
+/// Test-only: the steps of one node's close, written by `WendelonNode::shutdown` and
+/// `NodeHandles::shutdown` as they go. A clone taken before the close reads them while the
+/// close is still running, or after it was abandoned. Nothing is printed by a close.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct CloseProgress(Arc<std::sync::Mutex<CloseProgressState>>);
+
+#[cfg(test)]
+#[derive(Default)]
+struct CloseProgressState {
+	began: Option<std::time::Instant>,
+	entered: Option<(&'static str, Duration)>,
+	completed: Option<(&'static str, Duration)>,
+	joining: Option<&'static str>,
+}
+
+#[cfg(test)]
+impl CloseProgress {
+	fn enter(&self, phase: &'static str) {
+		let mut state = self.0.lock().unwrap();
+		let began = *state.began.get_or_insert_with(std::time::Instant::now);
+		state.entered = Some((phase, began.elapsed()));
+	}
+
+	fn complete(&self, phase: &'static str) {
+		let mut state = self.0.lock().unwrap();
+		let began = *state.began.get_or_insert_with(std::time::Instant::now);
+		state.completed = Some((phase, began.elapsed()));
+	}
+
+	fn joining(&self, task: Option<&'static str>) {
+		self.0.lock().unwrap().joining = task;
+	}
+
+	/// One line: the last step entered and the last one completed, each with its time since
+	/// the close began, the background task being joined if one is, and `in_flight`, the
+	/// caller's reading of the node's tracked requests at the moment it asks.
+	pub(crate) fn report(&self, node: u32, in_flight: usize) -> String {
+		let state = self.0.lock().unwrap();
+		let step = |step: Option<(&'static str, Duration)>| match step {
+			Some((phase, at)) => format!("`{phase}` at {at:?}"),
+			None => "none".to_owned(),
+		};
+		format!(
+			"node {node}: last close step entered {}, last completed {}, pending join {}, in-flight {in_flight}",
+			step(state.entered),
+			step(state.completed),
+			state
+				.joining
+				.map_or("none".to_owned(), |task| format!("`{task}`")),
+		)
+	}
 }
 
 impl NodeHandles {
@@ -1408,6 +1466,12 @@ impl NodeHandles {
 	}
 
 	/// Test-only (DC-292): the drain timeout captures this node's close publishes.
+	/// Test-only: this node's close progress, to be taken before the close.
+	#[cfg(test)]
+	pub(crate) fn close_progress_for_test(&self) -> CloseProgress {
+		self.close_progress.clone()
+	}
+
 	#[cfg(test)]
 	pub(crate) fn drain_captures_for_test(
 		&self,
@@ -1432,8 +1496,12 @@ impl NodeHandles {
 	pub async fn shutdown(self) -> std::io::Result<()> {
 		self.abort();
 		let mut first_error = None;
+		#[cfg(test)]
+		let progress = self.close_progress.clone();
 		macro_rules! join_all_way {
 			($task:expr, $name:literal) => {
+				#[cfg(test)]
+				progress.joining(Some($name));
 				if let Err(error) = await_background_task($task, $name).await {
 					if first_error.is_none() {
 						first_error = Some(error);
@@ -1449,6 +1517,8 @@ impl NodeHandles {
 			self.pending_finalization_reconciler,
 			"pending finalization reconciler"
 		);
+		#[cfg(test)]
+		progress.joining(Some("CDC finalization release observer"));
 		if let Err(error) = await_background_task(
 			self.cdc_finalization_release_observer,
 			"CDC finalization release observer",
@@ -1457,6 +1527,8 @@ impl NodeHandles {
 		{
 			first_error.get_or_insert(error);
 		}
+		#[cfg(test)]
+		progress.joining(Some("CDC locality heartbeat"));
 		if let Err(error) =
 			await_background_task(self.cdc_locality_heartbeat, "CDC locality heartbeat").await
 		{
@@ -1484,6 +1556,8 @@ impl NodeHandles {
 		if let Some(handle) = self.decision_maintenance {
 			join_all_way!(handle, "decision maintenance");
 		}
+		#[cfg(test)]
+		progress.joining(None);
 		match first_error {
 			Some(error) => Err(error),
 			None => Ok(()),
@@ -3942,22 +4016,38 @@ impl WendelonNode {
 		// between steps, while Raft, the committer and the transports still
 		// run, so an orderly close never interrupts a permit. Both are signalled
 		// before either is awaited, then drained under one shared deadline.
+		// Test-only: each step's entry and completion go to the handles' close progress.
+		#[cfg(test)]
+		let progress = handles.close_progress_for_test();
+		macro_rules! close_step {
+			($mark:ident, $phase:literal) => {
+				#[cfg(test)]
+				progress.$mark($phase);
+			};
+		}
+		close_step!(enter, "lifecycle services");
 		self.data_server.stop_decision_maintenance();
 		handles.lsm_compaction_control.stop();
 		let mut first_error = handles
 			.drain_lifecycle_services(Some(&self.slab))
 			.await
 			.err();
+		close_step!(complete, "lifecycle services");
 		lifecycle.begin_drain();
 		for server in &transport_servers {
 			server.begin_drain();
 		}
+		close_step!(enter, "Raft shutdown");
 		if let Err(error) = self.raft.shutdown().await {
 			first_error.get_or_insert(Error::other(format!("Raft shutdown: {error}")));
 		}
+		close_step!(complete, "Raft shutdown");
+		close_step!(enter, "background tasks");
 		if let Err(error) = handles.shutdown().await {
 			first_error.get_or_insert(error);
 		}
+		close_step!(complete, "background tasks");
+		close_step!(enter, "request quiescence");
 		// Bounded like every other shutdown step: a quiescence that never comes
 		// must not keep the node from reaching its fail-closed storage close.
 		if tokio::time::timeout(
@@ -3972,6 +4062,8 @@ impl WendelonNode {
 				"in-flight request quiescence did not complete within the shutdown bound",
 			));
 		}
+		close_step!(complete, "request quiescence");
+		close_step!(enter, "transport servers");
 		for server in transport_servers {
 			if let Err(error) = server.shutdown().await {
 				if first_error.is_none() {
@@ -3979,6 +4071,8 @@ impl WendelonNode {
 				}
 			}
 		}
+		close_step!(complete, "transport servers");
+		close_step!(enter, "storage close");
 		if let Err(error) = self
 			._directory_owner
 			.close(self.storage_shutdown_timeout)
@@ -3991,6 +4085,7 @@ impl WendelonNode {
 				tracing::error!(error = %earlier, "earlier shutdown step failed");
 			}
 		}
+		close_step!(complete, "storage close");
 		match first_error {
 			Some(error) => Err(error),
 			None => Ok(()),
