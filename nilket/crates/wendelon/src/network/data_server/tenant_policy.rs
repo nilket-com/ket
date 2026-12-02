@@ -244,6 +244,11 @@ impl WendelonDataServer {
 
 /// Test only: holds a request that has just missed the cache for one tenant on one member,
 /// before it reads the applied state, so a control can order misses and a write exactly.
+///
+/// Pauses are kept by member and tenant, so tests that run at once in one process, each with
+/// a member of its own, do not take each other's place. A pause ends when its `Armed` is
+/// dropped, on every exit of the test that armed it: requests held then, and requests whose
+/// resume handles the test never took or never used, go on.
 #[cfg(test)]
 pub(super) mod miss_pause {
 	use crate::schema::TenantId;
@@ -251,32 +256,58 @@ pub(super) mod miss_pause {
 	use tokio::sync::{mpsc, oneshot};
 
 	type Arrivals = mpsc::UnboundedSender<oneshot::Sender<()>>;
-	static ARMED: Mutex<Option<(u32, TenantId, Arrivals)>> = Mutex::new(None);
+	static ARMED: Mutex<Vec<(u32, TenantId, Arrivals)>> = Mutex::new(Vec::new());
 
-	/// Arms the pause: each miss for `tenant` on `node` then sends its resume handle, in the
-	/// order the misses arrived, and waits for it.
-	pub(crate) fn arm(node: u32, tenant: TenantId) -> mpsc::UnboundedReceiver<oneshot::Sender<()>> {
+	/// One armed pause. `arrived` yields each held miss's resume handle, in the order the
+	/// misses arrived. Dropping this disarms the pause and lets everything it holds go on.
+	pub(crate) struct Armed {
+		node: u32,
+		tenant: TenantId,
+		pub(crate) arrived: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+	}
+
+	impl Drop for Armed {
+		fn drop(&mut self) {
+			ARMED
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.retain(|(at, of, _)| !(*at == self.node && *of == self.tenant));
+		}
+	}
+
+	/// Arms the pause for `tenant` on `node`: each miss there then sends its resume handle
+	/// and waits for it. One pause per member and tenant.
+	pub(crate) fn arm(node: u32, tenant: TenantId) -> Armed {
 		let (arrivals, arrived) = mpsc::unbounded_channel();
-		*ARMED.lock().unwrap() = Some((node, tenant, arrivals));
-		arrived
+		let mut all = ARMED
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		assert!(
+			!all.iter().any(|(at, of, _)| *at == node && *of == tenant),
+			"the miss pause for tenant {tenant:?} on member {node} is already armed"
+		);
+		all.push((node, tenant, arrivals));
+		Armed {
+			node,
+			tenant,
+			arrived,
+		}
 	}
 
-	pub(crate) fn disarm() {
-		*ARMED.lock().unwrap() = None;
-	}
-
-	pub(super) async fn missed(node: u32, tenant: TenantId) {
+	pub(in crate::network::data_server) async fn missed(node: u32, tenant: TenantId) {
 		let resume = {
-			let armed = ARMED.lock().unwrap();
-			match &*armed {
-				Some((at, of, arrivals)) if *at == node && *of == tenant => {
+			let all = ARMED
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
+			all.iter()
+				.find(|(at, of, _)| *at == node && *of == tenant)
+				.and_then(|(_, _, arrivals)| {
 					let (resume, resumed) = oneshot::channel();
 					arrivals.send(resume).ok().map(|()| resumed)
-				}
-				_ => None,
-			}
+				})
 		};
 		if let Some(resumed) = resume {
+			// A dropped handle resumes too: the pause was disarmed, or its test is over.
 			let _ = resumed.await;
 		}
 	}

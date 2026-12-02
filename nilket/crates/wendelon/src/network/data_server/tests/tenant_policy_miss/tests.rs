@@ -362,17 +362,107 @@ async fn a_refresh_from_an_earlier_applied_state_keeps_a_later_entry_and_its_cha
 	shutdown_lease_node(node).await;
 }
 
+/// How long a staged request may take to reach the miss, or to finish once resumed, before
+/// the staging says where it stopped. Far above anything a loaded machine needs for one
+/// single-node request, and far below a harness timeout.
+const STAGE_BOUND: Duration = Duration::from_secs(60);
+
+/// Why a staging did not run the order under test.
+enum NotStaged {
+	/// A request was answered without reaching the miss: the cache was refreshed on demand
+	/// before it looked (its interval had passed), so it found the tenant there. The order
+	/// did not run; a new staging can.
+	AnsweredAnotherWay(String),
+	/// A refresh happened somewhere between the staging's own and its end.
+	Refreshed(String),
+}
+
+/// Waits until `request` is held at the miss. If it finishes instead, it was answered another
+/// way, and that is returned. If it does neither within the bound, it is pending: the test
+/// ends there, saying so.
+async fn held_at_the_miss<T>(
+	armed: &mut crate::network::data_server::tenant_policy::miss_pause::Armed,
+	request: &mut tokio::task::JoinHandle<T>,
+	what: &str,
+) -> Result<tokio::sync::oneshot::Sender<()>, NotStaged> {
+	tokio::select! {
+		biased;
+		resume = armed.arrived.recv() => Ok(resume.expect("the pause is armed while its guard lives")),
+		_ = &mut *request => Err(NotStaged::AnsweredAnotherWay(format!(
+			"{what} finished without reaching the miss"
+		))),
+		() = tokio::time::sleep(STAGE_BOUND) => panic!(
+			"stage: {what} neither reached the miss nor finished within {STAGE_BOUND:?}"
+		),
+	}
+}
+
+/// A resumed request's answer, or the stage it did not get past.
+async fn finished<T>(request: tokio::task::JoinHandle<T>, what: &str) -> T {
+	tokio::time::timeout(STAGE_BOUND, request)
+		.await
+		.unwrap_or_else(|_| panic!("stage: {what} did not finish within {STAGE_BOUND:?}"))
+		.unwrap()
+}
+
+/// What one staging observed: the entry after the write, the entry after the read, the read's
+/// status, the tenant with a write meta to issue more writes from, and the refresh it was
+/// staged against.
+type Staged = (
+	super::super::tenant_policy::CachedTenantPolicy,
+	super::super::tenant_policy::CachedTenantPolicy,
+	ReadStatus,
+	TenantId,
+	crate::schema::TableWriteRequestMeta,
+	Instant,
+);
+
 /// One staging of two requests around a miss for one tenant, on a member whose cache was
 /// refreshed before the tenant existed. `quota` is the tenant's; `first_held` is the request
 /// that misses first and is held: `Held::Write` holds a write and then a read behind an
 /// unrelated apply, and resumes the write first; `Held::Read` holds a read, then lets a write
-/// run to its commit before the read resumes. Returns `None` when a refresh intervened (a slow
-/// machine), so the caller restages; otherwise the entry after the write, the entry after the
-/// read, the read's status and the tenant with a write meta to issue more writes from.
-#[derive(Clone, Copy, PartialEq)]
+/// run to its commit before the read resumes.
+///
+/// The order does not depend on how fast the machine is. A request refreshes the cache on
+/// demand once the refresh interval has passed, and a refreshed cache holds the tenant, so
+/// the request is a hit and never reaches the miss. The interval is 100 ms, and the staging
+/// between this fixture's own refresh and its requests (two or three applies) can take longer
+/// than that on a loaded machine. So the cache is held fresh for the staging: its last
+/// refresh is set forward, which keeps the on-demand refresh from running. The witness is
+/// unchanged and exact: any refresh at all replaces that instant.
+///
+/// Every wait names its stage and is bounded. A request that is answered without reaching
+/// the miss, or a refresh seen at the end, is `NotStaged`, and the caller stages again with a
+/// new tenant. The pause is disarmed and every held request released on every way out.
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Held {
 	Write,
 	Read,
+}
+
+/// Where a control lets the cache's interval run out, so that the next request refreshes it
+/// on demand: the boundary at which a slow machine's refresh used to end the old fixture in
+/// an endless wait.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Expire {
+	Never,
+	BeforeTheFirstRequest,
+	BeforeTheSecondRequest,
+}
+
+/// Holds the cache fresh from now on: no request refreshes it on demand. Returns the instant
+/// a refresh would replace.
+fn hold_the_cache_fresh(node: &WendelonNode) -> Instant {
+	let held = Instant::now() + Duration::from_secs(3_600);
+	recover_rwlock_write(&node.data_server.tenant_policy_cache, "tenant_policy_cache")
+		.last_refresh = Some(held);
+	held
+}
+
+/// Lets the cache's interval run out now: the next request refreshes it on demand.
+fn expire_the_cache(node: &WendelonNode) {
+	recover_rwlock_write(&node.data_server.tenant_policy_cache, "tenant_policy_cache")
+		.last_refresh = None;
 }
 
 async fn two_requests_around_a_miss(
@@ -381,14 +471,8 @@ async fn two_requests_around_a_miss(
 	attempt: u64,
 	quota: u64,
 	first_held: Held,
-) -> Option<(
-	super::super::tenant_policy::CachedTenantPolicy,
-	super::super::tenant_policy::CachedTenantPolicy,
-	ReadStatus,
-	TenantId,
-	crate::schema::TableWriteRequestMeta,
-	Instant,
-)> {
+	expire: Expire,
+) -> Result<Staged, NotStaged> {
 	use crate::network::data_server::tenant_policy::miss_pause;
 	let entry_of = |tenant: TenantId| {
 		recover_rwlock_read(&node.data_server.tenant_policy_cache, "tenant_policy_cache")
@@ -398,13 +482,17 @@ async fn two_requests_around_a_miss(
 	};
 	let (tenant, other) = (TenantId::new(600 + attempt), TenantId::new(700 + attempt));
 	node.data_server.sync_tenant_policy_cache_once().await;
+	let refreshed = hold_the_cache_fresh(node);
 	node.create_tenant(tenant, quota, 1).await.unwrap();
 	create_table(node, tenant, descriptor).await;
 	assert!(applied(node, tenant).await.is_some(), "witness: applied");
-	let (refreshed, cached) = cache(node, tenant);
-	assert!(!cached, "premise: the cache has not seen the tenant");
+	assert_eq!(
+		cache(node, tenant),
+		(refreshed, false),
+		"premise: no refresh since the staging's own, and the cache has not seen the tenant"
+	);
 
-	let mut arrived = miss_pause::arm(node.local_node.id, tenant);
+	let mut armed = miss_pause::arm(node.local_node.id, tenant);
 	let mut meta = typed_table_meta(descriptor, 1);
 	meta.tenant_id = tenant;
 	meta.parent_write_id.sequence_no = 129_100 + attempt;
@@ -414,25 +502,55 @@ async fn two_requests_around_a_miss(
 	let read = |server: std::sync::Arc<crate::network::data_server::WendelonDataServer>| {
 		tokio::spawn(async move { server.read(read_meta(tenant), single_key_batch()).await })
 	};
+	// The first request, held at its miss; then the second, held at its own. A request that
+	// is answered another way ends the staging: the one already held is released by dropping
+	// its handle and the pause, and is waited for, so nothing of this staging is left running.
 	let (a, resume_write, b, resume_read) = match first_held {
 		Held::Write => {
-			let a = write(node.data_server.clone());
-			let resume_write = arrived.recv().await.expect("the write missed and is held");
+			if expire == Expire::BeforeTheFirstRequest {
+				expire_the_cache(node);
+			}
+			let mut a = write(node.data_server.clone());
+			let resume_write = held_at_the_miss(&mut armed, &mut a, "the write").await?;
 			// An unrelated apply moves the member's applied index on.
 			node.create_tenant(other, u64::MAX, 1).await.unwrap();
-			let b = read(node.data_server.clone());
-			let resume_read = arrived.recv().await.expect("the read missed and is held");
-			(a, resume_write, b, resume_read)
+			if expire == Expire::BeforeTheSecondRequest {
+				expire_the_cache(node);
+			}
+			let mut b = read(node.data_server.clone());
+			match held_at_the_miss(&mut armed, &mut b, "the read, after the unrelated apply").await
+			{
+				Ok(resume_read) => (a, resume_write, b, resume_read),
+				Err(not_staged) => {
+					drop((resume_write, armed));
+					let _ = finished(a, "the released write").await;
+					return Err(not_staged);
+				}
+			}
 		}
 		Held::Read => {
-			let b = read(node.data_server.clone());
-			let resume_read = arrived.recv().await.expect("the read missed and is held");
-			let a = write(node.data_server.clone());
-			let resume_write = arrived.recv().await.expect("the write missed and is held");
-			(a, resume_write, b, resume_read)
+			if expire == Expire::BeforeTheFirstRequest {
+				expire_the_cache(node);
+			}
+			let mut b = read(node.data_server.clone());
+			let resume_read = held_at_the_miss(&mut armed, &mut b, "the read").await?;
+			if expire == Expire::BeforeTheSecondRequest {
+				expire_the_cache(node);
+			}
+			let mut a = write(node.data_server.clone());
+			match held_at_the_miss(&mut armed, &mut a, "the write, behind the held read").await {
+				Ok(resume_write) => (a, resume_write, b, resume_read),
+				Err(not_staged) => {
+					drop((resume_read, armed));
+					let _ = finished(b, "the released read").await;
+					return Err(not_staged);
+				}
+			}
 		}
 	};
-	miss_pause::disarm();
+	// Both are held and neither has read the applied state. The pause ends here: nothing
+	// else is to be held.
+	drop(armed);
 	assert_eq!(
 		entry_of(tenant),
 		None,
@@ -440,7 +558,7 @@ async fn two_requests_around_a_miss(
 	);
 
 	resume_write.send(()).unwrap();
-	let (written, _) = a.await.unwrap().unwrap();
+	let (written, _) = finished(a, "the resumed write").await.unwrap();
 	assert_eq!(written.write.status, WriteStatus::OK, "the held write");
 	let charged = entry_of(tenant).expect("the write's entry");
 	let applied_used = node
@@ -454,12 +572,54 @@ async fn two_requests_around_a_miss(
 	);
 
 	resume_read.send(()).unwrap();
-	let (response, _) = b.await.unwrap().unwrap();
+	let (response, _) = finished(b, "the resumed read").await.unwrap();
 	let after = entry_of(tenant).expect("the entry after the read");
 	if cache(node, tenant).0 != refreshed {
-		return None;
+		return Err(NotStaged::Refreshed(
+			"a refresh happened before both requests had finished".into(),
+		));
 	}
-	Some((charged, after, response.status, tenant, meta, refreshed))
+	Ok((charged, after, response.status, tenant, meta, refreshed))
+}
+
+/// Stages `first_held`'s order until it runs with no refresh, and says, for each staging that
+/// did not, at which stage it stopped.
+async fn staged_around_a_miss(
+	node: &WendelonNode,
+	descriptor: &TableSchemaDescriptor,
+	quota: u64,
+	first_held: Held,
+	then: impl AsyncFn(&Staged, u64) -> Option<()>,
+) {
+	let mut not_staged = Vec::new();
+	for attempt in 0..40u64 {
+		match two_requests_around_a_miss(
+			node,
+			descriptor,
+			attempt,
+			quota,
+			first_held,
+			Expire::Never,
+		)
+		.await
+		{
+			Ok(staged) => match then(&staged, attempt).await {
+				Some(()) => {
+					eprintln!(
+						"ADR0129 staging: ran at attempt {attempt}; not staged before it: {not_staged:?}"
+					);
+					return;
+				}
+				None => not_staged.push(format!(
+					"attempt {attempt}: a refresh happened during the writes that followed"
+				)),
+			},
+			Err(NotStaged::AnsweredAnotherWay(stage) | NotStaged::Refreshed(stage)) => {
+				not_staged.push(format!("attempt {attempt}: {stage}"));
+			}
+		}
+	}
+	panic!("the order was never staged without a refresh: {not_staged:#?}");
 }
 
 /// Both requests miss before either reads the applied state: a write, then (after an unrelated
@@ -470,42 +630,43 @@ async fn two_requests_around_a_miss(
 async fn a_miss_that_lands_after_a_charged_write_keeps_the_charge() {
 	let (_dir, node) = node(54, "tenant-policy-miss-charge").await;
 	let descriptor = append_only_table_descriptor();
-	for attempt in 0..40u64 {
-		// A quota one write fills.
-		let Some((charged, after, read, tenant, meta, refreshed)) =
-			two_requests_around_a_miss(&node, &descriptor, attempt, 2_000, Held::Write).await
-		else {
-			continue;
-		};
-		let mut again = meta;
-		again.parent_write_id.sequence_no = 129_200 + attempt;
-		let (second, _) = node
-			.data_server
-			.table_write(again, typed_table_batch(vec![2]))
-			.await
-			.unwrap();
-		if cache(&node, tenant).0 != refreshed {
-			continue;
-		}
-		eprintln!(
-			"ADR0129 charge kept: the write's entry {charged:?}; after the later miss {after:?}; read {read:?}; the next write {:?}; no refresh throughout",
-			second.write.status
-		);
-		assert_ne!(read, ReadStatus::TENANT_UNAVAILABLE);
-		assert_eq!(
-			(after.used_bytes, after.mean_write_size_bytes),
-			(charged.used_bytes, charged.mean_write_size_bytes),
-			"the later miss keeps the charge and the mean write size"
-		);
-		assert_eq!(
-			second.write.status,
-			WriteStatus::QUOTA_EXCEEDED,
-			"the quota the write filled refuses the next write"
-		);
-		shutdown_lease_node(node).await;
-		return;
-	}
-	panic!("the order was never staged without a refresh");
+	// A quota one write fills.
+	staged_around_a_miss(
+		&node,
+		&descriptor,
+		2_000,
+		Held::Write,
+		async |(charged, after, read, tenant, meta, refreshed), attempt| {
+			let mut again = *meta;
+			again.parent_write_id.sequence_no = 129_200 + attempt;
+			let (second, _) = node
+				.data_server
+				.table_write(again, typed_table_batch(vec![2]))
+				.await
+				.unwrap();
+			if cache(&node, *tenant).0 != *refreshed {
+				return None;
+			}
+			eprintln!(
+				"ADR0129 charge kept: the write's entry {charged:?}; after the later miss {after:?}; read {read:?}; the next write {:?}; no refresh throughout",
+				second.write.status
+			);
+			assert_ne!(*read, ReadStatus::TENANT_UNAVAILABLE);
+			assert_eq!(
+				(after.used_bytes, after.mean_write_size_bytes),
+				(charged.used_bytes, charged.mean_write_size_bytes),
+				"the later miss keeps the charge and the mean write size"
+			);
+			assert_eq!(
+				second.write.status,
+				WriteStatus::QUOTA_EXCEEDED,
+				"the quota the write filled refuses the next write"
+			);
+			Some(())
+		},
+	)
+	.await;
+	shutdown_lease_node(node).await;
 }
 
 /// The complementary order: a read misses and is held before it reads the applied state; a
@@ -518,42 +679,179 @@ async fn a_miss_that_lands_after_a_charged_write_keeps_the_charge() {
 async fn a_miss_that_reads_an_already_applied_write_counts_its_charge_once() {
 	let (_dir, node) = node(55, "tenant-policy-miss-once").await;
 	let descriptor = append_only_table_descriptor();
-	for attempt in 0..40u64 {
-		// A quota with room for the first write and a second, and none for a third.
-		let Some((charged, after, read, tenant, meta, refreshed)) =
-			two_requests_around_a_miss(&node, &descriptor, attempt, 4_000, Held::Read).await
-		else {
-			continue;
+	// A quota with room for the first write and a second, and none for a third.
+	staged_around_a_miss(
+		&node,
+		&descriptor,
+		4_000,
+		Held::Read,
+		async |(charged, after, read, tenant, meta, refreshed), attempt| {
+			let mut statuses = Vec::new();
+			for extra in 1..=2u64 {
+				let mut more = *meta;
+				more.parent_write_id.sequence_no = 129_300 + attempt * 10 + extra;
+				let (response, _) = node
+					.data_server
+					.table_write(more, typed_table_batch(vec![extra as i64 + 1]))
+					.await
+					.unwrap();
+				statuses.push(response.write.status);
+			}
+			if cache(&node, *tenant).0 != *refreshed {
+				return None;
+			}
+			eprintln!(
+				"ADR0129 charge once: the write's entry {charged:?}; after the miss that read it applied {after:?}; read {read:?}; the next two writes {statuses:?}; no refresh throughout"
+			);
+			assert_ne!(*read, ReadStatus::TENANT_UNAVAILABLE);
+			assert_eq!(
+				after.used_bytes, charged.used_bytes,
+				"the write's bytes are counted once"
+			);
+			assert_eq!(
+				statuses,
+				vec![WriteStatus::OK, WriteStatus::QUOTA_EXCEEDED],
+				"a write the quota has room for is admitted; the one it has no room for is refused"
+			);
+			Some(())
+		},
+	)
+	.await;
+	shutdown_lease_node(node).await;
+}
+
+/// The boundary that used to end in an endless wait, made to happen: the cache's interval
+/// runs out just before a request, so the request refreshes the cache, finds the tenant in it
+/// and is answered without reaching the miss. In both orders and before either request, the
+/// staging says which request that was, promptly; the request held before it is released
+/// and has finished; and the pause is disarmed, so it can be armed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_answered_by_a_refresh_ends_the_staging_at_once_and_holds_nothing() {
+	use crate::network::data_server::tenant_policy::miss_pause;
+	let (_dir, node) = node(56, "tenant-policy-miss-expired").await;
+	let descriptor = append_only_table_descriptor();
+	let cases = [
+		(
+			Held::Write,
+			Expire::BeforeTheFirstRequest,
+			"the write finished",
+		),
+		(
+			Held::Write,
+			Expire::BeforeTheSecondRequest,
+			"the read, after the unrelated apply finished",
+		),
+		(
+			Held::Read,
+			Expire::BeforeTheFirstRequest,
+			"the read finished",
+		),
+		(
+			Held::Read,
+			Expire::BeforeTheSecondRequest,
+			"the write, behind the held read finished",
+		),
+	];
+	for (attempt, (first_held, expire, stage)) in cases.into_iter().enumerate() {
+		let started = Instant::now();
+		let outcome = two_requests_around_a_miss(
+			&node,
+			&descriptor,
+			attempt as u64,
+			u64::MAX,
+			first_held,
+			expire,
+		)
+		.await;
+		let took = started.elapsed();
+		let Err(NotStaged::AnsweredAnotherWay(said)) = outcome else {
+			panic!("{first_held:?}, {expire:?}: the order ran although the cache was refreshed");
 		};
-		let mut statuses = Vec::new();
-		for extra in 1..=2u64 {
-			let mut more = meta;
-			more.parent_write_id.sequence_no = 129_300 + attempt * 10 + extra;
-			let (response, _) = node
-				.data_server
-				.table_write(more, typed_table_batch(vec![extra as i64 + 1]))
-				.await
-				.unwrap();
-			statuses.push(response.write.status);
-		}
-		if cache(&node, tenant).0 != refreshed {
-			continue;
-		}
-		eprintln!(
-			"ADR0129 charge once: the write's entry {charged:?}; after the miss that read it applied {after:?}; read {read:?}; the next two writes {statuses:?}; no refresh throughout"
+		eprintln!("ADR0129 expired cache ({first_held:?}, {expire:?}): {said}; in {took:?}");
+		assert!(
+			said.starts_with(stage),
+			"{first_held:?}, {expire:?}: {said}"
 		);
-		assert_ne!(read, ReadStatus::TENANT_UNAVAILABLE);
-		assert_eq!(
-			after.used_bytes, charged.used_bytes,
-			"the write's bytes are counted once"
+		assert!(
+			took < STAGE_BOUND,
+			"{first_held:?}, {expire:?}: promptly, not at the bound: {took:?}"
 		);
-		assert_eq!(
-			statuses,
-			vec![WriteStatus::OK, WriteStatus::QUOTA_EXCEEDED],
-			"a write the quota has room for is admitted; the one it has no room for is refused"
+		// The refresh put the tenant in the cache: that is why the request was a hit.
+		let tenant = TenantId::new(600 + attempt as u64);
+		assert!(
+			cache(&node, tenant).1,
+			"{first_held:?}, {expire:?}: refreshed"
 		);
-		shutdown_lease_node(node).await;
-		return;
+		// Nothing is left armed for this member and tenant.
+		drop(miss_pause::arm(node.local_node.id, tenant));
 	}
-	panic!("the order was never staged without a refresh");
+	shutdown_lease_node(node).await;
+}
+
+/// Two pauses armed at once in one process, as tests that share a process arm them. Each
+/// holds only the misses of its own member and tenant, in arrival order; a miss for another
+/// member or tenant is not held; a pause that is dropped lets what it holds go on, used
+/// handle or not, and leaves the other pause as it was; and its place can be armed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_armed_pauses_hold_only_their_own_misses() {
+	use crate::network::data_server::tenant_policy::miss_pause;
+	const BOUND: Duration = Duration::from_secs(30);
+	let (one, other) = (TenantId::new(9_001), TenantId::new(9_002));
+	let (here, there, elsewhere) = (9_101_u32, 9_102_u32, 9_103_u32);
+	let mut first = miss_pause::arm(here, one);
+	let mut second = miss_pause::arm(there, other);
+	let miss = |node: u32, tenant: TenantId| tokio::spawn(miss_pause::missed(node, tenant));
+	// Not held: another member, another tenant, and each pause's key crossed with the other's.
+	for (node, tenant) in [(elsewhere, one), (here, other), (there, one)] {
+		tokio::time::timeout(BOUND, miss(node, tenant))
+			.await
+			.unwrap_or_else(|_| panic!("a miss for {tenant:?} on {node} was held"))
+			.unwrap();
+	}
+	// Held: two for the first pause, one for the second, each arriving at its own.
+	let (a, b, c) = (miss(here, one), miss(here, one), miss(there, other));
+	let first_arrival = tokio::time::timeout(BOUND, first.arrived.recv())
+		.await
+		.expect("the first pause's first miss arrives")
+		.unwrap();
+	let unused = tokio::time::timeout(BOUND, first.arrived.recv())
+		.await
+		.expect("the first pause's second miss arrives")
+		.unwrap();
+	let third = tokio::time::timeout(BOUND, second.arrived.recv())
+		.await
+		.expect("the second pause's miss arrives")
+		.unwrap();
+	assert!(first.arrived.try_recv().is_err() && second.arrived.try_recv().is_err());
+	assert!(
+		!a.is_finished() && !b.is_finished() && !c.is_finished(),
+		"held"
+	);
+	// One of the first pause's misses is resumed; the other's handle is never used. Dropping
+	// the pause lets both go on.
+	first_arrival.send(()).unwrap();
+	drop((first, unused));
+	for (task, what) in [
+		(a, "the resumed miss"),
+		(b, "the miss whose handle was dropped"),
+	] {
+		tokio::time::timeout(BOUND, task)
+			.await
+			.unwrap_or_else(|_| panic!("{what} is still held"))
+			.unwrap();
+	}
+	// The second pause is as it was, and a miss for the dropped pause's key is no longer held.
+	assert!(!c.is_finished(), "the other pause still holds its miss");
+	tokio::time::timeout(BOUND, miss(here, one))
+		.await
+		.expect("a dropped pause holds nothing")
+		.unwrap();
+	third.send(()).unwrap();
+	tokio::time::timeout(BOUND, c)
+		.await
+		.expect("the second pause's miss resumes")
+		.unwrap();
+	// The dropped pause's place can be armed again, while the other is still armed.
+	drop(miss_pause::arm(here, one));
+	drop(second);
 }
