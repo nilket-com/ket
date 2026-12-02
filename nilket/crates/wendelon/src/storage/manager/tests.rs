@@ -55825,6 +55825,129 @@ async fn a_reservation_cleanup_refuses_a_file_replaced_after_its_validation() {
 	}
 }
 
+/// The test above swaps in 26 bytes for 25, so the length alone refuses it. Here the file
+/// swapped in after validation has other bytes of exactly the recorded length, made the way
+/// that test makes its file: the name removed and written again. The content was checked
+/// before the swap; under the lease only the inode number and the length are compared. Where
+/// the filesystem hands the freed inode number straight back, those two are equal again.
+/// The stated rule (ADR 0697 §6.1) is that a file that is not the recorded one is refused
+/// and kept, at both destructive steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reservation_cleanup_refuses_other_bytes_of_the_recorded_length_after_its_validation() {
+	const RECORDED: &[u8] = b"the recorded output bytes";
+	const OTHER: &[u8] = b"other bytes, the same len";
+	assert_eq!(RECORDED.len(), OTHER.len());
+	let mut wrong = Vec::new();
+	for stage in [1_u8, 2] {
+		let (dir, mgr, _cluster, _committer, driver) =
+			ring_store_for_reservations("r4-same-length").await;
+		let driver = Arc::new(driver);
+		let index = mgr.require_op_index().unwrap();
+		let exposed = mgr.reserve_exposed_slab_ids(1).await.unwrap();
+		let slab = exposed[0].id();
+		let path = slab_path(&dir, slab);
+		std::fs::write(&path, RECORDED).unwrap();
+		drop(exposed);
+		driver.drive_once().await.unwrap();
+		let entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*mgr.continuity_test_holds
+			.cleanup_validated_hold
+			.lock()
+			.unwrap() = Some((stage, entered.clone(), release.clone()));
+		let pass = {
+			let driver = driver.clone();
+			tokio::spawn(async move { driver.drive_once().await })
+		};
+		tokio::time::timeout(Duration::from_secs(60), entered.acquire())
+			.await
+			.unwrap()
+			.unwrap()
+			.forget();
+		let Some(crate::storage::index::ReservedIdState::Cleaning { job_id, .. }) =
+			index.reserved_id_state(slab).await.unwrap()
+		else {
+			panic!("the cleanup has begun");
+		};
+		let quarantine = super::gc_disposal::gc_quarantine_path(&dir, slab, job_id);
+		let target = if stage == 1 {
+			path.clone()
+		} else {
+			quarantine.clone()
+		};
+		let before = on_disk(&target);
+		std::fs::remove_file(&target).unwrap();
+		std::fs::write(&target, OTHER).unwrap();
+		let after = on_disk(&target);
+		assert_ne!(after.digest, before.digest, "other bytes");
+		assert_eq!(after.length, before.length, "the recorded length");
+		let same_number = (after.dev, after.ino) == (before.dev, before.ino);
+		release.add_permits(8);
+		let outcome = pass.await.unwrap();
+		let progress: Vec<_> = index
+			.load_op_intents()
+			.await
+			.unwrap()
+			.iter()
+			.map(|op| {
+				op.progress()
+					.map(|progress| format!("{progress:?}"))
+					.map(|text| text.split('(').next().unwrap_or_default().to_owned())
+			})
+			.collect();
+		let left = |path: &Path| std::fs::read(path).ok().map(|bytes| bytes == OTHER);
+		eprintln!(
+			"gc-same-length stage={stage} name={:?} before=(dev {}, ino {}, links {}) after=(dev {}, ino {}, links {}) inode_number_returned={same_number} drive_once={outcome:?} original_holds_other_bytes={:?} quarantine_holds_other_bytes={:?} progress={progress:?} removed_on_ring={}",
+			target.file_name().unwrap(),
+			before.dev,
+			before.ino,
+			before.links,
+			after.dev,
+			after.ino,
+			after.links,
+			left(&path),
+			left(&quarantine),
+			removed_on_the_ring(&mgr, slab).await,
+		);
+		let fenced = outcome
+			.as_ref()
+			.is_err_and(|error| error.kind() == ErrorKind::WouldBlock);
+		let on_ring = removed_on_the_ring(&mgr, slab).await;
+		let mut check = |holds: bool, what: &str| {
+			if !holds {
+				wrong.push(format!(
+					"stage {stage} (inode number returned: {same_number}): {what}"
+				));
+			}
+		};
+		check(fenced, "the pass was not refused");
+		if stage == 1 {
+			// Before disposal: the original is kept where it was, nothing is linked or
+			// recorded, and Complete is withheld.
+			check(left(&path) == Some(true), "the file is not at its name");
+			check(left(&quarantine).is_none(), "a quarantine entry was made");
+			check(
+				progress.iter().all(Option::is_none),
+				"a disposal phase was recorded",
+			);
+			check(
+				!on_ring,
+				"Complete was sent for a file that is not the recorded one",
+			);
+		} else {
+			// Before the purge: the entry is kept and so is the record a recovery
+			// resumes from, although Complete has applied.
+			check(left(&quarantine) == Some(true), "the entry is not kept");
+			check(
+				progress == [Some("RunDropped".to_owned())],
+				"the recovery record moved",
+			);
+			check(on_ring, "Complete had applied before this stage");
+		}
+	}
+	assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Reading 3's interval: a crash after a rejected output left the discovery namespace
 /// and before its handoff. The bytes are retained, nothing adopts them, the linked
 /// intent still fences, and a cleanup pass leaves it alone. Its rejection was synthetic and
@@ -56959,6 +57082,20 @@ impl ReopenedGc {
 			.unwrap()
 	}
 
+	/// The file this removal recorded before its quarantine link, from its durable row.
+	async fn recorded_file(&self) -> crate::storage::index::GcFileIdentity {
+		self.rows()
+			.await
+			.iter()
+			.find_map(|row| match row.progress() {
+				Some(crate::storage::index::OpProgress::QuarantineRecorded(file)) => {
+					Some(file.clone())
+				}
+				_ => None,
+			})
+			.expect("a removal at P1 or P2 has recorded its file")
+	}
+
 	async fn removed_on_ring(&self) -> bool {
 		self.mgr
 			.canonical_tier_source
@@ -57341,19 +57478,579 @@ async fn a_lost_original_with_no_quarantine_evidence_fences_after_a_reopen() {
 /// The recorded inode decides, for either name: a look-alike is not this workflow's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replaced_original_or_entry_at_quarantine_fences_and_is_kept() {
-	let replace = |path: &Path| {
-		let bytes = std::fs::read(path).unwrap();
-		std::fs::remove_file(path).unwrap();
-		std::fs::write(path, bytes).unwrap();
-	};
 	let gc = reopen_gc_at(GcStop::BeforeUnlink).await;
-	replace(&gc.original());
+	let recorded = gc.recorded_file().await;
+	let (before, after) = put_another_file_with_the_same_bytes_at(&gc.original());
+	assert_eq!(
+		before.names(&recorded),
+		[true; 3],
+		"the original was the recorded file"
+	);
+	assert_eq!(
+		after.names(&recorded),
+		[false, true, true],
+		"only the inode differs"
+	);
 	gc.assert_fences(gc.plain.clone()).await;
+	assert_eq!(on_disk(&gc.original()), after, "the other file is kept");
 	gc.close().await;
 	let gc = reopen_gc_at(GcStop::AfterUnlink).await;
-	replace(&gc.entry());
+	let recorded = gc.recorded_file().await;
+	let (before, after) = put_another_file_with_the_same_bytes_at(&gc.entry());
+	assert_eq!(
+		before.names(&recorded),
+		[true; 3],
+		"the entry was the recorded file"
+	);
+	assert_eq!(
+		after.names(&recorded),
+		[false, true, true],
+		"only the inode differs"
+	);
 	gc.assert_fences(gc.plain.clone()).await;
+	assert_eq!(on_disk(&gc.entry()), after, "the other file is kept");
 	gc.close().await;
+}
+
+/// What is at a path: the fields a removal records of its file, and the name count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OnDisk {
+	dev: u64,
+	ino: u64,
+	links: u64,
+	length: u64,
+	digest: [u8; 32],
+}
+
+impl OnDisk {
+	/// Whether this is the recorded file by inode, by length and by content.
+	fn names(&self, recorded: &crate::storage::index::GcFileIdentity) -> [bool; 3] {
+		[
+			(self.dev, self.ino) == (recorded.dev, recorded.ino),
+			self.length == recorded.length,
+			self.digest == recorded.digest,
+		]
+	}
+}
+
+fn on_disk(path: &Path) -> OnDisk {
+	use std::os::unix::fs::MetadataExt;
+	let metadata = std::fs::symlink_metadata(path).unwrap();
+	assert!(metadata.file_type().is_file(), "{path:?} is a regular file");
+	OnDisk {
+		dev: metadata.dev(),
+		ino: metadata.ino(),
+		links: metadata.nlink(),
+		length: metadata.len(),
+		digest: *blake3::hash(&std::fs::read(path).unwrap()).as_bytes(),
+	}
+}
+
+/// Another file with the same bytes takes this name. It is written beside the file that
+/// has the name while that file still exists, so the two are different inodes on every
+/// filesystem, and it takes the name by rename. Removing the name and writing the bytes
+/// back does not do this: a filesystem may hand the freed inode number straight back
+/// (ext4 does), and then nothing this workflow records tells the two files apart.
+fn put_another_file_with_the_same_bytes_at(path: &Path) -> (OnDisk, OnDisk) {
+	let before = on_disk(path);
+	let beside = path.with_extension("another");
+	std::fs::write(&beside, std::fs::read(path).unwrap()).unwrap();
+	let made = on_disk(&beside);
+	assert_ne!(
+		(made.dev, made.ino),
+		(before.dev, before.ino),
+		"another inode"
+	);
+	std::fs::rename(&beside, path).unwrap();
+	let after = on_disk(path);
+	assert_eq!(after, made, "the other file has the name");
+	(before, after)
+}
+
+/// The fixture the test above used before: the name removed and the same bytes written
+/// back. Whether that makes another inode number is the filesystem's choice. When it does,
+/// the removal fences, as for any other file. When the freed number comes straight back
+/// (ext4, once the entry is the file's only name), every field the removal recorded is equal
+/// again and it cannot tell. Today it then finishes as an ordinary resume would, disposing
+/// of bytes that are exactly the recorded ones; a stronger identity may one day refuse it.
+/// So that case is recorded with what was on disk, and only its safety is required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_removed_and_rewritten_with_its_bytes_fences_unless_its_inode_number_returns() {
+	for stop in [GcStop::BeforeUnlink, GcStop::AfterUnlink] {
+		let gc = reopen_gc_at(stop).await;
+		let recorded = gc.recorded_file().await;
+		let path = match stop {
+			GcStop::BeforeUnlink => gc.original(),
+			_ => gc.entry(),
+		};
+		let before = on_disk(&path);
+		assert_eq!(
+			before.names(&recorded),
+			[true; 3],
+			"{stop:?}: the recorded file"
+		);
+		let bytes = std::fs::read(&path).unwrap();
+		std::fs::remove_file(&path).unwrap();
+		std::fs::write(&path, bytes).unwrap();
+		let after = on_disk(&path);
+		assert_eq!(
+			after.names(&recorded)[1..],
+			[true; 2],
+			"{stop:?}: the same bytes"
+		);
+		let same_number = after.names(&recorded)[0];
+		eprintln!(
+			"gc-recreate stop={stop:?} name={:?} recorded=(dev {}, ino {}, length {}, revision {}) before=(dev {}, ino {}, links {}) after=(dev {}, ino {}, links {}) inode_number_returned={same_number}",
+			path.file_name().unwrap(),
+			recorded.dev,
+			recorded.ino,
+			recorded.length,
+			recorded.revision,
+			before.dev,
+			before.ino,
+			before.links,
+			after.dev,
+			after.ino,
+			after.links,
+		);
+		if same_number {
+			let first = gc.driver(gc.plain.clone()).drive_once().await;
+			eprintln!(
+				"gc-recreate stop={stop:?} disposition: drive_once={first:?} original_present={} entry_present={} removed_on_ring={} rows={}",
+				gc.original().exists(),
+				gc.entry().exists(),
+				gc.removed_on_ring().await,
+				gc.rows().await.len(),
+			);
+			// Nothing recorded tells this file from the recorded one. What is on record is
+			// what happened; what is required is only that it was safe: a valid resume to
+			// the end, or a fence that leaves the entry and the recovery state as they were.
+			match first {
+				Ok(()) => {
+					gc.finish(format!("{stop:?}: a returned inode number"))
+						.await
+				}
+				Err(error) => {
+					assert_eq!(error.kind(), ErrorKind::WouldBlock, "{stop:?}: {error}");
+					gc.assert_fences(gc.plain.clone()).await;
+					assert_eq!(on_disk(&path), after, "{stop:?}: the file is kept");
+				}
+			}
+		} else {
+			eprintln!("gc-recreate stop={stop:?} disposition: fenced");
+			gc.assert_fences(gc.plain.clone()).await;
+			assert_eq!(on_disk(&path), after, "{stop:?}: the other file is kept");
+		}
+		gc.close().await;
+	}
+}
+
+/// A GC removal's local steps after a reopen meet the same swap as the reservation
+/// cleanup's: after the entry's content was validated and before the lease, the entry's
+/// name is removed and other bytes of the recorded length are written back. On ext4 the
+/// freed inode number returns. The entry that was read is held, so the name no longer
+/// names it: the step is refused, the other file is kept, and the row stays where a
+/// recovery resumes from. Before disposal Complete is not sent; before the purge it has
+/// already applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gc_removal_refuses_other_bytes_of_the_recorded_length_after_its_validation() {
+	let mut wrong = Vec::new();
+	for (stop, stage) in [
+		(GcStop::AfterUnlink, 3_u8),
+		(GcStop::CompleteAppliedAnswerLost, 4),
+		(GcStop::PurgeAuthorizedEntryPresent, 4),
+	] {
+		let gc = reopen_gc_at(stop).await;
+		let entry = gc.entry();
+		let rows = gc.rows().await;
+		let on_ring = gc.removed_on_ring().await;
+		let entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*gc.mgr
+			.continuity_test_holds
+			.cleanup_validated_hold
+			.lock()
+			.unwrap() = Some((stage, entered.clone(), release.clone()));
+		let pass = {
+			let driver = gc.driver(gc.plain.clone());
+			tokio::spawn(async move { driver.drive_once().await })
+		};
+		tokio::time::timeout(Duration::from_secs(60), entered.acquire())
+			.await
+			.unwrap()
+			.unwrap()
+			.forget();
+		let before = on_disk(&entry);
+		let other = vec![0x5a_u8; before.length as usize];
+		std::fs::remove_file(&entry).unwrap();
+		std::fs::write(&entry, &other).unwrap();
+		let after = on_disk(&entry);
+		assert_ne!(after.digest, before.digest, "other bytes");
+		assert_eq!(after.length, before.length, "the recorded length");
+		let same_number = (after.dev, after.ino) == (before.dev, before.ino);
+		release.add_permits(8);
+		let outcome = pass.await.unwrap();
+		let kept = std::fs::read(&entry).is_ok_and(|bytes| bytes == other);
+		eprintln!(
+			"gc-same-length-removal stop={stop:?} stage={stage} before=(dev {}, ino {}, links {}) after=(dev {}, ino {}, links {}) inode_number_returned={same_number} drive_once={outcome:?} entry_holds_other_bytes={kept} rows_unchanged={} removed_on_ring={}",
+			before.dev,
+			before.ino,
+			before.links,
+			after.dev,
+			after.ino,
+			after.links,
+			gc.rows().await == rows,
+			gc.removed_on_ring().await,
+		);
+		let mut check = |holds: bool, what: &str| {
+			if !holds {
+				wrong.push(format!(
+					"{stop:?} (inode number returned: {same_number}): {what}"
+				));
+			}
+		};
+		check(
+			outcome
+				.as_ref()
+				.is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
+			"the pass was not refused",
+		);
+		check(kept, "the entry is not kept");
+		check(gc.rows().await == rows, "the recovery record moved");
+		check(
+			gc.removed_on_ring().await == on_ring,
+			"the ring's removed state changed",
+		);
+		if stop == GcStop::AfterUnlink {
+			check(
+				!on_ring,
+				"Complete had been sent before the disposal finished",
+			);
+		} else {
+			check(on_ring, "Complete had applied before this stage");
+		}
+		*gc.mgr
+			.continuity_test_holds
+			.cleanup_validated_hold
+			.lock()
+			.unwrap() = None;
+		gc.close().await;
+	}
+	assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// After a reopen at `RunDropped`, with Complete not yet sent, nothing is held: the entry's
+/// content is read again before Complete goes. The entry's name removed and other bytes of
+/// the recorded length written back carries the recorded numbers again where the freed
+/// inode number returns (ext4), and only its content says it is another file. Complete is
+/// not sent for it, and it is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn complete_is_not_sent_after_a_reopen_for_other_bytes_of_the_recorded_length() {
+	for stop in [GcStop::RunDroppedReserved, GcStop::CompleteUnsent] {
+		let gc = reopen_gc_at(stop).await;
+		let entry = gc.entry();
+		let before = on_disk(&entry);
+		let other = vec![0x5a_u8; before.length as usize];
+		std::fs::remove_file(&entry).unwrap();
+		std::fs::write(&entry, &other).unwrap();
+		let after = on_disk(&entry);
+		eprintln!(
+			"gc-same-length-reopen stop={stop:?} before=(dev {}, ino {}, links {}) after=(dev {}, ino {}, links {}) inode_number_returned={}",
+			before.dev,
+			before.ino,
+			before.links,
+			after.dev,
+			after.ino,
+			after.links,
+			(after.dev, after.ino) == (before.dev, before.ino),
+		);
+		assert!(
+			!gc.removed_on_ring().await,
+			"{stop:?}: Complete had not been sent"
+		);
+		gc.assert_fences(gc.plain.clone()).await;
+		assert!(!gc.removed_on_ring().await, "{stop:?}: Complete was sent");
+		assert_eq!(std::fs::read(&entry).unwrap(), other, "{stop:?}: kept");
+		gc.close().await;
+	}
+}
+
+/// Complete's submission binds the entry's name to the file that was validated, after
+/// everything prepared for the send. Here a recovery at `RunDropped` has validated its
+/// entry and reached the send when the entry loses its name (moved away, or another file
+/// with the same bytes renamed over it). The held descriptor keeps the validated inode
+/// alive; the name no longer names it. No Complete goes out. With the name back, the
+/// ordinary recovery sends it and the removal finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_sends_no_complete_for_an_entry_that_lost_its_name() {
+	for (stop, another_file) in [
+		(GcStop::RunDroppedReserved, false),
+		(GcStop::CompleteUnsent, false),
+		(GcStop::CompleteUnsent, true),
+	] {
+		let gc = reopen_gc_at(stop).await;
+		let entry = gc.entry();
+		let away = entry.with_extension("away");
+		let view = ForgedView::new(gc.plain.clone(), |_| {});
+		let entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*gc.mgr
+			.continuity_test_holds
+			.cleanup_validated_hold
+			.lock()
+			.unwrap() = Some((5, entered.clone(), release.clone()));
+		let pass = {
+			let driver = gc.driver(view.clone());
+			tokio::spawn(async move { driver.drive_once().await })
+		};
+		tokio::time::timeout(Duration::from_secs(60), entered.acquire())
+			.await
+			.unwrap()
+			.unwrap()
+			.forget();
+		let sent = view.submitted.load(Ordering::SeqCst);
+		let other = if another_file {
+			Some(put_another_file_with_the_same_bytes_at(&entry).1)
+		} else {
+			std::fs::rename(&entry, &away).unwrap();
+			None
+		};
+		release.add_permits(8);
+		let error = pass.await.unwrap().unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::WouldBlock, "{stop:?}: {error}");
+		assert_eq!(
+			view.submitted.load(Ordering::SeqCst),
+			sent,
+			"{stop:?}: a Complete went out for an entry that lost its name"
+		);
+		assert!(!gc.removed_on_ring().await, "{stop:?}: not removed");
+		*gc.mgr
+			.continuity_test_holds
+			.cleanup_validated_hold
+			.lock()
+			.unwrap() = None;
+		match other {
+			Some(other) => assert_eq!(on_disk(&entry), other, "{stop:?}: the other file is kept"),
+			None => {
+				// The ordinary recovery, with the entry under its name again.
+				std::fs::rename(&away, &entry).unwrap();
+				gc.driver(view.clone()).drive_once().await.unwrap();
+				assert!(
+					view.submitted.load(Ordering::SeqCst) > sent,
+					"{stop:?}: the ordinary recovery sends Complete"
+				);
+				assert!(gc.removed_on_ring().await, "{stop:?}: removed");
+				gc.finish(format!("{stop:?}: after its name came back"))
+					.await;
+			}
+		}
+		gc.close().await;
+	}
+}
+
+/// The same binding on the reservation cleanup's two sends: the live one, straight after
+/// its disposal, and the recovery one, from `RunDropped` with Complete marked and unsent.
+/// Each reaches its send, the entry is moved away, and no Complete goes out; with the name
+/// back the next pass, a recovery, sends it and the cleanup finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleanup_sends_no_complete_for_an_entry_that_lost_its_name() {
+	let (dir, mgr, cluster, committer, _driver) = ring_store_for_reservations("adr0743-send").await;
+	let view = ForgedView::new(committer.clone(), |_| {});
+	let driver = Arc::new(op_driver(&cluster, &mgr, view.clone()));
+	let index = mgr.require_op_index().unwrap();
+	let exposed = mgr.reserve_exposed_slab_ids(1).await.unwrap();
+	let slab = exposed[0].id();
+	std::fs::write(slab_path(&dir, slab), b"the recorded output bytes").unwrap();
+	drop(exposed);
+	driver.drive_once().await.unwrap();
+	for route in ["live", "recovery"] {
+		let entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*mgr.continuity_test_holds
+			.cleanup_validated_hold
+			.lock()
+			.unwrap() = Some((5, entered.clone(), release.clone()));
+		let pass = {
+			let driver = driver.clone();
+			tokio::spawn(async move { driver.drive_once().await })
+		};
+		tokio::time::timeout(Duration::from_secs(60), entered.acquire())
+			.await
+			.unwrap()
+			.unwrap()
+			.forget();
+		let Some(crate::storage::index::ReservedIdState::Cleaning { job_id, .. }) =
+			index.reserved_id_state(slab).await.unwrap()
+		else {
+			panic!("{route}: the cleanup has begun");
+		};
+		let entry = super::gc_disposal::gc_quarantine_path(&dir, slab, job_id);
+		let away = entry.with_extension("away");
+		let progress = index
+			.load_op_intents()
+			.await
+			.unwrap()
+			.iter()
+			.filter_map(|op| op.progress().cloned())
+			.collect::<Vec<_>>();
+		assert!(
+			matches!(
+				progress.as_slice(),
+				[crate::storage::index::OpProgress::RunDropped(Some(_))]
+			),
+			"{route}: at its send the run is dropped: {progress:?}"
+		);
+		let sent = view.submitted.load(Ordering::SeqCst);
+		std::fs::rename(&entry, &away).unwrap();
+		release.add_permits(8);
+		let error = pass.await.unwrap().unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::WouldBlock, "{route}: {error}");
+		assert_eq!(
+			view.submitted.load(Ordering::SeqCst),
+			sent,
+			"{route}: a Complete went out for an entry that lost its name"
+		);
+		assert!(
+			!removed_on_the_ring(&mgr, slab).await,
+			"{route}: not removed"
+		);
+		std::fs::rename(&away, &entry).unwrap();
+		*mgr.continuity_test_holds
+			.cleanup_validated_hold
+			.lock()
+			.unwrap() = None;
+	}
+	// The ordinary recovery: Complete goes out and the cleanup ends.
+	let sent = view.submitted.load(Ordering::SeqCst);
+	for _ in 0..4 {
+		driver.drive_once().await.unwrap();
+		if index.load_op_intents().await.unwrap().is_empty() {
+			break;
+		}
+	}
+	assert!(
+		view.submitted.load(Ordering::SeqCst) > sent,
+		"Complete was sent"
+	);
+	assert!(removed_on_the_ring(&mgr, slab).await, "removed on the ring");
+	assert!(
+		index.load_op_intents().await.unwrap().is_empty(),
+		"the cleanup ended"
+	);
+}
+
+/// A purge that found no entry validated none. An entry that appears before its lease was
+/// never read: it is not removed, and the purge is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_appearing_at_a_purge_that_validated_none_fences_and_is_kept() {
+	let gc = reopen_gc_at(GcStop::PurgeAuthorizedEntryGone).await;
+	let rows = gc.rows().await;
+	let entered = Arc::new(tokio::sync::Semaphore::new(0));
+	let release = Arc::new(tokio::sync::Semaphore::new(0));
+	*gc.mgr
+		.continuity_test_holds
+		.cleanup_validated_hold
+		.lock()
+		.unwrap() = Some((4, entered.clone(), release.clone()));
+	let pass = {
+		let driver = gc.driver(gc.plain.clone());
+		tokio::spawn(async move { driver.drive_once().await })
+	};
+	tokio::time::timeout(Duration::from_secs(60), entered.acquire())
+		.await
+		.unwrap()
+		.unwrap()
+		.forget();
+	assert!(!gc.entry().exists(), "no entry was there to validate");
+	std::fs::write(gc.entry(), b"something else").unwrap();
+	release.add_permits(8);
+	let error = pass.await.unwrap().unwrap_err();
+	assert_eq!(error.kind(), ErrorKind::WouldBlock, "{error}");
+	assert_eq!(std::fs::read(gc.entry()).unwrap(), b"something else");
+	assert_eq!(gc.rows().await, rows, "the row did not move");
+	*gc.mgr
+		.continuity_test_holds
+		.cleanup_validated_hold
+		.lock()
+		.unwrap() = None;
+	// With the stray entry gone again, the absent-entry recovery finishes as before.
+	std::fs::remove_file(gc.entry()).unwrap();
+	gc.finish("an absent entry at PurgeAuthorized").await;
+	gc.close().await;
+}
+
+/// The live route: a removal held at its disposal entry has read its original and holds
+/// it. The original's name removed and other bytes of the recorded length written back
+/// there is another file, whatever its inode number: the disposal is refused before any
+/// link, the other file is kept, and Complete is not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_gc_disposal_refuses_other_bytes_of_the_recorded_length_at_its_original() {
+	let dir = fresh_dir("t1-live-same-length");
+	let owner = DataDirectoryOwner::acquire_existing(&dir).unwrap();
+	let mgr =
+		SlabManager::initialize_new_store_with_owner(gc_owned_test_config(&dir), owner.clone())
+			.await
+			.unwrap();
+	// DC-251: this GC store serves node 1 before its seed names a compaction owner.
+	mgr.bind_control_node(FIXTURE_NODE).unwrap();
+	let (slab_id, _key) = seed_small_retired_gc_slab(&mgr).await;
+	let cluster = control_cluster_observing(&[(1, &mgr)]).await;
+	register_owner(&cluster.nodes[0], &mgr).await;
+	seed_ring_keysets(&cluster.state_machines, &[&mgr]).await;
+	let committer = WatchesRemoval::new(&cluster, &mgr, &dir);
+	let (entered, release) = hold_gc_disposal_entry(&mgr);
+	let sweep = {
+		let (mgr, committer) = (mgr.clone(), committer.clone());
+		tokio::spawn(async move {
+			mgr.sweep_lsm_delete_pending_once_via_control_ring(&new_gc(&mgr), committer.as_ref())
+				.await
+		})
+	};
+	tokio::time::timeout(Duration::from_secs(60), entered.acquire())
+		.await
+		.unwrap()
+		.unwrap()
+		.forget();
+	let original = slab_path(&dir, slab_id);
+	let before = on_disk(&original);
+	let other = vec![0x5a_u8; before.length as usize];
+	std::fs::remove_file(&original).unwrap();
+	std::fs::write(&original, &other).unwrap();
+	let after = on_disk(&original);
+	eprintln!(
+		"gc-same-length-live before=(dev {}, ino {}, links {}) after=(dev {}, ino {}, links {}) inode_number_returned={}",
+		before.dev,
+		before.ino,
+		before.links,
+		after.dev,
+		after.ino,
+		after.links,
+		(after.dev, after.ino) == (before.dev, before.ino),
+	);
+	release.add_permits(8);
+	let outcome = tokio::time::timeout(Duration::from_secs(60), sweep)
+		.await
+		.expect("the stage ends")
+		.unwrap();
+	assert!(outcome.is_err(), "{outcome:?}");
+	assert!(
+		committer.seen.lock().unwrap().is_none(),
+		"Complete was sent"
+	);
+	assert_eq!(
+		std::fs::read(&original).unwrap(),
+		other,
+		"the other file is kept"
+	);
+	assert!(
+		std::fs::read_dir(&*dir).unwrap().all(|entry| !entry
+			.unwrap()
+			.file_name()
+			.to_string_lossy()
+			.starts_with("gc-quarantine-")),
+		"no quarantine entry was made"
+	);
+	let _ = tokio::time::timeout(Duration::from_secs(5), owner.close(Duration::from_secs(2))).await;
 }
 
 /// The same inode with other bytes is not the recorded file either.
@@ -64641,6 +65338,7 @@ async fn a_cleanup_whose_reservation_disagrees_moves_nothing() {
 						ownership,
 					)
 					.await
+					.map(|(ownership, _held)| ownership)
 				}
 				.map(drop)
 			}
@@ -75922,6 +76620,12 @@ impl SyncOwedGc {
 }
 
 async fn sync_owed_gc(tag: &str) -> SyncOwedGc {
+	owed_gc(tag, false).await
+}
+
+/// `unlink_owed`: the removal's unlink of the original itself fails, so the original is
+/// still at its name and the release owes the unlink, not only its sync.
+async fn owed_gc(tag: &str, unlink_owed: bool) -> SyncOwedGc {
 	let dir = fresh_dir(tag);
 	let owner = DataDirectoryOwner::acquire_existing(&dir).unwrap();
 	let faults = Arc::new(FaultyFileOps::new(dir.to_path_buf()).unwrap());
@@ -75976,20 +76680,44 @@ async fn sync_owed_gc(tag: &str) -> SyncOwedGc {
 		slab_id,
 		identity: (0, 0),
 	};
-	for _ in 0..3 {
-		gc.faults.inject(gc.fail_sync());
+	if unlink_owed {
+		// Every try of the release's unlink fails (ADR 0131 D5 tries three times).
+		for _ in 0..3 {
+			gc.faults.inject(
+				InjectedFault::on(
+					FaultOp::Unlink,
+					FaultAction::Error {
+						kind: ErrorKind::Other,
+						message: "injected slab unlink failure".into(),
+					},
+				)
+				.for_path(slab_path(&gc.dir, slab_id)),
+			);
+		}
+	} else {
+		for _ in 0..3 {
+			gc.faults.inject(gc.fail_sync());
+		}
 	}
 	release.add_permits(1);
 	let swept = tokio::time::timeout(Duration::from_secs(60), sweep)
 		.await
 		.expect("the sweep ends")
 		.unwrap();
-	assert!(swept.is_err(), "the GC route propagates the failed sync");
-	assert!(
-		!slab_path(&gc.dir, slab_id).exists(),
-		"premise: the unlink stands"
-	);
-	assert_eq!(gc.phase(), Some("sync_owed"));
+	assert!(swept.is_err(), "the GC route propagates the failure");
+	if unlink_owed {
+		assert!(
+			slab_path(&gc.dir, slab_id).exists(),
+			"premise: the original is still at its name"
+		);
+		assert_eq!(gc.phase(), Some("owed"));
+	} else {
+		assert!(
+			!slab_path(&gc.dir, slab_id).exists(),
+			"premise: the unlink stands"
+		);
+		assert_eq!(gc.phase(), Some("sync_owed"));
+	}
 	gc.identity = gc
 		.mgr
 		.local_files
@@ -76026,6 +76754,46 @@ async fn a_gc_resume_settles_the_sync_its_unlink_owed_together_with_its_progress
 	gc.drive_until_advanced("the healthy resume").await;
 	gc.assert_never_advanced_with_its_release_left("the healthy resume")
 		.await;
+	gc.close().await;
+}
+
+/// ADR 0743: the release a GC resume settles may be the original's own unlink. The
+/// original is at its name when the resume looks first and gone once the release is
+/// settled; whether it is there is decided after the settlement, so the removal goes on
+/// from its quarantine entry and every drive succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gc_resume_goes_on_after_the_release_it_settles_unlinks_the_original() {
+	let gc = owed_gc("gc-resume-unlink-owed", true).await;
+	let original = slab_path(&gc.dir, gc.slab_id);
+	assert!(original.exists());
+	gc.drive_until_advanced("the resume that settles the owed unlink")
+		.await;
+	assert!(
+		!original.exists(),
+		"the settled release unlinked the original"
+	);
+	gc.assert_never_advanced_with_its_release_left("the resume that settles the owed unlink")
+		.await;
+	gc.close().await;
+}
+
+/// The same resume with another file at the original's name: the same bytes, another
+/// inode. It is not the recorded file, the removal does not go on, and it is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gc_resume_with_an_owed_unlink_fences_on_another_file_at_the_original() {
+	let gc = owed_gc("gc-resume-unlink-owed-other", true).await;
+	let original = slab_path(&gc.dir, gc.slab_id);
+	let (_, other) = put_another_file_with_the_same_bytes_at(&original);
+	for _ in 0..3 {
+		let error = gc
+			.driver()
+			.drive_once()
+			.await
+			.expect_err("another file at the original's name is not disposed of");
+		eprintln!("gc-owed-unlink-other drive_once={error:?}");
+	}
+	assert_eq!(on_disk(&original), other, "the other file is kept");
+	assert!(gc.recorded().await, "the progress is kept");
 	gc.close().await;
 }
 

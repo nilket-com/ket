@@ -10918,8 +10918,9 @@ fn every_slab_path_installer_uses_a_fresh_id_or_links_without_replacing() {
 			("manager.rs".to_string(), 7),
 			// GC's identity read, its exclusive recheck and its quarantine link's
 			// source, a resume's original and a finished removal's absence check: all
-			// existing files, none installed at a slab path.
-			("gc_disposal.rs".to_string(), 5),
+			// existing files, none installed at a slab path. ADR 0743 adds the comparison
+			// of the original's name with the held file before its unlink: a stat.
+			("gc_disposal.rs".to_string(), 6),
 			// Fresh output paths, identity-only reads, and intent-guarded cleanup.
 			// Control output recovery and input capture add read-only identity checks.
 			("lsm_driver.rs".to_string(), 12),

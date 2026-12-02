@@ -775,8 +775,10 @@ pub(super) struct TestHolds {
 		std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
 	/// At a GC removal's disposal entry: the intent and the file identity are
 	/// captured, and no exclusion, authority check or local effect has happened.
-	/// After a reservation cleanup's file was validated: stage 1 before its disposal,
-	/// stage 2 before its purge.
+	/// After a recorded file's content was validated and before the lease: a reservation
+	/// cleanup's disposal (stage 1) and purge (stage 2), and a GC removal's resumed disposal
+	/// (stage 3) and purge (stage 4). Stage 5 is Complete's submission on every route, before
+	/// the entry's name is bound to the held file.
 	pub(super) cleanup_validated_hold:
 		std::sync::Mutex<Option<(u8, Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
 	/// Holds a deferred open before it starts, and fails one attempt of it.

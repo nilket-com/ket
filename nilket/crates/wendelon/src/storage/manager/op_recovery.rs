@@ -382,22 +382,29 @@ impl SlabManager {
 			}
 			// The same key and digest, whichever side of its first submission it is on.
 			(ViewOutcome::None, Some(OpProgress::RunDropped(file))) => {
-				if let Some(file) = &file {
-					super::gc_disposal::gc_require_recorded_inode(
-						&super::gc_disposal::gc_quarantine_path(
-							&self.config.dir,
-							slab_id,
-							remove.job_id,
-						),
-						file,
-					)?;
-				}
+				// A reopen holds no evidence: the entry's content is read again, and the
+				// entry that was read is held until Complete has been sent for it. Its name
+				// is bound to it at the send, after the preparation below.
+				let quarantine = super::gc_disposal::gc_quarantine_path(
+					&self.config.dir,
+					slab_id,
+					remove.job_id,
+				);
+				let held = match &file {
+					Some(file) => {
+						Some(super::gc_disposal::RecordedFile::verify(&quarantine, file).await?)
+					}
+					None => None,
+				};
 				committer.preflight(key.owner).await?;
 				let ticket = match loaded {
 					LoadedOp::Submittable(ticket) => ticket,
 					LoadedOp::Reserved(reserved) => index.mark_may_be_submitted(reserved).await?,
 				};
-				Self::require_gc_applied(committer.submit_op(&ticket).await?)
+				Self::require_gc_applied(
+					self.gc_submit_complete(committer, &ticket, held.as_ref(), &quarantine)
+						.await?,
+				)
 			}
 			(ViewOutcome::None, _) => Err(fenced(format!(
 				"removal {} has no decision at {phase:?}; it remains fenced",
@@ -452,7 +459,7 @@ impl SlabManager {
 				key.op_seq
 			)));
 		}
-		let file = self.gc_read_original_identity(slab_id).await?;
+		let held = self.gc_read_original_identity(slab_id).await?;
 		tokio::spawn(self.clone().gc_dispose_run(
 			remove,
 			key,
@@ -460,7 +467,7 @@ impl SlabManager {
 			expected,
 			run,
 			intent,
-			file,
+			held,
 			ownership,
 		))
 		.await

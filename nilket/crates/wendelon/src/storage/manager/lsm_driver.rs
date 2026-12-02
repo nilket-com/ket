@@ -4971,7 +4971,8 @@ impl SlabManager {
 			// detached: an aborted sweep cannot release its exclusion or authority
 			// while filesystem work it started is still to come.
 			let remove = reserved.remove_command()?;
-			let file = self.gc_read_original_identity(slab_id).await?;
+			let held = self.gc_read_original_identity(slab_id).await?;
+			let file = held.as_ref().map(|held| held.identity().clone());
 			let snapshot = tokio::spawn(self.clone().gc_dispose_run(
 				remove.clone(),
 				reserved.key(),
@@ -4979,15 +4980,29 @@ impl SlabManager {
 				expected.clone(),
 				expected_run.clone(),
 				intent,
-				file.clone(),
+				held,
 				ownership,
 			))
 			.await
 			.map_err(Error::other)??;
-			let (snapshot, ownership) = snapshot;
+			let (snapshot, ownership, held) = snapshot;
 			gc_worker.observe_manifest_snapshot(&snapshot);
 			let ticket = reserved.into_ticket(index).await?;
-			Self::require_gc_applied(committer.submit_op(&ticket).await?)?;
+			// Complete is sent for the entry this open disposed of and still holds.
+			Self::require_gc_applied(
+				self.gc_submit_complete(
+					committer,
+					&ticket,
+					held.as_ref(),
+					&super::gc_disposal::gc_quarantine_path(
+						&self.config.dir,
+						slab_id,
+						remove.job_id,
+					),
+				)
+				.await?,
+			)?;
+			drop(held);
 			tokio::spawn(self.clone().gc_finish_removal(
 				remove,
 				ticket,

@@ -3,7 +3,7 @@
 //! id was never exposed; anything else takes T1, and nothing revives a burned id.
 
 use super::gc_disposal::{
-	gc_quarantine_path, gc_require_recorded_content, gc_require_recorded_inode,
+	RecordedFile, gc_path_present, gc_quarantine_path, gc_recorded_file_named,
 };
 use super::*;
 use crate::consensus::slab_ops::SlabRejection;
@@ -381,22 +381,18 @@ impl SlabManager {
 		path: &Path,
 		id: SlabId,
 	) -> std::io::Result<AbandonedOutput> {
-		use std::os::unix::fs::MetadataExt;
-		let metadata = std::fs::symlink_metadata(path)?;
-		let (length, digest) = hash_file(path).await?;
+		// One descriptor gives the inode and the bytes that are recorded, and it is held
+		// while that file is given its abandoned name and loses this one.
+		let held = RecordedFile::read(path, 0, None).await?;
 		let moved = abandoned_output_path(&self.config.dir, id);
 		self.file_ops.link_no_replace(path, &moved).await?;
+		held.require_at(&moved)?;
 		fsync_parent_dir(self.file_ops.as_ref(), &moved).await?;
+		held.require_at(path)?;
 		self.file_ops.unlink(path).await?;
 		fsync_parent_dir(self.file_ops.as_ref(), path).await?;
 		Ok(AbandonedOutput {
-			file: Some(GcFileIdentity {
-				length,
-				digest,
-				revision: 0,
-				dev: metadata.dev(),
-				ino: metadata.ino(),
-			}),
+			file: Some(held.identity().clone()),
 			relocated: true,
 		})
 	}
@@ -406,19 +402,11 @@ impl SlabManager {
 		&self,
 		moved: &Path,
 	) -> std::io::Result<AbandonedOutput> {
-		use std::os::unix::fs::MetadataExt;
-		let metadata = std::fs::symlink_metadata(moved)?;
-		let (length, digest) = hash_file(moved).await?;
+		let held = RecordedFile::read(moved, 0, None).await?;
 		// Its directory entry may be all a crash left undurable.
 		fsync_parent_dir(self.file_ops.as_ref(), moved).await?;
 		Ok(AbandonedOutput {
-			file: Some(GcFileIdentity {
-				length,
-				digest,
-				revision: 0,
-				dev: metadata.dev(),
-				ino: metadata.ino(),
-			}),
+			file: Some(held.identity().clone()),
 			relocated: true,
 		})
 	}
@@ -427,7 +415,6 @@ impl SlabManager {
 	/// itself: every durable reference is reconciled first. A run or an intent that
 	/// names this id means it is not this path's to clean up.
 	pub(super) async fn reconcile_exposed_without_owner(&self, id: SlabId) -> std::io::Result<()> {
-		use std::os::unix::fs::MetadataExt;
 		let index = self.require_op_index()?;
 		let durable = index.load_snapshot().await?;
 		let named_by_intent = durable.lsm_install_intents.iter().any(|intent| {
@@ -466,16 +453,7 @@ impl SlabManager {
 					format!("exposed id {id} names something that is not a file"),
 				));
 			}
-			Ok(metadata) => {
-				let (length, digest) = hash_file(&path).await?;
-				Some(GcFileIdentity {
-					length,
-					digest,
-					revision: 0,
-					dev: metadata.dev(),
-					ino: metadata.ino(),
-				})
-			}
+			Ok(_) => Some(RecordedFile::read(&path, 0, None).await?.identity().clone()),
 		};
 		// Serialized with reacquisition: one of the two owns this id. The scan above
 		// proves nothing about now, so liveness and the row are both decided here. The
@@ -653,17 +631,22 @@ impl SlabManager {
 				if let Some(LoadedOp::Submittable(claim)) = claim_row {
 					index.hand_off_op(claim.key(), claim.digest(), None).await?;
 				}
-				if let Some(file) = &file {
-					gc_require_recorded_inode(
-						&gc_quarantine_path(&self.config.dir, id, job_id),
-						file,
-					)?;
-				}
+				// A reopen holds no evidence: the entry's content is read again, and the
+				// entry that was read is held until Complete has been sent for it. Its name
+				// is bound to it at the send, after the preparation below.
+				let quarantine = gc_quarantine_path(&self.config.dir, id, job_id);
+				let held = match &file {
+					Some(file) => Some(RecordedFile::verify(&quarantine, file).await?),
+					None => None,
+				};
 				let ticket = match complete_row.clone() {
 					LoadedOp::Submittable(ticket) => ticket,
 					LoadedOp::Reserved(reserved) => index.mark_may_be_submitted(reserved).await?,
 				};
-				match committer.submit_op(&ticket).await? {
+				match self
+					.gc_submit_complete(committer, &ticket, held.as_ref(), &quarantine)
+					.await?
+				{
 					VerifiedReceipt::Applied { .. } => Ok(()),
 					VerifiedReceipt::Rejected { reason, .. } => {
 						fence(format!("Complete was rejected {reason:?}"))
@@ -796,7 +779,7 @@ impl SlabManager {
 			slab_path(&self.config.dir, id)
 		};
 		let file = output.file;
-		let ownership = tokio::spawn(self.clone().cleanup_dispose(
+		let (ownership, held) = tokio::spawn(self.clone().cleanup_dispose(
 			id,
 			job_id,
 			claim,
@@ -809,7 +792,17 @@ impl SlabManager {
 		.await
 		.map_err(Error::other)??;
 		let ticket = index.mark_may_be_submitted(complete).await?;
-		match committer.submit_op(&ticket).await? {
+		// Complete is sent for the entry this open disposed of and still holds.
+		let sent = self
+			.gc_submit_complete(
+				committer,
+				&ticket,
+				held.as_ref(),
+				&gc_quarantine_path(&self.config.dir, id, job_id),
+			)
+			.await?;
+		drop(held);
+		match sent {
 			VerifiedReceipt::Applied { .. } => {}
 			VerifiedReceipt::Rejected { reason, .. } => {
 				return Err(Error::new(
@@ -840,14 +833,15 @@ impl SlabManager {
 		original: PathBuf,
 		file: Option<GcFileIdentity>,
 		ownership: OpOwnership,
-	) -> std::io::Result<OpOwnership> {
+	) -> std::io::Result<(OpOwnership, Option<RecordedFile>)> {
 		let index = self.require_op_index()?;
 		let slab = claim.key().owner.slab(id);
-		// Content first, from the inode it names and outside the lease: this can be a
-		// whole slab. The same inode is rechecked under the lease and the locks.
-		if let Some(file) = &file {
-			gc_require_recorded_content(&original, file).await?;
-		}
+		// Content first and outside the lease: this can be a whole slab. The file that was
+		// read is held, and each name is compared with it under the lease and the locks.
+		let held = match &file {
+			Some(file) => Some(RecordedFile::verify(&original, file).await?),
+			None => None,
+		};
 		#[cfg(test)]
 		self.pause_cleanup_validated_for_test(1).await;
 		let lease = match self.canonical_tier_source.get() {
@@ -881,16 +875,23 @@ impl SlabManager {
 			digest: complete_digest,
 			progress,
 		};
-		if let Some(file) = &file {
-			gc_require_recorded_inode(&original, file)?;
+		if let Some(held) = &held {
+			held.require_at(&original)?;
 			index
-				.advance_op_progress(progress(OpProgress::QuarantineRecorded(file.clone())), None)
+				.advance_op_progress(
+					progress(OpProgress::QuarantineRecorded(held.identity().clone())),
+					None,
+				)
 				.await?;
 			let quarantine = gc_quarantine_path(&self.config.dir, id, job_id);
+			held.require_at(&original)?;
 			self.file_ops
 				.link_no_replace(&original, &quarantine)
 				.await?;
+			// The entry just made is the held file, or nothing further is done to either.
+			held.require_at(&quarantine)?;
 			fsync_parent_dir(self.file_ops.as_ref(), &quarantine).await?;
+			held.require_at(&original)?;
 			self.file_ops.unlink(&original).await?;
 			fsync_parent_dir(self.file_ops.as_ref(), &original).await?;
 		}
@@ -899,7 +900,9 @@ impl SlabManager {
 			.await?;
 		index.hand_off_op(claim.key(), claim.digest(), None).await?;
 		drop(lease);
-		Ok(ownership)
+		// The held file goes back with the result: it is this open's evidence of the
+		// quarantine entry until Complete is sent.
+		Ok((ownership, held))
 	}
 
 	/// Holding its exclusions, before any effect: this id's cleanup is this job, this claim,
@@ -956,22 +959,15 @@ impl SlabManager {
 		let index = self.require_op_index()?;
 		let slab = claim.key().owner.slab(id);
 		let quarantine = gc_quarantine_path(&self.config.dir, id, job_id);
-		let present = |path: &Path| -> std::io::Result<bool> {
-			match std::fs::symlink_metadata(path) {
-				Ok(_) => {
-					gc_require_recorded_inode(path, &file)?;
-					Ok(true)
-				}
-				Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-				Err(error) => Err(error),
-			}
-		};
-		let readable = if present(&quarantine)? {
+		// Content first and outside the lease, from whichever name carries the recorded
+		// numbers; the file that was read is held, and the names are compared with it under
+		// the lease and the locks.
+		let readable = if gc_recorded_file_named(&quarantine, &file)? {
 			&quarantine
 		} else {
 			&original
 		};
-		gc_require_recorded_content(readable, &file).await?;
+		let held = RecordedFile::verify(readable, &file).await?;
 		let lease = match self.canonical_tier_source.get() {
 			Some(source) => Some(source.read().await?),
 			None => None,
@@ -999,14 +995,16 @@ impl SlabManager {
 			Some(&file),
 		)
 		.await?;
-		let has_original = present(&original)?;
-		if !present(&quarantine)? {
+		let has_original = held.present_at(&original)?;
+		if !held.present_at(&quarantine)? {
 			self.file_ops
 				.link_no_replace(&original, &quarantine)
 				.await?;
+			held.require_at(&quarantine)?;
 		}
 		fsync_parent_dir(self.file_ops.as_ref(), &quarantine).await?;
 		if has_original {
+			held.require_at(&original)?;
 			self.file_ops.unlink(&original).await?;
 		}
 		fsync_parent_dir(self.file_ops.as_ref(), &original).await?;
@@ -1039,22 +1037,23 @@ impl SlabManager {
 	) -> std::io::Result<()> {
 		let index = self.require_op_index()?;
 		let quarantine = gc_quarantine_path(&self.config.dir, id, job_id);
-		let present = |path: &Path| -> std::io::Result<bool> {
-			match std::fs::symlink_metadata(path) {
-				Ok(_) => Ok(true),
-				Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-				Err(error) => Err(error),
-			}
-		};
-		match &phase {
+		// Content first and outside the lease; the entry that was read is held, and its name
+		// is compared with it under the lease. Nothing is held where no entry was read.
+		let held = match &phase {
 			OpProgress::RunDropped(Some(file)) => {
-				gc_require_recorded_content(&quarantine, file).await?;
+				Some(RecordedFile::verify(&quarantine, file).await?)
 			}
-			OpProgress::PurgeAuthorized(file) if present(&quarantine)? => {
-				gc_require_recorded_content(&quarantine, file).await?;
+			OpProgress::PurgeAuthorized(file) if gc_path_present(&quarantine)? => {
+				Some(RecordedFile::verify(&quarantine, file).await?)
 			}
-			_ => {}
-		}
+			_ => None,
+		};
+		let not_recorded = || {
+			Error::new(
+				ErrorKind::WouldBlock,
+				"a cleanup's entry is not the one it validated; it remains fenced",
+			)
+		};
 		#[cfg(test)]
 		self.pause_cleanup_validated_for_test(2).await;
 		let lease = match self.canonical_tier_source.get() {
@@ -1096,21 +1095,26 @@ impl SlabManager {
 		let purge = match phase {
 			OpProgress::RunDropped(None) => None,
 			OpProgress::RunDropped(Some(file)) => {
-				gc_require_recorded_inode(&quarantine, &file)?;
+				held.as_ref()
+					.ok_or_else(not_recorded)?
+					.require_at(&quarantine)?;
 				index
 					.advance_op_progress(update(OpProgress::PurgeAuthorized(file.clone())), None)
 					.await?;
 				Some((file, true))
 			}
 			OpProgress::PurgeAuthorized(file) => {
-				let here = present(&quarantine)?;
-				if here {
-					gc_require_recorded_inode(&quarantine, &file)?;
-				}
+				let here = match &held {
+					Some(held) => held.present_at(&quarantine)?,
+					// No entry was there to read. One that is here now was never
+					// validated, and is not this pass's to remove.
+					None if gc_path_present(&quarantine)? => return Err(not_recorded()),
+					None => false,
+				};
 				Some((file, here))
 			}
 			OpProgress::Purged(_) => {
-				if present(&quarantine)? {
+				if gc_path_present(&quarantine)? {
 					return Err(Error::new(
 						ErrorKind::WouldBlock,
 						"a purged cleanup's entry is back; it remains fenced",
@@ -1127,6 +1131,10 @@ impl SlabManager {
 		};
 		if let Some((file, here)) = purge {
 			if here {
+				// The name is compared with the held entry once more, at the unlink.
+				held.as_ref()
+					.ok_or_else(not_recorded)?
+					.require_at(&quarantine)?;
 				self.file_ops.unlink(&quarantine).await?;
 			}
 			fsync_parent_dir(self.file_ops.as_ref(), &quarantine).await?;
@@ -1144,16 +1152,4 @@ impl SlabManager {
 /// reopen discovers, as a staged maintenance replacement is.
 pub(super) fn abandoned_output_path(dir: &Path, id: SlabId) -> PathBuf {
 	dir.join(format!("abandoned-output-{:016x}.wnd", id.get()))
-}
-
-async fn hash_file(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
-	let path = path.to_path_buf();
-	tokio::task::spawn_blocking(move || {
-		let mut file = std::fs::File::open(&path)?;
-		let mut hasher = blake3::Hasher::new();
-		let length = std::io::copy(&mut file, &mut hasher)?;
-		Ok::<_, Error>((length, *hasher.finalize().as_bytes()))
-	})
-	.await
-	.map_err(Error::other)?
 }

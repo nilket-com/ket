@@ -19,8 +19,19 @@ pub(super) fn gc_quarantine_path(dir: &Path, slab_id: SlabId, job_id: Compaction
 	))
 }
 
-/// This entry still names the inode and length this workflow recorded.
-pub(super) fn gc_require_recorded_inode(path: &Path, file: &GcFileIdentity) -> std::io::Result<()> {
+fn not_the_recorded_file() -> Error {
+	Error::new(
+		ErrorKind::WouldBlock,
+		"a GC file is missing or is not the recorded file; it remains fenced",
+	)
+}
+
+/// This name carries the device, inode number and length this workflow recorded. A
+/// necessary condition, used to choose which name to read, and nothing more: an inode
+/// number names a file only while a name or an open descriptor holds that inode, and a
+/// freed number may be given to the next file made. What authorizes a step is a
+/// `RecordedFile`.
+fn gc_require_recorded_inode(path: &Path, file: &GcFileIdentity) -> std::io::Result<()> {
 	use std::os::unix::fs::MetadataExt;
 	let same = std::fs::symlink_metadata(path).is_ok_and(|metadata| {
 		metadata.file_type().is_file()
@@ -28,48 +39,149 @@ pub(super) fn gc_require_recorded_inode(path: &Path, file: &GcFileIdentity) -> s
 			&& metadata.len() == file.length
 	});
 	if !same {
-		return Err(Error::new(
-			ErrorKind::WouldBlock,
-			"a GC file is missing or is not the recorded file; it remains fenced",
-		));
+		return Err(not_the_recorded_file());
 	}
 	Ok(())
 }
 
-/// This entry's bytes are the ones recorded, read from the inode the recheck under
-/// the lease will compare.
-pub(super) async fn gc_require_recorded_content(
-	path: &Path,
-	file: &GcFileIdentity,
-) -> std::io::Result<()> {
-	use std::os::unix::fs::MetadataExt;
-	let (path, file) = (path.to_path_buf(), file.clone());
-	tokio::task::spawn_blocking(move || {
-		let mismatch = || {
-			Error::new(
-				ErrorKind::WouldBlock,
-				"a GC file is missing or is not the recorded file; it remains fenced",
-			)
-		};
-		let mut opened = std::fs::File::open(&path).map_err(|_| mismatch())?;
-		let metadata = opened.metadata()?;
-		if (metadata.dev(), metadata.ino()) != (file.dev, file.ino) {
-			return Err(mismatch());
-		}
-		let mut hasher = blake3::Hasher::new();
-		let length = std::io::copy(&mut opened, &mut hasher)?;
-		if length != file.length || *hasher.finalize().as_bytes() != file.digest {
-			return Err(mismatch());
+/// A file whose bytes were read through the descriptor kept here and are the ones its
+/// identity says (ADR 0697 §6.1, ADR 0743). While the descriptor is open its inode cannot
+/// be freed, so no other file can take its number: a name that carries this descriptor's
+/// device and inode number names this very file. That is what the comparison under the
+/// lease rests on, and why every local step on a recorded file is given one of these and
+/// keeps it until its I/O is done.
+///
+/// What it does not see: bytes changed in place through the same inode after they were
+/// read, and a name changed between a comparison here and the system call that follows
+/// it. The store's own writers are kept away from both by the exclusion each step holds;
+/// a writer that bypasses that exclusion is not.
+///
+/// Evidence does not outlive its open: a reopened store reads the content again.
+pub(super) struct RecordedFile {
+	opened: std::fs::File,
+	identity: GcFileIdentity,
+}
+
+impl RecordedFile {
+	/// Opens `path` itself: a symlink there is refused, not followed, and a FIFO does not
+	/// block the open. The caller then requires a regular file, before it reads anything.
+	fn open(path: &Path) -> std::io::Result<std::fs::File> {
+		use std::os::unix::fs::OpenOptionsExt;
+		std::fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+			.open(path)
+	}
+
+	/// What is at `path` now, for a record: one descriptor gives the inode and the bytes.
+	/// `owned` is the identity of a descriptor the store already owns for this file, when
+	/// it has one: anything else at the path is refused before a byte is read.
+	pub(super) async fn read(
+		path: &Path,
+		revision: u64,
+		owned: Option<(u64, u64)>,
+	) -> std::io::Result<Self> {
+		use std::os::unix::fs::MetadataExt;
+		let path = path.to_path_buf();
+		tokio::task::spawn_blocking(move || {
+			let opened = Self::open(&path)?;
+			let metadata = opened.metadata()?;
+			if !metadata.file_type().is_file() {
+				return Err(Error::new(
+					ErrorKind::WouldBlock,
+					"a GC file's name does not hold a regular file; it remains fenced",
+				));
+			}
+			if owned.is_some_and(|owned| owned != (metadata.dev(), metadata.ino())) {
+				return Err(Error::new(
+					ErrorKind::InvalidData,
+					"GC slab path does not name its owned file",
+				));
+			}
+			let mut hasher = blake3::Hasher::new();
+			let length = std::io::copy(&mut &opened, &mut hasher)?;
+			let held = Self {
+				opened,
+				identity: GcFileIdentity {
+					length,
+					digest: *hasher.finalize().as_bytes(),
+					revision,
+					dev: metadata.dev(),
+					ino: metadata.ino(),
+				},
+			};
+			held.require_at(&path)?;
+			Ok(held)
+		})
+		.await
+		.map_err(Error::other)?
+	}
+
+	/// The file at `path` is the recorded one: a regular file with its device, inode number
+	/// and length, and then its bytes, read through the descriptor that is kept. This can be
+	/// a whole slab, so it is done outside the lease and the locks; what cannot be the
+	/// recorded file is refused before a byte is read.
+	pub(super) async fn verify(path: &Path, file: &GcFileIdentity) -> std::io::Result<Self> {
+		use std::os::unix::fs::MetadataExt;
+		let (path, file) = (path.to_path_buf(), file.clone());
+		tokio::task::spawn_blocking(move || {
+			let opened = Self::open(&path).map_err(|_| not_the_recorded_file())?;
+			let metadata = opened.metadata()?;
+			if !metadata.file_type().is_file()
+				|| (metadata.dev(), metadata.ino()) != (file.dev, file.ino)
+				|| metadata.len() != file.length
+			{
+				return Err(not_the_recorded_file());
+			}
+			let mut hasher = blake3::Hasher::new();
+			let length = std::io::copy(&mut &opened, &mut hasher)?;
+			if length != file.length || *hasher.finalize().as_bytes() != file.digest {
+				return Err(not_the_recorded_file());
+			}
+			let held = Self {
+				opened,
+				identity: file,
+			};
+			held.require_at(&path)?;
+			Ok(held)
+		})
+		.await
+		.map_err(Error::other)?
+	}
+
+	pub(super) fn identity(&self) -> &GcFileIdentity {
+		&self.identity
+	}
+
+	/// Under the step's exclusion: `path` names the file held here, a regular file still of
+	/// the recorded length. The numbers compared are the held descriptor's own.
+	pub(super) fn require_at(&self, path: &Path) -> std::io::Result<()> {
+		use std::os::unix::fs::MetadataExt;
+		let held = self.opened.metadata()?;
+		let same = std::fs::symlink_metadata(path).is_ok_and(|named| {
+			named.file_type().is_file()
+				&& (named.dev(), named.ino()) == (held.dev(), held.ino())
+				&& named.len() == self.identity.length
+		});
+		if !same || held.len() != self.identity.length {
+			return Err(not_the_recorded_file());
 		}
 		Ok(())
-	})
-	.await
-	.map_err(Error::other)?
+	}
+
+	/// Whether `path` holds the file held here. Anything else there is not this workflow's.
+	pub(super) fn present_at(&self, path: &Path) -> std::io::Result<bool> {
+		if gc_path_present(path)? {
+			self.require_at(path)?;
+			return Ok(true);
+		}
+		Ok(false)
+	}
 }
 
 /// Whether anything is at `path`. Only NotFound is absence: a lookup that failed says
 /// nothing about what is there.
-fn gc_path_present(path: &Path) -> std::io::Result<bool> {
+pub(super) fn gc_path_present(path: &Path) -> std::io::Result<bool> {
 	match std::fs::symlink_metadata(path) {
 		Ok(_) => Ok(true),
 		Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -77,8 +189,10 @@ fn gc_path_present(path: &Path) -> std::io::Result<bool> {
 	}
 }
 
-/// Whether `path` holds the recorded file. Anything else there is not this workflow's.
-fn gc_recorded_file_present(path: &Path, file: &GcFileIdentity) -> std::io::Result<bool> {
+/// Whether `path` carries the recorded numbers, to choose the name whose content is read.
+/// Anything else there is not this workflow's. See `gc_require_recorded_inode`: this
+/// authorizes nothing.
+pub(super) fn gc_recorded_file_named(path: &Path, file: &GcFileIdentity) -> std::io::Result<bool> {
 	if gc_path_present(path)? {
 		gc_require_recorded_inode(path, file)?;
 		return Ok(true);
@@ -87,16 +201,15 @@ fn gc_recorded_file_present(path: &Path, file: &GcFileIdentity) -> std::io::Resu
 }
 
 impl SlabManager {
-	/// Content, revision and inode of the file a removal will dispose of. Read
-	/// without the write gate: the later exclusive check ties this to the same
-	/// inode and revision, so the bytes cannot have changed in between. A store
+	/// The file a removal will dispose of, read and held: its content, revision and inode.
+	/// Read without the write gate: the later exclusive check ties this to the same
+	/// held file and revision, so the bytes cannot have changed in between. A store
 	/// in a ring must find its file; outside one, an earlier local release may
 	/// have taken it.
 	pub(super) async fn gc_read_original_identity(
 		&self,
 		slab_id: SlabId,
-	) -> std::io::Result<Option<GcFileIdentity>> {
-		use std::os::unix::fs::MetadataExt;
+	) -> std::io::Result<Option<RecordedFile>> {
 		let handle = {
 			let state = self.state.lock().await;
 			state
@@ -119,34 +232,34 @@ impl SlabManager {
 			}
 			return Ok(None);
 		};
-		let (dev, ino) = handle.opened_file_identity()?;
+		let owned = handle.opened_file_identity()?;
 		let revision = self
 			.slab_publication_revisions
 			.get(&slab_id)
 			.map_or(0, |revision| *revision);
-		let path = slab_path(&self.config.dir, slab_id);
-		let (length, digest) = tokio::task::spawn_blocking(move || {
-			let mut file = std::fs::File::open(&path)?;
-			let metadata = file.metadata()?;
-			if (metadata.dev(), metadata.ino()) != (dev, ino) {
-				return Err(Error::new(
-					ErrorKind::InvalidData,
-					"GC slab path does not name its owned file",
-				));
-			}
-			let mut hasher = blake3::Hasher::new();
-			let length = std::io::copy(&mut file, &mut hasher)?;
-			Ok::<_, Error>((length, *hasher.finalize().as_bytes()))
-		})
-		.await
-		.map_err(Error::other)??;
-		Ok(Some(GcFileIdentity {
-			length,
-			digest,
-			revision,
-			dev,
-			ino,
-		}))
+		let held = RecordedFile::read(&slab_path(&self.config.dir, slab_id), revision, Some(owned))
+			.await?;
+		Ok(Some(held))
+	}
+
+	/// Complete's submission, on every route. It goes out for the quarantine entry `held`
+	/// names, compared here, after everything that had to be prepared and immediately
+	/// before the send, and `held` is kept by the caller until the send has returned. An
+	/// intent with no file has nothing to bind. No lock is held: the purge reads the
+	/// entry's content again before it acts.
+	pub(super) async fn gc_submit_complete(
+		&self,
+		committer: &dyn crate::storage::TierCommitter,
+		ticket: &OpTicket,
+		held: Option<&RecordedFile>,
+		quarantine: &Path,
+	) -> std::io::Result<VerifiedReceipt> {
+		#[cfg(test)]
+		self.pause_cleanup_validated_for_test(5).await;
+		if let Some(held) = held {
+			held.require_at(quarantine)?;
+		}
+		committer.submit_op(ticket).await
 	}
 
 	/// A mark decided Applied: P0, the exact durable DeletePending postimage, built
@@ -318,9 +431,13 @@ impl SlabManager {
 		expected: Vec<LsmInputAuthority>,
 		expected_run: crate::storage::LsmRunSummary,
 		intent: LsmInstallIntent,
-		file: Option<GcFileIdentity>,
+		held: Option<RecordedFile>,
 		ownership: OpOwnership,
-	) -> std::io::Result<(crate::storage::manifest::ManifestSnapshot, OpOwnership)> {
+	) -> std::io::Result<(
+		crate::storage::manifest::ManifestSnapshot,
+		OpOwnership,
+		Option<RecordedFile>,
+	)> {
 		let slab_id = remove.slab.local_id();
 		let index = self.require_op_index()?;
 		#[cfg(test)]
@@ -368,26 +485,29 @@ impl SlabManager {
 			}
 			self.gc_require_no_durable_references_locked(slab_id)
 				.await?;
-			if let Some(file) = &file {
-				self.gc_require_same_file(slab_id, file).await?;
+			if let Some(held) = &held {
+				self.gc_require_same_file(slab_id, held)?;
 				index
 					.advance_op_progress(
 						OpProgressUpdate {
 							key,
 							digest,
-							progress: OpProgress::QuarantineRecorded(file.clone()),
+							progress: OpProgress::QuarantineRecorded(held.identity().clone()),
 						},
 						None,
 					)
 					.await?;
 				let original = slab_path(&self.config.dir, slab_id);
 				let quarantine = gc_quarantine_path(&self.config.dir, slab_id, remove.job_id);
+				held.require_at(&original)?;
 				self.file_ops
 					.link_no_replace(&original, &quarantine)
 					.await?;
+				// The entry just made is the held file, or nothing further is done to either.
+				held.require_at(&quarantine)?;
 				fsync_parent_dir(self.file_ops.as_ref(), &quarantine).await?;
 			}
-			self.gc_drop_run_locked(&remove, key, digest, intent, file, true)
+			self.gc_drop_run_locked(&remove, key, digest, intent, held.as_ref(), true)
 				.await?;
 			drop(lease);
 			self.compaction_manifest_snapshot()
@@ -396,7 +516,9 @@ impl SlabManager {
 		// Released outside the gates, so no scope waiter can invert them.
 		self.clear_registered_lsm_intent(job_id).await;
 		self.tier_authority.notify_publication_change();
-		Ok((snapshot, ownership))
+		// The held file goes back with the result: it is this open's evidence of the
+		// quarantine entry until Complete is sent.
+		Ok((snapshot, ownership, held))
 	}
 
 	/// Whether live rows name this run. A reopen under an unresolved intent can leave memory
@@ -497,11 +619,12 @@ impl SlabManager {
 		key: OpKey,
 		digest: [u8; 32],
 		intent: LsmInstallIntent,
-		file: Option<GcFileIdentity>,
+		held: Option<&RecordedFile>,
 		original_present: bool,
 	) -> std::io::Result<()> {
 		let slab_id = remove.slab.local_id();
 		let index = self.require_op_index()?;
+		let file = held.map(|held| held.identity().clone());
 		self.bump_slab_publication_revision(slab_id)?;
 		// ADR 0131: beside the pins, a rehydration installer's hold on the names.
 		if self.slab_pins.pin_count(slab_id) != 0
@@ -514,6 +637,9 @@ impl SlabManager {
 			));
 		}
 		if original_present {
+			if let Some(held) = held {
+				held.require_at(&slab_path(&self.config.dir, slab_id))?;
+			}
 			self.gc_unlink_owned_slab_file(slab_id).await?;
 		}
 		self.redirects.remove_touching(&self.tier_budget, slab_id);
@@ -576,13 +702,17 @@ impl SlabManager {
 		let slab_id = remove.slab.local_id();
 		let original = slab_path(&self.config.dir, slab_id);
 		let entry = gc_quarantine_path(&self.config.dir, slab_id, remove.job_id);
-		// Content first and outside the lease; the same inode is rechecked under it.
-		let readable = if gc_recorded_file_present(&entry, &file)? {
+		// Content first and outside the lease, from whichever name carries the recorded
+		// numbers; the file that was read is held, and the names are compared with it under
+		// the lease.
+		let readable = if gc_recorded_file_named(&entry, &file)? {
 			&entry
 		} else {
 			&original
 		};
-		gc_require_recorded_content(readable, &file).await?;
+		let held = RecordedFile::verify(readable, &file).await?;
+		#[cfg(test)]
+		self.pause_cleanup_validated_for_test(3).await;
 		{
 			let _claim = self.acquire_slab_rewrite_exclusive_claim(slab_id).await;
 			let lease = match self.canonical_tier_source.get() {
@@ -623,9 +753,10 @@ impl SlabManager {
 			}
 			self.gc_require_no_durable_references_locked(slab_id)
 				.await?;
-			let original_present = gc_recorded_file_present(&original, &file)?;
-			if !gc_recorded_file_present(&entry, &file)? {
+			if !held.present_at(&entry)? {
+				held.require_at(&original)?;
 				self.file_ops.link_no_replace(&original, &entry).await?;
+				held.require_at(&entry)?;
 			}
 			fsync_parent_dir(self.file_ops.as_ref(), &entry).await?;
 			// ADR 0131 D4: an earlier release of this very file (an unlink whose
@@ -635,7 +766,12 @@ impl SlabManager {
 			// or its error keeps the progress where it is.
 			self.settle_release_of(slab_id, (file.dev, file.ino))
 				.await?;
-			self.gc_drop_run_locked(&remove, key, digest, intent, Some(file), original_present)
+			// The settled release may have been the original's own unlink, so whether the
+			// original is still here is decided after it: gone, the removal goes on from
+			// its entry; here, it must be the held file. The entry stays bound either way.
+			let original_present = held.present_at(&original)?;
+			held.require_at(&entry)?;
+			self.gc_drop_run_locked(&remove, key, digest, intent, Some(&held), original_present)
 				.await?;
 			drop(lease);
 		}
@@ -644,25 +780,17 @@ impl SlabManager {
 		Ok(ownership)
 	}
 
-	/// Under exclusion: the path still names the inode that was hashed, at the
-	/// revision it was hashed at, and is still that length.
-	async fn gc_require_same_file(
-		&self,
-		slab_id: SlabId,
-		file: &GcFileIdentity,
-	) -> std::io::Result<()> {
-		use std::os::unix::fs::MetadataExt;
+	/// Under exclusion: the slab's path still names the file that was hashed, which is held,
+	/// at the revision it was hashed at, and it is still that length.
+	fn gc_require_same_file(&self, slab_id: SlabId, held: &RecordedFile) -> std::io::Result<()> {
 		let revision = self
 			.slab_publication_revisions
 			.get(&slab_id)
 			.map_or(0, |revision| *revision);
-		let metadata = std::fs::symlink_metadata(slab_path(&self.config.dir, slab_id));
-		let same = metadata.is_ok_and(|metadata| {
-			metadata.file_type().is_file()
-				&& (metadata.dev(), metadata.ino()) == (file.dev, file.ino)
-				&& metadata.len() == file.length
-		});
-		if !same || revision != file.revision {
+		if held
+			.require_at(&slab_path(&self.config.dir, slab_id))
+			.is_err() || revision != held.identity().revision
+		{
 			return Err(Error::new(
 				ErrorKind::WouldBlock,
 				"the file a GC removal recorded changed or is missing; it remains fenced",
@@ -686,16 +814,19 @@ impl SlabManager {
 		let index = self.require_op_index()?;
 		let slab_id = remove.slab.local_id();
 		let quarantine = gc_quarantine_path(&self.config.dir, slab_id, remove.job_id);
-		// Content first and outside the lease; the same inode is rechecked under it.
-		match &phase {
+		// Content first and outside the lease; the entry that was read is held, and its name
+		// is compared with it under the lease. Nothing is held where no entry was read.
+		let held = match &phase {
 			OpProgress::RunDropped(Some(file)) => {
-				gc_require_recorded_content(&quarantine, file).await?;
+				Some(RecordedFile::verify(&quarantine, file).await?)
 			}
-			OpProgress::PurgeAuthorized(file) if gc_recorded_file_present(&quarantine, file)? => {
-				gc_require_recorded_content(&quarantine, file).await?;
+			OpProgress::PurgeAuthorized(file) if gc_path_present(&quarantine)? => {
+				Some(RecordedFile::verify(&quarantine, file).await?)
 			}
-			_ => {}
-		}
+			_ => None,
+		};
+		#[cfg(test)]
+		self.pause_cleanup_validated_for_test(4).await;
 		let lease = match self.canonical_tier_source.get() {
 			Some(source) => Some(source.read().await?),
 			None => None,
@@ -727,14 +858,27 @@ impl SlabManager {
 		let purge = match phase {
 			OpProgress::RunDropped(None) => None,
 			OpProgress::RunDropped(Some(file)) => {
-				gc_require_recorded_inode(&quarantine, &file)?;
+				held.as_ref()
+					.ok_or_else(not_the_recorded_file)?
+					.require_at(&quarantine)?;
 				index
 					.advance_op_progress(update(OpProgress::PurgeAuthorized(file.clone())), None)
 					.await?;
 				Some((file, true))
 			}
 			OpProgress::PurgeAuthorized(file) => {
-				let present = gc_recorded_file_present(&quarantine, &file)?;
+				let present = match &held {
+					Some(held) => held.present_at(&quarantine)?,
+					// No entry was there to read. One that is here now was never
+					// validated, and is not this pass's to remove.
+					None if gc_path_present(&quarantine)? => {
+						return Err(Error::new(
+							ErrorKind::WouldBlock,
+							"an entry appeared at a purge that had validated none; it remains fenced",
+						));
+					}
+					None => false,
+				};
 				Some((file, present))
 			}
 			OpProgress::Purged(_) => {
@@ -755,6 +899,10 @@ impl SlabManager {
 		};
 		if let Some((file, present)) = purge {
 			if present {
+				// The name is compared with the held entry once more, at the unlink.
+				held.as_ref()
+					.ok_or_else(not_the_recorded_file)?
+					.require_at(&quarantine)?;
 				self.file_ops.unlink(&quarantine).await?;
 			}
 			fsync_parent_dir(self.file_ops.as_ref(), &quarantine).await?;
