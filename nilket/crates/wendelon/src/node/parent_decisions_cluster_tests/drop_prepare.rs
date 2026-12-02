@@ -316,11 +316,13 @@ async fn a_replicated_drop_prepare_concludes_a_reserved_parent_on_every_replica(
 	prepare_concludes_the_held_parent(&cluster, leader, &descriptor, held).await;
 }
 
-/// Codex 01a2389d: the set-up's first attempt misses its lookup (the leader cannot confirm a
-/// quorum: its routes to both followers are cut until that attempt is answered), and the
-/// same identity's next attempt reserves the parent and the original proof holds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_transient_first_lookup_miss_under_the_same_identity_reaches_the_drop_prepare_proof() {
+/// Codex 01a2389d, 01a238f8: the leader's routes to both followers are cut until the set-up's
+/// first `forced` attempts are answered, so each misses its lookup (the leader cannot confirm a
+/// quorum), and the routes are healed. The same identity then reserves the parent under the one
+/// deadline, and the original proof holds. Every answer before the reserving attempt is
+/// `WRITE_STALLED`, and there is at least `forced` of them: the heal may land before or after
+/// the next attempt's lookup, so a further miss is admitted, a terminal answer is not.
+async fn forced_misses_then_the_drop_prepare_proof(forced: usize) {
 	let (cluster, leader, descriptor) = ready_with(Cluster::start_with(|_, _| None)).await;
 	let batch = named_rows(&descriptor, &[(72, "pending")]);
 	let coordinator = coordinator_of(&cluster, leader, &descriptor, &batch).await;
@@ -334,10 +336,11 @@ async fn a_transient_first_lookup_miss_under_the_same_identity_reaches_the_drop_
 	let attempts: Arc<Mutex<Vec<WriteStatus>>> = Default::default();
 	let heal = async {
 		let bound = tokio::time::Instant::now() + BOUND;
-		while attempts.lock().unwrap().is_empty() {
+		while attempts.lock().unwrap().len() < forced {
 			assert!(
 				tokio::time::Instant::now() < bound,
-				"the first attempt was never answered"
+				"the forced attempts were never answered: {:?}",
+				attempts.lock().unwrap()
 			);
 			tokio::time::sleep(std::time::Duration::from_millis(2)).await;
 		}
@@ -360,13 +363,28 @@ async fn a_transient_first_lookup_miss_under_the_same_identity_reaches_the_drop_
 		heal
 	);
 	let held = held.unwrap_or_else(|why| panic!("{why}"));
-	let first = held.attempts.lock().unwrap().clone();
-	assert_eq!(
-		first,
-		[WriteStatus::WRITE_STALLED],
-		"premise: one stalled attempt before the reserving one"
+	let before = held.attempts.lock().unwrap().clone();
+	assert!(
+		before.len() >= forced
+			&& before
+				.iter()
+				.all(|status| *status == WriteStatus::WRITE_STALLED),
+		"premise: at least {forced} stalled answers, and only stalls, before the reserving \
+		 attempt: {before:?}"
 	);
+	eprintln!("answers before the reserving attempt ({forced} forced): {before:?}");
 	prepare_concludes_the_held_parent(&cluster, leader, &descriptor, held).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_transient_first_lookup_miss_under_the_same_identity_reaches_the_drop_prepare_proof() {
+	forced_misses_then_the_drop_prepare_proof(1).await;
+}
+
+/// Codex 01a238f8: the gate's observed sequence, two misses before the reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn two_forced_lookup_misses_under_the_same_identity_reach_the_drop_prepare_proof() {
+	forced_misses_then_the_drop_prepare_proof(2).await;
 }
 
 /// Codex 01a2389d, 01a238bc: a set-up whose write ends before Finalize (its identity already
