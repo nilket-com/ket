@@ -2416,6 +2416,25 @@ impl WendelonDataServer {
 		self.decision_mode.refuses_service()
 	}
 
+	/// The current committed generation certificate's id and retention floor, both from that
+	/// one certificate in one state read; `None` when none is committed (or this store has no
+	/// decision state). Nothing else of the state or of the generation history is copied.
+	pub(crate) async fn certified_generation_observation(
+		&self,
+	) -> Option<crate::metrics::observability::CertifiedGenerationObservation> {
+		self.state_machine
+			.read_state(|state| {
+				let certificate = state.decisions.as_ref()?.generations().current.as_ref()?;
+				Some(
+					crate::metrics::observability::CertifiedGenerationObservation {
+						generation_id: certificate.gid,
+						retention_floor_ms: certificate.retention.floor_ms,
+					},
+				)
+			})
+			.await
+	}
+
 	/// ADR 0699 S5a: a store under ParentDecisions is not Ready until this
 	/// start has validated its certified base.
 	pub(crate) fn certified_base_unvalidated(&self) -> bool {

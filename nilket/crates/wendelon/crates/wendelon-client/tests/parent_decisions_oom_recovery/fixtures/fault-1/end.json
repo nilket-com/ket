@@ -1,0 +1,38 @@
+{
+  "driver_group": "/sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/app.slice/run-p1715724-i43688081.scope/driver",
+  "leaf_before_removal": {
+    "memory.current": "1188990976",
+    "memory.events": {
+      "high": 0,
+      "low": 0,
+      "max": 0,
+      "oom": 61,
+      "oom_group_kill": 0,
+      "oom_kill": 1,
+      "sock_throttled": 0
+    },
+    "memory.events.local": {
+      "high": 0,
+      "low": 0,
+      "max": 0,
+      "oom": 61,
+      "oom_group_kill": 0,
+      "oom_kill": 1,
+      "sock_throttled": 0
+    },
+    "memory.max": "4294967296",
+    "memory.peak": "1210306560",
+    "memory.stat": {
+      "anon": 0,
+      "file": 1184591872
+    },
+    "memory.swap.max": "0",
+    "path": "/sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/app.slice/run-p1715724-i43688081.scope/wendelon",
+    "processes": []
+  },
+  "problems": [],
+  "steps": [
+    "the reopened daemon stopped in order: exit=0",
+    "the leaf was removed"
+  ]
+}

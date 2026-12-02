@@ -6222,6 +6222,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.18",
  "tls-pki",
  "tokio",

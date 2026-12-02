@@ -1,0 +1,20 @@
+{"kind":"note","seed":"01a234c2f25d763192d33aa6f3d6c178","text":"fault-free rehearsal: the stop is SIGTERM and the daemon's own exit","window_secs":120}
+{"kind":"store","leaf":"/sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/app.slice/run-p1688369-i43632066.scope/wendelon","pid":1688483,"start_time":471800826,"store_incarnation":"67c8f577b0ec4ff795a3eb64ae46fb89"}
+{"how":"the tenant existed","kind":"note","tenant":0,"text":"tenant"}
+{"kind":"offer","offered_unix_ms":1796181569279,"operation":{"client_uuid":"01a234c3aeff7da0ae69c15a411c32e3","idempotency_ttl_ms":60000,"sequence_no":0},"payload_sha256":"71ffe62a3631c5155883ef2f610ff4c4c87e21244fbb6e167f7d0d52e3220f9e","row_id":1,"seq":0,"table":"sentinel"}
+{"commit_hlc":{"logical":1,"node_id":1,"physical_ms":1796181569631},"duplicate":false,"epoch":1,"kind":"committed","log_index":73,"rows":1,"seq":0,"term":0}
+{"kind":"offer","offered_unix_ms":1796181569299,"operation":{"client_uuid":"01a234c3af137ee1809c969f78fb1280","idempotency_ttl_ms":60000,"sequence_no":0},"payload_sha256":"596e43f5df89d56f29fd09d9286897ded45093d193e2021814963cbd75cee536","row_id":100,"seq":1,"table":"governed"}
+{"commit_hlc":{"logical":2,"node_id":1,"physical_ms":1796181569631},"duplicate":false,"epoch":1,"kind":"committed","log_index":75,"rows":1,"seq":1,"term":0}
+{"kind":"offer","offered_unix_ms":1796181569313,"operation":{"client_uuid":"01a234c3af2179c2b6eb09e98875d7d8","idempotency_ttl_ms":60000,"sequence_no":0},"payload_sha256":"195eb100966ffa252f12a96dccacd11756f31a73d61c4a2b489b9a1e5959d480","row_id":101,"seq":2,"table":"governed"}
+{"commit_hlc":{"logical":3,"node_id":1,"physical_ms":1796181569631},"duplicate":false,"epoch":1,"kind":"committed","log_index":77,"rows":1,"seq":2,"term":0}
+{"kind":"offer","offered_unix_ms":1796181569359,"operation":{"client_uuid":"01a234c3af4f7893a5a83b1f83f0b87b","idempotency_ttl_ms":60000,"sequence_no":0},"payload_sha256":"c0b6293d98d1621ed6f549ec8681779323d97a9150a6f37ca7ae55cf9df36883","row_id":102,"seq":3,"table":"governed"}
+{"commit_hlc":{"logical":4,"node_id":1,"physical_ms":1796181569631},"duplicate":false,"epoch":1,"kind":"committed","log_index":79,"rows":1,"seq":3,"term":0}
+{"generation_id":2,"kind":"note","retention_floor_ms":1796181570099,"text":"the floor passed the early rows"}
+{"kind":"offer","offered_unix_ms":1796181690660,"operation":{"client_uuid":"01a234c5892475439ca3890bb3ce3268","idempotency_ttl_ms":60000,"sequence_no":0},"payload_sha256":"bc5c17503bc928534ad99cb66ca96c7d1dcc42617976f13b5ec87ce6fa8c8a75","row_id":200,"seq":4,"table":"governed"}
+{"commit_hlc":{"logical":1,"node_id":1,"physical_ms":1796181690664},"duplicate":false,"epoch":1,"kind":"committed","log_index":334,"rows":1,"seq":4,"term":0}
+{"kind":"offer","offered_unix_ms":1796181690712,"operation":{"client_uuid":"01a234c5895873e3830b3efeb2967374","idempotency_ttl_ms":60000,"sequence_no":0},"payload_sha256":"7afee18fd0543c1b5498077f1c2971a0e8af845f17ea3beb91c19a84ba6cbf7b","row_id":201,"seq":5,"table":"governed"}
+{"commit_hlc":{"logical":1,"node_id":1,"physical_ms":1796181690714},"duplicate":false,"epoch":1,"kind":"committed","log_index":336,"rows":1,"seq":5,"term":0}
+{"kind":"offer","offered_unix_ms":1796181690730,"operation":{"client_uuid":"01a234c5896a7ae0bbb617546eb77a6e","idempotency_ttl_ms":60000,"sequence_no":0},"payload_sha256":"ed275f11fc98f6a15d0b4817f236df0ff670fef70219125613dcd29e7f49b332","row_id":202,"seq":6,"table":"governed"}
+{"commit_hlc":{"logical":1,"node_id":1,"physical_ms":1796181690732},"duplicate":false,"epoch":1,"kind":"committed","log_index":338,"rows":1,"seq":6,"term":0}
+{"generation_id":2,"kind":"certificate","observed_unix_ms":1796181690766,"retention_floor_ms":1796181570099}
+{"kind":"closed","offers":7}

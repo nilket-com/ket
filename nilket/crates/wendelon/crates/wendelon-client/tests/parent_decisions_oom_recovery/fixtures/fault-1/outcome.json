@@ -1,0 +1,74 @@
+{
+  "fault": {
+    "daemon_status": "exit=signal-9",
+    "induction": "Confirmed",
+    "leaf": {
+      "memory.current": "2424832",
+      "memory.events": {
+        "high": 0,
+        "low": 0,
+        "max": 0,
+        "oom": 61,
+        "oom_group_kill": 0,
+        "oom_kill": 1,
+        "sock_throttled": 0
+      },
+      "memory.events.local": {
+        "high": 0,
+        "low": 0,
+        "max": 0,
+        "oom": 61,
+        "oom_group_kill": 0,
+        "oom_kill": 1,
+        "sock_throttled": 0
+      },
+      "memory.max": "4294967296",
+      "memory.peak": "1143021568",
+      "memory.stat": {
+        "anon": 0,
+        "file": 28672
+      },
+      "memory.swap.max": "0",
+      "path": "/sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/app.slice/run-p1715724-i43688081.scope/wendelon",
+      "processes": []
+    },
+    "recovery_gate": "Some(Ok(Counters { max: 0, oom: 61, oom_kill: 1, oom_group_kill: 0 }))",
+    "state": "confirmed"
+  },
+  "final_local_counters": {
+    "at_the_end": {
+      "max": 0,
+      "oom": 61,
+      "oom_group_kill": 0,
+      "oom_kill": 1
+    },
+    "baseline": {
+      "max": 0,
+      "oom": 61,
+      "oom_group_kill": 0,
+      "oom_kill": 1
+    }
+  },
+  "further_out_of_memory_events": null,
+  "last_completed_phase": "recovery ended",
+  "mode": "LoweredLimit",
+  "overall": {
+    "result": "PASS",
+    "why": []
+  },
+  "recovery": {
+    "pass": true,
+    "state": "judged",
+    "verdict": "Pass(Passed { attempt: 0, certificate: Certificate { generation_id: 2, retention_floor_ms: 1796183669336 }, governed_survivors: 3, governed_aged_hidden: 3, sentinels: 1, ambiguous: [] })"
+  },
+  "selected_stop": "lowered limit: the daemon leaf's memory.max written below its charge (the one declared fault)",
+  "store": {
+    "certificate_before_stop": {
+      "generation_id": 2,
+      "retention_floor_ms": 1796183669336
+    },
+    "reopened_daemon_status": null,
+    "store_incarnation": "9b7553f870894293a57162a5c43d2adc"
+  },
+  "teardown": "complete"
+}

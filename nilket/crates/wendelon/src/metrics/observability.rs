@@ -70,6 +70,21 @@ pub struct ReadinessSnapshot {
 	/// store; a slot or a leader hint does not.
 	pub raft_instance: Option<u32>,
 	pub store_incarnation: Option<String>,
+	/// The current committed ParentDecisions generation certificate, as observed when this
+	/// snapshot was taken: an observation, not part of the readiness verdict. `None` is "no
+	/// certificate" (none committed yet, or another decision authority); a certificate whose
+	/// floor is zero is `Some` with `retention_floor_ms: 0`.
+	pub certified_generation: Option<CertifiedGenerationObservation>,
+}
+
+/// Two scalars of ONE committed generation certificate, read together: its generation id and
+/// the retention floor it froze (milliseconds; a governed row version whose HLC is strictly
+/// below `{physical_ms: retention_floor_ms, logical: 0, node_id: 0}` is hidden from reads
+/// validated against that certificate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CertifiedGenerationObservation {
+	pub generation_id: u64,
+	pub retention_floor_ms: u64,
 }
 
 #[async_trait]
@@ -610,6 +625,22 @@ impl ReadinessSnapshot {
 			self.store_incarnation
 				.clone()
 				.map(Value::String)
+				.unwrap_or(Value::Null),
+		);
+		// Always present in this build's answer: `null` is "no certificate". An answer
+		// without the key is an older build's, which says nothing either way.
+		body.insert(
+			"certified_generation".into(),
+			self.certified_generation
+				.map(|observed| {
+					let mut pair = Map::new();
+					pair.insert("generation_id".into(), Value::from(observed.generation_id));
+					pair.insert(
+						"retention_floor_ms".into(),
+						Value::from(observed.retention_floor_ms),
+					);
+					Value::Object(pair)
+				})
 				.unwrap_or(Value::Null),
 		);
 		#[cfg(feature = "fips")]

@@ -1,0 +1,54 @@
+{
+  "attempts": [
+    {
+      "after": {
+        "certificate": {
+          "generation_id": 2,
+          "retention_floor_ms": 1796181570099
+        },
+        "pid": 1689281,
+        "ready": true,
+        "start_time": 471817795,
+        "store_incarnation": "67c8f577b0ec4ff795a3eb64ae46fb89"
+      },
+      "before": {
+        "certificate": {
+          "generation_id": 2,
+          "retention_floor_ms": 1796181570099
+        },
+        "pid": 1689281,
+        "ready": true,
+        "start_time": 471817795,
+        "store_incarnation": "67c8f577b0ec4ff795a3eb64ae46fb89"
+      },
+      "governed_value_hlc": [
+        1796181690732,
+        1,
+        1
+      ],
+      "rows": [
+        [
+          "governed",
+          200,
+          "bc5c17503bc928534ad99cb66ca96c7d1dcc42617976f13b5ec87ce6fa8c8a75"
+        ],
+        [
+          "governed",
+          202,
+          "ed275f11fc98f6a15d0b4817f236df0ff670fef70219125613dcd29e7f49b332"
+        ],
+        [
+          "governed",
+          201,
+          "7afee18fd0543c1b5498077f1c2971a0e8af845f17ea3beb91c19a84ba6cbf7b"
+        ],
+        [
+          "sentinel",
+          1,
+          "71ffe62a3631c5155883ef2f610ff4c4c87e21244fbb6e167f7d0d52e3220f9e"
+        ]
+      ],
+      "unix_ms": 1796181708867
+    }
+  ]
+}

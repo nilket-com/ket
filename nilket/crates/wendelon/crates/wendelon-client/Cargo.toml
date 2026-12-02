@@ -26,3 +26,5 @@ wendelon = { path = "../..", default-features = false, features = ["test-support
 libc = "0.2"
 serde_json = "1.0"
 tls-pki = { path = "../../../tls-pki" }
+# The one-voter recovery harness: the journal's payload digests.
+sha2 = "0.10"

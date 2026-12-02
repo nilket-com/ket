@@ -939,6 +939,7 @@ async fn retention_status_is_additive_and_shared() {
 		consensus_timing: crate::consensus::ConsensusTimingStatus::default_profile(),
 		raft_instance: Some(7),
 		store_incarnation: Some(format!("{:032x}", 0x0108_u128)),
+		certified_generation: None,
 	};
 	let json = |snapshot: &ReadinessSnapshot| {
 		let mut value: serde_json::Value = serde_json::from_str(&snapshot.to_json()).unwrap();
@@ -968,9 +969,26 @@ async fn retention_status_is_additive_and_shared() {
 				"election_max_millis": 300, "snapshot_chunk_millis": 200
 			},
 			"raft_instance": 7,
-			"store_incarnation": "00000000000000000000000000000108"
+			"store_incarnation": "00000000000000000000000000000108",
+			"certified_generation": null
 		})
 	);
+	// The certificate observation on that same JSON path: an object when a certificate is
+	// committed, a zero floor included; `null` only when none is. It is no part of the verdict.
+	for floor in [0_u64, 1_796_169_771_116] {
+		let mut observed = ready(RetentionStatus::compacting());
+		observed.certified_generation = Some(
+			crate::metrics::observability::CertifiedGenerationObservation {
+				generation_id: 9,
+				retention_floor_ms: floor,
+			},
+		);
+		assert!(observed.is_ready());
+		assert_eq!(
+			json(&observed)["certified_generation"],
+			serde_json::json!({"generation_id": 9, "retention_floor_ms": floor})
+		);
+	}
 
 	// One guard shared by the store, the state machine and the server.
 	let dir = fresh_dir("shared");

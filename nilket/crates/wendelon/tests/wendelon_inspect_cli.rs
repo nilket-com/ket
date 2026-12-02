@@ -101,6 +101,7 @@ fn ready_snapshot() -> ReadinessSnapshot {
 		consensus_timing: wendelon::consensus::ConsensusTimingStatus::default_profile(),
 		raft_instance: Some(1),
 		store_incarnation: None,
+		certified_generation: None,
 	}
 }
 

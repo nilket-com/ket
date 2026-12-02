@@ -99,6 +99,36 @@ async fn append_rows_everywhere(
 	}
 }
 
+/// What each node's readiness observation reports of the current certificate against the
+/// certificate itself, read independently from the state: the same generation id and floor
+/// when one is committed, nothing when none is. Returns how many nodes had a certificate.
+async fn observed_certificate_agrees(cluster: &Cluster, what: &str) -> usize {
+	let mut certified = 0;
+	for node in NODES {
+		let in_state = cluster
+			.node(node)
+			.state_machine
+			.read_state(|state| {
+				state.decisions.as_ref().and_then(|d| {
+					d.generations()
+						.current
+						.as_ref()
+						.map(|cert| (cert.gid, cert.retention.floor_ms))
+				})
+			})
+			.await;
+		let observed = cluster
+			.node(node)
+			.data_server
+			.certified_generation_observation()
+			.await
+			.map(|observed| (observed.generation_id, observed.retention_floor_ms));
+		assert_eq!(observed, in_state, "{what}: at {node}");
+		certified += usize::from(in_state.is_some());
+	}
+	certified
+}
+
 /// The retention cut of the current certificate, identical at every node.
 async fn certified_cut(
 	cluster: &Cluster,
@@ -237,6 +267,8 @@ async fn shut_down(mut cluster: Cluster, time: &TestTime) {
 async fn a_certified_floor_omits_aged_rows_as_aged_debt_and_serves_the_rest() {
 	let time = TestTime::new();
 	let (cluster, leader, pk, append) = windowed(&time).await;
+	// Whatever is committed so far (possibly nothing), the observation says the same.
+	observed_certificate_agrees(&cluster, "after formation").await;
 	let t0 = time.clock.now_ms();
 	write_one(&cluster, leader, &pk, (1, "p1"), uuid_v7_at(t0)).await;
 	write_one(&cluster, leader, &pk, (2, "p2"), uuid_v7_at(t0 + 1)).await;
@@ -298,6 +330,12 @@ async fn a_certified_floor_omits_aged_rows_as_aged_debt_and_serves_the_rest() {
 	assert!(gid >= 2, "g1 did not cover e");
 	let cut = certified_cut(&cluster).await;
 	assert_eq!(cut.window_ms, WINDOW_MS);
+	// The readiness observation names that certificate at every node, with its positive floor.
+	assert_eq!(
+		observed_certificate_agrees(&cluster, "under the covering generation").await,
+		NODES.len()
+	);
+	assert!(cut.floor_ms > 0);
 	let floor = crate::schema::HybridTimestamp {
 		physical_ms: cut.floor_ms,
 		logical: 0,

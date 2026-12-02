@@ -4089,6 +4089,9 @@ impl ReadinessReporter for NodeReadinessView {
 			.or_else(|| {
 				(audit_materialization_lag_entries > 0).then(|| "AuditLagExceeded".to_string())
 			});
+		// An observation beside the verdict: read before the snapshot is assembled, so no
+		// borrowed metrics value is held across the state read.
+		let certified_generation = self.data_server.certified_generation_observation().await;
 		ReadinessSnapshot {
 			node_id: self.local_node.id,
 			epoch: epoch.epoch,
@@ -4109,6 +4112,7 @@ impl ReadinessReporter for NodeReadinessView {
 				.owner_ref()
 				.ok()
 				.map(|owner| format!("{:032x}", owner.incarnation().get())),
+			certified_generation,
 		}
 	}
 }

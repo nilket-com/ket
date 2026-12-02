@@ -1,0 +1,40 @@
+{
+  "leaf": {
+    "memory.current": "26968064",
+    "memory.events": {
+      "high": 0,
+      "low": 0,
+      "max": 0,
+      "oom": 0,
+      "oom_group_kill": 0,
+      "oom_kill": 0,
+      "sock_throttled": 0
+    },
+    "memory.events.local": {
+      "high": 0,
+      "low": 0,
+      "max": 0,
+      "oom": 0,
+      "oom_group_kill": 0,
+      "oom_kill": 0,
+      "sock_throttled": 0
+    },
+    "memory.max": "4294967296",
+    "memory.peak": "30302208",
+    "memory.swap.max": "0",
+    "path": "/sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/app.slice/run-p1688369-i43632066.scope/wendelon",
+    "processes": [
+      1689281
+    ]
+  },
+  "readiness": {
+    "certificate": {
+      "generation_id": 2,
+      "retention_floor_ms": 1796181570099
+    },
+    "pid": 1689281,
+    "ready": true,
+    "start_time": 471817795,
+    "store_incarnation": "67c8f577b0ec4ff795a3eb64ae46fb89"
+  }
+}
