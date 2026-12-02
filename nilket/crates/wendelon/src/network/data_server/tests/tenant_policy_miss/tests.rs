@@ -431,8 +431,34 @@ enum Early {
 	Stage(String),
 }
 
-/// A spawned request, owned until its task is gone: awaited to its end, or aborted and
-/// reaped. One still running when its owner is dropped (a panic in the test) is aborted.
+/// The one answer the staged write may give: OK.
+fn staged_write_status(status: WriteStatus) -> Result<(), String> {
+	if status == WriteStatus::OK {
+		Ok(())
+	} else {
+		Err(format!("was answered {status:?}"))
+	}
+}
+
+/// The one answer the staged read may give. It reads the key `k`, which no staging writes,
+/// for a tenant this member has applied: KEY_NOT_FOUND. Any other status, a refusal such as
+/// BACKPRESSURED among them, is not the staged read's answer, held or not.
+fn staged_read_status(status: ReadStatus) -> Result<(), String> {
+	if status == ReadStatus::KEY_NOT_FOUND {
+		Ok(())
+	} else {
+		Err(format!("was answered {status:?}"))
+	}
+}
+
+/// A spawned request, owned until its task is gone. What that guarantees, exactly:
+/// - awaited to its end within a bound, its answer is checked by `check`;
+/// - when a wait for it runs out, its task is aborted and then awaited for the same bound
+///   again. If it is gone by then, the stage says "aborted and reaped". If it is not, the
+///   stage says "aborted and NOT reaped within the bound": the task has been told to stop
+///   and is no longer owned, and that report is the failure;
+/// - dropped while still running (a panic in the test), its task is aborted and not
+///   awaited: a destructor cannot wait.
 struct Request<T> {
 	what: &'static str,
 	task: Option<tokio::task::JoinHandle<T>>,
@@ -461,7 +487,8 @@ impl<T: Send + 'static> Request<T> {
 		}
 	}
 
-	/// Aborts the task and waits until it is gone.
+	/// Aborts the task and waits up to `bound` for it to be gone, and says which happened.
+	/// Either way the task is no longer owned afterwards.
 	async fn abort_and_reap(&mut self, bound: Duration) -> &'static str {
 		let Some(task) = self.task.take() else {
 			return "its task had ended";
@@ -578,9 +605,13 @@ struct Staging<W, R> {
 }
 
 impl<W: Send + 'static, R: Send + 'static> Staging<W, R> {
-	/// On every way out: the pause is disarmed and the handles taken are dropped, which
-	/// resumes what they held; each request still owned is then waited for to a proper end
-	/// with its expected answer, or aborted and reaped. Returns what did not end properly.
+	/// On every way out that returns (not a panic): the pause is disarmed and the handles
+	/// taken are dropped, which resumes what they held. Each request still owned is then
+	/// waited for, up to the stage bound, to a proper end with its expected answer. One that
+	/// ends otherwise is reported with its stage; one that does not end is aborted and waited
+	/// for once more, and is reported as reaped or as NOT reaped within the bound. Returns
+	/// those reports, or nothing when everything ended properly: any report fails the
+	/// staging, whatever it had found before.
 	async fn release_and_reap(&mut self) -> Option<String> {
 		self.armed = None;
 		self.resume_write = None;
@@ -693,8 +724,7 @@ async fn two_requests_around_a_miss(
 			"the write",
 			async move { server.table_write(meta, typed_table_batch(vec![1])).await },
 			|answer| match answer {
-				Ok((written, _)) if written.write.status == WriteStatus::OK => Ok(()),
-				Ok((written, _)) => Err(format!("was answered {:?}", written.write.status)),
+				Ok((written, _)) => staged_write_status(written.write.status),
 				Err(error) => Err(format!("failed: {error:?}")),
 			},
 		)
@@ -705,8 +735,7 @@ async fn two_requests_around_a_miss(
 			"the read",
 			async move { server.read(read_meta(tenant), single_key_batch()).await },
 			|answer| match answer {
-				Ok((response, _)) if response.status != ReadStatus::TENANT_UNAVAILABLE => Ok(()),
-				Ok((response, _)) => Err(format!("was answered {:?}", response.status)),
+				Ok((response, _)) => staged_read_status(response.status),
 				Err(error) => Err(format!("failed: {error:?}")),
 			},
 		)
@@ -729,7 +758,10 @@ async fn two_requests_around_a_miss(
 			.await?
 			.map_err(|error| failed(format!("stage: creating the tenant failed: {error:?}")))?;
 		within("creating its table", create_table(node, tenant, descriptor)).await?;
-		if applied(node, tenant).await.is_none() {
+		if within("reading the tenant's applied state", applied(node, tenant))
+			.await?
+			.is_none()
+		{
 			return Err(failed("stage: witness: the tenant is not applied here".into()));
 		}
 		if cache_now(node, tenant) != (Some(refreshed), false) {
@@ -834,10 +866,15 @@ async fn two_requests_around_a_miss(
 		let Some(charged) = entry_of(tenant) else {
 			return Err(failed("stage: the resumed write placed no entry".into()));
 		};
-		let applied_used = node
-			.state_machine
-			.read_state(move |state| state.tenants.get(&tenant).map(|record| record.used_bytes))
-			.await;
+		// The read is still held here: a stall in this witness ends at its bound, and the
+		// held read is then released and reaped like everything else.
+		let applied_used = within(
+			"reading the applied bytes behind the held read",
+			node.state_machine.read_state(move |state| {
+				state.tenants.get(&tenant).map(|record| record.used_bytes)
+			}),
+		)
+		.await?;
 		if !(charged.used_bytes > 0 && applied_used == Some(charged.used_bytes)) {
 			return Err(failed(format!(
 				"stage: witness: the write is not charged in the cache and applied alike: {charged:?}, applied {applied_used:?}"
@@ -905,7 +942,7 @@ async fn a_miss_that_lands_after_a_charged_write_keeps_the_charge() {
 		"ADR0129 charge kept: the write's entry {charged:?}; after the later miss {after:?}; read {read:?}; the next write {:?}; no refresh throughout",
 		second.write.status
 	);
-	assert_ne!(read, ReadStatus::TENANT_UNAVAILABLE);
+	assert_eq!(read, ReadStatus::KEY_NOT_FOUND, "the staged read's answer");
 	assert_eq!(
 		(after.used_bytes, after.mean_write_size_bytes),
 		(charged.used_bytes, charged.mean_write_size_bytes),
@@ -949,7 +986,7 @@ async fn a_miss_that_reads_an_already_applied_write_counts_its_charge_once() {
 	eprintln!(
 		"ADR0129 charge once: the write's entry {charged:?}; after the miss that read it applied {after:?}; read {read:?}; the next two writes {statuses:?}; no refresh throughout"
 	);
-	assert_ne!(read, ReadStatus::TENANT_UNAVAILABLE);
+	assert_eq!(read, ReadStatus::KEY_NOT_FOUND, "the staged read's answer");
 	assert_eq!(
 		after.used_bytes, charged.used_bytes,
 		"the write's bytes are counted once"
@@ -1090,15 +1127,14 @@ async fn only_a_witnessed_refresh_explains_a_request_that_never_missed() {
 		},
 	);
 	let mut refused = Request::spawn(
-		"a request that is refused",
+		"a write that is refused",
 		async { WriteStatus::TENANT_UNAVAILABLE },
-		|status| {
-			if *status == WriteStatus::OK {
-				Ok(())
-			} else {
-				Err(format!("was answered {status:?}"))
-			}
-		},
+		|status| staged_write_status(*status),
+	);
+	let mut backpressured = Request::spawn(
+		"a read that is backpressured",
+		async { ReadStatus::BACKPRESSURED },
+		|status| staged_read_status(*status),
 	);
 	for (what, early) in [
 		("panics", panics.held_at_the_miss(&mut armed, BOUND).await),
@@ -1107,6 +1143,10 @@ async fn only_a_witnessed_refresh_explains_a_request_that_never_missed() {
 			"is refused",
 			refused.held_at_the_miss(&mut armed, BOUND).await,
 		),
+		(
+			"is backpressured",
+			backpressured.held_at_the_miss(&mut armed, BOUND).await,
+		),
 	] {
 		let Err(Early::Finished(ended)) = early else {
 			panic!("a request that {what} ends; it is neither held nor timed out");
@@ -1114,6 +1154,33 @@ async fn only_a_witnessed_refresh_explains_a_request_that_never_missed() {
 		let outcome = finished_without_a_miss("the request", ended, staged, (fresh, true));
 		eprintln!("ADR0129 never missed (a task that {what}): {outcome}");
 		assert!(matches!(outcome, Outcome::Failed(_)), "{what}: {outcome:?}");
+	}
+
+	// The staged read's own validator, against a refreshed cache that holds the tenant: the
+	// read's one answer makes it a hit, and a backpressured read is a failure that says its
+	// status.
+	for (status, expected) in [
+		(
+			ReadStatus::KEY_NOT_FOUND,
+			Outcome::AnsweredByARefresh("the read finished without reaching the miss".into()),
+		),
+		(
+			ReadStatus::BACKPRESSURED,
+			Outcome::Failed(format!(
+				"stage: the read never reached the miss and was answered {:?}",
+				ReadStatus::BACKPRESSURED
+			)),
+		),
+	] {
+		let mut read = Request::spawn("the read", async move { status }, |status| {
+			staged_read_status(*status)
+		});
+		let Err(Early::Finished(ended)) = read.held_at_the_miss(&mut armed, BOUND).await else {
+			panic!("a read answered {status:?} ends; it is neither held nor timed out");
+		};
+		let outcome = finished_without_a_miss("the read", ended, staged, (fresh, true));
+		eprintln!("ADR0129 never missed (the staged read answered {status:?}): {outcome}");
+		assert_eq!(outcome, expected, "{status:?}");
 	}
 }
 
