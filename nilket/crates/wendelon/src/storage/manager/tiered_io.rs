@@ -1925,9 +1925,24 @@ impl SlabManager {
 			// The pointer and its generation history are published together.
 			let mut state = self.state.lock().await;
 			let released_sealed = state.sealed.remove(&pointer.slab_id).map(|(_, slab)| slab);
-			let released_copy = state
-				.take_rehydrated(&self.local_files, pointer.slab_id, CopyDisposition::Release)
-				.map(|copy| copy.store);
+			// ADR 0744: a delivery of the pointer already installed (the sweeper's
+			// own apply after the state machine's, or any duplicate) publishes no
+			// new generation, so nothing counted or admitted against it is stale.
+			// The comparison is of the whole pointer with the one installed, under
+			// the state lock that every admission and registration takes. Any
+			// other pointer is a transition, also the first one published again
+			// after another (A, B, A): each step ends what the last one admitted.
+			let transition = !state
+				.tiered
+				.get(&pointer.slab_id)
+				.is_some_and(|installed| installed.value() == &pointer);
+			let released_copy = if transition {
+				state
+					.take_rehydrated(&self.local_files, pointer.slab_id, CopyDisposition::Release)
+					.map(|copy| copy.store)
+			} else {
+				None
+			};
 			if let Some((released, origin)) = released_backing(released_sealed, released_copy) {
 				self.release_slab_file(pointer.slab_id, released.cached_file_identity(), origin);
 			}
@@ -1935,8 +1950,10 @@ impl SlabManager {
 			if let Some(layout) = next_layout {
 				state.install_tier_layout(&self.tier_budget, pointer.slab_id, layout);
 			}
-			state.hot_read_counts.remove(&pointer.slab_id);
-			state.rehydrating.remove(&pointer.slab_id);
+			if transition {
+				state.hot_read_counts.remove(&pointer.slab_id);
+				state.rehydrating.remove(&pointer.slab_id);
+			}
 		}
 		// The applied entry is installed: the proposal its token reserved for
 		// is resolved. Any earlier failure or cancellation left the token held.

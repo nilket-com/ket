@@ -1175,6 +1175,89 @@ async fn dc276_a_tiered_stores_skipped_rebuild_keeps_the_debt_of_a_copy_only_in_
 	);
 }
 
+/// ADR 0744, through the path that showed it. An offload delivers its pointer twice at the
+/// node that tiered the slab: once when the state machine applies the commit, and once more
+/// by the sweeper's own apply after its proposal returns. Here the second delivery is held at
+/// its pointer step; the slab is offloaded by every fact `until_offloaded` checks; the
+/// threshold reads register a copy of that pointer; then the delivery is let go. A third
+/// delivery of the same pointer, made here as the sweeper makes its own, takes the slab's
+/// publication lock after the held one, so its return means both have published. The copy
+/// registered before them is still registered and its file is still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_sweepers_second_delivery_of_one_pointer_keeps_a_copy_promoted_before_it() {
+	let (cluster, leader, descriptor, _root) = offload_cluster("second-delivery").await;
+	let follower = followers(leader)[0];
+	let ids = [1i64];
+	write_rows(&cluster, leader, &descriptor, &[(1, "a")]).await;
+	let frames = frames_at(&cluster, follower, &descriptor, &ids).await;
+	let slab = &cluster.node(follower).slab;
+	let first = slab.pause_tier_publication_before_pointer_once();
+	let id = slab.force_seal_active_for_test().await;
+	tokio::time::timeout(BOUND, first.reached.notified())
+		.await
+		.expect("the first delivery reached its pointer step");
+	let second = slab.pause_tier_publication_before_pointer_once();
+	first.resume.notify_one();
+	tokio::time::timeout(BOUND, second.reached.notified())
+		.await
+		.expect("a second delivery of the slab's pointer reached its pointer step");
+	until_offloaded(&cluster, follower, id, "with the second delivery held").await;
+	let pointer = slab
+		.tier_pointer(id)
+		.await
+		.expect("premise: the first delivery installed the pointer");
+	let threshold = cluster.configs[&follower]
+		.rehydration
+		.promote_after_l2_reads as usize;
+	assert!(threshold >= 1, "premise: promotion is enabled");
+	for n in 1..=threshold {
+		assert_eq!(
+			frames_at(&cluster, follower, &descriptor, &ids).await,
+			frames,
+			"read {n} with the second delivery held"
+		);
+	}
+	assert!(
+		slab.is_rehydrated(id).await,
+		"premise: with the second delivery held, the threshold reads registered a copy"
+	);
+	assert!(
+		slab.slab_file_exists_for_test(id),
+		"premise: the copy's file"
+	);
+	second.resume.notify_one();
+	let epoch = slab.capture_snapshot_epoch();
+	tokio::time::timeout(
+		BOUND,
+		slab.apply_tier_slab_at_snapshot_epoch(
+			pointer.clone(),
+			epoch,
+			crate::storage::manager::tier_deferral::LocalCaller::SweeperFirstTier,
+		),
+	)
+	.await
+	.expect("a third delivery returns once the held one has published")
+	.unwrap();
+	assert_eq!(
+		slab.tier_pointer(id).await,
+		Some(pointer),
+		"premise: every delivery was of the one pointer"
+	);
+	assert!(
+		slab.is_rehydrated(id).await,
+		"the copy registered for the pointer outlives two more deliveries of it"
+	);
+	assert!(
+		slab.slab_file_exists_for_test(id),
+		"the copy's file is kept"
+	);
+	assert_eq!(
+		frames_at(&cluster, follower, &descriptor, &ids).await,
+		frames,
+		"the slab serves the same frames"
+	);
+}
+
 /// Wendelon ADR 0132 K10: a follower promotes its own offloaded slab by
 /// ordinary reads, then `Node::shutdown` closes its storage with the slab
 /// manager alive. The close disposes of the registered copy and records a

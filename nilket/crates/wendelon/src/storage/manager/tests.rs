@@ -74463,6 +74463,54 @@ async fn promotion_slab(
 	}
 }
 
+/// A real transition of the slab's pointer, and back (ADR 0744): the object's own bytes are
+/// published under another name (A to B), then the first pointer again (B to A). Each step
+/// installs a pointer other than the one installed, so each ends every admission of the slab,
+/// resets its counted reads and releases a registered copy, and neither waits on a held fetch
+/// or installer. The pointer installed at the end is `f.pointer` again, so an attempt admitted
+/// before the two steps is an old attempt for the pointer it was admitted under. (Applying
+/// `f.pointer` while it is installed changes none of this: that delivery is no transition.)
+/// The object is copied through a store of its own, so no fetch here is counted or held.
+async fn publish_a_successor_and_the_first_pointer_again(f: &PromotionSlab, tag: &str) {
+	let slab = f.pointer.slab_id;
+	assert_eq!(
+		f.mgr.tier_pointer(slab).await.as_ref(),
+		Some(&f.pointer),
+		"premise: the fixture's pointer is installed"
+	);
+	let raw = LocalFsObjectStore::new(&*f._dirs[1]).unwrap();
+	let bytes = raw.get_bytes(&f.pointer.l2_uri).await.unwrap();
+	let uri = raw
+		.put(&format!("tier/{tag}-successor.wnd"), &bytes)
+		.await
+		.unwrap();
+	let successor = TieredSlabPointer {
+		l2_uri: uri,
+		..f.pointer.clone()
+	};
+	assert_ne!(successor, f.pointer, "premise: another pointer");
+	for (step, pointer) in [
+		("the successor", successor),
+		("the first pointer again", f.pointer.clone()),
+	] {
+		match tokio::time::timeout(
+			Duration::from_secs(10),
+			f.mgr.apply_tier_slab(pointer.clone()),
+		)
+		.await
+		{
+			Ok(Ok(())) => {}
+			Ok(Err(error)) => panic!("BLOCKER: publishing {step} failed: {error}"),
+			Err(_) => panic!("BLOCKER: publishing {step} waited on a held attempt"),
+		}
+		assert_eq!(
+			f.mgr.tier_pointer(slab).await,
+			Some(pointer),
+			"premise: {step} is installed"
+		);
+	}
+}
+
 /// One ordinary read of the row, which must return it; returns the
 /// whole-object and the range fetches `calls` counted during the read.
 async fn read_promotion_row(
@@ -74721,10 +74769,12 @@ async fn released_promotion_read(
 	}
 }
 
-/// Attempt A reaches its promotion fetch and is held. A replay of the same
-/// pointer publishes the slab again and ends A's admission; reads up to the
-/// threshold then admit attempt B, held at its own promotion fetch. A is
-/// released with `stale` and completes first; then B passes.
+/// Attempt A reaches its promotion fetch and is held. The slab's pointer moves
+/// to a successor and back to the first one (ADR 0744: a real transition; the
+/// first pointer applied again while installed would end nothing), which ends
+/// A's admission; reads up to the threshold then admit attempt B, held at its
+/// own promotion fetch, for the pointer A was admitted under. A is released
+/// with `stale` and completes first; then B passes.
 async fn stale_promotion_attempt_after_republication(tag: &str, stale: HeldFetchRelease) {
 	let control = Arc::new(HeldFetchControl::default());
 	let wrap = {
@@ -74748,20 +74798,11 @@ async fn stale_promotion_attempt_after_republication(tag: &str, stale: HeldFetch
 		"premise: A holds the slab's admission"
 	);
 
-	// The same pointer, applied again, reaches the publication that ends every
+	// The pointer moves to a successor and back: publications that end every
 	// admission of the slab.
-	let replay = tokio::time::timeout(
-		Duration::from_secs(10),
-		f.mgr.apply_tier_slab(f.pointer.clone()),
-	)
-	.await;
-	match replay {
-		Ok(Ok(())) => {}
-		Ok(Err(error)) => panic!("BLOCKER: the same-pointer replay failed: {error}"),
-		Err(_) => panic!("BLOCKER: the same-pointer replay waited on A's held fetch"),
-	}
+	publish_a_successor_and_the_first_pointer_again(&f, tag).await;
 	if f.mgr.rehydrating_for_test(slab).await {
-		panic!("BLOCKER: the same-pointer replay did not end A's admission");
+		panic!("BLOCKER: the transitions did not end A's admission");
 	}
 	assert_eq!(
 		f.mgr.tier_pointer(slab).await.as_ref(),
@@ -74775,7 +74816,7 @@ async fn stale_promotion_attempt_after_republication(tag: &str, stale: HeldFetch
 	);
 	assert!(!a.is_finished(), "premise: A is still held");
 
-	// Attempt B, on the republished pointer.
+	// Attempt B, on the first pointer, installed again.
 	for n in 1..f.threshold {
 		let (bytes, _) = read_promotion_row(&f, calls, &format!("B read {n}")).await;
 		assert_eq!(bytes, 0, "premise: B read {n} reads ranges only");
@@ -74913,8 +74954,9 @@ async fn a_read_cancelled_at_its_promotion_fetch_lets_the_next_read_retry() {
 	drop(release);
 }
 
-/// DC-305: attempt A is held at its promotion fetch; a same-pointer replay ends
-/// its admission and attempt B is admitted and held. A is then cancelled: B
+/// DC-305: attempt A is held at its promotion fetch; the pointer moves to a
+/// successor and back (ADR 0744: a real transition), which ends its admission,
+/// and attempt B is admitted and held. A is then cancelled: B
 /// keeps its admission, a concurrent eligible read starts no third fetch, and
 /// B installs and serves its copy.
 #[tokio::test]
@@ -74934,19 +74976,11 @@ async fn a_cancelled_stale_attempt_leaves_a_newer_attempt_its_admission() {
 		"premise: A holds the slab's admission"
 	);
 
-	// The same pointer, applied again, ends every admission of the slab.
-	let replay = tokio::time::timeout(
-		Duration::from_secs(10),
-		f.mgr.apply_tier_slab(f.pointer.clone()),
-	)
-	.await;
-	match replay {
-		Ok(Ok(())) => {}
-		Ok(Err(error)) => panic!("BLOCKER: the same-pointer replay failed: {error}"),
-		Err(_) => panic!("BLOCKER: the same-pointer replay waited on A's held fetch"),
-	}
+	// The pointer moves to a successor and back, which ends every admission
+	// of the slab.
+	publish_a_successor_and_the_first_pointer_again(&f, "cancelled-stale").await;
 	if f.mgr.rehydrating_for_test(slab).await {
-		panic!("BLOCKER: the same-pointer replay did not end A's admission");
+		panic!("BLOCKER: the transitions did not end A's admission");
 	}
 
 	// Attempt B.
@@ -75583,6 +75617,16 @@ async fn installer_outcome(
 /// Reads past the threshold that admit nothing: each is served from L2
 /// without a whole-object fetch.
 async fn reads_admit_nothing(g: &GatedPromotion, location: RecordLocation, what: &str) {
+	reads_start_no_promotion(g, location, what).await;
+	assert!(
+		!g.f.mgr.rehydrating_for_test(g.slab()).await,
+		"{what}: no admission"
+	);
+}
+
+/// Reads past the threshold return the row and fetch no whole object: no second
+/// promotion starts, whether or not an attempt holds the slab's admission.
+async fn reads_start_no_promotion(g: &GatedPromotion, location: RecordLocation, what: &str) {
 	for n in 0..=g.f.threshold {
 		let before = g.calls.get_bytes_calls();
 		let row = g.f.mgr.read(location).await.unwrap();
@@ -75593,10 +75637,6 @@ async fn reads_admit_nothing(g: &GatedPromotion, location: RecordLocation, what:
 			"{what}: read {n} past the threshold admits no promotion"
 		);
 	}
-	assert!(
-		!g.f.mgr.rehydrating_for_test(g.slab()).await,
-		"{what}: no admission"
-	);
 }
 
 async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -75610,12 +75650,13 @@ async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 	}
 }
 
-/// C1 (DC-307), a same-pointer replay. With the installer held, the replay
-/// returns and ends the admission, and reads past the threshold admit nothing
-/// and serve L2. On release, the candidate is removed by identity and never
-/// registered; the next eligible read admits and serves locally.
+/// C1 as ADR 0744 changed it (ADR 0131 had the delivery revoke the attempt): a
+/// delivery of the pointer already installed, with the installer held. It
+/// returns without waiting and leaves the attempt its admission and the
+/// installer its record; reads past the threshold start no second promotion
+/// and serve L2. On release the candidate is registered and serves reads.
 #[tokio::test]
-async fn a_same_pointer_replay_never_lets_a_second_installer_onto_held_names() {
+async fn a_same_pointer_replay_leaves_a_held_installer_its_right_to_register() {
 	let g = gated_promotion_slab("installer-replay", false).await;
 	let (task, release) = spawn_held_installer(&g, "replay").await;
 	let replay = tokio::time::timeout(
@@ -75629,12 +75670,58 @@ async fn a_same_pointer_replay_never_lets_a_second_installer_onto_held_names() {
 		Err(_) => panic!("BLOCKER: the same-pointer replay waited on the held installer"),
 	}
 	assert!(
-		!g.f.mgr.rehydrating_for_test(g.slab()).await,
-		"the replay revoked the right to register"
+		g.f.mgr.rehydrating_for_test(g.slab()).await,
+		"the replay left the attempt its right to register"
 	);
 	assert!(
 		g.f.mgr.rehydration_installing_for_test(g.slab()),
 		"the installer keeps the slab's names past the replay"
+	);
+	reads_start_no_promotion(&g, g.f.location, "while the installer is held").await;
+	let outcome =
+		g.f.mgr
+			.rehydration_outcome_for_test(g.slab())
+			.expect("premise: the installer's record");
+	let fetched = g.calls.get_bytes_calls();
+	release.add_permits(1);
+	assert_eq!(
+		installer_outcome(outcome, "replay").await,
+		rehydration_install::InstallOutcome::Registered,
+		"the candidate of the pointer still installed is registered"
+	);
+	assert_eq!(
+		released_promotion_read(task, "threshold").await,
+		PROMOTION_ROW
+	);
+	assert!(!g.f.mgr.rehydration_installing_for_test(g.slab()));
+	assert!(!g.f.mgr.rehydrating_for_test(g.slab()).await);
+	assert!(!g.tmp_path().exists(), "the temporary name is gone");
+	assert_promotion_copy_serves_reads(&g.f, &g.calls).await;
+	assert_eq!(
+		g.calls.get_bytes_calls(),
+		fetched,
+		"one whole-object fetch promoted the slab; the replay cost no second one"
+	);
+}
+
+/// ADR 0744, the first pointer installed again after another (A, B, A), with
+/// the installer held for the first A. Both transitions return without
+/// waiting and the first ends the attempt's admission; the record's exclusion
+/// outlives them. On release the old candidate is removed by identity and
+/// never registered, although the pointer installed is equal to the one it
+/// was built for; the next eligible read then promotes.
+#[tokio::test]
+async fn an_installer_held_across_a_successor_and_back_never_registers_its_candidate() {
+	let g = gated_promotion_slab("installer-successor-and-back", false).await;
+	let (task, release) = spawn_held_installer(&g, "successor and back").await;
+	publish_a_successor_and_the_first_pointer_again(&g.f, "installer-successor-and-back").await;
+	assert!(
+		!g.f.mgr.rehydrating_for_test(g.slab()).await,
+		"the transitions revoked the right to register"
+	);
+	assert!(
+		g.f.mgr.rehydration_installing_for_test(g.slab()),
+		"the installer keeps the slab's names past the transitions"
 	);
 	reads_admit_nothing(&g, g.f.location, "while the installer is held").await;
 	let outcome =
@@ -75643,7 +75730,7 @@ async fn a_same_pointer_replay_never_lets_a_second_installer_onto_held_names() {
 			.expect("premise: the installer's record");
 	release.add_permits(1);
 	assert_eq!(
-		installer_outcome(outcome, "replay").await,
+		installer_outcome(outcome, "successor and back").await,
 		rehydration_install::InstallOutcome::Removed,
 		"a revoked candidate is removed, never registered"
 	);
@@ -76035,10 +76122,13 @@ async fn a_zero_progress_installer_write_fails_and_disposes_of_its_names() {
 async fn a_persistent_unlink_failure_settles_cleanup_failed_and_inhibits_promotion() {
 	let g = gated_promotion_slab("installer-cleanup-failed", false).await;
 	let (task, release) = spawn_held_installer(&g, "cleanup failure").await;
-	g.f.mgr
-		.apply_tier_slab(g.f.pointer.clone())
-		.await
-		.expect("premise: the replay revokes the attempt");
+	// ADR 0744: a real transition revokes the attempt; the pointer installed
+	// at the end is the fixture's again.
+	publish_a_successor_and_the_first_pointer_again(&g.f, "installer-cleanup-failed").await;
+	assert!(
+		!g.f.mgr.rehydrating_for_test(g.slab()).await,
+		"premise: the transitions revoke the attempt"
+	);
 	g.gate.fail_unlinks(&g.final_suffix(), 3);
 	let outcome = g.f.mgr.rehydration_outcome_for_test(g.slab()).unwrap();
 	release.add_permits(1);
@@ -76132,16 +76222,172 @@ async fn a_leftover_temporary_name_inhibits_promotion_and_is_never_unlinked() {
 	reads_admit_nothing(&g, g.f.location, "a slab with a leftover").await;
 }
 
-/// The slab's current pointer, applied again: a publication that ends every
-/// admission of the slab and never waits on a held fetch.
-async fn replay_same_pointer(f: &PromotionSlab) {
-	tokio::time::timeout(
+// ------------------------------------------------------------------
+// ADR 0744: a delivery of the pointer already installed is no transition. It
+// keeps what was counted, admitted and registered against that pointer, and
+// still does the delivery's own durable and cleanup work.
+// ------------------------------------------------------------------
+
+/// The slab's installed pointer, delivered again; never waits on a held attempt.
+async fn deliver_the_installed_pointer_again(f: &PromotionSlab, index: Option<u64>) {
+	match tokio::time::timeout(
 		Duration::from_secs(10),
-		f.mgr.apply_tier_slab(f.pointer.clone()),
+		f.mgr.apply_tier_slab_committed(f.pointer.clone(), index),
 	)
 	.await
-	.expect("BLOCKER: the replay waited on a held fetch")
-	.unwrap();
+	{
+		Ok(Ok(())) => {}
+		Ok(Err(error)) => panic!("BLOCKER: the same-pointer delivery failed: {error}"),
+		Err(_) => panic!("BLOCKER: the same-pointer delivery waited on a held attempt"),
+	}
+	assert_eq!(
+		f.mgr.tier_pointer(f.pointer.slab_id).await.as_ref(),
+		Some(&f.pointer),
+		"the installed pointer is unchanged"
+	);
+}
+
+/// Reads below the threshold are counted; the installed pointer delivered
+/// again keeps the count, so the next read is the threshold read: it makes the
+/// one whole-object fetch and the copy serves.
+#[tokio::test]
+async fn a_same_pointer_delivery_keeps_the_slabs_counted_reads() {
+	let (f, control) = held_promotion_slab("replay-keeps-count").await;
+	let calls = &control.calls;
+	let slab = f.pointer.slab_id;
+	assert!(
+		f.threshold >= 2,
+		"premise: a count below the threshold exists"
+	);
+	for n in 1..f.threshold {
+		let (bytes, _) = read_promotion_row(&f, calls, &format!("read {n}")).await;
+		assert_eq!(bytes, 0, "premise: read {n} reads ranges only");
+	}
+	let counted = f.mgr.hot_read_count_for_test(slab).await;
+	assert_eq!(
+		counted,
+		Some((f.threshold - 1) as u32),
+		"premise: the count"
+	);
+	deliver_the_installed_pointer_again(&f, None).await;
+	assert_eq!(
+		f.mgr.hot_read_count_for_test(slab).await,
+		counted,
+		"the delivery kept the reads counted against this pointer"
+	);
+	let (bytes, _) = read_promotion_row(&f, calls, "the threshold read").await;
+	assert_eq!(bytes, 1, "the next read is the threshold read");
+	assert_promotion_copy_serves_reads(&f, calls).await;
+}
+
+/// The threshold read is held at its whole-object fetch; the installed pointer
+/// delivered again leaves it the slab's admission. Released, that one fetch
+/// installs the copy: the delivery cost no second fetch.
+#[tokio::test]
+async fn a_same_pointer_delivery_leaves_a_held_fetch_its_admission() {
+	let (f, control) = held_promotion_slab("replay-keeps-fetch").await;
+	let calls = &control.calls;
+	let slab = f.pointer.slab_id;
+	for n in 1..f.threshold {
+		read_promotion_row(&f, calls, &format!("read {n}")).await;
+	}
+	let (read, release) = spawn_held_promotion_read(&f, &control, "the threshold read").await;
+	let fetched = calls.get_bytes_calls();
+	deliver_the_installed_pointer_again(&f, None).await;
+	assert!(
+		f.mgr.rehydrating_for_test(slab).await,
+		"the delivery left the fetch its admission"
+	);
+	assert!(!read.is_finished(), "premise: the fetch is still held");
+	release.send(HeldFetchRelease::Pass).unwrap();
+	assert_eq!(
+		released_promotion_read(read, "the threshold read").await,
+		PROMOTION_ROW
+	);
+	assert_promotion_copy_serves_reads(&f, calls).await;
+	assert_eq!(
+		calls.get_bytes_calls(),
+		fetched,
+		"the held fetch was the only whole-object fetch"
+	);
+}
+
+/// A registered copy outlives a delivery of the pointer it was installed for:
+/// the same file, still registered with the ledger, nothing released, and the
+/// reads stay local. The delivery itself is not skipped: the control index it
+/// carries is durable afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_same_pointer_delivery_keeps_the_registered_copy_and_records_its_index() {
+	let g = gated_promotion_slab("replay-keeps-copy", true).await;
+	let owner = gated_owner(&g);
+	let copy = promote_gated(&g, "before the delivery").await;
+	let slab = g.slab();
+	let index = 7_440;
+	deliver_the_installed_pointer_again(&g.f, Some(index)).await;
+	assert!(g.f.mgr.is_rehydrated(slab).await, "the copy is registered");
+	assert_eq!(
+		file_identity_at(&g.final_path()),
+		Some(copy),
+		"the copy's file is the one installed before the delivery"
+	);
+	assert_eq!(g.f.mgr.local_files.registered_for_test(slab), Some(copy));
+	assert_eq!(
+		g.f.mgr.local_files.phase_for_test(slab),
+		None,
+		"no release was recorded"
+	);
+	assert_promotion_copy_serves_reads(&g.f, &g.calls).await;
+	let durable =
+		g.f.mgr
+			.persistent_index
+			.as_ref()
+			.expect("premise: a durable index")
+			.load_snapshot()
+			.await
+			.unwrap();
+	assert_eq!(
+		durable.last_control_log_index,
+		Some(index),
+		"the duplicate delivery still recorded its control index"
+	);
+	owner.close(Duration::from_secs(10)).await.unwrap();
+}
+
+/// An eviction released its copy and its unlink kept failing, so the release
+/// is owed. The installed pointer delivered again still retries what is owed:
+/// the file goes and the release is settled, as after any publication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_same_pointer_delivery_still_finishes_an_owed_release() {
+	let g = gated_promotion_slab("replay-finishes-owed", true).await;
+	let owner = gated_owner(&g);
+	let copy = promote_gated(&g, "before the eviction").await;
+	let slab = g.slab();
+	// A release's unlink is tried three times before it is left owed.
+	g.gate.fail_unlinks(&g.final_suffix(), 3);
+	g.f.mgr
+		.drop_rehydrated_slab(slab)
+		.await
+		.expect_err("premise: the eviction's unlink failed");
+	assert_eq!(
+		g.gate.unlink_failures_left(),
+		0,
+		"premise: three tries, each refused"
+	);
+	assert!(!g.f.mgr.is_rehydrated(slab).await);
+	assert_eq!(
+		g.f.mgr.local_files.phase_for_test(slab),
+		Some("owed"),
+		"premise: the copy's release is owed"
+	);
+	assert_eq!(file_identity_at(&g.final_path()), Some(copy));
+	deliver_the_installed_pointer_again(&g.f, None).await;
+	assert_eq!(
+		g.f.mgr.local_files.phase_for_test(slab),
+		None,
+		"the delivery settled the owed release"
+	);
+	assert!(!g.final_path().exists(), "the released file is gone");
+	owner.close(Duration::from_secs(10)).await.unwrap();
 }
 
 /// C10 (D5): attempt A's capacity token stays held across a publication that
@@ -76156,7 +76402,7 @@ async fn a_promotion_slot_follows_its_fetch_across_a_publication() {
 		read_promotion_row(&f, calls, &format!("A read {n}")).await;
 	}
 	let (a, release_a) = spawn_held_promotion_read(&f, &control, "A").await;
-	replay_same_pointer(&f).await;
+	publish_a_successor_and_the_first_pointer_again(&f, "installer-capacity-a").await;
 	assert!(
 		!f.mgr.rehydrating_for_test(slab).await,
 		"premise: A's admission erased"
@@ -76165,7 +76411,7 @@ async fn a_promotion_slot_follows_its_fetch_across_a_publication() {
 		read_promotion_row(&f, calls, &format!("B read {n}")).await;
 	}
 	let (b, release_b) = spawn_held_promotion_read(&f, &control, "B").await;
-	replay_same_pointer(&f).await;
+	publish_a_successor_and_the_first_pointer_again(&f, "installer-capacity-b").await;
 	for n in 0..=f.threshold {
 		let (bytes, _) = read_promotion_row(&f, calls, &format!("third attempt {n}")).await;
 		assert_eq!(
@@ -78068,8 +78314,9 @@ async fn a_held_disposal_job_finishes_before_the_drain_the_record_and_the_lock()
 }
 
 /// ADR 0132 D5 census guard, behavioural half: an eviction (`Release`) and a
-/// publication of the same pointer (`Release`, the copy half) each withdraw
-/// the copy's registration in the same step that records its release.
+/// publication of another pointer (`Release`, the copy half; ADR 0744: the
+/// pointer already installed, applied again, takes no copy) each withdraw the
+/// copy's registration in the same step that records its release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_copy_removal_withdraws_its_registration_with_its_release() {
 	let g = gated_promotion_slab("adr0132-d5", true).await;
@@ -78080,7 +78327,7 @@ async fn every_copy_removal_withdraws_its_registration_with_its_release() {
 	assert_eq!(g.f.mgr.local_files.phase_for_test(g.slab()), None);
 	assert!(!g.final_path().exists());
 	promote_gated(&g, "d5 publication").await;
-	replay_same_pointer(&g.f).await;
+	publish_a_successor_and_the_first_pointer_again(&g.f, "adr0132-d5").await;
 	assert!(!g.f.mgr.is_rehydrated(g.slab()).await);
 	assert_eq!(g.f.mgr.local_files.registered_for_test(g.slab()), None);
 	assert_eq!(g.f.mgr.local_files.phase_for_test(g.slab()), None);
