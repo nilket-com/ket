@@ -46,57 +46,64 @@ struct Store {
 /// the two computations, and it is not a production phase.
 const COMPARISON_CEILING: Duration = Duration::from_secs(120);
 
-/// Where a wait around the test-only comparison stands. `waited` is the time since the wait
-/// began; `began` and `published` are when the comparison began and when its result was
-/// published, as time since the wait began, each `None` until it happens.
-/// - The production budget, `BOUND`, covers everything outside the comparison: the lead-up
-///   to its beginning and the time after its publication, together.
-/// - The comparison has `COMPARISON_CEILING` of its own.
-/// Returns the production time spent so far, or the phase that ran out, in words.
+/// Where a wait around the test-only comparison stands. Every argument is a moment on one
+/// monotonic clock, given as the time since an epoch no later than any of them: when the wait
+/// began, now, and when the comparison began and when its result was published (each `None`
+/// until it happens). The comparison may begin, and even finish, before the wait does.
+/// - The comparison has `COMPARISON_CEILING` for its real duration, from its own beginning to
+///   its publication (or to now while it runs), wherever the wait began.
+/// - The production budget, `BOUND`, is charged the wait less its overlap with the comparison:
+///   the lead-up to the comparison and the time after its publication, together.
+/// Returns the lead-up, the comparison's real duration so far, and the time after its
+/// publication; or the phase that ran out, in words.
 fn comparison_phase(
-	waited: Duration,
+	wait_began: Duration,
+	now: Duration,
 	began: Option<Duration>,
 	published: Option<Duration>,
-) -> Result<Duration, String> {
+) -> Result<[Duration; 3], String> {
+	let waited = now.saturating_sub(wait_began);
 	let Some(began) = began else {
 		return if waited < BOUND {
-			Ok(waited)
+			Ok([waited, Duration::ZERO, Duration::ZERO])
 		} else {
 			Err(format!(
 				"production budget: the ordinary comparison had not begun {waited:?} into the wait; the lead-up and the staging together have {BOUND:?}"
 			))
 		};
 	};
-	if began >= BOUND {
-		return Err(format!(
-			"production budget: the ordinary comparison began {began:?} into the wait; the lead-up and the staging together have {BOUND:?}"
-		));
-	}
-	let Some(published) = published else {
-		let running = waited.saturating_sub(began);
-		return if running < COMPARISON_CEILING {
-			Ok(began)
-		} else {
-			Err(format!(
-				"comparison budget: the ordinary comparison has run {running:?} without a result; its ceiling is {COMPARISON_CEILING:?}"
-			))
-		};
-	};
-	let took = published.saturating_sub(began);
+	let ended = published.unwrap_or(now);
+	let took = ended.saturating_sub(began);
 	if took >= COMPARISON_CEILING {
-		return Err(format!(
-			"comparison budget: the ordinary comparison took {took:?}; its ceiling is {COMPARISON_CEILING:?}"
-		));
+		return Err(match published {
+			Some(_) => format!(
+				"comparison budget: the ordinary comparison took {took:?}; its ceiling is {COMPARISON_CEILING:?}"
+			),
+			None => format!(
+				"comparison budget: the ordinary comparison has run {took:?} without a result; its ceiling is {COMPARISON_CEILING:?}"
+			),
+		});
 	}
-	let after = waited.saturating_sub(published);
-	let production = began + after;
+	// Only the part of the comparison that lies inside the wait is taken off the wait.
+	let lead_up = began.saturating_sub(wait_began);
+	let after = match published {
+		Some(published) => now.saturating_sub(published.max(wait_began)),
+		None => Duration::ZERO,
+	};
+	let overlap = ended.min(now).saturating_sub(began.max(wait_began));
+	let production = waited.saturating_sub(overlap);
+	debug_assert_eq!(production, lead_up + after);
 	if production < BOUND {
-		Ok(production)
-	} else {
-		Err(format!(
-			"production budget: no candidate {after:?} after the comparison published, with a lead-up of {began:?}; together they have {BOUND:?}"
-		))
+		return Ok([lead_up, took, after]);
 	}
+	Err(match published {
+		Some(_) => format!(
+			"production budget: no candidate {after:?} after the comparison published, with a lead-up of {lead_up:?}; together they have {BOUND:?}"
+		),
+		None => format!(
+			"production budget: the ordinary comparison began {lead_up:?} into the wait; the lead-up and the staging together have {BOUND:?}"
+		),
+	})
 }
 
 /// A one-voter store with the lineitem-like table, nothing written.
@@ -205,20 +212,21 @@ impl Store {
 	/// The comparison test's wait. That test alone arms a second, test-only computation of the
 	/// candidate with every survivor proved on the ordinary path, and the product runs it
 	/// between its first build and its staging. So the wait has two budgets, kept apart by
-	/// the two instants the comparison arm records: the production budget, the existing bound,
-	/// for everything outside the comparison (the lead-up to it and the staging after it,
-	/// together); and the comparison's own ceiling. A comparison that begins late, one that
-	/// runs over its ceiling, a published result that is not equality, a refusal, and a
-	/// candidate that does not follow, each fail here at that phase.
+	/// the two instants the comparison arm records: the comparison's own ceiling, for its
+	/// real duration from its own beginning (it may have begun before this wait did); and
+	/// the production budget, the existing bound, for the wait less its overlap with the
+	/// comparison. A comparison that begins late, one that runs over its ceiling, a published
+	/// result that is not equality, a refusal, and a candidate that does not follow, each
+	/// fail here at that phase.
 	///
-	/// Returns the candidate with the three times: lead-up, comparison, staging.
+	/// Returns the candidate with three times: the lead-up inside the wait, the comparison's
+	/// real duration, and the staging after its publication.
 	async fn outcome_around_the_comparison(
 		&self,
 	) -> Result<(Vec<BaseEntry>, [Duration; 3]), String> {
 		let index = self.node.slab.persistent_index().unwrap();
 		let refusals = self.node.data_server.build_refusals_for_test();
-		let started = std::time::Instant::now();
-		let since_start = |at: std::time::Instant| at.saturating_duration_since(started);
+		let wait_began = std::time::Instant::now();
 		loop {
 			if let Some(refusal) = refusals.lock().unwrap().first() {
 				return Err(refusal.clone());
@@ -228,8 +236,7 @@ impl Store {
 			let meta = index.base_meta().await.unwrap();
 			let entries = index.base_entries(meta.staged.is_some()).await.unwrap();
 			let (began, published) = self.node.data_server.ungrouped_span_for_test();
-			let (began, published) = (began.map(since_start), published.map(since_start));
-			let waited = started.elapsed();
+			let now = std::time::Instant::now();
 			if published.is_some() {
 				assert_eq!(
 					self.node.data_server.ungrouped_equal_for_test(),
@@ -237,21 +244,17 @@ impl Store {
 					"the same inputs proved on the ordinary path give the same entries and aged omission"
 				);
 			}
-			comparison_phase(waited, began, published).unwrap_or_else(|phase| panic!("{phase}"));
+			// One epoch for every moment, no later than any of them.
+			let epoch = began.map_or(wait_began, |began| began.min(wait_began));
+			let at = |moment: std::time::Instant| moment.saturating_duration_since(epoch);
+			let times = comparison_phase(at(wait_began), at(now), began.map(at), published.map(at))
+				.unwrap_or_else(|phase| panic!("{phase}"));
 			if !entries.is_empty() {
-				let (Some(began), Some(published)) = (began, published) else {
-					panic!(
-						"a candidate appeared with no ordinary comparison on record: began {began:?}, published {published:?}"
-					);
-				};
-				return Ok((
-					entries,
-					[
-						began,
-						published.saturating_sub(began),
-						waited.saturating_sub(published),
-					],
-				));
+				assert!(
+					began.is_some() && published.is_some(),
+					"a candidate appeared with no ordinary comparison on record: began {began:?}, published {published:?}"
+				);
+				return Ok((entries, times));
 			}
 			tokio::time::sleep(Duration::from_millis(20)).await;
 		}
@@ -358,7 +361,7 @@ async fn early_proofs_stage_the_ordinary_candidate_with_about_one_read_a_frame()
 		.await
 		.expect("a candidate");
 	eprintln!(
-		"ADR0130 early proofs timings: lead-up {lead_up:?} and staging {staging:?} (production; together within {BOUND:?}); the test-only ordinary comparison {comparison:?} (ceiling {COMPARISON_CEILING:?})"
+		"ADR0130 early proofs timings: lead-up {lead_up:?} and staging {staging:?} (production, inside the wait; together within {BOUND:?}); the test-only ordinary comparison {comparison:?} from its own beginning to its publication (ceiling {COMPARISON_CEILING:?})"
 	);
 	assert_candidate(&entries, &versions);
 	assert_eq!(
@@ -790,68 +793,74 @@ async fn a_repair_drops_the_early_proofs_made_before_it() {
 	}
 }
 
-/// The two budgets at their edges, on the decision itself: no stall is staged. The production
-/// budget is the lead-up and the time after the publication together; the comparison has its
-/// own ceiling; and a comparison that fell wholly between two polls is judged by its recorded
-/// instants all the same.
+/// The two budgets at their edges, on the decision itself: no stall is staged. The comparison's
+/// ceiling is for its real duration, wherever the wait began; the production budget is the
+/// wait less its overlap with the comparison; and a comparison that fell wholly between two
+/// polls, or began or even finished before the wait, is judged by its recorded instants.
 #[test]
 fn the_comparison_has_its_own_ceiling_and_production_keeps_its_bound() {
 	let s = Duration::from_secs;
 	let ms = Duration::from_millis;
 	let just_under = |bound: Duration| bound - ms(1);
+	let zero = Duration::ZERO;
+	// The wait begins `w` after the epoch in every case below.
+	let w = s(1_000);
+	let phase = |now: Duration, began: Option<Duration>, published: Option<Duration>| {
+		comparison_phase(w, now, began, published)
+	};
+
 	// Before the comparison begins: the lead-up alone is charged to production.
 	assert_eq!(
-		comparison_phase(just_under(BOUND), None, None),
-		Ok(just_under(BOUND))
+		phase(w + just_under(BOUND), None, None),
+		Ok([just_under(BOUND), zero, zero])
 	);
-	let late = comparison_phase(BOUND, None, None).unwrap_err();
+	let late = phase(w + BOUND, None, None).unwrap_err();
 	assert!(
 		late.starts_with("production budget: the ordinary comparison had not begun"),
 		"{late}"
 	);
 	// A beginning seen only afterwards, later than the production budget allows.
-	let late = comparison_phase(BOUND + s(5), Some(BOUND), None).unwrap_err();
+	let late = phase(w + BOUND + s(5), Some(w + BOUND), None).unwrap_err();
 	assert!(
 		late.starts_with("production budget: the ordinary comparison began"),
 		"{late}"
 	);
 	// While it runs: its own ceiling, and production is charged the lead-up only.
-	let began = s(10);
+	let began = w + s(10);
 	assert_eq!(
-		comparison_phase(began + just_under(COMPARISON_CEILING), Some(began), None),
-		Ok(began)
+		phase(began + just_under(COMPARISON_CEILING), Some(began), None),
+		Ok([s(10), just_under(COMPARISON_CEILING), zero])
 	);
-	let over = comparison_phase(began + COMPARISON_CEILING, Some(began), None).unwrap_err();
+	let over = phase(began + COMPARISON_CEILING, Some(began), None).unwrap_err();
 	assert!(
 		over.starts_with("comparison budget: the ordinary comparison has run"),
 		"{over}"
 	);
-	// The wait is far past the old single bound here, and still within both budgets.
-	assert!(began + just_under(COMPARISON_CEILING) > BOUND);
+	// The wait is far past the old single bound there, and still within both budgets.
+	assert!(s(10) + just_under(COMPARISON_CEILING) > BOUND);
 	// Published: the comparison's own time is not charged to production.
 	let published = began + s(100);
 	assert_eq!(
-		comparison_phase(published + s(1), Some(began), Some(published)),
-		Ok(began + s(1))
+		phase(published + s(1), Some(began), Some(published)),
+		Ok([s(10), s(100), s(1)])
 	);
 	// No candidate after it: the lead-up and the time since the publication, together.
-	let staging_left = BOUND - began;
+	let staging_left = BOUND - s(10);
 	assert_eq!(
-		comparison_phase(
+		phase(
 			published + just_under(staging_left),
 			Some(began),
 			Some(published)
 		),
-		Ok(just_under(BOUND))
+		Ok([s(10), s(100), just_under(staging_left)])
 	);
-	let missing =
-		comparison_phase(published + staging_left, Some(began), Some(published)).unwrap_err();
+	let missing = phase(published + staging_left, Some(began), Some(published)).unwrap_err();
 	assert!(
 		missing.starts_with("production budget: no candidate"),
 		"{missing}"
 	);
 	// A comparison wholly between two polls, over its ceiling: judged by its instants.
-	let over = comparison_phase(
+	let over = phase(
 		began + COMPARISON_CEILING + s(1),
 		Some(began),
 		Some(began + COMPARISON_CEILING),
@@ -863,8 +872,57 @@ fn the_comparison_has_its_own_ceiling_and_production_keeps_its_bound() {
 	);
 	// And one wholly between two polls and within it: nothing but production is charged.
 	assert_eq!(
-		comparison_phase(s(3) + s(90) + ms(40), Some(s(3)), Some(s(93))),
-		Ok(s(3) + ms(40))
+		phase(w + s(3) + s(90) + ms(40), Some(w + s(3)), Some(w + s(93))),
+		Ok([s(3), s(90), ms(40)])
+	);
+
+	// A comparison that crosses the wait's origin. It began 2 s before the wait and was
+	// published 119 s into it: 121 s in all, over its ceiling, although only 119 s of it lie
+	// inside the wait.
+	let crossing = phase(w + s(119), Some(w - s(2)), Some(w + s(119))).unwrap_err();
+	assert!(
+		crossing.starts_with("comparison budget: the ordinary comparison took 121s"),
+		"{crossing}"
+	);
+	// The same while it still runs.
+	let crossing = phase(w + s(118), Some(w - s(2)), None).unwrap_err();
+	assert!(
+		crossing.starts_with("comparison budget: the ordinary comparison has run 120s"),
+		"{crossing}"
+	);
+	// One that crosses the origin within its ceiling: its real duration is reported, no
+	// lead-up is charged, and production is charged only the time after its publication.
+	let published = w + s(50);
+	assert_eq!(
+		phase(
+			published + just_under(BOUND),
+			Some(w - s(2)),
+			Some(published)
+		),
+		Ok([zero, s(52), just_under(BOUND)])
+	);
+	let missing = phase(published + BOUND, Some(w - s(2)), Some(published)).unwrap_err();
+	assert!(
+		missing.starts_with("production budget: no candidate"),
+		"{missing}"
+	);
+
+	// A comparison already completed before the wait began: all of the wait is production,
+	// and the comparison is still held to its own ceiling.
+	let (began, published) = (w - s(70), w - s(20));
+	assert_eq!(
+		phase(w + just_under(BOUND), Some(began), Some(published)),
+		Ok([zero, s(50), just_under(BOUND)])
+	);
+	let missing = phase(w + BOUND, Some(began), Some(published)).unwrap_err();
+	assert!(
+		missing.starts_with("production budget: no candidate"),
+		"{missing}"
+	);
+	let over = phase(w + s(1), Some(w - s(200)), Some(w - s(79))).unwrap_err();
+	assert!(
+		over.starts_with("comparison budget: the ordinary comparison took 121s"),
+		"{over}"
 	);
 }
 
