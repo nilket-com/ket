@@ -1465,13 +1465,13 @@ impl NodeHandles {
 		lsm.and(decisions)
 	}
 
-	/// Test-only (DC-292): the drain timeout captures this node's close publishes.
 	/// Test-only: this node's close progress, to be taken before the close.
 	#[cfg(test)]
 	pub(crate) fn close_progress_for_test(&self) -> CloseProgress {
 		self.close_progress.clone()
 	}
 
+	/// Test-only (DC-292): the drain timeout captures this node's close publishes.
 	#[cfg(test)]
 	pub(crate) fn drain_captures_for_test(
 		&self,
@@ -4011,11 +4011,6 @@ impl WendelonNode {
 		let lifecycle = self.lifecycle;
 		let transport_servers = self.transport_servers;
 		let mut handles = self.handles;
-		// ADR 0699 S5a, ADR 0706: the lifecycle services (decision maintenance
-		// and LSM compaction, whose certified steps hold lifecycle permits) stop
-		// between steps, while Raft, the committer and the transports still
-		// run, so an orderly close never interrupts a permit. Both are signalled
-		// before either is awaited, then drained under one shared deadline.
 		// Test-only: each step's entry and completion go to the handles' close progress.
 		#[cfg(test)]
 		let progress = handles.close_progress_for_test();
@@ -4026,6 +4021,11 @@ impl WendelonNode {
 			};
 		}
 		close_step!(enter, "lifecycle services");
+		// ADR 0699 S5a, ADR 0706: the lifecycle services (decision maintenance
+		// and LSM compaction, whose certified steps hold lifecycle permits) stop
+		// between steps, while Raft, the committer and the transports still
+		// run, so an orderly close never interrupts a permit. Both are signalled
+		// before either is awaited, then drained under one shared deadline.
 		self.data_server.stop_decision_maintenance();
 		handles.lsm_compaction_control.stop();
 		let mut first_error = handles

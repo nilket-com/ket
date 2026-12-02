@@ -181,19 +181,16 @@ impl Cluster {
 		self.network
 			.unpublish(crate::schema::NodeId { id, _reserved: 0 });
 		// Read only if the bound runs out: how far the close got, from handles that
-		// outlive the abandoned `shutdown`.
+		// outlive `shutdown`.
 		let (progress, lifecycle) = (
 			node.handles.close_progress_for_test(),
 			node.lifecycle.clone(),
 		);
-		let result = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown())
-			.await
-			.unwrap_or_else(|_| {
-				panic!(
-					"a complete close: none within 30 s; {}",
-					progress.report(id, lifecycle.in_flight())
-				)
-			});
+		let result = bounded_close(node.shutdown(), std::time::Duration::from_secs(30), || {
+			progress.report(id, lifecycle.in_flight())
+		})
+		.await
+		.unwrap_or_else(|report| panic!("a complete close: none within 30 s; {report}"));
 		(
 			result,
 			self.configs[&id].data_dir.join("CLEAN_SHUTDOWN").exists(),
@@ -5362,6 +5359,77 @@ async fn close_promptly(cluster: &mut Cluster, id: u32, what: &str) {
 	result.unwrap_or_else(|error| panic!("{what}: the close is orderly: {error}"));
 	assert!(took < PROMPT_CLOSE, "{what}: the close took {took:?}");
 	assert!(clean, "{what}: the close recorded the directory clean");
+}
+
+/// `close` within `bound`; if the bound runs out, `report()` is read while the close future
+/// is still owned (pinned here, polled through a borrow) and only then is the future dropped,
+/// so the report describes the close where it stopped, not after its cancellation began.
+async fn bounded_close<F>(
+	close: F,
+	bound: std::time::Duration,
+	report: impl FnOnce() -> String,
+) -> Result<std::io::Result<()>, String>
+where
+	F: std::future::Future<Output = std::io::Result<()>>,
+{
+	let mut close = std::pin::pin!(close);
+	match tokio::time::timeout(bound, close.as_mut()).await {
+		Ok(result) => Ok(result),
+		Err(_) => {
+			let snapshot = report();
+			drop(close);
+			Err(snapshot)
+		}
+	}
+}
+
+/// `close_with_result`'s bound, through `bounded_close`: a close held for good owns one unit
+/// of tracked work and has entered a step and a join. When the bound runs out, the report
+/// counts that work (in-flight 1), because the held close is still owned when it is read;
+/// once the report returns, the close is dropped and its work with it (in-flight 0).
+#[tokio::test(start_paused = true)]
+async fn a_close_past_its_bound_reports_where_it_stopped_before_it_is_cancelled() {
+	let lifecycle = crate::network::server::ServerLifecycle::new();
+	let progress = crate::node::CloseProgress::default();
+	let held = {
+		let (work, progress) = (lifecycle.track_work(), progress.clone());
+		async move {
+			let _work = work;
+			progress.enter("lifecycle services");
+			progress.complete("lifecycle services");
+			progress.enter("background tasks");
+			progress.joining(Some("lease manager"));
+			std::future::pending::<()>().await;
+			Ok(())
+		}
+	};
+	assert_eq!(
+		lifecycle.in_flight(),
+		1,
+		"premise: the close owns one unit of work"
+	);
+	let report = bounded_close(held, std::time::Duration::from_secs(30), || {
+		progress.report(41, lifecycle.in_flight())
+	})
+	.await
+	.expect_err("a close held for good runs out its bound");
+	assert!(
+		report.starts_with("node 41: last close step entered `background tasks` at "),
+		"{report}"
+	);
+	assert!(
+		report.contains(", last completed `lifecycle services` at "),
+		"{report}"
+	);
+	assert!(
+		report.ends_with(", pending join `lease manager`, in-flight 1"),
+		"the snapshot is taken while the held close still owns its work: {report}"
+	);
+	assert_eq!(
+		lifecycle.in_flight(),
+		0,
+		"after the report the held close is dropped, and its work with it"
+	);
 }
 
 /// The report `close_with_result` panics with when its 30 s bound runs out: read from a
