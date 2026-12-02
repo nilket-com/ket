@@ -246,9 +246,13 @@ impl WendelonDataServer {
 /// before it reads the applied state, so a control can order misses and a write exactly.
 ///
 /// Pauses are kept by member and tenant, so tests that run at once in one process, each with
-/// a member of its own, do not take each other's place. A pause ends when its `Armed` is
-/// dropped, on every exit of the test that armed it: requests held then, and requests whose
-/// resume handles the test never took or never used, go on.
+/// a member of its own, do not take each other's place.
+///
+/// Dropping a pause's `Armed`, on any exit of the test that armed it, does two things: no
+/// later miss is held, and every resume handle still queued in it is dropped, which resumes
+/// those requests. It does not touch a resume handle the test has already taken: that one
+/// holds its request until its owner sends on it or drops it. A staging that has taken both
+/// of its handles relies on exactly this when it disarms and then resumes them in order.
 #[cfg(test)]
 pub(super) mod miss_pause {
 	use crate::schema::TenantId;

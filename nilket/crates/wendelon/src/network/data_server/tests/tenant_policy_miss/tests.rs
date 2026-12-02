@@ -362,47 +362,242 @@ async fn a_refresh_from_an_earlier_applied_state_keeps_a_later_entry_and_its_cha
 	shutdown_lease_node(node).await;
 }
 
-/// How long a staged request may take to reach the miss, or to finish once resumed, before
-/// the staging says where it stopped. Far above anything a loaded machine needs for one
-/// single-node request, and far below a harness timeout.
+/// How long one step of a staging may take before the staging says where it stopped. Far
+/// above anything a loaded machine needs for one single-node request or apply, and far below
+/// a harness timeout. It names a stall; it is not evidence that an order ran.
 const STAGE_BOUND: Duration = Duration::from_secs(60);
 
-/// Why a staging did not run the order under test.
-enum NotStaged {
-	/// A request was answered without reaching the miss: the cache was refreshed on demand
-	/// before it looked (its interval had passed), so it found the tenant there. The order
-	/// did not run; a new staging can.
-	AnsweredAnotherWay(String),
-	/// A refresh happened somewhere between the staging's own and its end.
-	Refreshed(String),
+/// How a staging ended when it did not run the order under test.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+	/// Witnessed in full: a request ended properly, with the answer expected of it, without
+	/// reaching the miss, while the cache was refreshed to a new stamp and holds the tenant;
+	/// and whatever else the staging had started was released and ended properly too.
+	AnsweredByARefresh(String),
+	/// Anything else, at the stage it names.
+	Failed(String),
 }
 
-/// Waits until `request` is held at the miss. If it finishes instead, it was answered another
-/// way, and that is returned. If it does neither within the bound, it is pending: the test
-/// ends there, saying so.
-async fn held_at_the_miss<T>(
-	armed: &mut crate::network::data_server::tenant_policy::miss_pause::Armed,
-	request: &mut tokio::task::JoinHandle<T>,
-	what: &str,
-) -> Result<tokio::sync::oneshot::Sender<()>, NotStaged> {
-	tokio::select! {
-		biased;
-		resume = armed.arrived.recv() => Ok(resume.expect("the pause is armed while its guard lives")),
-		_ = &mut *request => Err(NotStaged::AnsweredAnotherWay(format!(
-			"{what} finished without reaching the miss"
-		))),
-		() = tokio::time::sleep(STAGE_BOUND) => panic!(
-			"stage: {what} neither reached the miss nor finished within {STAGE_BOUND:?}"
-		),
+impl std::fmt::Display for Outcome {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::AnsweredByARefresh(what) => write!(f, "answered by a refresh: {what}"),
+			Self::Failed(stage) => write!(f, "{stage}"),
+		}
 	}
 }
 
-/// A resumed request's answer, or the stage it did not get past.
-async fn finished<T>(request: tokio::task::JoinHandle<T>, what: &str) -> T {
-	tokio::time::timeout(STAGE_BOUND, request)
-		.await
-		.unwrap_or_else(|_| panic!("stage: {what} did not finish within {STAGE_BOUND:?}"))
-		.unwrap()
+/// What a request that ended without reaching the miss says about its staging: how its task
+/// ended, then what its own check made of its answer.
+type EndedEarly = Result<Result<(), String>, String>;
+
+/// Only one thing makes a request that never missed a hit: it ended properly, its answer is
+/// the one expected, and the cache was refreshed since the staging (a new, real stamp) and
+/// holds the tenant. A task that panicked or was cancelled, a request that failed, an answer
+/// that is not the expected one, or no refresh to explain it, is a failure at this stage.
+fn finished_without_a_miss(
+	what: &str,
+	ended: EndedEarly,
+	staged: Instant,
+	cache_now: (Option<Instant>, bool),
+) -> Outcome {
+	match ended {
+		Err(abnormal) => {
+			Outcome::Failed(format!("stage: {what} never reached the miss: {abnormal}"))
+		}
+		Ok(Err(answer)) => {
+			Outcome::Failed(format!("stage: {what} never reached the miss and {answer}"))
+		}
+		Ok(Ok(())) => {
+			let (stamp, installed) = cache_now;
+			let refreshed = stamp.is_some_and(|stamp| stamp != staged && stamp <= Instant::now());
+			if refreshed && installed {
+				Outcome::AnsweredByARefresh(format!("{what} finished without reaching the miss"))
+			} else {
+				Outcome::Failed(format!(
+					"stage: {what} finished without reaching the miss and no refresh explains it (refreshed since the staging: {refreshed}; the tenant in the cache: {installed})"
+				))
+			}
+		}
+	}
+}
+
+/// How a wait for a request to be held ended otherwise.
+enum Early {
+	/// The request ended instead.
+	Finished(EndedEarly),
+	/// The wait ran out, or its pause was gone. The request's task has been aborted and
+	/// reaped, and the stage says so.
+	Stage(String),
+}
+
+/// A spawned request, owned until its task is gone: awaited to its end, or aborted and
+/// reaped. One still running when its owner is dropped (a panic in the test) is aborted.
+struct Request<T> {
+	what: &'static str,
+	task: Option<tokio::task::JoinHandle<T>>,
+	/// Whether its answer is the one this request is expected to give.
+	check: Box<dyn Fn(&T) -> Result<(), String>>,
+}
+
+impl<T> Drop for Request<T> {
+	fn drop(&mut self) {
+		if let Some(task) = &self.task {
+			task.abort();
+		}
+	}
+}
+
+impl<T: Send + 'static> Request<T> {
+	fn spawn<F, C>(what: &'static str, request: F, check: C) -> Self
+	where
+		F: std::future::Future<Output = T> + Send + 'static,
+		C: Fn(&T) -> Result<(), String> + 'static,
+	{
+		Self {
+			what,
+			task: Some(tokio::spawn(request)),
+			check: Box::new(check),
+		}
+	}
+
+	/// Aborts the task and waits until it is gone.
+	async fn abort_and_reap(&mut self, bound: Duration) -> &'static str {
+		let Some(task) = self.task.take() else {
+			return "its task had ended";
+		};
+		task.abort();
+		match tokio::time::timeout(bound, task).await {
+			Ok(_) => "its task was aborted and reaped",
+			Err(_) => "its task was aborted and NOT reaped within the bound",
+		}
+	}
+
+	/// Waits until this request is held at the miss and returns its resume handle. If the
+	/// request ends instead, that end is returned, checked. If neither happens within
+	/// `bound`, the task is aborted and reaped and the stage is returned.
+	async fn held_at_the_miss(
+		&mut self,
+		armed: &mut crate::network::data_server::tenant_policy::miss_pause::Armed,
+		bound: Duration,
+	) -> Result<tokio::sync::oneshot::Sender<()>, Early> {
+		let what = self.what;
+		let task = self.task.as_mut().expect("the request is running");
+		let waited = tokio::select! {
+			biased;
+			resume = armed.arrived.recv() => Some(Ok(resume)),
+			joined = task => Some(Err(joined)),
+			() = tokio::time::sleep(bound) => None,
+		};
+		match waited {
+			Some(Ok(Some(resume))) => Ok(resume),
+			Some(Ok(None)) => {
+				let reaped = self.abort_and_reap(bound).await;
+				Err(Early::Stage(format!(
+					"stage: the pause {what} was staged behind is gone; {reaped}"
+				)))
+			}
+			Some(Err(joined)) => {
+				self.task = None;
+				Err(Early::Finished(match joined {
+					Ok(answer) => Ok((self.check)(&answer)),
+					Err(error) => Err(format!("its task ended abnormally: {error}")),
+				}))
+			}
+			None => {
+				let reaped = self.abort_and_reap(bound).await;
+				Err(Early::Stage(format!(
+					"stage: {what} neither reached the miss nor finished within {bound:?}; {reaped}"
+				)))
+			}
+		}
+	}
+
+	/// The request's answer, once its task has ended properly within `bound` with the answer
+	/// expected of it. Otherwise the stage; a task that ran out of time is aborted and reaped.
+	async fn finished(mut self, bound: Duration) -> Result<T, String> {
+		let what = self.what;
+		let task = self.task.as_mut().expect("the request is running");
+		match tokio::time::timeout(bound, task).await {
+			Ok(joined) => {
+				self.task = None;
+				let answer = joined
+					.map_err(|error| format!("stage: {what}'s task ended abnormally: {error}"))?;
+				(self.check)(&answer).map_err(|answer| format!("stage: {what} {answer}"))?;
+				Ok(answer)
+			}
+			Err(_) => {
+				let reaped = self.abort_and_reap(bound).await;
+				Err(format!(
+					"stage: {what} did not finish within {bound:?}; {reaped}"
+				))
+			}
+		}
+	}
+}
+
+/// Holds `request` at the miss, or says how its staging ends.
+async fn hold<T: Send + 'static>(
+	request: &mut Option<Request<T>>,
+	armed: &mut crate::network::data_server::tenant_policy::miss_pause::Armed,
+	staged: Instant,
+	cache_now: impl Fn() -> (Option<Instant>, bool),
+) -> Result<tokio::sync::oneshot::Sender<()>, Outcome> {
+	let owned = request.as_mut().expect("the request was spawned");
+	let what = owned.what;
+	match owned.held_at_the_miss(armed, STAGE_BOUND).await {
+		Ok(resume) => Ok(resume),
+		Err(early) => {
+			// Its task is gone either way: nothing of it is left to own.
+			*request = None;
+			Err(match early {
+				Early::Finished(ended) => finished_without_a_miss(what, ended, staged, cache_now()),
+				Early::Stage(stage) => Outcome::Failed(stage),
+			})
+		}
+	}
+}
+
+/// One step of a staging, bounded and named.
+async fn within<F: std::future::Future>(what: &str, step: F) -> Result<F::Output, Outcome> {
+	tokio::time::timeout(STAGE_BOUND, step).await.map_err(|_| {
+		Outcome::Failed(format!(
+			"stage: {what} did not finish within {STAGE_BOUND:?}"
+		))
+	})
+}
+
+/// Everything one staging holds: its pause, its two requests and the resume handles it has
+/// taken. Whatever is still here when the staging ends is released and reaped.
+struct Staging<W, R> {
+	armed: Option<crate::network::data_server::tenant_policy::miss_pause::Armed>,
+	write: Option<Request<W>>,
+	read: Option<Request<R>>,
+	resume_write: Option<tokio::sync::oneshot::Sender<()>>,
+	resume_read: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl<W: Send + 'static, R: Send + 'static> Staging<W, R> {
+	/// On every way out: the pause is disarmed and the handles taken are dropped, which
+	/// resumes what they held; each request still owned is then waited for to a proper end
+	/// with its expected answer, or aborted and reaped. Returns what did not end properly.
+	async fn release_and_reap(&mut self) -> Option<String> {
+		self.armed = None;
+		self.resume_write = None;
+		self.resume_read = None;
+		let mut left = Vec::new();
+		if let Some(request) = self.write.take()
+			&& let Err(stage) = request.finished(STAGE_BOUND).await
+		{
+			left.push(format!("released: {stage}"));
+		}
+		if let Some(request) = self.read.take()
+			&& let Err(stage) = request.finished(STAGE_BOUND).await
+		{
+			left.push(format!("released: {stage}"));
+		}
+		(!left.is_empty()).then(|| left.join("; "))
+	}
 }
 
 /// What one staging observed: the entry after the write, the entry after the read, the read's
@@ -429,11 +624,12 @@ type Staged = (
 /// between this fixture's own refresh and its requests (two or three applies) can take longer
 /// than that on a loaded machine. So the cache is held fresh for the staging: its last
 /// refresh is set forward, which keeps the on-demand refresh from running. The witness is
-/// unchanged and exact: any refresh at all replaces that instant.
+/// unchanged and exact: any refresh at all replaces that instant. With the cache held fresh
+/// the order runs at once, or the staging fails at the stage it names; it is not retried.
 ///
-/// Every wait names its stage and is bounded. A request that is answered without reaching
-/// the miss, or a refresh seen at the end, is `NotStaged`, and the caller stages again with a
-/// new tenant. The pause is disarmed and every held request released on every way out.
+/// Every step is bounded and named. The requests are owned until their tasks are gone, and
+/// on every way out the pause is disarmed, what was held is released, and each request ends
+/// properly with its expected answer or is aborted and reaped.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Held {
 	Write,
@@ -465,6 +661,12 @@ fn expire_the_cache(node: &WendelonNode) {
 		.last_refresh = None;
 }
 
+/// The cache's last refresh, if it has one, and whether it holds `tenant`.
+fn cache_now(node: &WendelonNode, tenant: TenantId) -> (Option<Instant>, bool) {
+	let guard = recover_rwlock_read(&node.data_server.tenant_policy_cache, "tenant_policy_cache");
+	(guard.last_refresh, guard.policies.contains_key(&tenant))
+}
+
 async fn two_requests_around_a_miss(
 	node: &WendelonNode,
 	descriptor: &TableSchemaDescriptor,
@@ -472,8 +674,9 @@ async fn two_requests_around_a_miss(
 	quota: u64,
 	first_held: Held,
 	expire: Expire,
-) -> Result<Staged, NotStaged> {
+) -> Result<Staged, Outcome> {
 	use crate::network::data_server::tenant_policy::miss_pause;
+	let failed = |stage: String| Outcome::Failed(stage);
 	let entry_of = |tenant: TenantId| {
 		recover_rwlock_read(&node.data_server.tenant_policy_cache, "tenant_policy_cache")
 			.policies
@@ -481,145 +684,200 @@ async fn two_requests_around_a_miss(
 			.copied()
 	};
 	let (tenant, other) = (TenantId::new(600 + attempt), TenantId::new(700 + attempt));
-	node.data_server.sync_tenant_policy_cache_once().await;
-	let refreshed = hold_the_cache_fresh(node);
-	node.create_tenant(tenant, quota, 1).await.unwrap();
-	create_table(node, tenant, descriptor).await;
-	assert!(applied(node, tenant).await.is_some(), "witness: applied");
-	assert_eq!(
-		cache(node, tenant),
-		(refreshed, false),
-		"premise: no refresh since the staging's own, and the cache has not seen the tenant"
-	);
-
-	let mut armed = miss_pause::arm(node.local_node.id, tenant);
 	let mut meta = typed_table_meta(descriptor, 1);
 	meta.tenant_id = tenant;
 	meta.parent_write_id.sequence_no = 129_100 + attempt;
-	let write = |server: std::sync::Arc<crate::network::data_server::WendelonDataServer>| {
-		tokio::spawn(async move { server.table_write(meta, typed_table_batch(vec![1])).await })
-	};
-	let read = |server: std::sync::Arc<crate::network::data_server::WendelonDataServer>| {
-		tokio::spawn(async move { server.read(read_meta(tenant), single_key_batch()).await })
-	};
-	// The first request, held at its miss; then the second, held at its own. A request that
-	// is answered another way ends the staging: the one already held is released by dropping
-	// its handle and the pause, and is waited for, so nothing of this staging is left running.
-	let (a, resume_write, b, resume_read) = match first_held {
-		Held::Write => {
-			if expire == Expire::BeforeTheFirstRequest {
-				expire_the_cache(node);
-			}
-			let mut a = write(node.data_server.clone());
-			let resume_write = held_at_the_miss(&mut armed, &mut a, "the write").await?;
-			// An unrelated apply moves the member's applied index on.
-			node.create_tenant(other, u64::MAX, 1).await.unwrap();
-			if expire == Expire::BeforeTheSecondRequest {
-				expire_the_cache(node);
-			}
-			let mut b = read(node.data_server.clone());
-			match held_at_the_miss(&mut armed, &mut b, "the read, after the unrelated apply").await
-			{
-				Ok(resume_read) => (a, resume_write, b, resume_read),
-				Err(not_staged) => {
-					drop((resume_write, armed));
-					let _ = finished(a, "the released write").await;
-					return Err(not_staged);
-				}
-			}
-		}
-		Held::Read => {
-			if expire == Expire::BeforeTheFirstRequest {
-				expire_the_cache(node);
-			}
-			let mut b = read(node.data_server.clone());
-			let resume_read = held_at_the_miss(&mut armed, &mut b, "the read").await?;
-			if expire == Expire::BeforeTheSecondRequest {
-				expire_the_cache(node);
-			}
-			let mut a = write(node.data_server.clone());
-			match held_at_the_miss(&mut armed, &mut a, "the write, behind the held read").await {
-				Ok(resume_write) => (a, resume_write, b, resume_read),
-				Err(not_staged) => {
-					drop((resume_read, armed));
-					let _ = finished(b, "the released read").await;
-					return Err(not_staged);
-				}
-			}
-		}
-	};
-	// Both are held and neither has read the applied state. The pause ends here: nothing
-	// else is to be held.
-	drop(armed);
-	assert_eq!(
-		entry_of(tenant),
-		None,
-		"premise: neither has placed an entry"
-	);
-
-	resume_write.send(()).unwrap();
-	let (written, _) = finished(a, "the resumed write").await.unwrap();
-	assert_eq!(written.write.status, WriteStatus::OK, "the held write");
-	let charged = entry_of(tenant).expect("the write's entry");
-	let applied_used = node
-		.state_machine
-		.read_state(move |state| state.tenants.get(&tenant).map(|record| record.used_bytes))
-		.await
-		.unwrap();
-	assert!(
-		charged.used_bytes > 0 && applied_used == charged.used_bytes,
-		"witness: the write is charged in the cache and applied: {charged:?}, applied {applied_used}"
-	);
-
-	resume_read.send(()).unwrap();
-	let (response, _) = finished(b, "the resumed read").await.unwrap();
-	let after = entry_of(tenant).expect("the entry after the read");
-	if cache(node, tenant).0 != refreshed {
-		return Err(NotStaged::Refreshed(
-			"a refresh happened before both requests had finished".into(),
-		));
-	}
-	Ok((charged, after, response.status, tenant, meta, refreshed))
-}
-
-/// Stages `first_held`'s order until it runs with no refresh, and says, for each staging that
-/// did not, at which stage it stopped.
-async fn staged_around_a_miss(
-	node: &WendelonNode,
-	descriptor: &TableSchemaDescriptor,
-	quota: u64,
-	first_held: Held,
-	then: impl AsyncFn(&Staged, u64) -> Option<()>,
-) {
-	let mut not_staged = Vec::new();
-	for attempt in 0..40u64 {
-		match two_requests_around_a_miss(
-			node,
-			descriptor,
-			attempt,
-			quota,
-			first_held,
-			Expire::Never,
-		)
-		.await
-		{
-			Ok(staged) => match then(&staged, attempt).await {
-				Some(()) => {
-					eprintln!(
-						"ADR0129 staging: ran at attempt {attempt}; not staged before it: {not_staged:?}"
-					);
-					return;
-				}
-				None => not_staged.push(format!(
-					"attempt {attempt}: a refresh happened during the writes that followed"
-				)),
+	let write = || {
+		let server = node.data_server.clone();
+		Request::spawn(
+			"the write",
+			async move { server.table_write(meta, typed_table_batch(vec![1])).await },
+			|answer| match answer {
+				Ok((written, _)) if written.write.status == WriteStatus::OK => Ok(()),
+				Ok((written, _)) => Err(format!("was answered {:?}", written.write.status)),
+				Err(error) => Err(format!("failed: {error:?}")),
 			},
-			Err(NotStaged::AnsweredAnotherWay(stage) | NotStaged::Refreshed(stage)) => {
-				not_staged.push(format!("attempt {attempt}: {stage}"));
+		)
+	};
+	let read = || {
+		let server = node.data_server.clone();
+		Request::spawn(
+			"the read",
+			async move { server.read(read_meta(tenant), single_key_batch()).await },
+			|answer| match answer {
+				Ok((response, _)) if response.status != ReadStatus::TENANT_UNAVAILABLE => Ok(()),
+				Ok((response, _)) => Err(format!("was answered {:?}", response.status)),
+				Err(error) => Err(format!("failed: {error:?}")),
+			},
+		)
+	};
+	let mut staging = Staging {
+		armed: None,
+		write: None,
+		read: None,
+		resume_write: None,
+		resume_read: None,
+	};
+	let staged: Result<Staged, Outcome> = async {
+		within(
+			"the staging's own refresh",
+			node.data_server.sync_tenant_policy_cache_once(),
+		)
+		.await?;
+		let refreshed = hold_the_cache_fresh(node);
+		within("creating the tenant", node.create_tenant(tenant, quota, 1))
+			.await?
+			.map_err(|error| failed(format!("stage: creating the tenant failed: {error:?}")))?;
+		within("creating its table", create_table(node, tenant, descriptor)).await?;
+		if applied(node, tenant).await.is_none() {
+			return Err(failed("stage: witness: the tenant is not applied here".into()));
+		}
+		if cache_now(node, tenant) != (Some(refreshed), false) {
+			return Err(failed(
+				"stage: premise: a refresh happened during the staging, or the cache has seen the tenant".into(),
+			));
+		}
+		staging.armed = Some(miss_pause::arm(node.local_node.id, tenant));
+		// The first request, held at its miss; then the second, held at its own. Either may
+		// end the staging here; what it leaves is released and reaped below.
+		let first_expires = expire == Expire::BeforeTheFirstRequest;
+		let second_expires = expire == Expire::BeforeTheSecondRequest;
+		match first_held {
+			Held::Write => {
+				if first_expires {
+					expire_the_cache(node);
+				}
+				staging.write = Some(write());
+				staging.resume_write = Some(
+					hold(
+						&mut staging.write,
+						staging.armed.as_mut().expect("armed"),
+						refreshed,
+						|| cache_now(node, tenant),
+					)
+					.await?,
+				);
+				// An unrelated apply moves the member's applied index on, while the write
+				// is held.
+				within(
+					"the unrelated apply behind the held write",
+					node.create_tenant(other, u64::MAX, 1),
+				)
+				.await?
+				.map_err(|error| failed(format!("stage: the unrelated apply failed: {error:?}")))?;
+				if second_expires {
+					expire_the_cache(node);
+				}
+				staging.read = Some(read());
+				staging.resume_read = Some(
+					hold(
+						&mut staging.read,
+						staging.armed.as_mut().expect("armed"),
+						refreshed,
+						|| cache_now(node, tenant),
+					)
+					.await?,
+				);
+			}
+			Held::Read => {
+				if first_expires {
+					expire_the_cache(node);
+				}
+				staging.read = Some(read());
+				staging.resume_read = Some(
+					hold(
+						&mut staging.read,
+						staging.armed.as_mut().expect("armed"),
+						refreshed,
+						|| cache_now(node, tenant),
+					)
+					.await?,
+				);
+				if second_expires {
+					expire_the_cache(node);
+				}
+				staging.write = Some(write());
+				staging.resume_write = Some(
+					hold(
+						&mut staging.write,
+						staging.armed.as_mut().expect("armed"),
+						refreshed,
+						|| cache_now(node, tenant),
+					)
+					.await?,
+				);
 			}
 		}
+		// Both are held and neither has read the applied state. The pause is disarmed:
+		// nothing else is to be held. The two handles taken above still hold their requests.
+		staging.armed = None;
+		if entry_of(tenant).is_some() {
+			return Err(failed(
+				"stage: premise: an entry was placed while both requests were held".into(),
+			));
+		}
+
+		staging
+			.resume_write
+			.take()
+			.expect("taken above")
+			.send(())
+			.map_err(|()| failed("stage: the held write was gone before it was resumed".into()))?;
+		// `finished` has checked it: the write ended properly and was answered OK.
+		let _written = staging
+			.write
+			.take()
+			.expect("spawned above")
+			.finished(STAGE_BOUND)
+			.await
+			.map_err(failed)?;
+		let Some(charged) = entry_of(tenant) else {
+			return Err(failed("stage: the resumed write placed no entry".into()));
+		};
+		let applied_used = node
+			.state_machine
+			.read_state(move |state| state.tenants.get(&tenant).map(|record| record.used_bytes))
+			.await;
+		if !(charged.used_bytes > 0 && applied_used == Some(charged.used_bytes)) {
+			return Err(failed(format!(
+				"stage: witness: the write is not charged in the cache and applied alike: {charged:?}, applied {applied_used:?}"
+			)));
+		}
+
+		staging
+			.resume_read
+			.take()
+			.expect("taken above")
+			.send(())
+			.map_err(|()| failed("stage: the held read was gone before it was resumed".into()))?;
+		let answered = staging
+			.read
+			.take()
+			.expect("spawned above")
+			.finished(STAGE_BOUND)
+			.await
+			.map_err(failed)?;
+		let status = match &answered {
+			Ok((response, _)) => response.status,
+			Err(_) => unreachable!("a failed read is not a finished one"),
+		};
+		let Some(after) = entry_of(tenant) else {
+			return Err(failed("stage: no entry after the resumed read".into()));
+		};
+		if cache_now(node, tenant).0 != Some(refreshed) {
+			return Err(failed(
+				"stage: a refresh happened although the cache was held fresh".into(),
+			));
+		}
+		Ok((charged, after, status, tenant, meta, refreshed))
 	}
-	panic!("the order was never staged without a refresh: {not_staged:#?}");
+	.await;
+	// On every way out, nothing of this staging is left held or running.
+	match (staged, staging.release_and_reap().await) {
+		(staged, None) => staged,
+		(Ok(_), Some(left)) => Err(Outcome::Failed(left)),
+		(Err(outcome), Some(left)) => Err(Outcome::Failed(format!("{outcome}; and {left}"))),
+	}
 }
 
 /// Both requests miss before either reads the applied state: a write, then (after an unrelated
@@ -631,41 +889,33 @@ async fn a_miss_that_lands_after_a_charged_write_keeps_the_charge() {
 	let (_dir, node) = node(54, "tenant-policy-miss-charge").await;
 	let descriptor = append_only_table_descriptor();
 	// A quota one write fills.
-	staged_around_a_miss(
-		&node,
-		&descriptor,
-		2_000,
-		Held::Write,
-		async |(charged, after, read, tenant, meta, refreshed), attempt| {
-			let mut again = *meta;
-			again.parent_write_id.sequence_no = 129_200 + attempt;
-			let (second, _) = node
-				.data_server
-				.table_write(again, typed_table_batch(vec![2]))
-				.await
-				.unwrap();
-			if cache(&node, *tenant).0 != *refreshed {
-				return None;
-			}
-			eprintln!(
-				"ADR0129 charge kept: the write's entry {charged:?}; after the later miss {after:?}; read {read:?}; the next write {:?}; no refresh throughout",
-				second.write.status
-			);
-			assert_ne!(*read, ReadStatus::TENANT_UNAVAILABLE);
-			assert_eq!(
-				(after.used_bytes, after.mean_write_size_bytes),
-				(charged.used_bytes, charged.mean_write_size_bytes),
-				"the later miss keeps the charge and the mean write size"
-			);
-			assert_eq!(
-				second.write.status,
-				WriteStatus::QUOTA_EXCEEDED,
-				"the quota the write filled refuses the next write"
-			);
-			Some(())
-		},
-	)
-	.await;
+	let (charged, after, read, tenant, meta, refreshed) =
+		two_requests_around_a_miss(&node, &descriptor, 0, 2_000, Held::Write, Expire::Never)
+			.await
+			.unwrap_or_else(|outcome| panic!("the order did not run: {outcome}"));
+	let mut again = meta;
+	again.parent_write_id.sequence_no = 129_200;
+	let (second, _) = node
+		.data_server
+		.table_write(again, typed_table_batch(vec![2]))
+		.await
+		.unwrap();
+	assert_eq!(cache(&node, tenant).0, refreshed, "no refresh throughout");
+	eprintln!(
+		"ADR0129 charge kept: the write's entry {charged:?}; after the later miss {after:?}; read {read:?}; the next write {:?}; no refresh throughout",
+		second.write.status
+	);
+	assert_ne!(read, ReadStatus::TENANT_UNAVAILABLE);
+	assert_eq!(
+		(after.used_bytes, after.mean_write_size_bytes),
+		(charged.used_bytes, charged.mean_write_size_bytes),
+		"the later miss keeps the charge and the mean write size"
+	);
+	assert_eq!(
+		second.write.status,
+		WriteStatus::QUOTA_EXCEEDED,
+		"the quota the write filled refuses the next write"
+	);
 	shutdown_lease_node(node).await;
 }
 
@@ -680,79 +930,57 @@ async fn a_miss_that_reads_an_already_applied_write_counts_its_charge_once() {
 	let (_dir, node) = node(55, "tenant-policy-miss-once").await;
 	let descriptor = append_only_table_descriptor();
 	// A quota with room for the first write and a second, and none for a third.
-	staged_around_a_miss(
-		&node,
-		&descriptor,
-		4_000,
-		Held::Read,
-		async |(charged, after, read, tenant, meta, refreshed), attempt| {
-			let mut statuses = Vec::new();
-			for extra in 1..=2u64 {
-				let mut more = *meta;
-				more.parent_write_id.sequence_no = 129_300 + attempt * 10 + extra;
-				let (response, _) = node
-					.data_server
-					.table_write(more, typed_table_batch(vec![extra as i64 + 1]))
-					.await
-					.unwrap();
-				statuses.push(response.write.status);
-			}
-			if cache(&node, *tenant).0 != *refreshed {
-				return None;
-			}
-			eprintln!(
-				"ADR0129 charge once: the write's entry {charged:?}; after the miss that read it applied {after:?}; read {read:?}; the next two writes {statuses:?}; no refresh throughout"
-			);
-			assert_ne!(*read, ReadStatus::TENANT_UNAVAILABLE);
-			assert_eq!(
-				after.used_bytes, charged.used_bytes,
-				"the write's bytes are counted once"
-			);
-			assert_eq!(
-				statuses,
-				vec![WriteStatus::OK, WriteStatus::QUOTA_EXCEEDED],
-				"a write the quota has room for is admitted; the one it has no room for is refused"
-			);
-			Some(())
-		},
-	)
-	.await;
+	let (charged, after, read, tenant, meta, refreshed) =
+		two_requests_around_a_miss(&node, &descriptor, 0, 4_000, Held::Read, Expire::Never)
+			.await
+			.unwrap_or_else(|outcome| panic!("the order did not run: {outcome}"));
+	let mut statuses = Vec::new();
+	for extra in 1..=2u64 {
+		let mut more = meta;
+		more.parent_write_id.sequence_no = 129_300 + extra;
+		let (response, _) = node
+			.data_server
+			.table_write(more, typed_table_batch(vec![extra as i64 + 1]))
+			.await
+			.unwrap();
+		statuses.push(response.write.status);
+	}
+	assert_eq!(cache(&node, tenant).0, refreshed, "no refresh throughout");
+	eprintln!(
+		"ADR0129 charge once: the write's entry {charged:?}; after the miss that read it applied {after:?}; read {read:?}; the next two writes {statuses:?}; no refresh throughout"
+	);
+	assert_ne!(read, ReadStatus::TENANT_UNAVAILABLE);
+	assert_eq!(
+		after.used_bytes, charged.used_bytes,
+		"the write's bytes are counted once"
+	);
+	assert_eq!(
+		statuses,
+		vec![WriteStatus::OK, WriteStatus::QUOTA_EXCEEDED],
+		"a write the quota has room for is admitted; the one it has no room for is refused"
+	);
 	shutdown_lease_node(node).await;
 }
 
 /// The boundary that used to end in an endless wait, made to happen: the cache's interval
 /// runs out just before a request, so the request refreshes the cache, finds the tenant in it
 /// and is answered without reaching the miss. In both orders and before either request, the
-/// staging says which request that was, promptly; the request held before it is released
-/// and has finished; and the pause is disarmed, so it can be armed again.
+/// staging says which request that was, promptly, and only on the full witness: that request
+/// ended properly with its expected answer, the cache carries a new stamp and holds the
+/// tenant, and the request held before it was released and ended properly too. The pause is
+/// disarmed, so it can be armed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_answered_by_a_refresh_ends_the_staging_at_once_and_holds_nothing() {
 	use crate::network::data_server::tenant_policy::miss_pause;
 	let (_dir, node) = node(56, "tenant-policy-miss-expired").await;
 	let descriptor = append_only_table_descriptor();
 	let cases = [
-		(
-			Held::Write,
-			Expire::BeforeTheFirstRequest,
-			"the write finished",
-		),
-		(
-			Held::Write,
-			Expire::BeforeTheSecondRequest,
-			"the read, after the unrelated apply finished",
-		),
-		(
-			Held::Read,
-			Expire::BeforeTheFirstRequest,
-			"the read finished",
-		),
-		(
-			Held::Read,
-			Expire::BeforeTheSecondRequest,
-			"the write, behind the held read finished",
-		),
+		(Held::Write, Expire::BeforeTheFirstRequest, "the write"),
+		(Held::Write, Expire::BeforeTheSecondRequest, "the read"),
+		(Held::Read, Expire::BeforeTheFirstRequest, "the read"),
+		(Held::Read, Expire::BeforeTheSecondRequest, "the write"),
 	];
-	for (attempt, (first_held, expire, stage)) in cases.into_iter().enumerate() {
+	for (attempt, (first_held, expire, request)) in cases.into_iter().enumerate() {
 		let started = Instant::now();
 		let outcome = two_requests_around_a_miss(
 			&node,
@@ -764,23 +992,24 @@ async fn a_request_answered_by_a_refresh_ends_the_staging_at_once_and_holds_noth
 		)
 		.await;
 		let took = started.elapsed();
-		let Err(NotStaged::AnsweredAnotherWay(said)) = outcome else {
-			panic!("{first_held:?}, {expire:?}: the order ran although the cache was refreshed");
-		};
-		eprintln!("ADR0129 expired cache ({first_held:?}, {expire:?}): {said}; in {took:?}");
-		assert!(
-			said.starts_with(stage),
-			"{first_held:?}, {expire:?}: {said}"
+		eprintln!("ADR0129 expired cache ({first_held:?}, {expire:?}): {outcome:?}; in {took:?}");
+		assert_eq!(
+			outcome.err(),
+			Some(Outcome::AnsweredByARefresh(format!(
+				"{request} finished without reaching the miss"
+			))),
+			"{first_held:?}, {expire:?}"
 		);
 		assert!(
 			took < STAGE_BOUND,
 			"{first_held:?}, {expire:?}: promptly, not at the bound: {took:?}"
 		);
-		// The refresh put the tenant in the cache: that is why the request was a hit.
+		// The refresh is on record: a real stamp, and the tenant in the cache.
 		let tenant = TenantId::new(600 + attempt as u64);
+		let (stamp, installed) = cache_now(&node, tenant);
 		assert!(
-			cache(&node, tenant).1,
-			"{first_held:?}, {expire:?}: refreshed"
+			stamp.is_some_and(|stamp| stamp <= Instant::now()) && installed,
+			"{first_held:?}, {expire:?}: refreshed, with the tenant"
 		);
 		// Nothing is left armed for this member and tenant.
 		drop(miss_pause::arm(node.local_node.id, tenant));
@@ -788,10 +1017,184 @@ async fn a_request_answered_by_a_refresh_ends_the_staging_at_once_and_holds_noth
 	shutdown_lease_node(node).await;
 }
 
+/// A request that ended without reaching the miss is a hit only on the full witness. Its task
+/// panicking, the request failing, an answer that is not the expected one, or no refresh to
+/// explain it, is a failure at that stage and is never called a hit: first on the decision
+/// itself, then through real tasks waited for at a real pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_witnessed_refresh_explains_a_request_that_never_missed() {
+	use crate::network::data_server::tenant_policy::miss_pause;
+	let staged = Instant::now() + Duration::from_secs(3_600);
+	let fresh = Some(Instant::now());
+	let decide = |ended: EndedEarly, cache_now| {
+		finished_without_a_miss("the write", ended, staged, cache_now)
+	};
+	assert_eq!(
+		decide(Ok(Ok(())), (fresh, true)),
+		Outcome::AnsweredByARefresh("the write finished without reaching the miss".into())
+	);
+	for (case, ended, cache_now) in [
+		(
+			"its task panicked",
+			Err("its task ended abnormally: task 7 panicked".to_owned()),
+			(fresh, true),
+		),
+		(
+			"the request failed",
+			Ok(Err("failed: Other".to_owned())),
+			(fresh, true),
+		),
+		(
+			"an answer that is not the expected one",
+			Ok(Err("was answered TENANT_UNAVAILABLE".to_owned())),
+			(fresh, true),
+		),
+		(
+			"no refresh: the staged stamp stands",
+			Ok(Ok(())),
+			(Some(staged), true),
+		),
+		("no refresh: no stamp at all", Ok(Ok(())), (None, true)),
+		(
+			"a refresh that did not install the tenant",
+			Ok(Ok(())),
+			(fresh, false),
+		),
+	] {
+		let outcome = decide(ended, cache_now);
+		eprintln!("ADR0129 never missed ({case}): {outcome}");
+		assert!(matches!(outcome, Outcome::Failed(_)), "{case}: {outcome:?}");
+	}
+
+	// Through real tasks. The cache "was refreshed and holds the tenant" in each, so only
+	// the request's own end stands between it and being called a hit.
+	const BOUND: Duration = Duration::from_secs(30);
+	let mut armed = miss_pause::arm(9_201, TenantId::new(9_301));
+	let mut panics = Request::spawn(
+		"a request that panics",
+		async move {
+			if Instant::now() <= staged {
+				panic!("injected: the request's task panics");
+			}
+		},
+		|()| Ok(()),
+	);
+	let mut fails = Request::spawn(
+		"a request that fails",
+		async { Err::<(), _>(std::io::Error::other("injected")) },
+		|answer| {
+			answer
+				.as_ref()
+				.map(|_| ())
+				.map_err(|error| format!("failed: {error}"))
+		},
+	);
+	let mut refused = Request::spawn(
+		"a request that is refused",
+		async { WriteStatus::TENANT_UNAVAILABLE },
+		|status| {
+			if *status == WriteStatus::OK {
+				Ok(())
+			} else {
+				Err(format!("was answered {status:?}"))
+			}
+		},
+	);
+	for (what, early) in [
+		("panics", panics.held_at_the_miss(&mut armed, BOUND).await),
+		("fails", fails.held_at_the_miss(&mut armed, BOUND).await),
+		(
+			"is refused",
+			refused.held_at_the_miss(&mut armed, BOUND).await,
+		),
+	] {
+		let Err(Early::Finished(ended)) = early else {
+			panic!("a request that {what} ends; it is neither held nor timed out");
+		};
+		let outcome = finished_without_a_miss("the request", ended, staged, (fresh, true));
+		eprintln!("ADR0129 never missed (a task that {what}): {outcome}");
+		assert!(matches!(outcome, Outcome::Failed(_)), "{what}: {outcome:?}");
+	}
+}
+
+/// A wait that runs out does not leave its request running: the task is aborted and reaped
+/// before the stage is returned, both while waiting for it to be held and while waiting for
+/// it to finish; and a request dropped while running is aborted too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_wait_aborts_and_reaps_its_request() {
+	use crate::network::data_server::tenant_policy::miss_pause;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicBool, Ordering};
+	struct Gone(Arc<AtomicBool>);
+	impl Drop for Gone {
+		fn drop(&mut self) {
+			self.0.store(true, Ordering::SeqCst);
+		}
+	}
+	// A request that never ends; `gone` turns true when its task's future is dropped.
+	let never = |what: &'static str| {
+		let gone = Arc::new(AtomicBool::new(false));
+		let held = Gone(gone.clone());
+		let request = Request::spawn(
+			what,
+			async move {
+				let _held = held;
+				std::future::pending::<()>().await;
+			},
+			|()| Ok(()),
+		);
+		(request, gone)
+	};
+	const SHORT: Duration = Duration::from_millis(200);
+	let started = Instant::now();
+
+	let mut armed = miss_pause::arm(9_202, TenantId::new(9_302));
+	let (mut waiting, gone) = never("a request that never reaches the miss");
+	let Err(Early::Stage(stage)) = waiting.held_at_the_miss(&mut armed, SHORT).await else {
+		panic!("the wait ends at its bound");
+	};
+	eprintln!("ADR0129 expired wait: {stage}");
+	assert!(
+		stage.contains("neither reached the miss nor finished")
+			&& stage.contains("its task was aborted and reaped"),
+		"{stage}"
+	);
+	assert!(
+		gone.load(Ordering::SeqCst) && waiting.task.is_none(),
+		"reaped"
+	);
+
+	let (finishing, gone) = never("a request that never finishes");
+	let stage = finishing
+		.finished(SHORT)
+		.await
+		.expect_err("the wait ends at its bound");
+	eprintln!("ADR0129 expired wait: {stage}");
+	assert!(
+		stage.contains("did not finish") && stage.contains("its task was aborted and reaped"),
+		"{stage}"
+	);
+	assert!(gone.load(Ordering::SeqCst), "reaped");
+
+	// Dropped while running, as a panic in a test drops it: aborted, and soon gone.
+	let (dropped, gone) = never("a request dropped while running");
+	drop(dropped);
+	let deadline = Instant::now() + Duration::from_secs(30);
+	while !gone.load(Ordering::SeqCst) {
+		assert!(
+			Instant::now() < deadline,
+			"a dropped request's task is still running"
+		);
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	assert!(started.elapsed() < Duration::from_secs(60));
+}
+
 /// Two pauses armed at once in one process, as tests that share a process arm them. Each
 /// holds only the misses of its own member and tenant, in arrival order; a miss for another
-/// member or tenant is not held; a pause that is dropped lets what it holds go on, used
-/// handle or not, and leaves the other pause as it was; and its place can be armed again.
+/// member or tenant is not held; a pause that is dropped holds no later miss and resumes the
+/// handles still queued in it, while a handle already taken holds until it is used or
+/// dropped; the other pause is as it was; and the dropped pause's place can be armed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_armed_pauses_hold_only_their_own_misses() {
 	use crate::network::data_server::tenant_policy::miss_pause;
@@ -808,38 +1211,62 @@ async fn two_armed_pauses_hold_only_their_own_misses() {
 			.unwrap_or_else(|_| panic!("a miss for {tenant:?} on {node} was held"))
 			.unwrap();
 	}
-	// Held: two for the first pause, one for the second, each arriving at its own.
-	let (a, b, c) = (miss(here, one), miss(here, one), miss(there, other));
-	let first_arrival = tokio::time::timeout(BOUND, first.arrived.recv())
+	// Held: three for the first pause, one for the second, each arriving at its own. Each
+	// miss is started only after the one before it has arrived, so which handle belongs to
+	// which miss is known, not a race between their tasks.
+	let a = miss(here, one);
+	let used = tokio::time::timeout(BOUND, first.arrived.recv())
 		.await
 		.expect("the first pause's first miss arrives")
 		.unwrap();
-	let unused = tokio::time::timeout(BOUND, first.arrived.recv())
+	let b = miss(here, one);
+	let taken = tokio::time::timeout(BOUND, first.arrived.recv())
 		.await
 		.expect("the first pause's second miss arrives")
 		.unwrap();
+	let c = miss(there, other);
 	let third = tokio::time::timeout(BOUND, second.arrived.recv())
 		.await
 		.expect("the second pause's miss arrives")
 		.unwrap();
-	assert!(first.arrived.try_recv().is_err() && second.arrived.try_recv().is_err());
+	// The first pause's third handle is left queued in it: wait until it is there.
+	let queued = miss(here, one);
+	let deadline = Instant::now() + BOUND;
+	while first.arrived.is_empty() {
+		assert!(Instant::now() < deadline, "the third miss never arrived");
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
 	assert!(
-		!a.is_finished() && !b.is_finished() && !c.is_finished(),
+		second.arrived.is_empty(),
+		"the second pause got only its own"
+	);
+	assert!(
+		!a.is_finished() && !b.is_finished() && !queued.is_finished() && !c.is_finished(),
 		"held"
 	);
-	// One of the first pause's misses is resumed; the other's handle is never used. Dropping
-	// the pause lets both go on.
-	first_arrival.send(()).unwrap();
-	drop((first, unused));
+	// Dropping the first pause resumes the handle still queued in it, and no more.
+	used.send(()).unwrap();
+	drop(first);
 	for (task, what) in [
 		(a, "the resumed miss"),
-		(b, "the miss whose handle was dropped"),
+		(queued, "the miss queued in the pause"),
 	] {
 		tokio::time::timeout(BOUND, task)
 			.await
 			.unwrap_or_else(|_| panic!("{what} is still held"))
 			.unwrap();
 	}
+	// The handle the test took still holds its miss, until it is dropped.
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	assert!(
+		!b.is_finished(),
+		"a taken handle holds until its owner lets go"
+	);
+	drop(taken);
+	tokio::time::timeout(BOUND, b)
+		.await
+		.expect("a dropped handle resumes its miss")
+		.unwrap();
 	// The second pause is as it was, and a miss for the dropped pause's key is no longer held.
 	assert!(!c.is_finished(), "the other pause still holds its miss");
 	tokio::time::timeout(BOUND, miss(here, one))
