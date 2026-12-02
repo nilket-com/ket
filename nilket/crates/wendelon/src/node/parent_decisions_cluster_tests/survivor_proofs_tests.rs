@@ -867,3 +867,60 @@ fn the_comparison_has_its_own_ceiling_and_production_keeps_its_bound() {
 		Ok(s(3) + ms(40))
 	);
 }
+
+/// DC-276: the eventual-cleanup poll's read, under a real tier fence this test owns. While the
+/// retirement fence stands the read answers with the typed Fenced refusal, every time, and the
+/// poll defers; once the fence is cleared the same read is admitted and finds the same copy.
+/// A refusal of any other kind is not a deferral.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_polling_read_is_deferred_by_a_standing_tier_fence_and_admitted_once_it_clears() {
+	use super::offload::{deferred_by_a_tier_fence, polling_read};
+	let mut store = store().await;
+	store.write(8).await;
+	let versions = store.versions().await;
+	let (tenant, key_identity, hlc, _) = versions[0];
+	let identity = Identity::new(key_identity);
+	let slab = store.node.slab.clone();
+	let before = polling_read(&slab, tenant, identity, hlc)
+		.unwrap()
+		.expect("admitted while no fence stands");
+	assert_eq!(before.len(), 1, "premise: one local copy");
+	assert!(!slab.retirement_fence_stands_for_test());
+
+	slab.raise_retirement_fence_for_test(before[0].slab_id);
+	assert!(slab.retirement_fence_stands_for_test());
+	for poll in 0..3 {
+		assert_eq!(
+			polling_read(&slab, tenant, identity, hlc).unwrap(),
+			None,
+			"poll {poll}: deferred while the fence stands"
+		);
+	}
+	let refusal = slab
+		.version_locations(tenant, identity, hlc)
+		.expect_err("the read itself is refused while the fence stands");
+	eprintln!("DC-276 control: while its fence stands the polling read answers {refusal:?}");
+	assert!(deferred_by_a_tier_fence(&refusal), "{refusal:?}");
+	assert!(
+		slab.retirement_fence_stands_for_test(),
+		"the fence stood throughout"
+	);
+
+	slab.clear_retirement_fence_for_test(before[0].slab_id);
+	assert!(!slab.retirement_fence_stands_for_test());
+	let after = polling_read(&slab, tenant, identity, hlc)
+		.unwrap()
+		.expect("admitted once the fence is cleared");
+	assert_eq!(after, before, "the same copy as before the fence");
+
+	// Only the typed Fenced refusal defers.
+	assert!(!deferred_by_a_tier_fence(&std::io::Error::other(
+		"another failure"
+	)));
+	assert!(!deferred_by_a_tier_fence(
+		&crate::storage::manager::stale_location_error(
+			before[0].slab_id,
+			crate::storage::manager::StaleLocationReason::VersionGone
+		)
+	));
+}

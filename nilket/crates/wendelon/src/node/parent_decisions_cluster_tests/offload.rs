@@ -11,6 +11,29 @@ use crate::storage::l2::ObjectStore;
 
 const TICK: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Whether a read was refused because a tier fence stands: the typed Fenced refusal, and
+/// nothing else. It says that the read was not admitted now; it says nothing about the copy.
+pub(super) fn deferred_by_a_tier_fence(error: &std::io::Error) -> bool {
+	crate::storage::manager::stale_location(error)
+		.is_some_and(|stale| stale.reason == crate::storage::manager::StaleLocationReason::Fenced)
+}
+
+/// One polling read of a version's local copies, as an eventual-cleanup loop makes it: the
+/// copies when the read is admitted; `None` when a standing tier fence defers it; any other
+/// failure as it is.
+pub(super) fn polling_read(
+	slab: &crate::storage::SlabManager,
+	tenant: TenantId,
+	identity: crate::schema::Identity,
+	hlc: crate::schema::HybridTimestamp,
+) -> std::io::Result<Option<Vec<crate::storage::core::RecordLocation>>> {
+	match slab.version_locations(tenant, identity, hlc) {
+		Ok(copies) => Ok(Some(copies)),
+		Err(error) if deferred_by_a_tier_fence(&error) => Ok(None),
+		Err(error) => Err(error),
+	}
+}
+
 /// A ready cluster whose three nodes tier to one shared object store.
 async fn offload_cluster(
 	tag: &str,
@@ -901,24 +924,48 @@ async fn dc276_a_tiered_stores_skipped_rebuild_keeps_the_debt_of_a_copy_only_in_
 	// Eventual: ordinary certified cleanup erases the local copy, then the sweep
 	// retires the debt.
 	slab.force_seal_active_for_test().await;
-	let check = wait("cleanup erased v's local copy, then its debt retired");
+	// While cleanup moves the slab a tier fence may stand, and the polling read then answers
+	// with the typed Fenced refusal: that poll's observation is deferred, since the refusal
+	// says nothing about the copy. The deadline is the loop's own and does not move. A fence
+	// that never clears fails with the last observation; any other failure of the read fails
+	// at once; and the end is an ADMITTED read that finds no copy, with no durable copy and
+	// no exact debt. The sweep's result is kept: an error of it is part of each observation.
+	let deadline = tokio::time::Instant::now() + BOUND;
+	let (mut polls, mut deferred, mut sweep_errors) = (0u64, 0u64, 0u64);
 	loop {
-		let _ = server.debt_sweep_step().await;
-		let copy = slab
-			.version_locations(tenant, identity, version.hlc)
-			.unwrap();
+		polls += 1;
+		let swept = match server.debt_sweep_step().await {
+			Ok(retired) => format!("retired {retired}"),
+			Err(error) => {
+				sweep_errors += 1;
+				format!("error {error:?}")
+			}
+		};
+		let copy = polling_read(&slab, tenant, identity, version.hlc)
+			.expect("the polling read is admitted, or deferred by a tier fence");
 		let durable = index
 			.owned_version_copies(tenant, vec![version])
 			.await
 			.unwrap();
 		let debt = exact_debt(index.clone()).await;
-		if copy.is_empty() && durable == vec![0] && debt.is_empty() {
+		if copy.as_ref().is_some_and(Vec::is_empty) && durable == vec![0] && debt.is_empty() {
 			break;
 		}
-		check();
+		deferred += u64::from(copy.is_none());
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"never: cleanup erased v's local copy, then its debt retired; after {polls} polls ({deferred} deferred by a tier fence, {sweep_errors} sweep errors) the last observation was: read {}, durable copies {durable:?}, exact debt {}, sweep {swept}",
+			match &copy {
+				Some(copy) => format!("admitted with {} location(s)", copy.len()),
+				None => "deferred (Fenced)".to_owned(),
+			},
+			debt.len()
+		);
 		tokio::time::sleep(TICK).await;
 	}
-	eprintln!("DC-276 C3 eventual: the copy was erased and the debt retired");
+	eprintln!(
+		"DC-276 C3 eventual: the copy was erased and the debt retired, after {polls} polls ({deferred} deferred by a tier fence, {sweep_errors} sweep errors)"
+	);
 }
 
 /// Wendelon ADR 0132 K10: a follower promotes its own offloaded slab by
