@@ -795,6 +795,8 @@ impl StoreCertification<'_> {
 						.swap(false, std::sync::atomic::Ordering::AcqRel)
 				{
 					use std::sync::atomic::Ordering::Release;
+					// The first build has succeeded; the comparison begins here.
+					peer.ungrouped_span.lock().unwrap().0 = Some(std::time::Instant::now());
 					peer.ungrouped_proofs.store(true, Release);
 					let ungrouped = self
 						.build_candidate(build, &index, &children, exclusion, aged_floor)
@@ -803,6 +805,8 @@ impl StoreCertification<'_> {
 					*peer.ungrouped_equal.lock().unwrap() = Some(
 						matches!(&ungrouped, Ok((other, other_aged)) if *other == entries && *other_aged == aged),
 					);
+					// Its result is published; staging follows.
+					peer.ungrouped_span.lock().unwrap().1 = Some(std::time::Instant::now());
 				}
 				let oldest_visible = self
 					.oldest_visible(&pending.target.retention, &entries)

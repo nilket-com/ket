@@ -1749,6 +1749,13 @@ pub(crate) struct DecisionPeer {
 	pub(crate) compare_ungrouped: Arc<std::sync::atomic::AtomicBool>,
 	#[cfg(test)]
 	pub(crate) ungrouped_equal: Arc<std::sync::Mutex<Option<bool>>>,
+	/// Test-only (Wendelon ADR 0130): when that second computation began (after the first
+	/// build succeeded, immediately before it) and when its result was published. Monotonic
+	/// instants written at those two points, so a test can budget the comparison apart from
+	/// the production phases around it, even when all of it falls between two of its polls.
+	#[cfg(test)]
+	pub(crate) ungrouped_span:
+		Arc<std::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>>,
 	/// Test-only pause points in the coordinator, taken once each, in order.
 	#[cfg(test)]
 	pub(crate) pauses: Arc<
@@ -1921,6 +1928,8 @@ impl Default for DecisionPeer {
 			compare_ungrouped: Default::default(),
 			#[cfg(test)]
 			ungrouped_equal: Default::default(),
+			#[cfg(test)]
+			ungrouped_span: Default::default(),
 			#[cfg(test)]
 			held_outcomes: Default::default(),
 			#[cfg(test)]
@@ -2230,6 +2239,15 @@ impl WendelonDataServer {
 	#[cfg(test)]
 	pub(crate) fn ungrouped_equal_for_test(&self) -> Option<bool> {
 		*self.decisions.ungrouped_equal.lock().unwrap()
+	}
+
+	/// Wendelon ADR 0130: when the ordinary-path comparison began and when its result was
+	/// published, each `None` until it happens.
+	#[cfg(test)]
+	pub(crate) fn ungrouped_span_for_test(
+		&self,
+	) -> (Option<std::time::Instant>, Option<std::time::Instant>) {
+		*self.decisions.ungrouped_span.lock().unwrap()
 	}
 
 	/// Test-only: queue a pause in this node's coordinator.
