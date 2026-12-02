@@ -34,6 +34,209 @@ pub(super) fn polling_read(
 	}
 }
 
+/// What one poll of an eventual condition saw.
+#[derive(Debug, PartialEq)]
+pub(super) enum Polled {
+	/// The condition holds.
+	Reached,
+	/// It does not hold yet; what was seen.
+	NotYet(String),
+	/// The poll could not observe it (a standing tier fence); what was seen.
+	Deferred(String),
+}
+
+/// Polls an eventual condition under ONE absolute deadline that nothing moves.
+/// - The deadline is checked before a success is accepted: a poll that finishes after it is
+///   late, whatever it saw.
+/// - A poll still pending at the deadline is abandoned there and reported as pending.
+/// - A poll that fails fails the wait at once, with its text.
+/// - Otherwise the wait ends at the deadline with the last observation.
+/// Returns the polls made and how many of them were deferred.
+pub(super) async fn poll_until<F, Fut>(
+	deadline: tokio::time::Instant,
+	tick: std::time::Duration,
+	mut poll: F,
+) -> Result<(u64, u64), String>
+where
+	F: FnMut() -> Fut,
+	Fut: std::future::Future<Output = Result<Polled, String>>,
+{
+	let (mut polls, mut deferred) = (0u64, 0u64);
+	let mut last = "nothing was observed".to_owned();
+	loop {
+		if tokio::time::Instant::now() >= deadline {
+			return Err(format!(
+				"the deadline passed after {polls} polls ({deferred} deferred by a tier fence); the last observation: {last}"
+			));
+		}
+		polls += 1;
+		let polled = match tokio::time::timeout_at(deadline, poll()).await {
+			Ok(polled) => polled?,
+			Err(_) => {
+				return Err(format!(
+					"the deadline passed while poll {polls} was pending ({deferred} deferred by a tier fence before it); the last observation: {last}"
+				));
+			}
+		};
+		let late = tokio::time::Instant::now() >= deadline;
+		match polled {
+			Polled::Reached if !late => return Ok((polls, deferred)),
+			Polled::Reached => {
+				return Err(format!(
+					"the condition was observed only after the deadline, by poll {polls} ({deferred} deferred by a tier fence); the last observation before it: {last}"
+				));
+			}
+			Polled::NotYet(seen) => last = seen,
+			Polled::Deferred(seen) => {
+				deferred += 1;
+				last = seen;
+			}
+		}
+		tokio::time::sleep_until((tokio::time::Instant::now() + tick).min(deadline)).await;
+	}
+}
+
+/// `poll_until` at its deadline, on a paused clock: nothing here waits in real time.
+#[tokio::test(start_paused = true)]
+async fn an_eventual_poll_ends_at_its_deadline_and_accepts_nothing_after_it() {
+	use std::time::Duration;
+	const DEADLINE: Duration = Duration::from_secs(60);
+	const STEP: Duration = Duration::from_millis(100);
+	let deadline = || tokio::time::Instant::now() + DEADLINE;
+	let script = |polls: Vec<(Duration, Result<Polled, String>)>| {
+		let polls = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+			polls,
+		)));
+		move || {
+			let polls = polls.clone();
+			async move {
+				let next = polls.lock().unwrap().pop_front();
+				match next {
+					Some((takes, polled)) => {
+						tokio::time::sleep(takes).await;
+						polled
+					}
+					// The script is over: every later poll sees the same thing at once.
+					None => Ok(Polled::Deferred("still fenced".into())),
+				}
+			}
+		}
+	};
+	let quick = Duration::ZERO;
+
+	// Reached in time, after a deferral: accepted, with its counts.
+	let reached = poll_until(
+		deadline(),
+		STEP,
+		script(vec![
+			(quick, Ok(Polled::NotYet("one copy".into()))),
+			(quick, Ok(Polled::Deferred("fenced".into()))),
+			(quick, Ok(Polled::Reached)),
+		]),
+	)
+	.await;
+	assert_eq!(reached, Ok((3, 1)));
+
+	// A deferred poll just before the deadline, then a clean observation that completes
+	// just after it: not accepted. The poll in flight at the deadline is abandoned there.
+	let started = tokio::time::Instant::now();
+	let late = poll_until(
+		deadline(),
+		STEP,
+		script(vec![
+			(
+				DEADLINE - Duration::from_millis(150),
+				Ok(Polled::Deferred("fenced".into())),
+			),
+			(Duration::from_millis(200), Ok(Polled::Reached)),
+		]),
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		late.starts_with("the deadline passed while poll 2 was pending (1 deferred")
+			&& late.ends_with("the last observation: fenced"),
+		"{late}"
+	);
+	assert_eq!(
+		started.elapsed(),
+		DEADLINE,
+		"it ended at the deadline, not after it"
+	);
+
+	// A poll that returns exactly at the deadline with a success: late all the same.
+	let late = poll_until(
+		deadline(),
+		STEP,
+		script(vec![
+			(quick, Ok(Polled::NotYet("one copy".into()))),
+			(DEADLINE - STEP, Ok(Polled::Reached)),
+		]),
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		late.starts_with("the condition was observed only after the deadline, by poll 2")
+			|| late.starts_with("the deadline passed while poll 2 was pending"),
+		"{late}"
+	);
+
+	// One tick inside the deadline: accepted.
+	let reached = poll_until(
+		deadline(),
+		STEP,
+		script(vec![(
+			DEADLINE - Duration::from_millis(1),
+			Ok(Polled::Reached),
+		)]),
+	)
+	.await;
+	assert_eq!(reached, Ok((1, 0)));
+
+	// A fence that never clears: it ends at the deadline with the last observation.
+	let started = tokio::time::Instant::now();
+	let persistent = poll_until(deadline(), STEP, script(vec![]))
+		.await
+		.unwrap_err();
+	assert!(
+		persistent.starts_with("the deadline passed after 600 polls (600 deferred")
+			&& persistent.ends_with("the last observation: still fenced"),
+		"{persistent}"
+	);
+	assert_eq!(started.elapsed(), DEADLINE);
+
+	// A poll that never returns: abandoned at the deadline, reported as pending.
+	let started = tokio::time::Instant::now();
+	let pending = poll_until(deadline(), STEP, || {
+		std::future::pending::<Result<Polled, String>>()
+	})
+	.await
+	.unwrap_err();
+	assert!(
+		pending.starts_with("the deadline passed while poll 1 was pending"),
+		"{pending}"
+	);
+	assert_eq!(started.elapsed(), DEADLINE);
+
+	// A poll that fails: at once, with its text, however much time is left.
+	let started = tokio::time::Instant::now();
+	let failed = poll_until(
+		deadline(),
+		STEP,
+		script(vec![
+			(quick, Ok(Polled::Deferred("fenced".into()))),
+			(
+				quick,
+				Err("the sweep failed: Custom { kind: Other, error: \"injected\" }".into()),
+			),
+		]),
+	)
+	.await
+	.unwrap_err();
+	assert!(failed.starts_with("the sweep failed"), "{failed}");
+	assert!(started.elapsed() < Duration::from_secs(1));
+}
+
 /// A ready cluster whose three nodes tier to one shared object store.
 async fn offload_cluster(
 	tag: &str,
@@ -925,46 +1128,50 @@ async fn dc276_a_tiered_stores_skipped_rebuild_keeps_the_debt_of_a_copy_only_in_
 	// retires the debt.
 	slab.force_seal_active_for_test().await;
 	// While cleanup moves the slab a tier fence may stand, and the polling read then answers
-	// with the typed Fenced refusal: that poll's observation is deferred, since the refusal
-	// says nothing about the copy. The deadline is the loop's own and does not move. A fence
-	// that never clears fails with the last observation; any other failure of the read fails
-	// at once; and the end is an ADMITTED read that finds no copy, with no durable copy and
-	// no exact debt. The sweep's result is kept: an error of it is part of each observation.
+	// with the typed Fenced refusal: that poll is deferred, since the refusal says nothing
+	// about the copy. Nothing else is deferred: any other failure of the read, and any
+	// failure of the sweep, ends the wait at once with its text. The deadline is the loop's
+	// original one and does not move: it is checked before success is accepted, and a poll
+	// still pending at it is abandoned. The end is an ADMITTED read that finds no copy, with
+	// no durable copy and no exact debt.
 	let deadline = tokio::time::Instant::now() + BOUND;
-	let (mut polls, mut deferred, mut sweep_errors) = (0u64, 0u64, 0u64);
-	loop {
-		polls += 1;
-		let swept = match server.debt_sweep_step().await {
-			Ok(retired) => format!("retired {retired}"),
-			Err(error) => {
-				sweep_errors += 1;
-				format!("error {error:?}")
-			}
-		};
-		let copy = polling_read(&slab, tenant, identity, version.hlc)
-			.expect("the polling read is admitted, or deferred by a tier fence");
-		let durable = index
-			.owned_version_copies(tenant, vec![version])
-			.await
-			.unwrap();
-		let debt = exact_debt(index.clone()).await;
-		if copy.as_ref().is_some_and(Vec::is_empty) && durable == vec![0] && debt.is_empty() {
-			break;
+	let (polls, deferred) = poll_until(deadline, TICK, || {
+		let (server, slab, index) = (server.clone(), slab.clone(), index.clone());
+		async move {
+			let swept = server
+				.debt_sweep_step()
+				.await
+				.map_err(|error| format!("the sweep failed: {error:?}"))?;
+			let copy = polling_read(&slab, tenant, identity, version.hlc)
+				.map_err(|error| format!("the polling read failed: {error:?}"))?;
+			let durable = index
+				.owned_version_copies(tenant, vec![version])
+				.await
+				.map_err(|error| format!("the durable copies could not be read: {error:?}"))?;
+			let debt = exact_debt(index.clone()).await;
+			let seen = format!(
+				"read {}, durable copies {durable:?}, exact debt {}, sweep retired {swept}",
+				match &copy {
+					Some(copy) => format!("admitted with {} location(s)", copy.len()),
+					None => "deferred (Fenced)".to_owned(),
+				},
+				debt.len()
+			);
+			Ok(match copy {
+				None => Polled::Deferred(seen),
+				Some(copy) if copy.is_empty() && durable == vec![0] && debt.is_empty() => {
+					Polled::Reached
+				}
+				Some(_) => Polled::NotYet(seen),
+			})
 		}
-		deferred += u64::from(copy.is_none());
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"never: cleanup erased v's local copy, then its debt retired; after {polls} polls ({deferred} deferred by a tier fence, {sweep_errors} sweep errors) the last observation was: read {}, durable copies {durable:?}, exact debt {}, sweep {swept}",
-			match &copy {
-				Some(copy) => format!("admitted with {} location(s)", copy.len()),
-				None => "deferred (Fenced)".to_owned(),
-			},
-			debt.len()
-		);
-		tokio::time::sleep(TICK).await;
-	}
+	})
+	.await
+	.unwrap_or_else(|why| {
+		panic!("never: cleanup erased v's local copy, then its debt retired: {why}")
+	});
 	eprintln!(
-		"DC-276 C3 eventual: the copy was erased and the debt retired, after {polls} polls ({deferred} deferred by a tier fence, {sweep_errors} sweep errors)"
+		"DC-276 C3 eventual: the copy was erased and the debt retired, after {polls} polls ({deferred} deferred by a tier fence)"
 	);
 }
 
