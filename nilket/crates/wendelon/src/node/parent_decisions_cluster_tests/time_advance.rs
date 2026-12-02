@@ -326,6 +326,113 @@ pub(super) fn conclude(
 	missing.is_empty().then_some(Ok(()))
 }
 
+/// DC-297 (Codex 01a23868): what a step's restoration had observed when it failed, from the
+/// loop's own observations: the phase it was in, the last judgment observed by the original
+/// deadline, and a judgment observed after it, kept apart. Nothing here reads state or changes
+/// a deadline or a success condition.
+pub(super) struct Restoration {
+	stepped: Instant,
+	deadline: Instant,
+	phase: &'static str,
+	judgments: u32,
+	in_time: Option<(Instant, Vec<String>)>,
+	later: Option<(Instant, Vec<String>)>,
+}
+
+impl Restoration {
+	pub(super) fn new(stepped: Instant, deadline: Instant) -> Self {
+		Self {
+			stepped,
+			deadline,
+			phase: "directed samples",
+			judgments: 0,
+			in_time: None,
+			later: None,
+		}
+	}
+
+	pub(super) fn enter(&mut self, phase: &'static str) {
+		self.phase = phase;
+	}
+
+	/// One judgment, concluded as [`conclude`] does, and kept by when it was observed.
+	pub(super) fn judged(
+		&mut self,
+		missing: Vec<String>,
+		observed_at: Instant,
+	) -> Option<Result<(), String>> {
+		let concluded = conclude(&missing, observed_at, self.deadline);
+		self.judgments += 1;
+		if observed_at <= self.deadline {
+			self.in_time = Some((observed_at, missing));
+		} else {
+			self.later = Some((observed_at, missing));
+		}
+		concluded
+	}
+
+	fn at(&self, t: Instant) -> String {
+		if t <= self.deadline {
+			format!(
+				"+{:?} ({:?} before the deadline)",
+				t.saturating_duration_since(self.stepped),
+				self.deadline - t
+			)
+		} else {
+			format!(
+				"+{:?} ({:?} after the deadline)",
+				t.saturating_duration_since(self.stepped),
+				t - self.deadline
+			)
+		}
+	}
+
+	/// Missing predicates, bounded: every predicate other than a range's in full (a leader
+	/// change among them), and the unrenewed ranges as a count and the first one.
+	fn summary(missing: &[String]) -> String {
+		let (ranges, other): (Vec<&String>, Vec<&String>) = missing
+			.iter()
+			.partition(|line| line.contains("no applied post-step renewal"));
+		let mut out = format!("missing {} predicates: {other:?}", missing.len());
+		if let Some(first) = ranges.first() {
+			out.push_str(&format!(
+				" and {} ranges without an applied post-step renewal, the first: {first:?}",
+				ranges.len()
+			));
+		}
+		out
+	}
+
+	/// The failure, as observed: `why`, the phase, the in-time judgment (or that none was
+	/// made), and any later judgment apart.
+	pub(super) fn failure(&self, why: &str) -> String {
+		let judged = match &self.in_time {
+			Some((at, missing)) => format!(
+				"the last judgment by the deadline ({} of {}) at {}: {}",
+				self.judgments - u32::from(self.later.is_some()),
+				self.judgments,
+				self.at(*at),
+				Self::summary(missing)
+			),
+			None if self.judgments == 0 => "no restoration judgment was made".to_owned(),
+			None => "no restoration judgment was observed by the deadline".to_owned(),
+		};
+		let later = match &self.later {
+			Some((at, missing)) => format!(
+				"; kept apart, a later judgment at {}: {}",
+				self.at(*at),
+				Self::summary(missing)
+			),
+			None => String::new(),
+		};
+		format!(
+			"{why}; failed in {}, deadline +{:?}; {judged}{later}",
+			self.phase,
+			self.deadline.saturating_duration_since(self.stepped)
+		)
+	}
+}
+
 /// The leader's applied view.
 pub(super) async fn view(cluster: &Cluster, leader: u32) -> View {
 	let (applied, voters, leases, lineages, clock_ms) = cluster
@@ -911,122 +1018,129 @@ async fn one_step(
 		}
 		None => step_deadline,
 	};
-	// Test-directed samples: each Full follower without a post-step sample at the leader.
-	let samples = samples_at(cluster, leader);
-	for follower in full
-		.iter()
-		.filter(|id| **id != leader && pre.voters.contains(id))
-	{
-		let post_step = samples.iter().any(|(peer, remote, age)| {
-			peer == follower && *remote >= w && *age <= CLOCK_SAMPLE_FRESHNESS
-		});
-		if post_step {
-			continue;
+	let mut restoration = Restoration::new(stepped, restore_deadline);
+	let restored = async {
+		// Test-directed samples: each Full follower without a post-step sample at the leader.
+		let samples = samples_at(cluster, leader);
+		for follower in full
+			.iter()
+			.filter(|id| **id != leader && pre.voters.contains(id))
+		{
+			let post_step = samples.iter().any(|(peer, remote, age)| {
+				peer == follower && *remote >= w && *age <= CLOCK_SAMPLE_FRESHNESS
+			});
+			if post_step {
+				continue;
+			}
+			record.directed_samples += 1;
+			let proposals = cluster
+				.node(*follower)
+				.data_server
+				.decision_proposals_for_test();
+			let sampled = directed_sample(
+				cluster,
+				*follower,
+				leader,
+				at_selection,
+				w,
+				restore_deadline,
+				|_| {
+					let proposals = proposals.clone();
+					async move { proposals.test_directed_sample_routed().await }
+				},
+			)
+			.await?;
+			if let Directed::Retried { first } = sampled {
+				record
+					.directed_retries
+					.push(format!("node {follower}: {first}"));
+			}
 		}
-		record.directed_samples += 1;
-		let proposals = cluster
-			.node(*follower)
-			.data_server
-			.decision_proposals_for_test();
-		let sampled = directed_sample(
-			cluster,
-			*follower,
-			leader,
-			at_selection,
-			w,
+		phase(record, 1);
+		restoration.enter("maintenance passes");
+		passes(
+			time,
+			full,
+			|wakes| &*wakes.maintenance,
+			"maintenance",
 			restore_deadline,
-			|_| {
-				let proposals = proposals.clone();
-				async move { proposals.test_directed_sample_routed().await }
-			},
 		)
 		.await?;
-		if let Directed::Retried { first } = sampled {
-			record
-				.directed_retries
-				.push(format!("node {follower}: {first}"));
+		phase(record, 2);
+		restoration.enter("lease passes");
+		passes(
+			time,
+			full,
+			|wakes| &*wakes.leases,
+			"lease",
+			restore_deadline,
+		)
+		.await?;
+		phase(record, 3);
+		restoration.enter("judgments");
+		loop {
+			latched(time)?;
+			for id in full {
+				if cluster
+					.node(*id)
+					.handles
+					.decision_maintenance
+					.as_ref()
+					.is_none_or(|task| task.is_finished())
+				{
+					return Err(format!("node {id}'s maintenance owner is not running"));
+				}
+			}
+			let mut post = within(
+				restore_deadline,
+				"the post-step view",
+				view(cluster, leader),
+			)
+			.await?;
+			post.leader =
+				within(restore_deadline, "the post-step leader", cluster.leader()).await?;
+			let entries = if post.applied > pre.applied {
+				within(
+					restore_deadline,
+					"the post-step log entries",
+					log_entries(cluster, leader, pre.applied + 1..=post.applied),
+				)
+				.await?
+			} else {
+				Vec::new()
+			};
+			let samples = samples_at(cluster, leader);
+			let missing = judge(
+				&pre,
+				&post,
+				&entries,
+				&samples,
+				time.clock.now_ms(),
+				w,
+				margin,
+				full,
+				pre_now,
+			);
+			match restoration.judged(missing, Instant::now()) {
+				Some(Ok(())) => break Ok(post.applied),
+				Some(Err(_)) => {
+					return Err("the post-step judgment was observed after its deadline".to_owned());
+				}
+				None => {
+					// Ask again where evidence is missing; never waited on past the deadline.
+					record.repeated_passes += 1;
+					for id in full {
+						time.wakes(*id).leases.request();
+					}
+					time.wakes(leader).maintenance.request();
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+			}
 		}
 	}
-	phase(record, 1);
-	passes(
-		time,
-		full,
-		|wakes| &*wakes.maintenance,
-		"maintenance",
-		restore_deadline,
-	)
-	.await?;
-	phase(record, 2);
-	passes(
-		time,
-		full,
-		|wakes| &*wakes.leases,
-		"lease",
-		restore_deadline,
-	)
-	.await?;
-	phase(record, 3);
-	let restored_through = loop {
-		latched(time)?;
-		for id in full {
-			if cluster
-				.node(*id)
-				.handles
-				.decision_maintenance
-				.as_ref()
-				.is_none_or(|task| task.is_finished())
-			{
-				return Err(format!("node {id}'s maintenance owner is not running"));
-			}
-		}
-		let mut post = within(
-			restore_deadline,
-			"the post-step view",
-			view(cluster, leader),
-		)
-		.await?;
-		post.leader = within(restore_deadline, "the post-step leader", cluster.leader()).await?;
-		let entries = if post.applied > pre.applied {
-			within(
-				restore_deadline,
-				"the post-step log entries",
-				log_entries(cluster, leader, pre.applied + 1..=post.applied),
-			)
-			.await?
-		} else {
-			Vec::new()
-		};
-		let samples = samples_at(cluster, leader);
-		let missing = judge(
-			&pre,
-			&post,
-			&entries,
-			&samples,
-			time.clock.now_ms(),
-			w,
-			margin,
-			full,
-			pre_now,
-		);
-		match conclude(&missing, Instant::now(), restore_deadline) {
-			Some(Ok(())) => break post.applied,
-			Some(Err(why)) => {
-				return Err(format!(
-					"W {w}, step {step} ms, {:?} after the step: {why}",
-					stepped.elapsed()
-				));
-			}
-			None => {
-				// Ask again where evidence is missing; never waited on past the deadline.
-				record.repeated_passes += 1;
-				for id in full {
-					time.wakes(*id).leases.request();
-				}
-				time.wakes(leader).maintenance.request();
-				tokio::time::sleep(Duration::from_millis(5)).await;
-			}
-		}
-	};
+	.await;
+	let restored_through =
+		restored.map_err(|why| format!("W {w}, step {step} ms: {}", restoration.failure(&why)))?;
 	phase(record, 4);
 	// Bookkeeping after the judged restoration: every generation event applied through it.
 	scan_generations(cluster, leader, record, overall, restored_through).await?;
@@ -1768,6 +1882,87 @@ mod controls {
 			);
 			tokio::time::sleep(Duration::from_millis(20)).await;
 		}
+	}
+
+	/// DC-297 (Codex 01a23868): a restoration that fails before any judgment says so, with the
+	/// phase it failed in.
+	#[test]
+	fn an_early_restoration_failure_reports_that_no_judgment_was_made() {
+		let stepped = Instant::now();
+		let mut restoration = Restoration::new(stepped, stepped + Duration::from_millis(1_500));
+		assert_eq!(
+			restoration.failure("node 43's directed sample: Indeterminate"),
+			"node 43's directed sample: Indeterminate; failed in directed samples, deadline \
+			 +1.5s; no restoration judgment was made"
+		);
+		restoration.enter("lease passes");
+		assert_eq!(
+			restoration.failure("node 42's lease pass: pass 7 not completed by its bound"),
+			"node 42's lease pass: pass 7 not completed by its bound; failed in lease passes, \
+			 deadline +1.5s; no restoration judgment was made"
+		);
+	}
+
+	/// DC-297 (Codex 01a23868): after a judgment in time found evidence missing, a late read
+	/// reports that judgment (its time, the leader change, the ranges bounded), and a late
+	/// judgment is kept apart without replacing it.
+	#[test]
+	fn a_late_read_after_an_in_time_miss_reports_the_in_time_judgment_and_keeps_a_later_apart() {
+		let stepped = Instant::now();
+		let ms = Duration::from_millis;
+		let deadline = stepped + ms(1_500);
+		let range = |start: u64| {
+			format!(
+				"range {start}: no applied post-step renewal (W {W}, pre-step applied 246); \
+				 grants seen: []"
+			)
+		};
+		let in_time = vec![
+			"leadership moved from 41 to 43".to_owned(),
+			range(0),
+			range(7),
+			range(9),
+		];
+		let mut restoration = Restoration::new(stepped, deadline);
+		restoration.enter("judgments");
+		assert_eq!(restoration.judged(in_time, stepped + ms(1_497)), None);
+		let judged = "the last judgment by the deadline (1 of 1) at +1.497s (3ms before the \
+		              deadline): missing 4 predicates: [\"leadership moved from 41 to 43\"] and \
+		              3 ranges without an applied post-step renewal, the first: \"range 0: no \
+		              applied post-step renewal (W 1000000, pre-step applied 246); grants seen: \
+		              []\"";
+		assert_eq!(
+			restoration.failure("the post-step view: done, but observed 4ms after its deadline"),
+			format!(
+				"the post-step view: done, but observed 4ms after its deadline; failed in \
+				 judgments, deadline +1.5s; {judged}"
+			)
+		);
+		let late = vec![range(9)];
+		assert!(matches!(
+			restoration.judged(late, deadline + ms(4)),
+			Some(Err(_))
+		));
+		assert_eq!(
+			restoration.failure("the post-step judgment was observed after its deadline"),
+			format!(
+				"the post-step judgment was observed after its deadline; failed in judgments, \
+				 deadline +1.5s; {}; kept apart, a later judgment at +1.504s (4ms after the \
+				 deadline): missing 1 predicates: [] and 1 ranges without an applied post-step \
+				 renewal, the first: \"range 9: no applied post-step renewal (W 1000000, \
+				 pre-step applied 246); grants seen: []\"",
+				judged.replace("(1 of 1)", "(1 of 2)")
+			)
+		);
+		// A first judgment observed late leaves no in-time judgment to report.
+		let mut late_only = Restoration::new(stepped, deadline);
+		late_only.enter("judgments");
+		assert!(late_only.judged(vec![range(0)], deadline + ms(1)).is_some());
+		assert!(
+			late_only
+				.failure("x")
+				.contains("no restoration judgment was observed by the deadline; kept apart")
+		);
 	}
 
 	/// DC-297: the directed sample's one bounded retry. A transient quorum miss then a real Cut
