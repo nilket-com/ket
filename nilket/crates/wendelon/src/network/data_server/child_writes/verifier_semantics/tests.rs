@@ -398,10 +398,30 @@ async fn a_listed_second_copy_with_other_content_refuses_as_a_differing_copy() {
 /// whose other listed copy cannot be read (a location that is not a frame). Every copy of a
 /// version is read before any is compared, so the read's refusal is the one reported, whichever
 /// copy is listed first; without the unreadable copy the same version refuses as a differing
-/// copy.
+/// copy, and with neither it verifies.
+///
+/// What the read's refusal SAYS belongs to the backend, not to the verifier. The location that
+/// is not a frame is a stored frame's offset plus eight. A slab file is read with direct I/O:
+/// where the filesystem requires an aligned offset for that (ext4), the kernel refuses the read
+/// itself, with EINVAL; where it does not (tmpfs), the bytes come back and are not a frame
+/// header. So the oracle is taken on the same backend, from the store's own read of that
+/// location and from the verification with the unreadable copy alone, and the verification
+/// with the digest mismatch as well must report exactly that, in either copy order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_error_on_one_copy_is_reported_before_another_copys_mismatch() {
+	use crate::storage::StorageEngine as _;
+	const DIFFERS: &str = "a stored copy differs from the manifest";
 	let position = (ROWS / 2) as usize;
+	// Neither: the child verifies.
+	{
+		let (_dir, slab, r, _planned, intent) = stored_child().await;
+		let (result, reads, _) = verify(&slab, &r, &intent, RetirementWait::NONE).await;
+		eprintln!(
+			"ADR0128-SEM neither: reads {reads} -> {:?}",
+			refusal(&result)
+		);
+		assert!(result.is_ok(), "{result:?}");
+	}
 	// The mismatch alone.
 	{
 		let (_dir, slab, r, _planned, mut intent) = stored_child().await;
@@ -411,15 +431,11 @@ async fn a_read_error_on_one_copy_is_reported_before_another_copys_mismatch() {
 			"ADR0128-SEM digest mismatch alone: reads {reads} -> {:?}",
 			refusal(&result)
 		);
-		assert_eq!(
-			refusal(&result),
-			(
-				"Unverified",
-				"a stored copy differs from the manifest".to_owned()
-			)
-		);
+		assert_eq!(refusal(&result), ("Unverified", DIFFERS.to_owned()));
 	}
-	for (mismatch, first) in [(true, false), (true, true), (false, false), (false, true)] {
+	// The unreadable copy alone first (the oracle), then with the mismatch; each in both orders.
+	let mut read_refusal: Option<String> = None;
+	for (mismatch, first) in [(false, false), (false, true), (true, false), (true, true)] {
 		let (_dir, slab, r, _planned, mut intent) = stored_child().await;
 		if mismatch {
 			intent.manifest[position].row_digest[0] ^= 0xFF;
@@ -427,6 +443,23 @@ async fn a_read_error_on_one_copy_is_reported_before_another_copys_mismatch() {
 		let version = intent.manifest[position];
 		let mut unreadable = location_of(&slab, &intent, position);
 		unreadable.offset += 8;
+		// The store's own read of that location, on this backend.
+		let direct = slab
+			.read(unreadable)
+			.await
+			.expect_err("premise: the location is not a frame");
+		let misaligned = direct.raw_os_error() == Some(libc::EINVAL);
+		let not_a_header = direct.kind() == std::io::ErrorKind::InvalidData
+			&& direct.to_string() == "slab record magic mismatch";
+		eprintln!(
+			"ADR0128-SEM the unreadable location read directly: kind {:?}, os error {:?}, text {direct:?} (refused by the kernel as misaligned: {misaligned}; read and not a frame header: {not_a_header})",
+			direct.kind(),
+			direct.raw_os_error(),
+		);
+		assert!(
+			misaligned != not_a_header,
+			"premise: a read refusal of one of the two known kinds: {direct:?}"
+		);
 		slab.list_location_for_test(
 			TENANT,
 			Identity::new(version.key_identity),
@@ -439,9 +472,23 @@ async fn a_read_error_on_one_copy_is_reported_before_another_copys_mismatch() {
 			"ADR0128-SEM unreadable copy (digest mismatch {mismatch}, listed first {first}): reads {reads} -> {kind}: {text}"
 		);
 		assert_eq!(kind, "Unverified", "{text}");
+		assert_ne!(text, DIFFERS, "the read's refusal, not the comparison's");
 		assert_eq!(
-			text, "slab record magic mismatch",
-			"the read's refusal, not the comparison's"
+			text,
+			direct.to_string(),
+			"the refusal of the read itself (digest mismatch {mismatch}, listed first {first})"
 		);
+		// The same refusal in every case: the first two set it with the unreadable copy
+		// alone, and the digest mismatch must not change it.
+		match &read_refusal {
+			None => {
+				assert!(!mismatch, "the oracle is the unreadable copy alone");
+				read_refusal = Some(text);
+			}
+			Some(oracle) => assert_eq!(
+				&text, oracle,
+				"digest mismatch {mismatch}, listed first {first}"
+			),
+		}
 	}
 }
