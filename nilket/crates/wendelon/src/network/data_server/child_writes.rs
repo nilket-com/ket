@@ -2250,6 +2250,25 @@ impl WendelonDataServer {
 		*self.decisions.ungrouped_span.lock().unwrap()
 	}
 
+	/// Test-only: removes the queued coordinator pause armed with `reached`, if no write has
+	/// taken it yet; whether it was still queued. A taken pause is its holder's to release.
+	#[cfg(test)]
+	pub(crate) fn retire_coordinator_pause_for_test(
+		&self,
+		reached: &Arc<tokio::sync::Notify>,
+	) -> bool {
+		let mut queue = self.decisions.pauses.lock().unwrap();
+		let before = queue.len();
+		queue.retain(|(_, armed, _)| !Arc::ptr_eq(armed, reached));
+		queue.len() != before
+	}
+
+	/// Test-only: how many coordinator pauses are queued at this node.
+	#[cfg(test)]
+	pub(crate) fn queued_coordinator_pauses_for_test(&self) -> usize {
+		self.decisions.pauses.lock().unwrap().len()
+	}
+
 	/// Test-only: queue a pause in this node's coordinator.
 	#[cfg(test)]
 	pub(crate) fn pause_coordinator_for_test(

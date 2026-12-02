@@ -22,45 +22,59 @@ struct Held {
 	attempts: Arc<Mutex<Vec<WriteStatus>>>,
 }
 
-/// The set-up, bounded by one `deadline` (Codex 01a2389d): arms the coordinator's pause
-/// before Finalize, then writes `meta` under its one identity, again after each
-/// `WRITE_STALLED` answer, as `write_retrying` does. It watches both the pause and the write
-/// task, and checks the deadline where either is observed: the pause reached in time holds
-/// the parent; the task ending first in time (a terminal answer, a stall past the deadline,
-/// or a task error) fails the set-up with its answer; anything observed after the deadline
-/// fails it as run out, the task aborted unless it had ended. Each failure names what was
-/// observed.
-async fn reserved_before_finalize(
+/// The set-up, bounded by one `deadline` from its first attempt through its record (Codex
+/// 01a2389d, 01a238bc): arms one coordinator pause before Finalize, then writes `meta` under
+/// its one identity, again after each `WRITE_STALLED` answer, starting no attempt (first or
+/// retry) once the deadline has passed. It watches both the pause and the write task. Held
+/// only when, by the deadline, the pause was reached AND `record` (the matching parent, read
+/// under the same deadline) is Reserved. Every other end fails the set-up with what was
+/// observed, after retiring its own pause (removed if no write took it, else released) and
+/// settling its write task (aborted, and joined once).
+async fn reserved_before_finalize<R, F>(
 	cluster: &Cluster,
 	coordinator: u32,
-	descriptor: &TableSchemaDescriptor,
 	meta: TableWriteRequestMeta,
 	batch: RecordBatch,
 	deadline: tokio::time::Instant,
 	attempts: Arc<Mutex<Vec<WriteStatus>>>,
-) -> Result<Held, String> {
-	let (reached, release) = cluster
-		.node(coordinator)
-		.data_server
-		.pause_coordinator_for_test(PauseStage::BeforeFinalize);
+	record: R,
+) -> Result<Held, String>
+where
+	R: FnOnce() -> F,
+	F: std::future::Future<Output = Option<crate::consensus::decisions::ParentRecord>>,
+{
+	use crate::consensus::decisions::ParentStatus;
+	// Time already spent: no pause is armed and no attempt is started.
+	if tokio::time::Instant::now() >= deadline {
+		return Err(format!(
+			"no attempt started: the set-up deadline had passed before its first attempt; \
+			 attempts {:?}; no pause armed",
+			attempts.lock().unwrap()
+		));
+	}
 	let server = cluster.node(coordinator).data_server.clone();
+	let (reached, release) = server.pause_coordinator_for_test(PauseStage::BeforeFinalize);
+	let writer = server.clone();
 	let log = attempts.clone();
 	let mut writing = tokio::spawn(async move {
 		loop {
-			let (response, _) = server
+			// A retry after the back-off: none once time is spent.
+			if tokio::time::Instant::now() >= deadline {
+				return Err("no retry started: the set-up deadline had passed".to_owned());
+			}
+			let (response, _) = writer
 				.table_write_for_test(meta, batch.clone())
 				.await
 				.map_err(|error| format!("a write attempt failed: {error}"))?;
 			log.lock().unwrap().push(response.write.status);
-			if response.write.status != WriteStatus::WRITE_STALLED
-				|| tokio::time::Instant::now() >= deadline
-			{
+			if response.write.status != WriteStatus::WRITE_STALLED {
 				return Ok(response);
 			}
 			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 		}
 	});
 	let seen = |attempts: &Arc<Mutex<Vec<WriteStatus>>>| attempts.lock().unwrap().clone();
+	let after = |at: tokio::time::Instant| at.saturating_duration_since(deadline);
 	enum Seen {
 		Reached,
 		Expired,
@@ -75,54 +89,104 @@ async fn reserved_before_finalize(
 			ended.map(|answer| answer.map(|response| response.write.status))
 		)),
 	};
-	// The deadline holds where the outcome is observed: anything seen after it is a set-up
-	// that ran out, whichever branch was ready.
 	let observed_at = tokio::time::Instant::now();
-	match outcome {
+	// The task's own end, once observed; it is never awaited again.
+	let mut task_ended: Option<String> = None;
+	let failure = match outcome {
 		Seen::Reached if observed_at <= deadline => {
-			match record_of(cluster, key_of(descriptor, &meta)).await {
-				Some(record) => Ok(Held {
-					rsv: record.rsv,
-					release,
-					writing,
-					attempts,
-				}),
-				None => {
-					release.notify_one();
-					writing.abort();
-					Err(format!(
-						"the coordinator reached Finalize with no recorded parent; attempts {:?}",
-						seen(&attempts)
-					))
+			let read = tokio::time::timeout_at(deadline, record()).await;
+			let read_at = tokio::time::Instant::now();
+			match read {
+				Ok(Some(parent))
+					if read_at <= deadline && parent.status == ParentStatus::Reserved =>
+				{
+					return Ok(Held {
+						rsv: parent.rsv,
+						release,
+						writing,
+						attempts,
+					});
 				}
+				Ok(Some(_)) if read_at > deadline => format!(
+					"its parent record was observed {:?} after the set-up deadline",
+					after(read_at)
+				),
+				Ok(Some(parent)) => format!(
+					"its parent record is {:?} at {}, not Reserved",
+					parent.status, parent.rsv
+				),
+				Ok(None) => "the coordinator reached Finalize with no recorded parent".to_owned(),
+				Err(_) => "its parent record was not read by the set-up deadline".to_owned(),
 			}
 		}
-		Seen::Ended(answer) if observed_at <= deadline => Err(format!(
-			"the write ended before its coordinator reached Finalize: {answer}; attempts {:?}",
-			seen(&attempts)
-		)),
-		outcome => {
-			let task = match outcome {
-				Seen::Ended(answer) => format!("had ended: {answer}"),
-				Seen::Reached | Seen::Expired => {
-					release.notify_one();
-					writing.abort();
-					format!(
-						"was aborted ({:?})",
-						(&mut writing)
-							.await
-							.map(|answer| answer.map(|response| response.write.status))
-					)
-				}
-			};
-			Err(format!(
-				"no parent held before Finalize by the set-up deadline (observed {:?} after it); \
-				 attempts {:?}; the write task {task}",
-				observed_at.saturating_duration_since(deadline),
-				seen(&attempts)
-			))
+		Seen::Ended(answer) if observed_at <= deadline => {
+			let failure =
+				format!("the write ended before its coordinator reached Finalize: {answer}");
+			task_ended = Some(answer);
+			failure
 		}
+		Seen::Ended(answer) => {
+			let failure = format!(
+				"no parent held before Finalize by the set-up deadline (observed {:?} after it)",
+				after(observed_at)
+			);
+			task_ended = Some(answer);
+			failure
+		}
+		Seen::Reached | Seen::Expired => format!(
+			"no parent held before Finalize by the set-up deadline (observed {:?} after it)",
+			after(observed_at)
+		),
+	};
+	// Retire this set-up's own pause, then settle its write task.
+	let retired = server.retire_coordinator_pause_for_test(&reached);
+	if !retired {
+		release.notify_one();
 	}
+	let task = match task_ended {
+		Some(answer) => format!("had ended: {answer}"),
+		None => {
+			writing.abort();
+			format!(
+				"was aborted and joined: {:?}",
+				writing
+					.await
+					.map(|answer| answer.map(|response| response.write.status))
+			)
+		}
+	};
+	Err(format!(
+		"{failure}; attempts {:?}; its pause {}; the write task {task}",
+		seen(&attempts),
+		if retired {
+			"was retired, untaken"
+		} else {
+			"had been taken and was released"
+		}
+	))
+}
+
+/// [`reserved_before_finalize`], reading the parent record of `meta`'s key.
+async fn reserved_record_before_finalize(
+	cluster: &Cluster,
+	coordinator: u32,
+	descriptor: &TableSchemaDescriptor,
+	meta: TableWriteRequestMeta,
+	batch: RecordBatch,
+	deadline: tokio::time::Instant,
+	attempts: Arc<Mutex<Vec<WriteStatus>>>,
+) -> Result<Held, String> {
+	let key = key_of(descriptor, &meta);
+	reserved_before_finalize(
+		cluster,
+		coordinator,
+		meta,
+		batch,
+		deadline,
+		attempts,
+		|| record_of(cluster, key),
+	)
+	.await
 }
 
 /// The proof: the real Prepare, proposed on the leader, fences the table and concludes the
@@ -238,7 +302,7 @@ async fn a_replicated_drop_prepare_concludes_a_reserved_parent_on_every_replica(
 	let batch = named_rows(&descriptor, &[(72, "pending")]);
 	let coordinator = coordinator_of(&cluster, leader, &descriptor, &batch).await;
 	let meta = write_meta(&descriptor, 1, uuid_v7());
-	let held = reserved_before_finalize(
+	let held = reserved_record_before_finalize(
 		&cluster,
 		coordinator,
 		&descriptor,
@@ -284,7 +348,7 @@ async fn a_transient_first_lookup_miss_under_the_same_identity_reaches_the_drop_
 		}
 	};
 	let (held, ()) = tokio::join!(
-		reserved_before_finalize(
+		reserved_record_before_finalize(
 			&cluster,
 			coordinator,
 			&descriptor,
@@ -305,21 +369,24 @@ async fn a_transient_first_lookup_miss_under_the_same_identity_reaches_the_drop_
 	prepare_concludes_the_held_parent(&cluster, leader, &descriptor, held).await;
 }
 
-/// Codex 01a2389d: a set-up whose write ends before Finalize (its identity already
-/// committed, so the record answers at once) fails promptly with that answer, and one
-/// whose deadline has passed fails promptly with its task aborted.
+/// Codex 01a2389d, 01a238bc: a set-up whose write ends before Finalize (its identity already
+/// committed, so the record answers at once) fails promptly with that answer and retires its
+/// own pause: none is left queued, and an ordinary fresh write on the same coordinator then
+/// runs through BeforeFinalize to its commit. A set-up entered after its deadline starts no
+/// attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_set_up_that_ends_early_or_runs_out_fails_promptly_with_its_evidence() {
+async fn a_set_up_that_ends_early_or_runs_out_fails_promptly_and_leaves_no_pause() {
 	let (cluster, leader, descriptor) = ready_with(Cluster::start_with(|_, _| None)).await;
 	let batch = named_rows(&descriptor, &[(72, "pending")]);
 	let coordinator = coordinator_of(&cluster, leader, &descriptor, &batch).await;
+	let server = cluster.node(coordinator).data_server.clone();
 	let meta = write_meta(&descriptor, 1, uuid_v7());
 	assert_committed(
 		&write_through(&cluster, coordinator, meta, batch.clone()).await,
 		"the identity, committed first",
 	);
 	let began = tokio::time::Instant::now();
-	let early = reserved_before_finalize(
+	let early = reserved_record_before_finalize(
 		&cluster,
 		coordinator,
 		&descriptor,
@@ -342,17 +409,35 @@ async fn a_set_up_that_ends_early_or_runs_out_fails_promptly_with_its_evidence()
 			"the write ended before its coordinator reached Finalize: Ok(Ok(WriteStatus("
 		) && early.contains("; attempts [WriteStatus(")
 			&& !early.contains("WriteStatus(20)")
-			&& !early.contains(", WriteStatus("),
+			&& !early.contains("), WriteStatus(")
+			&& early.contains("; its pause was retired, untaken; the write task had ended: "),
 		"{early}"
 	);
+	assert_eq!(
+		server.queued_coordinator_pauses_for_test(),
+		0,
+		"no pause left"
+	);
+	// An ordinary fresh write on the same coordinator passes BeforeFinalize to its commit.
+	let fresh = tokio::time::timeout(
+		std::time::Duration::from_secs(20),
+		write_through(
+			&cluster,
+			coordinator,
+			write_meta(&descriptor, 3, uuid_v7()),
+			named_rows(&descriptor, &[(72, "fresh")]),
+		),
+	)
+	.await
+	.expect("a fresh write is held by no old pause");
+	assert_committed(&fresh, "a fresh write after the early failure");
 
 	let began = tokio::time::Instant::now();
-	let other = write_meta(&descriptor, 2, uuid_v7());
-	let expired = reserved_before_finalize(
+	let expired = reserved_record_before_finalize(
 		&cluster,
 		coordinator,
 		&descriptor,
-		other,
+		write_meta(&descriptor, 2, uuid_v7()),
 		named_rows(&descriptor, &[(73, "late")]),
 		began,
 		Default::default(),
@@ -365,15 +450,84 @@ async fn a_set_up_that_ends_early_or_runs_out_fails_promptly_with_its_evidence()
 		"promptly: {:?}",
 		began.elapsed()
 	);
-	assert!(
-		expired.starts_with("no parent held before Finalize by the set-up deadline (observed "),
-		"{expired}"
+	assert_eq!(
+		expired,
+		"no attempt started: the set-up deadline had passed before its first attempt; \
+		 attempts []; no pause armed"
 	);
-	assert!(
-		expired.contains("; attempts [")
-			&& (expired.contains("the write task was aborted")
-				|| expired.contains("the write task had ended")),
-		"{expired}"
+	assert_eq!(
+		server.queued_coordinator_pauses_for_test(),
+		0,
+		"no pause left"
 	);
 	eprintln!("set-up failures: {early}; {expired}");
+}
+
+/// Codex 01a238bc: the set-up holds a parent only when its matching record, read under the
+/// same deadline, is Reserved. A record read that outlasts the deadline, and a record that is
+/// not Reserved, each fail it, with its pause released and its write task settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_set_up_whose_record_is_late_or_not_reserved_is_not_held() {
+	use crate::consensus::decisions::ParentStatus;
+	let (cluster, leader, descriptor) = ready_with(Cluster::start_with(|_, _| None)).await;
+
+	// A record read past the deadline: the pause is reached in time, the read is not.
+	let batch = named_rows(&descriptor, &[(72, "pending")]);
+	let coordinator = coordinator_of(&cluster, leader, &descriptor, &batch).await;
+	let meta = write_meta(&descriptor, 1, uuid_v7());
+	let key = key_of(&descriptor, &meta);
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+	let late = reserved_before_finalize(
+		&cluster,
+		coordinator,
+		meta,
+		batch,
+		deadline,
+		Default::default(),
+		|| async {
+			tokio::time::sleep_until(deadline + std::time::Duration::from_millis(100)).await;
+			record_of(&cluster, key).await
+		},
+	)
+	.await
+	.err()
+	.expect("a record read past the deadline holds nothing");
+	assert!(
+		late.starts_with("its parent record was not read by the set-up deadline; attempts [")
+			&& late.contains(
+				"its pause had been taken and was released; the write task was \
+			                  aborted and joined: "
+			),
+		"{late}"
+	);
+
+	// A record that is not Reserved.
+	let batch = named_rows(&descriptor, &[(74, "pending")]);
+	let coordinator = coordinator_of(&cluster, leader, &descriptor, &batch).await;
+	let meta = write_meta(&descriptor, 2, uuid_v7());
+	let key = key_of(&descriptor, &meta);
+	let settled = reserved_before_finalize(
+		&cluster,
+		coordinator,
+		meta,
+		batch,
+		tokio::time::Instant::now() + BOUND,
+		Default::default(),
+		|| async {
+			record_of(&cluster, key).await.map(|mut parent| {
+				parent.status = ParentStatus::Accepted { dec: parent.rsv };
+				parent
+			})
+		},
+	)
+	.await
+	.err()
+	.expect("a record that is not Reserved holds nothing");
+	assert!(
+		settled.starts_with("its parent record is Accepted {")
+			&& settled.contains(", not Reserved; attempts [")
+			&& settled.contains("its pause had been taken and was released"),
+		"{settled}"
+	);
+	eprintln!("record failures: {late}; {settled}");
 }
