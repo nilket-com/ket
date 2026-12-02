@@ -1774,10 +1774,18 @@ impl DecisionProposals {
 
 	/// Reader side: the cut from the leader, locally when leader.
 	pub(crate) async fn cut(&self) -> CutResponse {
+		self.routed_cut().await.1
+	}
+
+	/// [`Self::cut`] with the slot it was served by: this node's own slot when served locally,
+	/// the leader slot the request was sent to otherwise, `None` when no leader was known. The
+	/// slot is the one this very call routed to, read once.
+	async fn routed_cut(&self) -> (Option<u32>, CutResponse) {
 		match self.leader_slot().await {
-			Some(leader) if leader == self.local.id => self.cut_as_leader().await,
-			Some(leader) => self
-				.round_trip(
+			Some(leader) if leader == self.local.id => (Some(leader), self.cut_as_leader().await),
+			Some(leader) => (
+				Some(leader),
+				self.round_trip(
 					leader,
 					MsgType::DECISION_CUT_REQ,
 					MsgType::DECISION_CUT_RESP,
@@ -1788,7 +1796,8 @@ impl DecisionProposals {
 				)
 				.await
 				.unwrap_or_else(|error| CutResponse::Indeterminate(error.to_string())),
-			None => CutResponse::NotLeader { leader_hint: None },
+			),
+			None => (None, CutResponse::NotLeader { leader_hint: None }),
 		}
 	}
 
@@ -1808,6 +1817,13 @@ impl DecisionProposals {
 	#[cfg(test)]
 	pub(crate) async fn test_directed_sample(&self) -> CutResponse {
 		self.cut().await
+	}
+
+	/// [`Self::test_directed_sample`] with the slot that call was served by (DC-297, Codex
+	/// 01a2382c): the destination is the one the call itself routed to, not a separate lookup.
+	#[cfg(test)]
+	pub(crate) async fn test_directed_sample_routed(&self) -> (Option<u32>, CutResponse) {
+		self.routed_cut().await
 	}
 
 	/// Waits, bounded, until this node has applied `index`.

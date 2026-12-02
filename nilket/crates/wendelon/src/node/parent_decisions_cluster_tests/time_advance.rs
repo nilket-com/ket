@@ -57,6 +57,9 @@ pub(super) struct Record {
 	pub(super) steps: u64,
 	pub(super) wall_advanced_ms: u64,
 	pub(super) directed_samples: u64,
+	/// Directed samples whose first CUT was Indeterminate and whose one retry was a Cut in
+	/// time from the step's leader (DC-297), with each first result.
+	pub(super) directed_retries: Vec<String>,
 	pub(super) age_out_waits: u64,
 	pub(super) sizing_waits: u64,
 	pub(super) repeated_passes: u64,
@@ -400,6 +403,7 @@ pub(super) async fn advance_to(
 	record: &mut Record,
 ) -> Result<(), String> {
 	let wall_start = time.clock.now_ms();
+	let retries_before = record.directed_retries.len();
 	if record.scanned_through == 0 {
 		let leader = within(overall, "the leader", cluster.leader()).await?;
 		record.scanned_through = within(overall, "the starting view", view(cluster, leader))
@@ -419,6 +423,10 @@ pub(super) async fn advance_to(
 	}
 	.await;
 	record.wall_span_ms += time.clock.now_ms().saturating_sub(wall_start);
+	// DC-297: a retried directed sample's first result stays observable on a passing run.
+	for retry in &record.directed_retries[retries_before..] {
+		eprintln!("DC-297 directed sample retried: {retry}");
+	}
 	result
 }
 
@@ -695,6 +703,118 @@ pub(super) fn plan(
 	}
 }
 
+/// How a step's directed sample for one follower succeeded.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Directed {
+	/// The first CUT was a Cut.
+	First,
+	/// The first CUT was Indeterminate; its one retry was a Cut in time from the step's
+	/// leader.
+	Retried { first: String },
+}
+
+/// The node in `slot`, as it reports itself: its instance and term if it leads in its own
+/// view, `None` otherwise.
+pub(super) fn leading(cluster: &Cluster, slot: u32) -> Option<(u32, u64)> {
+	let metrics = cluster.node(slot).raft.metrics().borrow().clone();
+	(metrics.current_leader == Some(metrics.id)).then_some((metrics.id, metrics.current_term))
+}
+
+/// DC-297: one follower's directed sample, the ordinary authenticated read-only CUT, bounded by
+/// the step's own absolute `deadline`. `attempt(n)` is that CUT (n is 1 or 2) and returns the
+/// slot the call itself routed to, with its answer.
+///
+/// A first Cut observed by the deadline is the ordinary path. A first Indeterminate ("the
+/// barrier did not complete; ask again") is retried once, only when all hold: the step's
+/// leader slot reported itself leader when the step chose it (`at_selection`, its instance and
+/// term), it still reports that same instance and term, it holds a fresh post-step sample
+/// from this follower (`remote >= w`), and time remains. The retry succeeds only as a Cut that
+/// this call sent to the step's leader slot, with that slot still reporting the selected
+/// instance and term, observed by the deadline after that evidence. Anything else fails the
+/// step and names both results: a refusal, NotLeader, a second Indeterminate, another
+/// responder, a changed instance or term, or a late result. A sample never stands in for the
+/// read, and nothing here requests a wake or pass.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn directed_sample<F, Fut>(
+	cluster: &Cluster,
+	follower: u32,
+	leader: u32,
+	at_selection: Option<(u32, u64)>,
+	w: u64,
+	deadline: Instant,
+	mut attempt: F,
+) -> Result<Directed, String>
+where
+	F: FnMut(u32) -> Fut,
+	Fut: std::future::Future<Output = (Option<u32>, CutResponse)>,
+{
+	let what = format!("node {follower}'s directed sample");
+	let Ok((_, first)) = tokio::time::timeout_at(deadline, attempt(1)).await else {
+		return Err(format!("{what} passed its deadline"));
+	};
+	let first = match first {
+		CutResponse::Cut(_) => {
+			let observed = Instant::now();
+			if observed > deadline {
+				return Err(format!(
+					"{what}: a Cut observed {:?} after its deadline",
+					observed - deadline
+				));
+			}
+			return Ok(Directed::First);
+		}
+		CutResponse::Indeterminate(why) => format!(
+			"Indeterminate({why:?}) {:?} before the deadline",
+			deadline.saturating_duration_since(Instant::now())
+		),
+		other => return Err(format!("{what}: {other:?}")),
+	};
+	let sampled = samples_at(cluster, leader)
+		.iter()
+		.any(|(peer, remote, age)| {
+			*peer == follower && *remote >= w && *age <= CLOCK_SAMPLE_FRESHNESS
+		});
+	let witnessed = at_selection.is_some();
+	let same = witnessed && leading(cluster, leader) == at_selection;
+	let left = Instant::now() < deadline;
+	if !(sampled && same && left) {
+		return Err(format!(
+			"{what}: {first}; no retry: fresh post-step sample at the leader {sampled}, the \
+			 leader self-reported at selection {witnessed}, same instance and term {same}, time \
+			 remaining {left}"
+		));
+	}
+	let Ok((to, second)) = tokio::time::timeout_at(deadline, attempt(2)).await else {
+		return Err(format!("{what}: {first}; its retry passed the deadline"));
+	};
+	match second {
+		CutResponse::Cut(_) => {
+			if to != Some(leader) {
+				return Err(format!(
+					"{what}: {first}; its retry was a Cut served by slot {to:?}, not the step's \
+					 leader slot {leader}"
+				));
+			}
+			let now_leading = leading(cluster, leader);
+			if now_leading != at_selection {
+				return Err(format!(
+					"{what}: {first}; its retry was a Cut served by slot {leader}, which now \
+					 reports {now_leading:?}, not the selected {at_selection:?}"
+				));
+			}
+			let observed = Instant::now();
+			if observed > deadline {
+				return Err(format!(
+					"{what}: {first}; its retry was a Cut observed {:?} after the deadline",
+					observed - deadline
+				));
+			}
+			Ok(Directed::Retried { first })
+		}
+		other => Err(format!("{what}: {first}; its retry: {other:?}")),
+	}
+}
+
 /// One step; `false` when the target was already reached (no step taken).
 async fn one_step(
 	cluster: &Cluster,
@@ -707,6 +827,9 @@ async fn one_step(
 	let step_started = Instant::now();
 	let step_deadline = overall.min(step_started + STEP_BOUND);
 	let leader = within(step_deadline, "the leader", cluster.leader()).await?;
+	// The step's leader as it reported itself when chosen: its instance and term, if it led
+	// in its own view (DC-297). A directed sample's retry needs this witness.
+	let at_selection = leading(cluster, leader);
 	if !full.contains(&leader) {
 		return Err(format!("the leader {leader} is not a Full member here"));
 	}
@@ -805,14 +928,23 @@ async fn one_step(
 			.node(*follower)
 			.data_server
 			.decision_proposals_for_test();
-		match tokio::time::timeout_at(restore_deadline, proposals.test_directed_sample()).await {
-			Ok(CutResponse::Cut(_)) => {}
-			Ok(other) => return Err(format!("node {follower}'s directed sample: {other:?}")),
-			Err(_) => {
-				return Err(format!(
-					"node {follower}'s directed sample passed its deadline"
-				));
-			}
+		let sampled = directed_sample(
+			cluster,
+			*follower,
+			leader,
+			at_selection,
+			w,
+			restore_deadline,
+			|_| {
+				let proposals = proposals.clone();
+				async move { proposals.test_directed_sample_routed().await }
+			},
+		)
+		.await?;
+		if let Directed::Retried { first } = sampled {
+			record
+				.directed_retries
+				.push(format!("node {follower}: {first}"));
 		}
 	}
 	phase(record, 1);
@@ -1546,5 +1678,369 @@ mod controls {
 			"{:?}",
 			time.abort.latched()
 		);
+	}
+
+	/// DC-297: a healthy cluster for the directed-sample retry controls, its leader slot, that
+	/// leader's own report of itself, and one follower.
+	async fn retry_cluster() -> (TestTime, Cluster, u32, (u32, u64), u32) {
+		let time = TestTime::new();
+		let cluster = {
+			let time = time.clone();
+			Cluster::start_with(move |_, cfg| {
+				cfg.test_time = Some(time.clone());
+				None
+			})
+			.await
+		};
+		let leader = cluster.leader().await;
+		let bound = Instant::now() + Duration::from_secs(10);
+		let at_selection = loop {
+			if let Some(own) = leading(&cluster, leader) {
+				break own;
+			}
+			assert!(Instant::now() < bound, "the leader never reported itself");
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		};
+		let follower = *NODES.iter().find(|id| **id != leader).unwrap();
+		(time, cluster, leader, at_selection, follower)
+	}
+
+	async fn shut_down(mut cluster: Cluster) {
+		for node in cluster.nodes.drain(..) {
+			let id = node.local_node.id;
+			tokio::time::timeout(Duration::from_secs(30), node.shutdown())
+				.await
+				.unwrap_or_else(|_| panic!("node {id} did not shut down within its bound"))
+				.unwrap_or_else(|error| panic!("node {id} shutdown: {error}"));
+		}
+	}
+
+	/// The real CUT from `follower`, routed by that call itself. With `missed`, the leader's
+	/// routes to both other members are blocked around it, so the follower's request reaches
+	/// the leader (which records its sample) and the read barrier cannot reach a quorum.
+	async fn routed_cut(
+		cluster: &Cluster,
+		leader: u32,
+		follower: u32,
+		missed: bool,
+	) -> (Option<u32>, CutResponse) {
+		let others: Vec<u32> = NODES.into_iter().filter(|id| *id != leader).collect();
+		if missed {
+			for peer in &others {
+				cluster.network.block_route(node_id(leader), node_id(*peer));
+			}
+		}
+		let answer = cluster
+			.node(follower)
+			.data_server
+			.decision_proposals_for_test()
+			.test_directed_sample_routed()
+			.await;
+		if missed {
+			for peer in &others {
+				cluster.network.heal_route(node_id(leader), node_id(*peer));
+			}
+		}
+		answer
+	}
+
+	/// Waits until `members` agree on one leader other than `not` in a term above `above`, and
+	/// returns that leader's instance and the term.
+	async fn agreed_leader(cluster: &Cluster, members: &[u32], not: u32, above: u64) -> (u32, u64) {
+		let bound = Instant::now() + Duration::from_secs(30);
+		loop {
+			let seen: Vec<(u64, Option<u32>)> = members
+				.iter()
+				.map(|node| {
+					let metrics = cluster.node(*node).raft.metrics().borrow().clone();
+					(metrics.current_term, metrics.current_leader)
+				})
+				.collect();
+			if seen.iter().all(|s| *s == seen[0])
+				&& seen[0].0 > above
+				&& seen[0].1.is_some_and(|known| known != not)
+			{
+				return (seen[0].1.unwrap(), seen[0].0);
+			}
+			assert!(
+				Instant::now() < bound,
+				"no agreed leader among {members:?}: {seen:?}"
+			);
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	}
+
+	/// DC-297: the directed sample's one bounded retry. A transient quorum miss then a real Cut
+	/// from the step's leader is a retry; a persistent miss, a missing fresh sample, a leader
+	/// that did not report itself at selection and a retry observed late all fail; an
+	/// immediately ready first Cut observed after an already expired deadline fails too.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+	async fn a_directed_sample_retries_one_quorum_miss_from_the_steps_leader() {
+		use crate::consensus::monitor::PhysicalClock;
+		let (time, cluster, leader, at_selection, follower) = retry_cluster().await;
+		let soon = || Instant::now() + Duration::from_secs(2);
+		let run = |missed: &'static [u32], late: Option<Instant>| {
+			let cluster = &cluster;
+			move |n: u32| async move {
+				let answer = routed_cut(cluster, leader, follower, missed.contains(&n)).await;
+				if n == 2
+					&& let Some(until) = late
+				{
+					// Blocks this poll past the deadline: the answer is in hand, observed late.
+					std::thread::sleep(until.saturating_duration_since(Instant::now()));
+				}
+				answer
+			}
+		};
+		let w = || time.clock.now_ms();
+
+		let transient = directed_sample(
+			&cluster,
+			follower,
+			leader,
+			Some(at_selection),
+			w(),
+			soon(),
+			run(&[1], None),
+		)
+		.await;
+		assert!(
+			matches!(&transient, Ok(Directed::Retried { first }) if first.starts_with("Indeterminate(")),
+			"{transient:?}"
+		);
+		let persistent = directed_sample(
+			&cluster,
+			follower,
+			leader,
+			Some(at_selection),
+			w(),
+			soon(),
+			run(&[1, 2], None),
+		)
+		.await;
+		assert!(
+			persistent
+				.as_ref()
+				.is_err_and(|e| e.contains("directed sample: Indeterminate(")
+					&& e.contains("; its retry: Indeterminate(")),
+			"{persistent:?}"
+		);
+		let unsampled = directed_sample(
+			&cluster,
+			follower,
+			leader,
+			Some(at_selection),
+			w() + 600_000,
+			soon(),
+			run(&[1], None),
+		)
+		.await;
+		assert!(
+			unsampled.as_ref().is_err_and(|e| e.contains(
+				"no retry: fresh post-step sample at the leader false, the leader self-reported \
+				 at selection true, same instance and term true, time remaining true"
+			)),
+			"{unsampled:?}"
+		);
+		let unwitnessed = directed_sample(
+			&cluster,
+			follower,
+			leader,
+			None,
+			w(),
+			soon(),
+			run(&[1], None),
+		)
+		.await;
+		assert!(
+			unwitnessed.as_ref().is_err_and(|e| e.contains(
+				"the leader self-reported at selection false, same instance and term false"
+			)),
+			"{unwitnessed:?}"
+		);
+		let deadline = Instant::now() + Duration::from_millis(500);
+		let late = directed_sample(
+			&cluster,
+			follower,
+			leader,
+			Some(at_selection),
+			w(),
+			deadline,
+			run(&[1], Some(deadline + Duration::from_millis(20))),
+		)
+		.await;
+		assert!(
+			late.as_ref()
+				.is_err_and(|e| e.contains("its retry was a Cut observed")
+					&& e.contains("after the deadline")),
+			"{late:?}"
+		);
+		let expired = Instant::now()
+			.checked_sub(Duration::from_millis(1))
+			.unwrap();
+		let ready_late = directed_sample(
+			&cluster,
+			follower,
+			leader,
+			Some(at_selection),
+			w(),
+			expired,
+			|_| std::future::ready((Some(leader), CutResponse::Cut(0))),
+		)
+		.await;
+		assert!(
+			ready_late
+				.as_ref()
+				.is_err_and(|e| e.contains("a Cut observed") && e.contains("after its deadline")),
+			"{ready_late:?}"
+		);
+		assert_eq!(leading(&cluster, leader), Some(at_selection));
+		shut_down(cluster).await;
+	}
+
+	/// DC-297: a retry served by another node is refused. Between the checks and the retry the
+	/// step's leader is cut off both ways; the other two elect a leader in a later term while
+	/// the old leader still reports itself at the selected term; the follower's retry is routed
+	/// to the new leader and answered with a Cut, and that Cut is refused.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+	async fn a_retry_answered_by_a_newer_leader_is_refused() {
+		use crate::consensus::monitor::PhysicalClock;
+		let (time, cluster, leader, at_selection, follower) = retry_cluster().await;
+		let others: Vec<u32> = NODES.into_iter().filter(|id| *id != leader).collect();
+		let deadline = Instant::now() + Duration::from_secs(40);
+		let stale = std::sync::Mutex::new(None);
+		let result = directed_sample(
+			&cluster,
+			follower,
+			leader,
+			Some(at_selection),
+			time.clock.now_ms(),
+			deadline,
+			|n| {
+				let (cluster, others, stale) = (&cluster, &others, &stale);
+				async move {
+					if n == 2 {
+						for peer in others {
+							cluster
+								.network
+								.block_bidirectional(node_id(leader), node_id(*peer));
+						}
+						let new =
+							agreed_leader(cluster, others, at_selection.0, at_selection.1).await;
+						*stale.lock().unwrap() = Some((new, leading(cluster, leader)));
+					}
+					routed_cut(cluster, leader, follower, n == 1).await
+				}
+			},
+		)
+		.await;
+		let stale = stale.lock().unwrap().take();
+		assert!(
+			stale.is_some_and(|(_, old)| old == Some(at_selection)),
+			"the old leader still reported itself at the selected term: {stale:?}"
+		);
+		assert!(
+			result
+				.as_ref()
+				.is_err_and(|e| e.contains("its retry was a Cut served by slot")
+					&& e.contains(&format!("not the step's leader slot {leader}"))),
+			"{result:?} (new leader and old self-report {stale:?})"
+		);
+		for peer in &others {
+			cluster.network.heal_route(node_id(leader), node_id(*peer));
+			cluster.network.heal_route(node_id(*peer), node_id(leader));
+		}
+		shut_down(cluster).await;
+	}
+
+	/// DC-297: a retry served by the step's own leader slot in a later term is refused. Between
+	/// the checks and the retry that slot stands for election again and wins a later term (the
+	/// followers cannot dial, so only it can win); the follower's retry is a Cut from that slot,
+	/// and the changed term refuses it.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+	async fn a_retry_answered_by_the_same_slot_in_a_later_term_is_refused() {
+		use crate::consensus::monitor::PhysicalClock;
+		let (time, cluster, leader, at_selection, follower) = retry_cluster().await;
+		let others: Vec<u32> = NODES.into_iter().filter(|id| *id != leader).collect();
+		let deadline = Instant::now() + Duration::from_secs(60);
+		let regained = std::sync::Mutex::new(None);
+		let result = directed_sample(
+			&cluster,
+			follower,
+			leader,
+			Some(at_selection),
+			time.clock.now_ms(),
+			deadline,
+			|n| {
+				let (cluster, others, regained) = (&cluster, &others, &regained);
+				async move {
+					if n == 2 {
+						let net = &cluster.network;
+						// The followers cannot dial anyone, so only the step's slot can win;
+						// it stands again at once and stays terms ahead of any follower whose
+						// own timer fires later, so a follower grants it once the lease from its
+						// last heartbeat has run out.
+						for from in others {
+							for to in NODES.into_iter().filter(|to| to != from) {
+								net.block_route(node_id(*from), node_id(to));
+							}
+						}
+						cluster.node(leader).raft.trigger().elect().await.unwrap();
+						let bound = Instant::now() + Duration::from_secs(30);
+						let back = loop {
+							if let Some(own) = leading(cluster, leader)
+								&& own.1 > at_selection.1
+							{
+								break own;
+							}
+							assert!(
+								Instant::now() < bound,
+								"the step's slot did not win again: {:?}",
+								NODES.map(|slot| {
+									let m = cluster.node(slot).raft.metrics().borrow().clone();
+									(slot, m.current_term, m.vote.to_string(), m.last_log_index)
+								})
+							);
+							tokio::time::sleep(Duration::from_millis(20)).await;
+						};
+						for from in others {
+							for to in NODES.into_iter().filter(|to| to != from) {
+								net.heal_route(node_id(*from), node_id(to));
+							}
+						}
+						let bound = Instant::now() + Duration::from_secs(30);
+						while cluster
+							.node(follower)
+							.raft
+							.metrics()
+							.borrow()
+							.current_leader != Some(back.0)
+						{
+							assert!(
+								Instant::now() < bound,
+								"the follower never followed {back:?}"
+							);
+							tokio::time::sleep(Duration::from_millis(20)).await;
+						}
+						*regained.lock().unwrap() = Some(back);
+					}
+					routed_cut(cluster, leader, follower, n == 1).await
+				}
+			},
+		)
+		.await;
+		let regained = regained.lock().unwrap().take();
+		assert!(
+			regained
+				.is_some_and(|(instance, term)| instance == at_selection.0 && term > at_selection.1),
+			"the step's slot led again, same instance, later term: {regained:?}"
+		);
+		assert!(
+			result.as_ref().is_err_and(|e| e.contains(&format!(
+				"its retry was a Cut served by slot {leader}, which now reports {regained:?}"
+			))),
+			"{result:?}"
+		);
+		shut_down(cluster).await;
 	}
 }
