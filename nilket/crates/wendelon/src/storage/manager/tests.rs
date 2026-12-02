@@ -57614,6 +57614,11 @@ async fn a_name_removed_and_rewritten_with_its_bytes_fences_unless_its_inode_num
 			after.links,
 		);
 		if same_number {
+			// The state a refusal must leave, taken before anything is driven: a first pass
+			// that moved something and then refused is not a safe fence.
+			let rows = gc.rows().await;
+			let files = (gc.original().exists(), gc.entry().exists());
+			let removed = gc.removed_on_ring().await;
 			let first = gc.driver(gc.plain.clone()).drive_once().await;
 			eprintln!(
 				"gc-recreate stop={stop:?} disposition: drive_once={first:?} original_present={} entry_present={} removed_on_ring={} rows={}",
@@ -57632,6 +57637,23 @@ async fn a_name_removed_and_rewritten_with_its_bytes_fences_unless_its_inode_num
 				}
 				Err(error) => {
 					assert_eq!(error.kind(), ErrorKind::WouldBlock, "{stop:?}: {error}");
+					assert_eq!(
+						gc.rows().await,
+						rows,
+						"{stop:?}: the first refusal moved a row"
+					);
+					assert_eq!(
+						(gc.original().exists(), gc.entry().exists()),
+						files,
+						"{stop:?}: the first refusal moved a file"
+					);
+					assert_eq!(
+						gc.removed_on_ring().await,
+						removed,
+						"{stop:?}: the first refusal changed the ring"
+					);
+					assert_eq!(on_disk(&path), after, "{stop:?}: the file is kept");
+					// And it goes on refusing, from that same state.
 					gc.assert_fences(gc.plain.clone()).await;
 					assert_eq!(on_disk(&path), after, "{stop:?}: the file is kept");
 				}
