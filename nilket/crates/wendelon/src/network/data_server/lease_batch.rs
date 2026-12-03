@@ -3,6 +3,8 @@
 //! ranges, proposed by the leader for itself or requested by a follower.
 
 use super::*;
+#[cfg(test)]
+use crate::node::test_time::lease_passes;
 use crate::schema::{
 	AcquireLeasesRequestHeader, AcquireLeasesResponseHeader, LeaseRangeWire, LeaseResultWire,
 	MAX_LEASES_PER_BATCH, decode_lease_batch,
@@ -100,6 +102,11 @@ impl WendelonDataServer {
 		current_leader: Option<u32>,
 		pass: &lease_pass::RenewalPass,
 	) -> usize {
+		#[cfg(test)]
+		lease_passes::note(|p| {
+			p.targets = Some(ranges.len());
+			p.stop = "no leader";
+		});
 		let Some(leader) = current_leader else {
 			return 0;
 		};
@@ -109,6 +116,7 @@ impl WendelonDataServer {
 			.pause_lease_refresh
 			.load(std::sync::atomic::Ordering::Acquire)
 		{
+			lease_passes::note(|p| p.stop = "paused");
 			return 0;
 		}
 		let walk = lease_pass::walk_from(ranges, |target| target.0, self.lease_renewal_cursor());
@@ -117,6 +125,8 @@ impl WendelonDataServer {
 		let mut attempted = 0usize;
 		for chunk in walk.chunks(MAX_LEASES_PER_BATCH) {
 			if pass.expired() {
+				#[cfg(test)]
+				lease_passes::note(|p| p.stop = "expired before next chunk");
 				self.end_renewal_pass_at(&starts, lease_pass::Stopped::Before(attempted));
 				self.renewal_pass_expired(
 					pass,
@@ -138,6 +148,8 @@ impl WendelonDataServer {
 			let issued: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 			// The clock is read after the answer and before anything is cached: an
 			// answer that completes after the deadline is not accepted.
+			#[cfg(test)]
+			lease_passes::start_chunk(self.local_node.id, leader, chunk);
 			let answered = if leader == self.local_node.id {
 				pass.bounded(self.propose_own_leases(chunk, epoch, requested_hlc, ttl_ms, &issued))
 					.await
@@ -154,6 +166,8 @@ impl WendelonDataServer {
 				))
 				.await
 			};
+			#[cfg(test)]
+			lease_passes::finished_chunk(answered.as_ref());
 			let issued = issued.into_inner().unwrap_or_else(|e| e.into_inner());
 			if let Some(trace) = self.decisions.write_stall_trace.as_ref() {
 				use super::lease_evidence::IssueOutcome;
@@ -204,6 +218,8 @@ impl WendelonDataServer {
 				}
 			}
 		}
+		#[cfg(test)]
+		lease_passes::note(|p| p.stop = "completed");
 		self.set_lease_renewal_cursor(None);
 		granted
 	}
@@ -265,7 +281,7 @@ impl WendelonDataServer {
 			.swap(false, std::sync::atomic::Ordering::AcqRel);
 		#[cfg(not(test))]
 		let skew = false;
-		let grants = leases
+		let grants: Vec<_> = leases
 			.iter()
 			.zip(chunk)
 			.map(
@@ -280,6 +296,11 @@ impl WendelonDataServer {
 				},
 			)
 			.collect();
+		#[cfg(test)]
+		lease_passes::built(
+			holder_incarnation,
+			grants.iter().map(|g| g.expected_generation),
+		);
 		let batch = crate::consensus::LeaseBatch::new(stamp_ms, grants)
 			.ok_or_else(|| Error::other("lease batch over its bound"))?;
 		// Wendelon ADR 0127 D1: witnessed immediately before the call (reaching it, not submission).
@@ -344,13 +365,16 @@ impl WendelonDataServer {
 		requested_hlc: HybridTimestamp,
 		ttl_ms: u32,
 	) -> std::io::Result<Vec<LeaseDescriptor>> {
+		let incarnation = self.slab.owner_ref()?.incarnation();
+		#[cfg(test)]
+		lease_passes::built(incarnation, chunk.iter().map(|t| t.2));
 		let header = AcquireLeasesRequestHeader {
 			epoch,
 			holder: self.local_node,
 			requested_hlc,
 			ttl_ms,
 			count: chunk.len() as u32,
-			holder_incarnation: self.slab.owner_ref()?.incarnation().get().to_le_bytes(),
+			holder_incarnation: incarnation.get().to_le_bytes(),
 		};
 		let entries: Vec<LeaseRangeWire> = chunk
 			.iter()
@@ -421,6 +445,8 @@ impl WendelonDataServer {
 			{
 				return Err(invalid("is a malformed refusal"));
 			}
+			#[cfg(test)]
+			lease_passes::refused(header.status);
 			return Ok(Vec::new());
 		}
 		let (header, results): (AcquireLeasesResponseHeader, Vec<LeaseResultWire>) =

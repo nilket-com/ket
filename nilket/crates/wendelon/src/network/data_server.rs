@@ -3685,6 +3685,8 @@ impl WendelonDataServer {
 
 		// Expiry before any target is attempted leaves the continuation as it was.
 		let Some(current_leader) = pass.bounded(self.leader_slot()).await else {
+			#[cfg(test)]
+			crate::node::test_time::lease_passes::note(|p| p.stop = "leader read expired");
 			self.renewal_pass_expired(&pass, epoch, "reading the control leader", ranges.len());
 			return 0;
 		};
@@ -3695,6 +3697,11 @@ impl WendelonDataServer {
 			// ADR 0729: the ranges whose lineage this node holds, each named by
 			// its generation, plus its primary ranges that have no lineage.
 			let held = ranges.len();
+			#[cfg(test)]
+			crate::node::test_time::lease_passes::note(|p| {
+				p.leader = current_leader;
+				p.stop = "targets read expired"
+			});
 			let Some(targets) = pass.bounded(self.decision_lease_targets(ranges)).await else {
 				self.renewal_pass_expired(&pass, epoch, "reading the applied lineages", held);
 				return 0;
@@ -6609,20 +6616,6 @@ impl WendelonDataServer {
 	}
 }
 
-/// The schedule with no test wake, for its existing schedule tests. Named apart from the
-/// production schedule so the ADR 080 rule reads the production body.
-#[cfg(test)]
-async fn lease_refresh_schedule_without_wake<F, Fut>(
-	epoch_rx: &mut watch::Receiver<Arc<MembershipEpoch>>,
-	tick: Duration,
-	refresh: F,
-) where
-	F: FnMut() -> Fut,
-	Fut: Future<Output = ()>,
-{
-	run_lease_refresh_schedule(epoch_rx, tick, &Default::default(), refresh).await;
-}
-
 /// The lease refresh schedule; `wake` is a test's request for one more refresh pass (DST
 /// stage 1), consumed here by the same owner, never in a production build. This owner has NO
 /// stop branch: it ends when its epoch watch closes (checked first, biased) or when node
@@ -6640,6 +6633,9 @@ async fn run_lease_refresh_schedule<F, Fut>(
 	// immediately-ready first tick, duplicating this authoritative
 	// Raft renewal at startup (ADR 080).
 	let begun = crate::node::pass_begin(wake);
+	#[cfg(test)]
+	crate::node::test_time::lease_passes::observed(wake, begun, refresh()).await;
+	#[cfg(not(test))]
 	refresh().await;
 	crate::node::pass_finish(wake, begun);
 	let deadline = tokio::time::sleep(tick);
@@ -6656,6 +6652,9 @@ async fn run_lease_refresh_schedule<F, Fut>(
 			_ = crate::node::pass_requested(wake) => {}
 		}
 		let begun = crate::node::pass_begin(wake);
+		#[cfg(test)]
+		crate::node::test_time::lease_passes::observed(wake, begun, refresh()).await;
+		#[cfg(not(test))]
 		refresh().await;
 		crate::node::pass_finish(wake, begun);
 		// A refresh caused by an epoch change supersedes the prior

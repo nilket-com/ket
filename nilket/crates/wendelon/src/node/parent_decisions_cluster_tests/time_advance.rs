@@ -25,13 +25,17 @@
 //!
 //! A pass ticket alone is evidence of nothing here. Nothing edits a cache, a sample or a floor.
 
+#[path = "time_advance/lease_window.rs"]
+mod lease_window;
 use super::*;
 use crate::consensus::decisions::{Certificate, DecisionCommand, Lineage, Signer, Target};
 use crate::network::decision_proposals::{
 	CLOCK_SAMPLE_FRESHNESS, CutResponse, clock_gate, current_voters,
 };
 use crate::node::test_time::TestTime;
+use crate::node::test_time::lease_passes::Target as LeaseTarget;
 use crate::schema::LeaseDescriptor;
+use lease_window::{Judgment, Ticket, Window, leader_vote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -54,6 +58,9 @@ pub(super) struct View {
 /// What a run of steps did, for the record.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Record {
+	// Retained only for controls which inspect the same classifier after the step.
+	keep_lease_window: bool,
+	lease_window: Option<Window>,
 	pub(super) steps: u64,
 	pub(super) wall_advanced_ms: u64,
 	pub(super) directed_samples: u64,
@@ -243,6 +250,7 @@ pub(super) fn judge(
 	margin_ms: u64,
 	full: &BTreeSet<u32>,
 	pre_now_ms: u64,
+	missing_ranges: &mut Vec<LeaseTarget>,
 ) -> Vec<String> {
 	let mut missing = Vec::new();
 	if post.leader != pre.leader {
@@ -286,6 +294,13 @@ pub(super) fn judge(
 		.filter(|lease| renewal_required(pre, full, lease, pre_now_ms))
 	{
 		if let Err(why) = renewal_witness(pre, post, entries, w, margin_ms, lease.range_start) {
+			let lineage = &pre.lineages[&lease.range_start];
+			missing_ranges.push(LeaseTarget {
+				range: lease.range_start,
+				holder: lineage.holder.id,
+				generation: Some(lineage.generation),
+				incarnation: Some(lineage.incarnation),
+			});
 			missing.push(why);
 		}
 	}
@@ -480,22 +495,28 @@ async fn passes(
 	which: fn(&crate::node::test_time::NodeWakes) -> &crate::node::test_time::PassWake,
 	what: &str,
 	deadline: Instant,
-) -> Result<(), String> {
+) -> Result<Vec<Ticket>, String> {
 	let tickets: Vec<_> = members
 		.iter()
 		.map(|id| {
 			let wakes = time.wakes(*id);
+			let requested_at = Instant::now();
 			let ticket = which(&wakes).request();
-			(*id, wakes, ticket)
+			Ticket {
+				holder: *id,
+				number: ticket,
+				requested_at,
+			}
 		})
 		.collect();
-	for (id, wakes, ticket) in tickets {
-		which(&wakes)
-			.completed(ticket, deadline)
+	for t in &tickets {
+		let id = t.holder;
+		which(&time.wakes(id))
+			.completed(t.number, deadline)
 			.await
 			.map_err(|why| format!("node {id}'s {what} pass: {why}"))?;
 	}
-	Ok(())
+	Ok(tickets)
 }
 
 /// Advances the cluster's wall clock to `target_ms` in restored steps. `full` names the slots
@@ -972,7 +993,7 @@ async fn one_step(
 	// Before the step: owner-less samples age out, and a step must fit the lease slack.
 	let mut aged = false;
 	let mut sized = false;
-	let (pre, pre_now, step, lapse_at) = loop {
+	let (pre, pre_now, step, lapse_at, pre_vote) = loop {
 		latched(time)?;
 		if Instant::now() > step_deadline {
 			return Err("no step fitted before its deadline".to_owned());
@@ -995,6 +1016,7 @@ async fn one_step(
 			tokio::time::sleep(left + Duration::from_millis(1)).await;
 			continue;
 		}
+		let pre_vote = leader_vote(cluster, leader);
 		let pre = within(step_deadline, "the pre-step view", view(cluster, leader)).await?;
 		let now = time.clock.now_ms();
 		if let Some(lapsed) = pre.leases.values().find(|lease| {
@@ -1013,7 +1035,7 @@ async fn one_step(
 			.collect();
 		match plan(now, target_ms, ttl_ms, margin, expiries.iter().copied()) {
 			Plan::Reached => return Ok(false),
-			Plan::Step(step) => break (pre, now, step, expiries.iter().copied().min()),
+			Plan::Step(step) => break (pre, now, step, expiries.iter().copied().min(), pre_vote),
 			Plan::NoFit => {
 				sized = true;
 				passes(time, full, |wakes| &*wakes.leases, "lease", step_deadline).await?;
@@ -1038,6 +1060,13 @@ async fn one_step(
 		None => step_deadline,
 	};
 	let mut restoration = Restoration::new(stepped, restore_deadline);
+	let mut window = Window {
+		tickets: Vec::new(),
+		leader,
+		pre_vote,
+		deadline: restore_deadline,
+		last: None,
+	};
 	let restored = async {
 		// Test-directed samples: each Full follower without a post-step sample at the leader.
 		let samples = samples_at(cluster, leader);
@@ -1109,7 +1138,10 @@ async fn one_step(
 		.await?;
 		phase(record, 2);
 		restoration.enter("lease passes");
-		passes(
+		for id in full {
+			time.wakes(*id).leases.watch_leases();
+		}
+		window.tickets = passes(
 			time,
 			full,
 			|wakes| &*wakes.leases,
@@ -1132,6 +1164,7 @@ async fn one_step(
 					return Err(format!("node {id}'s maintenance owner is not running"));
 				}
 			}
+			let started = Instant::now();
 			let mut post = within(
 				restore_deadline,
 				"the post-step view",
@@ -1151,6 +1184,7 @@ async fn one_step(
 				Vec::new()
 			};
 			let samples = samples_at(cluster, leader);
+			let mut missing_ranges = Vec::new();
 			let missing = judge(
 				&pre,
 				&post,
@@ -1161,8 +1195,18 @@ async fn one_step(
 				margin,
 				full,
 				pre_now,
+				&mut missing_ranges,
 			);
-			match restoration.judged(missing, Instant::now()) {
+			let vote = leader_vote(cluster, leader);
+			let observed = Instant::now();
+			if observed <= restore_deadline {
+				window.last = Some(Judgment {
+					started,
+					vote,
+					missing: missing_ranges,
+				});
+			}
+			match restoration.judged(missing, observed) {
 				Some(Ok(())) => break Ok(post.applied),
 				Some(Err(_)) => {
 					return Err("the post-step judgment was observed after its deadline".to_owned());
@@ -1180,8 +1224,17 @@ async fn one_step(
 		}
 	}
 	.await;
-	let restored_through =
-		restored.map_err(|why| format!("W {w}, step {step} ms: {}", restoration.failure(&why)))?;
+	let restored = restored.map_err(|why| {
+		format!(
+			"W {w}, step {step} ms: {}{}",
+			restoration.failure(&why),
+			window.report(time)
+		)
+	});
+	if record.keep_lease_window {
+		record.lease_window = Some(window);
+	}
+	let restored_through = restored?;
 	phase(record, 4);
 	// Bookkeeping after the judged restoration: every generation event applied through it.
 	scan_generations(cluster, leader, record, overall, restored_through).await?;
@@ -1689,6 +1742,7 @@ mod controls {
 			MARGIN,
 			&full,
 			W - 1,
+			&mut Vec::new(),
 		);
 		assert!(
 			missing
@@ -1717,6 +1771,7 @@ mod controls {
 			MARGIN,
 			&full,
 			W - 1,
+			&mut Vec::new(),
 		);
 		assert!(nothing.is_empty(), "{nothing:?}");
 		assert_eq!(conclude(&nothing, deadline, deadline), Some(Ok(())));
@@ -1860,7 +1915,7 @@ mod controls {
 		(time, cluster, leader, at_selection, follower)
 	}
 
-	async fn shut_down(mut cluster: Cluster) {
+	pub(super) async fn shut_down(mut cluster: Cluster) {
 		for node in cluster.nodes.drain(..) {
 			let id = node.local_node.id;
 			tokio::time::timeout(Duration::from_secs(30), node.shutdown())

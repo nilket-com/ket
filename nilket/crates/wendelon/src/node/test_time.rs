@@ -13,6 +13,8 @@
 //! one more pass of its own work, consumed by that same owner; they never run the work from a
 //! second caller, so the owner's cursor, probe and in-flight state stay single-owned.
 
+pub(crate) mod lease_passes;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -105,6 +107,7 @@ impl AbortHandle for ClusterAbortLatch {
 /// before the owner wakes coalesce into one pass. Requested-but-unrun passes stay counted.
 #[derive(Default)]
 pub(crate) struct PassWake {
+	lease_passes: std::sync::OnceLock<Mutex<lease_passes::History>>,
 	cleanup: std::sync::OnceLock<Mutex<Vec<(u64, Result<usize, String>)>>>,
 	requested: AtomicU64,
 	completed: AtomicU64,

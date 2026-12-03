@@ -1,4 +1,18 @@
 use super::*;
+/// The schedule with no test wake, for its existing schedule tests. Named apart from the
+/// production schedule so the ADR 080 rule reads the production body.
+#[cfg(test)]
+async fn lease_refresh_schedule_without_wake<F, Fut>(
+	epoch_rx: &mut watch::Receiver<Arc<MembershipEpoch>>,
+	tick: Duration,
+	refresh: F,
+) where
+	F: FnMut() -> Fut,
+	Fut: Future<Output = ()>,
+{
+	run_lease_refresh_schedule(epoch_rx, tick, &Default::default(), refresh).await;
+}
+
 // ADR 077: the encode quanta live in their own submodule; the fixtures that pin their
 // bounds reach them directly rather than widening the root's imports for test-only use.
 use super::query_encode::{
