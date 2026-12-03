@@ -1,7 +1,8 @@
 use super::*;
 use crate::node::test_time::lease_passes::{Chunk, Pass};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Release;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::{Acquire, Release};
 
 async fn fixture() -> (TestTime, Cluster, BTreeSet<u32>, u32) {
 	let time = TestTime::new();
@@ -730,8 +731,9 @@ async fn a_cancelled_pass_clears_only_its_own_current_entry() {
 }
 
 /// K9b's late-success rejection goes through the same sample as its timeout, with the end
-/// and observation instants against the bound.
-#[tokio::test]
+/// and observation instants against the bound. The clock is paused, so the observation
+/// instant is exact.
+#[tokio::test(start_paused = true)]
 async fn a_late_observed_grant_is_refused_with_its_instants_and_the_sample() {
 	let time = TestTime::new();
 	let wake = &time.wakes(41).leases;
@@ -771,7 +773,14 @@ async fn a_late_observed_grant_is_refused_with_its_instants_and_the_sample() {
 			},
 		}));
 	let later = later_grant(&time, t, 0, by).await;
-	assert!(matches!(later, Later::Late { .. }), "{}", later.reason(by));
+	let Later::Late { observed_at, .. } = &later else {
+		panic!("{}", later.reason(by));
+	};
+	assert_eq!(*observed_at + Duration::from_millis(50), by);
+	assert_eq!(
+		later.reason(by),
+		"late grant: seq 1 ended 1ms after the bound, observed 50ms before the bound"
+	);
 	let message = format!(
 		"{}{}",
 		later.reason(by),
@@ -780,11 +789,199 @@ async fn a_late_observed_grant_is_refused_with_its_instants_and_the_sample() {
 	present(
 		&message,
 		&[
-			"late grant: seq 1 ended 1ms after the bound, observed",
-			"before the bound",
 			"holder 41: counters read",
 			"seq 1 (0, 1] started",
 			"granted 1 denied 0",
 		],
 	);
+}
+
+/// S1/S2: the real lease schedule on an armed wake, under the paused clock. Only each
+/// refresh's result is scripted: a paused pass (its targets read, nothing proposed) or one
+/// that grants its one target, noted as the real refresh notes them.
+const TICK: Duration = Duration::from_secs(1);
+
+/// The judgment loop's re-request interval after a missed in-time judgment.
+const RE_REQUEST: Duration = Duration::from_millis(5);
+
+fn scripted_refresh(grant: bool) {
+	lease_passes::targets_read(Some(42));
+	lease_passes::note(|p| {
+		p.targets = Some(1);
+		p.stop = "no leader";
+	});
+	if !grant {
+		lease_passes::note(|p| p.stop = "paused");
+		return;
+	}
+	lease_passes::start_chunk(41, 42, &[(7, 7, Some(2))]);
+	let lease = crate::schema::LeaseDescriptor {
+		range_start: 7,
+		range_end: 7,
+		..bytemuck::Zeroable::zeroed()
+	};
+	lease_passes::finished_chunk(Some(&Ok(vec![lease])));
+	lease_passes::note(|p| p.stop = "completed");
+}
+
+struct Schedule {
+	wake: Arc<PassWake>,
+	grant: Arc<AtomicBool>,
+	/// Kept alive for the schedule: dropping it ends the schedule at teardown.
+	epoch: tokio::sync::watch::Sender<Arc<crate::network::transport::MembershipEpoch>>,
+	task: tokio::task::JoinHandle<()>,
+}
+
+impl Schedule {
+	/// Starts the schedule and observes its seed, begun 0, before any ticket is issued.
+	async fn start() -> Self {
+		let wake = armed();
+		let grant = Arc::new(AtomicBool::new(false));
+		let (epoch, mut epoch_rx) = tokio::sync::watch::channel(Arc::new(
+			crate::network::transport::MembershipEpoch::empty(),
+		));
+		let handle = Some(wake.clone());
+		let script = grant.clone();
+		let task = tokio::spawn(async move {
+			crate::network::data_server::run_lease_refresh_schedule(
+				&mut epoch_rx,
+				TICK,
+				&handle,
+				|| {
+					let grant = script.load(Acquire);
+					async move { scripted_refresh(grant) }
+				},
+			)
+			.await;
+		});
+		let schedule = Self {
+			wake,
+			grant,
+			epoch,
+			task,
+		};
+		let seed = schedule.settle(1).await;
+		assert_eq!(
+			(seed.seq, seed.prior, seed.begun, seed.pass.stop),
+			(1, 0, 0, "paused")
+		);
+		schedule
+	}
+
+	/// Lets the schedule run, without moving the paused clock, until pass `seq` is
+	/// recorded; it must be the last one.
+	async fn settle(&self, seq: u64) -> Arc<Finished> {
+		for _ in 0..1000 {
+			let h = self.wake.sample_leases().history;
+			if let Some(r) = h.records.back().filter(|r| r.seq >= seq) {
+				assert_eq!(r.seq, seq, "one pass per wake: {h:?}");
+				return r.clone();
+			}
+			tokio::task::yield_now().await;
+		}
+		panic!(
+			"pass {seq} was not recorded: {:?}",
+			self.wake.sample_leases()
+		);
+	}
+
+	fn request(&self) -> Ticket {
+		ticket(self.wake.request())
+	}
+
+	/// Ends the schedule through its epoch channel and joins it.
+	async fn stop(self) -> Sample {
+		let sample = self.wake.sample_leases();
+		drop(self.epoch);
+		self.task
+			.await
+			.expect("the schedule ends when its epoch sender drops");
+		sample
+	}
+}
+
+fn same_record(a: &Finished, b: &Finished) -> bool {
+	(a.seq, a.prior, a.begun, a.start, a.end, a.pass.stop)
+		== (b.seq, b.prior, b.begun, b.start, b.end, b.pass.stop)
+}
+
+/// S1: a ticket answered while paused; a later tick, with no new request, grants every
+/// target. The grant has the same begun ticket, a later sequence, and classifies as
+/// LaterInTime; the answering record and the request count are unchanged.
+#[tokio::test(start_paused = true)]
+async fn a_tick_after_a_paused_answer_grants_with_the_same_begun_ticket() {
+	let s = Schedule::start().await;
+	let t = s.request();
+	let deadline = t.requested_at + 2 * TICK;
+	let first = s.settle(2).await;
+	assert_eq!(
+		(first.prior, first.begun, first.pass.stop),
+		(0, t.number, "paused")
+	);
+	s.grant.store(true, Release);
+	tokio::time::advance(TICK).await;
+	let later = s.settle(3).await;
+	let end = s.stop().await;
+	assert!(all_granted(&later), "{later:?}");
+	assert_eq!((later.begun, later.prior), (first.begun, t.number));
+	assert!(later.seq > first.seq && later.end == t.requested_at + TICK);
+	assert_eq!(group(&first, t, deadline), Some(Group::Answering));
+	assert_eq!(group(&later, t, deadline), Some(Group::LaterInTime));
+	assert!(same_record(answer(&end.history, t, deadline), &first));
+	assert_eq!((end.requested, end.completed), (1, 1));
+	assert_eq!(end.history.records.len(), 3);
+}
+
+/// S2: T0 and the re-requests are answered while paused up to a fixed deadline; a grant
+/// strictly after it classifies as Context, and the answering record and in-time set stay
+/// exactly as they were.
+#[tokio::test(start_paused = true)]
+async fn re_requests_answered_paused_to_the_deadline_leave_a_later_grant_as_context() {
+	let s = Schedule::start().await;
+	let t = s.request();
+	let deadline = t.requested_at + 10 * RE_REQUEST;
+	let first = s.settle(2).await;
+	assert_eq!(
+		(first.prior, first.begun, first.pass.stop),
+		(0, t.number, "paused")
+	);
+	let mut seq = 2;
+	while Instant::now() + RE_REQUEST <= deadline {
+		tokio::time::advance(RE_REQUEST).await;
+		s.request();
+		seq += 1;
+		s.settle(seq).await;
+	}
+	assert_eq!((seq, Instant::now()), (12, deadline));
+	let in_time = |h: &History| {
+		h.records
+			.iter()
+			.filter(|r| {
+				r.end <= deadline
+					&& matches!(
+						group(r, t, deadline),
+						Some(Group::Answering | Group::LaterInTime)
+					)
+			})
+			.map(|r| (r.seq, r.prior, r.begun, r.pass.stop))
+			.collect::<Vec<_>>()
+	};
+	let before = in_time(&s.wake.sample_leases().history);
+	let expected: Vec<_> = (2..=seq).map(|n| (n, n - 2, n - 1, "paused")).collect();
+	assert_eq!(before, expected);
+	s.grant.store(true, Release);
+	tokio::time::advance(Duration::from_millis(1)).await;
+	let followup = s.request();
+	let grant = s.settle(seq + 1).await;
+	let end = s.stop().await;
+	assert!(all_granted(&grant), "{grant:?}");
+	assert!(grant.end > deadline);
+	assert_eq!(group(&grant, t, deadline), Some(Group::Context));
+	assert_eq!(
+		group(&grant, followup, followup.requested_at + BOUND),
+		Some(Group::Answering)
+	);
+	assert!(same_record(answer(&end.history, t, deadline), &first));
+	assert_eq!(in_time(&end.history), before);
+	assert_eq!((end.requested, end.completed), (12, 12));
 }

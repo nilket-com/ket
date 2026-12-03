@@ -6619,7 +6619,7 @@ impl WendelonDataServer {
 /// stage 1), consumed here by the same owner, never in a production build. This owner has NO
 /// stop branch: it ends when its epoch watch closes (checked first, biased) or when node
 /// shutdown aborts and joins its handle, so a wake never outlives either (Codex 01a1e616 R2).
-async fn run_lease_refresh_schedule<F, Fut>(
+pub(crate) async fn run_lease_refresh_schedule<F, Fut>(
 	epoch_rx: &mut watch::Receiver<Arc<MembershipEpoch>>,
 	tick: Duration,
 	wake: &crate::node::PassWakeHandle,
