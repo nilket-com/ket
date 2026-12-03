@@ -504,7 +504,7 @@ impl WendelonDataServer {
 			provisional_response,
 		)
 		.with_read_check_slot(&read_check);
-		let plan = match self
+		let prepared = self
 			.prepare_table_query_execution_plan_with_migration_with_cancellation_and_stream(
 				&meta,
 				&bytecode,
@@ -512,11 +512,20 @@ impl WendelonDataServer {
 				&cancellation_token,
 				Some(&mut writer),
 			)
-			.instrument(span)
-			.await
-		{
+			.instrument(span);
+		#[cfg(test)]
+		let prepared = super::reader::TABLE_QUERY_IN_FLIGHT
+			.scope((self.local_node.id, meta.request_id), prepared);
+		let plan = match prepared.await {
 			Ok(plan) => plan,
 			Err(err) => {
+				#[cfg(test)]
+				super::reader::witness_table_query(
+					self.local_node.id,
+					meta.request_id,
+					"plan error",
+					format!("kind {:?}: {err}", err.kind()),
+				);
 				if let Some(failure) = self
 					.slab
 					.table_integrity_failure(meta.tenant_id, meta.table_object_id)
@@ -613,6 +622,13 @@ impl WendelonDataServer {
 		// ADR 0699 S4: no success terminal unless the read authority still holds.
 		if response.status == ReadStatus::OK {
 			if let Err(error) = writer.check_read().await {
+				#[cfg(test)]
+				super::reader::witness_table_query(
+					self.local_node.id,
+					meta.request_id,
+					"terminal read check",
+					format!("{error}"),
+				);
 				tracing::warn!(%error, "table query read authority lost before its terminal");
 				response =
 					query_error_meta(&audit_meta, ReadStatus::BACKPRESSURED, self.local_node);
@@ -630,6 +646,16 @@ impl WendelonDataServer {
 
 		let arrow_bytes = writer.total_arrow_bytes();
 		let batch_count = writer.batch_count();
+		#[cfg(test)]
+		super::reader::witness_table_query(
+			self.local_node.id,
+			meta.request_id,
+			"terminal",
+			format!(
+				"{:?}, {batch_count} batches, plan status {:?}",
+				response.status, plan.response.status
+			),
+		);
 		self.emit_query_completion_audit(actor, &audit_meta, &response, arrow_bytes as u64)?;
 		record_linked_table_query_span_response(
 			&linked_span,

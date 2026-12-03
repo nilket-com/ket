@@ -7533,6 +7533,13 @@ impl DataRingServer for WendelonDataServer {
 				let _admission = match refused {
 					Ok(admission) => admission,
 					Err((status, reason)) => {
+						#[cfg(test)]
+						crate::network::data_server::reader::witness_table_query(
+							self.local_node.id,
+							meta.request_id,
+							"admission refused",
+							format!("{status:?}: {reason}"),
+						);
 						self.emit_query_denied_audit(&context.actor, &audit_meta, status, reason)?;
 						let response =
 							self.table_query_error_frame(frame.header.stream_id, &meta, status);

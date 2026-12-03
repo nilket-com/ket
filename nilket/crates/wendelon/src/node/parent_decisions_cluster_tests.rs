@@ -978,7 +978,8 @@ async fn read_at(
 		.unwrap()
 }
 
-/// A query at `node` answers OK with exactly `expected`.
+/// A query at `node` answers OK with exactly `expected`. A refusal also reports what that
+/// request met at that node (Codex 01a239fe).
 async fn expect_at(
 	cluster: &Cluster,
 	node: u32,
@@ -986,13 +987,74 @@ async fn expect_at(
 	expected: &Expected,
 	what: &str,
 ) {
-	let answer = read_at(cluster, node, descriptor).await;
+	let meta = query_meta(cluster, node, descriptor);
+	let request_id = meta.request_id;
+	let answer = cluster
+		.node(node)
+		.data_server
+		.table_query_for_test(meta)
+		.await
+		.unwrap();
 	assert_eq!(
 		answer.status,
 		Some(crate::schema::ReadStatus::OK),
-		"{what}: at {node}: {answer:?}"
+		"{what}: at {node}: {answer:?}{}",
+		table_query_witness_report(node, request_id)
 	);
 	assert_eq!(&answered(&answer), expected, "{what}: at {node}");
+}
+
+/// What one table query met at the node that answered it, from the request-bound witness, for a
+/// failure message. The refusal that answered it is the first refusal-class event; an answer
+/// with none is labelled unwitnessed. The read-authority refusals recorded at the same node and
+/// cut are listed apart: they are not bound to this request.
+fn table_query_witness_report(node: u32, request_id: crate::schema::TableQueryRequestId) -> String {
+	use crate::network::data_server::reader::{READ_REFUSALS, table_query_witness};
+	let events = table_query_witness(node, request_id);
+	let mut out = format!("\nTABLE-QUERY-WITNESS node {node} request {request_id:?}:");
+	if events.is_empty() {
+		out.push_str(" UNWITNESSED: no event recorded for this request at this node");
+		return out;
+	}
+	for event in &events {
+		out.push_str(&format!(
+			"\n  {} ms {}: {}",
+			event.at_ms, event.site, event.detail
+		));
+	}
+	let source = events.iter().find(|event| {
+		event.site == "admission refused"
+			|| event.site.ends_with(" refusal")
+			|| event.site == "plan error"
+			|| event.site == "terminal read check"
+	});
+	out.push_str(&match source {
+		Some(event) => format!("\n  source: {} ({})", event.site, event.detail),
+		None => "\n  source: UNWITNESSED BRANCH (no refusal-class event for this request)".into(),
+	});
+	let cut = events
+		.iter()
+		.find(|event| event.site == "cut")
+		.and_then(|event| {
+			event
+				.detail
+				.strip_prefix("Cut(")
+				.and_then(|rest| rest.strip_suffix(')'))
+				.and_then(|k| k.parse::<u64>().ok())
+		});
+	if let Some(k) = cut {
+		let same: Vec<String> = READ_REFUSALS
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|(at, cut, _)| *at == node && *cut == k)
+			.map(|(_, _, reason)| reason.clone())
+			.collect();
+		out.push_str(&format!(
+			"\n  read-authority refusals at node {node}, cut {k} (not request-bound): {same:?}"
+		));
+	}
+	out
 }
 
 async fn expect_everywhere(
@@ -7449,6 +7511,8 @@ mod backup_hold;
 mod backup_restore;
 #[path = "parent_decisions_cluster_tests/raft_admission_tests.rs"]
 mod raft_admission;
+#[path = "parent_decisions_cluster_tests/table_query_witness.rs"]
+mod table_query_witness;
 #[path = "parent_decisions_cluster_tests/write_deadline.rs"]
 mod write_deadline;
 
