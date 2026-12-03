@@ -4385,7 +4385,9 @@ pub(crate) mod tests;
 pub mod ctas;
 pub mod generations;
 pub mod instances;
+// Codex 01a23a20, 01a23abe: test source, apart from the production census.
 #[cfg(test)]
+#[path = "decisions/reserve_witness_tests.rs"]
 pub(crate) mod reserve_witness;
 pub mod settlement;
 pub use generations::{Certificate, ChunkSum, Generations, ReportBody, Target};

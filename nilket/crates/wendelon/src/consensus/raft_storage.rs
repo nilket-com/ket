@@ -6478,31 +6478,14 @@ fn apply_entry_to_state(
 			let author = slot_of(state, entry.log_id.leader_id.node_id)?;
 			let applied =
 				apply_request_at_log_index(state, req.clone(), entry.log_id.index, author);
-			// Test-only (Codex 01a23a20): a refused Reserve, bound to this entry's command
-			// and the leader that appended it.
+			// Test-only (Codex 01a23a20, 01a23abe): this entry's exact applied command and
+			// result, for a refused Reserve's witness.
 			#[cfg(test)]
-			if let (
-				WendelonRequest::Decision(crate::consensus::decisions::DecisionCommand::Reserve {
-					claim,
-					stamp_ms,
-				}),
-				WendelonResponse::Decision(crate::consensus::decisions::DecisionResult::Refused(
-					refusal,
-				)),
-			) = (req, &applied.0)
-			{
-				crate::consensus::decisions::reserve_witness::record_refusal(
-					claim.body.key,
-					crate::consensus::decisions::reserve_witness::AppliedRefusal {
-						log_index: entry.log_id.index,
-						leader_term: entry.log_id.leader_id.term,
-						leader_node: entry.log_id.leader_id.node_id,
-						stamp_ms: *stamp_ms,
-						commit_hlc: claim.body.commit_hlc,
-						refusal: *refusal,
-					},
-				);
-			}
+			crate::consensus::decisions::reserve_witness::observe_applied(
+				&entry.log_id,
+				req,
+				&applied.0,
+			);
 			applied
 		}
 		EntryPayload::Membership(membership) => {

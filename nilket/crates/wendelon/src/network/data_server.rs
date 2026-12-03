@@ -212,8 +212,6 @@ pub(crate) mod deletes;
 pub(crate) mod reader;
 pub(crate) mod repair;
 mod table_query;
-#[cfg(test)]
-pub(crate) mod table_query_capture;
 // Wendelon ADR 0129: the tenant admission policy, its cache and its lookups.
 mod tenant_policy;
 use table_query::{
@@ -2451,16 +2449,6 @@ impl WendelonDataServer {
 		self.max_actor_concurrent_requests
 			.store(config.max_actor_concurrent_requests, Ordering::Relaxed);
 		Ok(self)
-	}
-
-	#[cfg(test)]
-	pub fn set_request_backpressure_limits_for_test(&self, tenant_max: u32, actor_max: u32) {
-		assert!(tenant_max > 0);
-		assert!(actor_max > 0);
-		self.max_tenant_concurrent_requests
-			.store(tenant_max, Ordering::Relaxed);
-		self.max_actor_concurrent_requests
-			.store(actor_max, Ordering::Relaxed);
 	}
 
 	async fn persist_local_persistence_distrust_marker(
@@ -7502,16 +7490,7 @@ impl DataRingServer for WendelonDataServer {
 						err.to_string(),
 					)?;
 					#[cfg(test)]
-					table_query_capture::observe_request(
-						self.local_node.id,
-						meta.request_id,
-						|| table_query_capture::Observation::Sent {
-							path: table_query_capture::ResponsePath::AuthorizationFailed,
-							status: ReadStatus::AUTHORIZATION_FAILED,
-							plan_status: None,
-							batches: 0,
-						},
-					);
+					tests::table_query_capture::authorization_failed(self, &meta);
 					let response = self.table_query_error_frame(
 						frame.header.stream_id,
 						&meta,
@@ -7547,26 +7526,7 @@ impl DataRingServer for WendelonDataServer {
 					Ok(admission) => admission,
 					Err((status, reason)) => {
 						#[cfg(test)]
-						{
-							table_query_capture::observe_request(
-								self.local_node.id,
-								meta.request_id,
-								|| table_query_capture::Observation::AdmissionRefused {
-									status,
-									reason: reason.clone(),
-								},
-							);
-							table_query_capture::observe_request(
-								self.local_node.id,
-								meta.request_id,
-								|| table_query_capture::Observation::Sent {
-									path: table_query_capture::ResponsePath::AdmissionRefused,
-									status,
-									plan_status: None,
-									batches: 0,
-								},
-							);
-						}
+						tests::table_query_capture::admission_refused(self, &meta, status, &reason);
 						self.emit_query_denied_audit(&context.actor, &audit_meta, status, reason)?;
 						let response =
 							self.table_query_error_frame(frame.header.stream_id, &meta, status);

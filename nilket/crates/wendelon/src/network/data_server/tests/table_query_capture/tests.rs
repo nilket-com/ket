@@ -181,6 +181,41 @@ pub(crate) fn observe_request(
 	});
 }
 
+/// The root's TABLE_QUERY authorization terminal: its AUTHORIZATION_FAILED answer.
+pub(crate) fn authorization_failed(
+	server: &crate::network::data_server::WendelonDataServer,
+	meta: &crate::schema::TableQueryRequestMeta,
+) {
+	observe_request(server.local_node.id, meta.request_id, || {
+		Observation::Sent {
+			path: ResponsePath::AuthorizationFailed,
+			status: ReadStatus::AUTHORIZATION_FAILED,
+			plan_status: None,
+			batches: 0,
+		}
+	});
+}
+
+/// The root's TABLE_QUERY admission terminal: the refusal and the answer it sends.
+pub(crate) fn admission_refused(
+	server: &crate::network::data_server::WendelonDataServer,
+	meta: &crate::schema::TableQueryRequestMeta,
+	status: ReadStatus,
+	reason: &str,
+) {
+	let node = server.local_node.id;
+	observe_request(node, meta.request_id, || Observation::AdmissionRefused {
+		status,
+		reason: reason.to_owned(),
+	});
+	observe_request(node, meta.request_id, || Observation::Sent {
+		path: ResponsePath::AdmissionRefused,
+		status,
+		plan_status: None,
+		batches: 0,
+	});
+}
+
 /// Runs `invocation` for `(node, request_id)` with a recorder armed for it alone.
 pub(crate) async fn capture<T>(
 	node: u32,

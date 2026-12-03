@@ -3,7 +3,7 @@
 //! Reserve is bound to its command and its claim's floor.
 
 use super::*;
-use crate::network::data_server::table_query_capture::{
+use crate::network::data_server::reader::table_query_capture::{
 	Attribution, Observation, ResponsePath, armed,
 };
 use crate::schema::ReadStatus;

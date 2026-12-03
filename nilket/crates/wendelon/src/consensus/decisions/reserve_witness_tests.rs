@@ -77,6 +77,34 @@ impl Drop for Watch {
 	}
 }
 
+/// At apply: when `request` is a Reserve that `response` refused, records it against the claim's
+/// key, bound to this entry's index and the leader (term, node) that appended it.
+pub(crate) fn observe_applied(
+	log_id: &openraft::LogId<u32>,
+	request: &crate::consensus::core::WendelonRequest,
+	response: &crate::consensus::core::WendelonResponse,
+) {
+	use super::{DecisionCommand, DecisionResult};
+	use crate::consensus::core::{WendelonRequest, WendelonResponse};
+	if let (
+		WendelonRequest::Decision(DecisionCommand::Reserve { claim, stamp_ms }),
+		WendelonResponse::Decision(DecisionResult::Refused(refusal)),
+	) = (request, response)
+	{
+		record_refusal(
+			claim.body.key,
+			AppliedRefusal {
+				log_index: log_id.index,
+				leader_term: log_id.leader_id.term,
+				leader_node: log_id.leader_id.node_id,
+				stamp_ms: *stamp_ms,
+				commit_hlc: claim.body.commit_hlc,
+				refusal: *refusal,
+			},
+		);
+	}
+}
+
 /// At apply: a refused Reserve for `key`, if watched.
 pub(crate) fn record_refusal(key: ParentKey, refusal: AppliedRefusal) {
 	let mut watched = WATCHED.lock().unwrap();

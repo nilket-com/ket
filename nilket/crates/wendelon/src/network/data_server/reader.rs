@@ -25,6 +25,9 @@ use crate::consensus::decisions::{ParentNamespace, ParentStatus, Signer};
 use crate::network::decision_proposals::CutResponse;
 use crate::storage::index::parent_intents::{OwnedVersion, ParentIntentState};
 use crate::storage::manager::QueryTails;
+// Codex 01a23abe: the TABLE_QUERY capture lives in test source; this is its crate path.
+#[cfg(test)]
+pub(crate) use super::tests::table_query_capture;
 
 /// Where the executor's per-range rows come from: today's base scan, or rows
 /// this reader selected and proved.
@@ -63,8 +66,8 @@ impl ReadRefusal {
 		#[cfg(test)]
 		{
 			let line = std::panic::Location::caller().line();
-			super::table_query_capture::observe(|| {
-				super::table_query_capture::Observation::Refusal {
+			super::tests::table_query_capture::observe(|| {
+				super::tests::table_query_capture::Observation::Refusal {
 					line,
 					refusal: format!("{self:?}"),
 				}
@@ -258,8 +261,8 @@ impl ReadAuthority {
 						// Test-only: every admission, a first check's included.
 						#[cfg(test)]
 						{
-							super::table_query_capture::observe(|| {
-								super::table_query_capture::Observation::ActivationAdmitted {
+							super::tests::table_query_capture::observe(|| {
+								super::tests::table_query_capture::Observation::ActivationAdmitted {
 									k: self.k,
 								}
 							});
@@ -276,8 +279,8 @@ impl ReadAuthority {
 					Err(lag @ AuthorityRefusal::ActivationLag { committed, active }) => {
 						#[cfg(test)]
 						{
-							super::table_query_capture::observe(|| {
-								super::table_query_capture::Observation::ActivationLag {
+							super::tests::table_query_capture::observe(|| {
+								super::tests::table_query_capture::Observation::ActivationLag {
 									k: self.k,
 									committed,
 									active,
@@ -1206,8 +1209,8 @@ impl WendelonDataServer {
 			Err(refusal) => return refusal.plan(&range_meta, local),
 		};
 		#[cfg(test)]
-		super::table_query_capture::observe(|| {
-			super::table_query_capture::Observation::Cut(format!("{cut:?}"))
+		super::tests::table_query_capture::observe(|| {
+			super::tests::table_query_capture::Observation::Cut(format!("{cut:?}"))
 		});
 		let k = match cut {
 			CutResponse::Cut(k) => k,
@@ -1959,9 +1962,9 @@ impl WendelonDataServer {
 		meta: TableQueryRequestMeta,
 	) -> (
 		std::io::Result<TestQueryAnswer>,
-		std::sync::Arc<super::table_query_capture::TableQueryCapture>,
+		std::sync::Arc<super::tests::table_query_capture::TableQueryCapture>,
 	) {
-		super::table_query_capture::capture(
+		super::tests::table_query_capture::capture(
 			self.local_node.id,
 			meta.request_id,
 			self.table_query_for_test(meta),

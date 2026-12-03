@@ -449,11 +449,11 @@ impl WendelonDataServer {
 				self.local_node,
 			);
 			#[cfg(test)]
-			super::table_query_capture::observe_request(
+			super::tests::table_query_capture::observe_request(
 				self.local_node.id,
 				meta.request_id,
-				|| super::table_query_capture::Observation::Sent {
-					path: super::table_query_capture::ResponsePath::IntegrityAtStart,
+				|| super::tests::table_query_capture::Observation::Sent {
+					path: super::tests::table_query_capture::ResponsePath::IntegrityAtStart,
 					status: response.status,
 					plan_status: None,
 					batches: 0,
@@ -497,11 +497,11 @@ impl WendelonDataServer {
 					trace_started_at,
 				);
 				#[cfg(test)]
-				super::table_query_capture::observe_request(
+				super::tests::table_query_capture::observe_request(
 					self.local_node.id,
 					meta.request_id,
-					|| super::table_query_capture::Observation::Sent {
-						path: super::table_query_capture::ResponsePath::CancelledBeforeStart,
+					|| super::tests::table_query_capture::Observation::Sent {
+						path: super::tests::table_query_capture::ResponsePath::CancelledBeforeStart,
 						status: response.status,
 						plan_status: None,
 						batches: 0,
@@ -540,10 +540,10 @@ impl WendelonDataServer {
 			Ok(plan) => plan,
 			Err(err) => {
 				#[cfg(test)]
-				super::table_query_capture::observe_request(
+				super::tests::table_query_capture::observe_request(
 					self.local_node.id,
 					meta.request_id,
-					|| super::table_query_capture::Observation::PlanError {
+					|| super::tests::table_query_capture::Observation::PlanError {
 						kind: format!("{:?}", err.kind()),
 						text: err.to_string(),
 					},
@@ -558,14 +558,16 @@ impl WendelonDataServer {
 						self.local_node,
 					);
 					#[cfg(test)]
-					super::table_query_capture::observe_request(
+					super::tests::table_query_capture::observe_request(
 						self.local_node.id,
 						meta.request_id,
-						|| super::table_query_capture::Observation::Sent {
-							path: super::table_query_capture::ResponsePath::IntegrityAfterPlanError,
+						|| {
+							super::tests::table_query_capture::Observation::Sent {
+							path: super::tests::table_query_capture::ResponsePath::IntegrityAfterPlanError,
 							status: response.status,
 							plan_status: None,
 							batches: writer.batch_count(),
+						}
 						},
 					);
 					writer
@@ -610,11 +612,11 @@ impl WendelonDataServer {
 				};
 				let response = query_error_meta(&audit_meta, status, self.local_node);
 				#[cfg(test)]
-				super::table_query_capture::observe_request(
+				super::tests::table_query_capture::observe_request(
 					self.local_node.id,
 					meta.request_id,
-					|| super::table_query_capture::Observation::Sent {
-						path: super::table_query_capture::ResponsePath::PlanError,
+					|| super::tests::table_query_capture::Observation::Sent {
+						path: super::tests::table_query_capture::ResponsePath::PlanError,
 						status: response.status,
 						plan_status: None,
 						batches: writer.batch_count(),
@@ -647,11 +649,11 @@ impl WendelonDataServer {
 				self.local_node,
 			);
 			#[cfg(test)]
-			super::table_query_capture::observe_request(
+			super::tests::table_query_capture::observe_request(
 				self.local_node.id,
 				meta.request_id,
-				|| super::table_query_capture::Observation::Sent {
-					path: super::table_query_capture::ResponsePath::IntegrityAfterPlan,
+				|| super::tests::table_query_capture::Observation::Sent {
+					path: super::tests::table_query_capture::ResponsePath::IntegrityAfterPlan,
 					status: response.status,
 					plan_status: None,
 					batches: writer.batch_count(),
@@ -678,10 +680,10 @@ impl WendelonDataServer {
 		if response.status == ReadStatus::OK {
 			if let Err(error) = writer.check_read().await {
 				#[cfg(test)]
-				super::table_query_capture::observe_request(
+				super::tests::table_query_capture::observe_request(
 					self.local_node.id,
 					meta.request_id,
-					|| super::table_query_capture::Observation::TerminalReadCheck {
+					|| super::tests::table_query_capture::Observation::TerminalReadCheck {
 						error: error.to_string(),
 					},
 				);
@@ -703,14 +705,16 @@ impl WendelonDataServer {
 		let arrow_bytes = writer.total_arrow_bytes();
 		let batch_count = writer.batch_count();
 		#[cfg(test)]
-		super::table_query_capture::observe_request(self.local_node.id, meta.request_id, || {
-			super::table_query_capture::Observation::Sent {
-				path: super::table_query_capture::ResponsePath::Planned,
+		super::tests::table_query_capture::observe_request(
+			self.local_node.id,
+			meta.request_id,
+			|| super::tests::table_query_capture::Observation::Sent {
+				path: super::tests::table_query_capture::ResponsePath::Planned,
 				status: response.status,
 				plan_status: Some(plan.response.status),
 				batches: batch_count,
-			}
-		});
+			},
+		);
 		self.emit_query_completion_audit(actor, &audit_meta, &response, arrow_bytes as u64)?;
 		record_linked_table_query_span_response(
 			&linked_span,

@@ -18464,6 +18464,10 @@ async fn adr629_p2b_raw_and_table_followers_keep_the_actual_pending_commit_after
 	}
 }
 
+// Codex 01a23a20, 01a23abe: the per-invocation TABLE_QUERY capture, test source.
+#[path = "tests/table_query_capture/tests.rs"]
+pub(crate) mod table_query_capture;
+
 #[path = "tests/tenant_cache/tests.rs"]
 mod tenant_cache;
 
@@ -24185,5 +24189,17 @@ impl WendelonDataServer {
 			.recorded_for_test(operation_id)
 			.await
 			.unwrap()
+	}
+}
+
+// Moved from the bounded root (Codex 01a23abe): a test-only override, unchanged.
+impl WendelonDataServer {
+	pub fn set_request_backpressure_limits_for_test(&self, tenant_max: u32, actor_max: u32) {
+		assert!(tenant_max > 0);
+		assert!(actor_max > 0);
+		self.max_tenant_concurrent_requests
+			.store(tenant_max, std::sync::atomic::Ordering::Relaxed);
+		self.max_actor_concurrent_requests
+			.store(actor_max, std::sync::atomic::Ordering::Relaxed);
 	}
 }
