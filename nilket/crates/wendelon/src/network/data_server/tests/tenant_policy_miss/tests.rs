@@ -265,39 +265,30 @@ async fn a_tenant_this_member_has_not_applied_is_refused_and_leaves_nothing() {
 	shutdown_lease_node(node).await;
 }
 
-#[tokio::test]
+/// A tenant created and then suspended after this member's last refresh: its read misses, is
+/// held at the miss and admitted there from the applied state (a suspended tenant reads), and a
+/// write for it is then refused as suspended. Staged with the cache held fresh, not timed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_suspended_tenant_admitted_on_a_miss_reads_and_refuses_writes_as_suspended() {
 	let (_dir, node) = node(52, "tenant-policy-miss-suspended").await;
 	let descriptor = append_only_table_descriptor();
-	let (tenant, refreshed) = staged(&node, 400, Some(&descriptor), async |node, tenant| {
-		node.suspend_tenant(tenant).await.unwrap();
-	})
-	.await;
+	let tenant = TenantId::new(400);
+	let suspended = suspended_around_a_miss(&node, &descriptor, tenant, Duration::ZERO, false)
+		.await
+		.unwrap_or_else(|outcome| panic!("the order did not run: {outcome}"));
+	eprintln!("ADR0129 suspended: {suspended:?}");
 	assert_eq!(
-		applied(&node, tenant).await,
-		Some(TenantLifecycleState::Suspended)
+		suspended.read,
+		ReadStatus::KEY_NOT_FOUND,
+		"the staged read's answer"
 	);
-	let (read, _) = node
-		.data_server
-		.read(read_meta(tenant), single_key_batch())
-		.await
-		.unwrap();
-	let mut meta = typed_table_meta(&descriptor, 1);
-	meta.tenant_id = tenant;
-	meta.parent_write_id.sequence_no = 129_002;
-	let (write, _) = node
-		.data_server
-		.table_write(meta, typed_table_batch(vec![8]))
-		.await
-		.unwrap();
-	eprintln!(
-		"ADR0129 suspended: read {:?}, write {:?}; cache refreshed again {}",
-		read.status,
-		write.write.status,
-		cache(&node, tenant).0 != refreshed
+	assert_eq!(suspended.write, WriteStatus::TENANT_SUSPENDED);
+	assert_eq!(suspended.entry.state, TenantLifecycleState::Suspended);
+	assert_eq!(
+		cache(&node, tenant).0,
+		suspended.refreshed,
+		"no refresh throughout"
 	);
-	assert_ne!(read.status, ReadStatus::TENANT_UNAVAILABLE);
-	assert_eq!(write.write.status, WriteStatus::TENANT_SUSPENDED);
 	shutdown_lease_node(node).await;
 }
 
@@ -1348,4 +1339,221 @@ async fn two_armed_pauses_hold_only_their_own_misses() {
 	// The dropped pause's place can be armed again, while the other is still armed.
 	drop(miss_pause::arm(here, one));
 	drop(second);
+}
+
+/// What the suspended staging observed: the read's and then the write's answer, the entry the
+/// read's miss placed, the instant a refresh would replace, and how long before the read this
+/// member's last real refresh ran.
+#[derive(Debug)]
+struct Suspended {
+	read: ReadStatus,
+	write: WriteStatus,
+	entry: super::super::tenant_policy::CachedTenantPolicy,
+	refreshed: Instant,
+	real_refresh_age: Duration,
+}
+
+/// The suspended order on a member whose cache was refreshed before the tenant existed: the
+/// cache is refreshed and then held fresh; the tenant, its table and its suspension are
+/// committed and witnessed applied here as Suspended; after `delay` the cache is witnessed
+/// unchanged and without the tenant; the read is held at its miss with no entry placed, and
+/// resumed; its answer, the entry its miss placed and the unchanged refresh are witnessed; and
+/// then the write is issued. With `expire` the interval runs out just before the read, which
+/// is then answered by a refresh and never reaches the miss: the staging says so. Every step
+/// is bounded and named; nothing is retried, and on every way out what was held is released
+/// and reaped.
+async fn suspended_around_a_miss(
+	node: &WendelonNode,
+	descriptor: &TableSchemaDescriptor,
+	tenant: TenantId,
+	delay: Duration,
+	expire: bool,
+) -> Result<Suspended, Outcome> {
+	use crate::network::data_server::tenant_policy::miss_pause;
+	let failed = |stage: String| Outcome::Failed(stage);
+	let entry_of = |tenant: TenantId| {
+		recover_rwlock_read(&node.data_server.tenant_policy_cache, "tenant_policy_cache")
+			.policies
+			.get(&tenant)
+			.copied()
+	};
+	let mut staging = Staging::<(), _> {
+		armed: None,
+		write: None,
+		read: None,
+		resume_write: None,
+		resume_read: None,
+	};
+	let staged: Result<Suspended, Outcome> = async {
+		within(
+			"the staging's own refresh",
+			node.data_server.sync_tenant_policy_cache_once(),
+		)
+		.await?;
+		let Some(real_refresh) = cache_now(node, tenant).0 else {
+			return Err(failed("stage: the staging's own refresh left no stamp".into()));
+		};
+		let refreshed = hold_the_cache_fresh(node);
+		within("creating the tenant", node.create_tenant(tenant, u64::MAX, 1))
+			.await?
+			.map_err(|error| failed(format!("stage: creating the tenant failed: {error:?}")))?;
+		within("creating its table", create_table(node, tenant, descriptor)).await?;
+		within("suspending the tenant", node.suspend_tenant(tenant))
+			.await?
+			.map_err(|error| failed(format!("stage: suspending the tenant failed: {error:?}")))?;
+		let applied_state = within("reading the tenant's applied state", applied(node, tenant)).await?;
+		if applied_state != Some(TenantLifecycleState::Suspended) {
+			return Err(failed(format!(
+				"stage: witness: the tenant is not applied here as Suspended: {applied_state:?}"
+			)));
+		}
+		tokio::time::sleep(delay).await;
+		if cache_now(node, tenant) != (Some(refreshed), false) {
+			return Err(failed(
+				"stage: premise: a refresh happened during the staging, or the cache has seen the tenant".into(),
+			));
+		}
+		staging.armed = Some(miss_pause::arm(node.local_node.id, tenant));
+		if expire {
+			expire_the_cache(node);
+		}
+		let real_refresh_age = real_refresh.elapsed();
+		let server = node.data_server.clone();
+		staging.read = Some(Request::spawn(
+			"the read",
+			async move { server.read(read_meta(tenant), single_key_batch()).await },
+			|answer| match answer {
+				Ok((response, _)) => staged_read_status(response.status),
+				Err(error) => Err(format!("failed: {error:?}")),
+			},
+		));
+		staging.resume_read = Some(
+			hold(
+				&mut staging.read,
+				staging.armed.as_mut().expect("armed"),
+				refreshed,
+				|| cache_now(node, tenant),
+			)
+			.await?,
+		);
+		// Held at the miss, before it read the applied state: nothing placed, no refresh.
+		staging.armed = None;
+		if entry_of(tenant).is_some() || cache_now(node, tenant).0 != Some(refreshed) {
+			return Err(failed(
+				"stage: premise: an entry was placed, or the cache refreshed, while the read was held".into(),
+			));
+		}
+		staging
+			.resume_read
+			.take()
+			.expect("taken above")
+			.send(())
+			.map_err(|()| failed("stage: the held read was gone before it was resumed".into()))?;
+		// `finished` has checked it: the read ended properly and was answered KEY_NOT_FOUND.
+		let answered = staging
+			.read
+			.take()
+			.expect("spawned above")
+			.finished(STAGE_BOUND)
+			.await
+			.map_err(failed)?;
+		let read = match &answered {
+			Ok((response, _)) => response.status,
+			Err(_) => unreachable!("a failed read is not a finished one"),
+		};
+		let Some(entry) = entry_of(tenant) else {
+			return Err(failed("stage: the resumed read's miss placed no entry".into()));
+		};
+		if cache_now(node, tenant).0 != Some(refreshed) {
+			return Err(failed(
+				"stage: a refresh happened although the cache was held fresh".into(),
+			));
+		}
+		let mut meta = typed_table_meta(descriptor, 1);
+		meta.tenant_id = tenant;
+		meta.parent_write_id.sequence_no = 129_002;
+		let (written, _) = within(
+			"the write",
+			node.data_server.table_write(meta, typed_table_batch(vec![8])),
+		)
+		.await?
+		.map_err(|error| failed(format!("stage: the write failed: {error:?}")))?;
+		Ok(Suspended {
+			read,
+			write: written.write.status,
+			entry,
+			refreshed,
+			real_refresh_age,
+		})
+	}
+	.await;
+	match (staged, staging.release_and_reap().await) {
+		(staged, None) => staged,
+		(Ok(_), Some(left)) => Err(Outcome::Failed(left)),
+		(Err(outcome), Some(left)) => Err(Outcome::Failed(format!("{outcome}; and {left}"))),
+	}
+}
+
+/// The suspended order with the staging made slow on purpose: twice the refresh interval passes
+/// between the last real refresh and the read, past the half-interval at which the former
+/// fixture gave up and past the interval itself. The order still runs as staged: the read is
+/// held at its miss and admitted there, the write is refused as suspended, and no refresh ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_suspended_staging_still_runs_its_order() {
+	let (_dir, node) = node(57, "tenant-policy-miss-suspended-slow").await;
+	let descriptor = append_only_table_descriptor();
+	let interval = node.data_server.tenant_cache_refresh_interval;
+	let tenant = TenantId::new(410);
+	let suspended = suspended_around_a_miss(&node, &descriptor, tenant, interval * 2, false)
+		.await
+		.unwrap_or_else(|outcome| panic!("the order did not run: {outcome}"));
+	eprintln!("ADR0129 suspended, slow staging (interval {interval:?}): {suspended:?}");
+	assert!(
+		suspended.real_refresh_age >= interval,
+		"the staging crossed the interval: {:?}",
+		suspended.real_refresh_age
+	);
+	assert_eq!(
+		suspended.read,
+		ReadStatus::KEY_NOT_FOUND,
+		"the staged read's answer"
+	);
+	assert_eq!(suspended.write, WriteStatus::TENANT_SUSPENDED);
+	assert_eq!(suspended.entry.state, TenantLifecycleState::Suspended);
+	assert_eq!(
+		cache(&node, tenant).0,
+		suspended.refreshed,
+		"no refresh throughout"
+	);
+	shutdown_lease_node(node).await;
+}
+
+/// The premise lost: the interval runs out just before the read, which refreshes the cache,
+/// finds the suspended tenant in it and is answered without reaching the miss. The staging
+/// does not report the order as run; it says the read was answered by a refresh, promptly,
+/// with nothing left held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suspended_read_answered_by_a_refresh_is_not_reported_as_a_miss() {
+	use crate::network::data_server::tenant_policy::miss_pause;
+	let (_dir, node) = node(58, "tenant-policy-miss-suspended-expired").await;
+	let descriptor = append_only_table_descriptor();
+	let tenant = TenantId::new(420);
+	let started = Instant::now();
+	let outcome = suspended_around_a_miss(&node, &descriptor, tenant, Duration::ZERO, true).await;
+	let took = started.elapsed();
+	eprintln!("ADR0129 suspended, expired cache: {outcome:?}; in {took:?}");
+	assert_eq!(
+		outcome.err(),
+		Some(Outcome::AnsweredByARefresh(
+			"the read finished without reaching the miss".into()
+		))
+	);
+	assert!(took < STAGE_BOUND, "promptly, not at the bound: {took:?}");
+	let (stamp, installed) = cache_now(&node, tenant);
+	assert!(
+		stamp.is_some_and(|stamp| stamp <= Instant::now()) && installed,
+		"refreshed, with the tenant"
+	);
+	drop(miss_pause::arm(node.local_node.id, tenant));
+	shutdown_lease_node(node).await;
 }
