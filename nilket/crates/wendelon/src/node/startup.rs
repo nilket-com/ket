@@ -1395,6 +1395,12 @@ impl std::error::Error for StartupFailure {
 		Some(&self.cleanup)
 	}
 }
+#[cfg(test)]
+pub(super) fn startup_cleanup_failed(error: &Error) -> bool {
+	error
+		.get_ref()
+		.is_some_and(|cause| cause.is::<StartupFailure>())
+}
 fn with_cleanup_context(original: Error, cleanup: std::io::Result<()>) -> Error {
 	match cleanup {
 		Ok(()) => original,

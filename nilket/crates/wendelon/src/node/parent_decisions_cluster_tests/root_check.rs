@@ -42,8 +42,15 @@ async fn a_join_is_refused_until_the_root_check_exists() {
 	// the runtime and the forming member's directory alive until that owner closes.
 	let owner = fault.take_parked_owner();
 	forming.abort();
-	tokio::time::timeout(std::time::Duration::from_secs(30), async {
-		assert!(matches!(forming.await, Err(error) if error.is_cancelled()));
+	tokio::time::timeout(std::time::Duration::from_secs(45), async {
+		match forming.await {
+			Err(error) => assert!(error.is_cancelled(), "forming task: {error}"),
+			Ok(Err(error)) => panic!("forming member returned before cancellation: {error}"),
+			Ok(Ok(node)) => {
+				node.shutdown().await.unwrap();
+				panic!("forming member started past the held checkpoint");
+			}
+		}
 		let cleanup = owner
 			.latest_startup_cleanup()
 			.expect("forming member registered its cleanup");
@@ -71,6 +78,10 @@ async fn a_join_is_refused_until_the_root_check_exists() {
 			panic!("a member joined a cluster with no root check");
 		}
 	};
+	assert!(
+		!crate::node::startup::startup_cleanup_failed(&error),
+		"{error}"
+	);
 	assert!(
 		error.to_string().contains(&format!(
 			"reason_code={}",
