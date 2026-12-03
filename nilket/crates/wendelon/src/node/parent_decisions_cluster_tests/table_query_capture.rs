@@ -188,8 +188,8 @@ async fn a_refused_reserve_is_bound_to_its_command_and_its_claims_floor() {
 		"the claim leads the stamp past the bound: {text}"
 	);
 	assert!(
-		first.commit_hlc.physical_ms > ahead.client_hlc.physical_ms,
-		"{text}"
+		first.commit_hlc > ahead.client_hlc,
+		"the claim's HLC is merged after the client's: {text}"
 	);
 	let floor = floor
 		.as_ref()
