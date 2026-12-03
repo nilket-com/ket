@@ -17,7 +17,9 @@ pub(super) fn rel(at: Instant, bound: Instant) -> String {
 
 fn chunk_text(c: &Chunk, bound: Instant) -> String {
 	let outcome = match &c.outcome {
-		Outcome::Pending => "pending (sent, its answer not yet handled)".to_owned(),
+		Outcome::Selected => {
+			"selected; no outcome observed yet (submission not observed)".to_owned()
+		}
 		Outcome::Unanswered => {
 			"Unanswered within the pass budget (may have committed later)".to_owned()
 		}
@@ -26,15 +28,20 @@ fn chunk_text(c: &Chunk, bound: Instant) -> String {
 		}
 		outcome => format!("{outcome:?}"),
 	};
+	let own = c.targets.first().is_some_and(|t| t.holder == c.leader);
 	format!(
-		" [to {} started {}: {outcome}]",
+		" [to {} leader {}, {} targets from range {:?}, selected {}: {outcome}]",
+		if own { "own" } else { "remote" },
 		c.leader,
-		rel(c.start, bound)
+		c.targets.len(),
+		c.targets.first().map(|t| t.range),
+		rel(c.selected_at, bound)
 	)
 }
 
 /// D2: one owner's sample, read against `bound`. `ticket` scopes the claims about the
-/// running pass; `after_seq` lists the completed passes after that one.
+/// running pass; `after_seq` lists the completed passes after that one. Each claim names
+/// the reading it rests on and that reading's instant.
 pub(super) fn sampled_report(
 	out: &mut String,
 	holder: u32,
@@ -46,8 +53,8 @@ pub(super) fn sampled_report(
 ) {
 	write!(
 		out,
-		"\n  holder {holder} sampled {}: requested {}, completed {}",
-		rel(s.captured_at, bound),
+		"\n  holder {holder}: counters read {}: requested {}, completed {}",
+		rel(s.counters_at, bound),
 		s.requested,
 		s.completed
 	)
@@ -67,15 +74,17 @@ pub(super) fn sampled_report(
 	}
 	write!(
 		out,
-		"; owner task finished: {owner_finished} (sampled separately, after the pass sample)"
+		"; history read {}; owner task finished: {owner_finished} (sampled separately, after \
+		 the pass sample)",
+		rel(s.history_at, bound)
 	)
 	.unwrap();
 	match &s.in_flight {
 		InFlight::None => out.push_str(
-			"; no current pass at the history read (a pass may have finished, been \
-			 cancelled, or be between capture points)",
+			"; no pass published as current at the history read (a pass may have finished, \
+			 been cancelled, or be between capture points)",
 		),
-		InFlight::Changed {
+		InFlight::Terminal {
 			seq,
 			begun,
 			start,
@@ -83,14 +92,14 @@ pub(super) fn sampled_report(
 			state,
 		} => write!(
 			out,
-			"; pass seq {seq} begun {begun} (started {}) was current at the history read but \
-			 {} by its read {}: changed between the two reads",
+			"; pass seq {seq} begun {begun} (started {}) was published as current at the \
+			 history read; its state read {} under its lock was {}",
 			rel(*start, bound),
+			rel(*read_at, bound),
 			match state {
 				State::Cancelled => "cancelled",
 				_ => "finished",
-			},
-			rel(*read_at, bound)
+			}
 		)
 		.unwrap(),
 		InFlight::Running {
@@ -100,7 +109,7 @@ pub(super) fn sampled_report(
 			read_at,
 			pass,
 		} => {
-			write!(out, "; running pass seq {seq} begun {begun}").unwrap();
+			write!(out, "; pass seq {seq} begun {begun}").unwrap();
 			if let Some(t) = ticket {
 				if *begun >= t.number {
 					write!(out, " (began after ticket {} was requested)", t.number).unwrap();
@@ -115,30 +124,25 @@ pub(super) fn sampled_report(
 			}
 			write!(
 				out,
-				"; started {}, still running at its read {}; leader {:?}, targets {:?}",
+				"; started {}, read Running {} under its lock; leader {:?}, targets {:?}",
 				rel(*start, bound),
 				rel(*read_at, bound),
 				pass.leader,
 				pass.targets
 			)
 			.unwrap();
-			match pass.stage {
-				Some((name, at)) => {
-					write!(out, "; stage {name} entered {}", rel(at, bound)).unwrap();
-					if at <= bound && *read_at > bound {
-						write!(
-							out,
-							"; stage {name} spans the bound (entered before it, still the stage \
-							 at the read after it)"
-						)
-						.unwrap();
-					}
-				}
-				None => out.push_str("; no stage entered"),
+			match pass.marker {
+				Some((name, at)) => write!(
+					out,
+					"; last marker reached: {name}, {} (the last point reached, not a wait)",
+					rel(at, bound)
+				)
+				.unwrap(),
+				None => out.push_str("; no marker reached"),
 			}
 			if *start <= bound && *read_at > bound {
 				out.push_str(
-					"; the pass spans the bound (started before it, running at the read after it)",
+					"; the pass spans the bound (started before it, read Running after it)",
 				);
 			}
 			for c in &pass.chunks {

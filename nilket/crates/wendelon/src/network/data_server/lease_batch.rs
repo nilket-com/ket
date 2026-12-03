@@ -272,7 +272,7 @@ impl WendelonDataServer {
 			})
 			.collect();
 		#[cfg(test)]
-		lease_passes::stage("stamp");
+		lease_passes::marker("stamp");
 		let stamp_ms = self.lease_batch_stamp().await?;
 		// ADR 0108 (wendelon): the holder's own store incarnation, carried.
 		let holder_incarnation = self.slab.owner_ref()?.incarnation();
@@ -310,7 +310,7 @@ impl WendelonDataServer {
 			*issued.lock().unwrap_or_else(|e| e.into_inner()) = trace.leases.issue(&leases);
 		}
 		#[cfg(test)]
-		lease_passes::stage("client_write");
+		lease_passes::marker("client_write");
 		let response = self
 			.raft
 			.client_write(WendelonRequest::AcquireLeases(batch))

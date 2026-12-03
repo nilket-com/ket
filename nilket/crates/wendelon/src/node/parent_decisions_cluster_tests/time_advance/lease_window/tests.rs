@@ -99,36 +99,85 @@ fn sampled(
 ) -> String {
 	let sample = time.wakes(holder).leases.sample_leases();
 	let owner_finished = cluster.node(holder).handles.lease_manager.is_finished();
+	render_sample(holder, t, bound, after, &sample, owner_finished)
+}
+
+fn render_sample(
+	holder: u32,
+	t: Ticket,
+	bound: Instant,
+	after: u64,
+	sample: &Sample,
+	owner_finished: bool,
+) -> String {
 	let mut out = String::new();
 	sampled_report(
 		&mut out,
 		holder,
 		Some(t),
 		bound,
-		&sample,
+		sample,
 		owner_finished,
 		Some(after),
 	);
 	out
 }
 
-/// `None` when no later all-target grant was observed by `by`.
-async fn later_grant(time: &TestTime, t: Ticket, after: u64, by: Instant) -> Option<Arc<Finished>> {
+/// What a wait for a later all-target grant observed against its bound `by`.
+enum Later {
+	/// Ended by `by` and observed by `by`.
+	Granted(Arc<Finished>),
+	/// Found, but it ended after `by` or was observed after it.
+	Late {
+		record: Arc<Finished>,
+		observed_at: Instant,
+	},
+	/// None observed by `by`.
+	Missing,
+}
+
+impl Later {
+	/// The failure reason, keeping the end and observation instants against `by`.
+	fn reason(&self, by: Instant) -> String {
+		match self {
+			Later::Granted(_) => "granted in time".to_owned(),
+			Later::Late {
+				record,
+				observed_at,
+			} => format!(
+				"late grant: seq {} ended {}, observed {}",
+				record.seq,
+				rel(record.end, by),
+				rel(*observed_at, by)
+			),
+			Later::Missing => "Elapsed".to_owned(),
+		}
+	}
+}
+
+async fn later_grant(time: &TestTime, t: Ticket, after: u64, by: Instant) -> Later {
 	tokio::time::timeout_at(by, async {
 		loop {
-			if let Some(r) = history(time, t.holder)
+			if let Some(record) = history(time, t.holder)
 				.records
 				.into_iter()
 				.find(|r| r.seq > after && all_granted(r))
 			{
-				assert!(r.end <= by && Instant::now() <= by, "late grant");
-				return r;
+				let observed_at = Instant::now();
+				return if record.end <= by && observed_at <= by {
+					Later::Granted(record)
+				} else {
+					Later::Late {
+						record,
+						observed_at,
+					}
+				};
 			}
 			tokio::time::sleep(Duration::from_millis(5)).await;
 		}
 	})
 	.await
-	.ok()
+	.unwrap_or(Later::Missing)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -186,10 +235,13 @@ async fn a_paused_holders_real_step_keeps_the_in_time_evidence_when_a_later_pass
 	let wake = &time.wakes(holder).leases;
 	pause.store(false, Release);
 	let requested_at = Instant::now();
-	assert!(
-		requested_at < by,
-		"context request missed its own pre-takeover bound"
-	);
+	if requested_at >= by {
+		// No follow-up is requested; the sample is read against the step's own ticket.
+		panic!(
+			"context request missed its own pre-takeover bound{}",
+			sampled(&cluster, &time, holder, t, by, before.last().unwrap().0)
+		);
+	}
 	let followup = Ticket {
 		holder,
 		requested_at,
@@ -246,11 +298,13 @@ async fn a_scheduled_grant_with_the_same_ticket_is_later_than_the_paused_answer(
 	assert_eq!(wake.begin(), t.number);
 	pause.store(false, Release);
 	let by = Instant::now() + cluster.configs[&holder].data_ring_lease_ttl;
-	let Some(later) = later_grant(&time, t, first.seq, by).await else {
-		panic!(
-			"later owner pass granted its targets in time: Elapsed{}",
+	let later = match later_grant(&time, t, first.seq, by).await {
+		Later::Granted(later) => later,
+		failed => panic!(
+			"later owner pass granted its targets in time: {}{}",
+			failed.reason(by),
 			sampled(&cluster, &time, holder, t, by, first.seq)
-		);
+		),
 	};
 	assert_eq!(later.begun, first.begun);
 	assert_eq!(group(&later, t, by), Some(Group::LaterInTime));
@@ -328,7 +382,7 @@ fn incomplete_identity_eviction_and_late_evidence_withhold_attribution() {
 				stop: if seq == 2 { "completed" } else { "unanswered" },
 				chunks: vec![Chunk {
 					leader: 42,
-					start: at,
+					selected_at: at,
 					targets: vec![id],
 					outcome: if seq == 2 {
 						Outcome::Refused(crate::schema::LeaseStatus::DENIED_NOT_LEADER)
@@ -402,12 +456,13 @@ use crate::node::test_time::PassWake;
 use crate::node::test_time::lease_passes;
 use tokio::sync::Notify;
 
-/// D1: a scripted pass run through the real `observed` wrapper. It sends one chunk, enters
-/// `stage`, signals `entered`, and waits for `release`; then its chunk goes unanswered.
+/// D1: a scripted pass run through the real `observed` wrapper. `before` runs, the pass
+/// signals `entered` and waits for `release`, then `after` runs.
 fn hold(
 	wake: &Arc<PassWake>,
 	begun: u64,
-	stage: &'static str,
+	before: fn(),
+	after: fn(),
 ) -> (tokio::task::JoinHandle<()>, Arc<Notify>, Arc<Notify>) {
 	let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
 	let (signal, wait) = (entered.clone(), release.clone());
@@ -418,16 +473,32 @@ fn hold(
 				p.leader = Some(42);
 				p.targets = Some(1);
 			});
-			lease_passes::start_chunk(41, 42, &[(7, 8, Some(2))]);
-			lease_passes::stage(stage);
+			before();
 			signal.notify_one();
 			wait.notified().await;
-			lease_passes::finished_chunk(None);
+			after();
 		})
 		.await;
 	});
 	(task, entered, release)
 }
+
+/// A chunk selected and not yet polled: no submission has been observed.
+fn select_chunk() {
+	lease_passes::start_chunk(41, 42, &[(7, 8, Some(2))]);
+}
+
+fn chunk_unanswered() {
+	lease_passes::finished_chunk(None);
+}
+
+/// The marker before a call whose await has already returned: the marker stays the last
+/// point reached.
+fn past_client_write() {
+	lease_passes::marker("client_write");
+}
+
+fn nothing() {}
 
 fn armed() -> Arc<PassWake> {
 	let wake = Arc::new(PassWake::default());
@@ -444,41 +515,59 @@ fn ticket(number: u64) -> Ticket {
 }
 
 fn render(s: &Sample, t: Ticket, bound: Instant) -> String {
-	let mut out = String::new();
-	sampled_report(&mut out, 41, Some(t), bound, s, false, Some(0));
-	out
+	render_sample(41, t, bound, 0, s, false)
+}
+
+fn present(out: &str, texts: &[&str]) {
+	for text in texts {
+		assert!(out.contains(text), "missing {text:?}: {out}");
+	}
+}
+
+fn absent(out: &str, texts: &[&str]) {
+	for text in texts {
+		assert!(!out.contains(text), "unexpected {text:?}: {out}");
+	}
 }
 
 #[tokio::test]
-async fn a_held_pass_reads_running_at_its_stage_and_never_after_it_completes() {
+async fn a_selected_chunk_reads_as_selected_and_its_pass_reads_running_only_until_it_completes() {
 	let wake = armed();
 	let t = ticket(wake.request());
-	let (task, entered, release) = hold(&wake, wake.begin(), "client_write");
+	let (task, entered, release) = hold(&wake, wake.begin(), select_chunk, chunk_unanswered);
 	entered.notified().await;
 	let bound = Instant::now();
 	tokio::time::sleep(Duration::from_millis(2)).await;
 	let held = wake.sample_leases();
 	let InFlight::Running {
-		seq, begun, pass, ..
+		seq,
+		begun,
+		pass,
+		read_at,
+		..
 	} = &held.in_flight
 	else {
 		panic!("{:?}", held.in_flight);
 	};
 	assert_eq!(
-		(*seq, *begun, pass.stage.map(|(name, _)| name)),
-		(1, 1, Some("client_write"))
+		(*seq, *begun, pass.marker.map(|(name, _)| name)),
+		(1, 1, Some("chunk selected"))
 	);
+	assert!(*read_at > bound && held.history_at > bound && held.counters_at <= held.history_at);
 	let out = render(&held, t, bound);
-	for text in [
-		"ticket 1 not answered",
-		"running pass seq 1 begun 1 (began after ticket 1 was requested)",
-		"stage client_write spans the bound",
-		"the pass spans the bound",
-		"pending (sent, its answer not yet handled)",
-		"no completed pass after seq 0",
-	] {
-		assert!(out.contains(text), "{text}: {out}");
-	}
+	present(
+		&out,
+		&[
+			"ticket 1 not answered",
+			"pass seq 1 begun 1 (began after ticket 1 was requested)",
+			"last marker reached: chunk selected",
+			"the pass spans the bound (started before it, read Running after it)",
+			"[to remote leader 42, 1 targets from range Some(7)",
+			"selected; no outcome observed yet (submission not observed)",
+			"no completed pass after seq 0",
+		],
+	);
+	absent(&out, &["sent", "pending", "Unanswered"]);
 	release.notify_one();
 	task.await.unwrap();
 	wake.finish(t.number);
@@ -490,36 +579,60 @@ async fn a_held_pass_reads_running_at_its_stage_and_never_after_it_completes() {
 		(1, 0, 1, State::Finished)
 	);
 	let out = render(&done, t, bound);
-	for text in [
-		"ticket 1 answered",
-		"no current pass at the history read",
-		"seq 1 (0, 1]",
-		"Unanswered within the pass budget (may have committed later)",
-	] {
-		assert!(out.contains(text), "{text}: {out}");
-	}
-	for text in ["running pass", "pending", "spans the bound"] {
-		assert!(!out.contains(text), "{text}: {out}");
-	}
+	present(
+		&out,
+		&[
+			"ticket 1 answered",
+			"no pass published as current at the history read",
+			"seq 1 (0, 1]",
+			"Unanswered within the pass budget (may have committed later)",
+		],
+	);
+	absent(
+		&out,
+		&["read Running", "spans the bound", "no outcome observed yet"],
+	);
+}
+
+#[tokio::test]
+async fn a_marker_after_its_call_returned_is_the_last_point_reached_not_a_wait() {
+	let wake = armed();
+	let t = ticket(wake.request());
+	let (task, entered, release) = hold(&wake, wake.begin(), past_client_write, nothing);
+	entered.notified().await;
+	let bound = Instant::now();
+	tokio::time::sleep(Duration::from_millis(2)).await;
+	let out = render(&wake.sample_leases(), t, bound);
+	present(
+		&out,
+		&[
+			"last marker reached: client_write",
+			"(the last point reached, not a wait)",
+			"the pass spans the bound",
+		],
+	);
+	absent(&out, &["client_write spans", "selected", "[to "]);
+	release.notify_one();
+	task.await.unwrap();
 }
 
 #[tokio::test]
 async fn an_older_running_pass_is_not_the_answer_to_a_newer_ticket() {
 	let wake = armed();
 	wake.request();
-	let (task, entered, release) = hold(&wake, wake.begin(), "remote rpc");
+	let (task, entered, release) = hold(&wake, wake.begin(), select_chunk, chunk_unanswered);
 	entered.notified().await;
 	let newer = ticket(wake.request());
 	let s = wake.sample_leases();
 	assert_eq!((s.requested, s.completed, newer.number), (2, 0, 2));
 	let out = render(&s, newer, Instant::now());
-	for text in [
-		"ticket 2 not answered",
-		"running pass seq 1 begun 1 (began before ticket 2; no pass for ticket 2 had begun)",
-		"stage remote rpc",
-	] {
-		assert!(out.contains(text), "{text}: {out}");
-	}
+	present(
+		&out,
+		&[
+			"ticket 2 not answered",
+			"pass seq 1 begun 1 (began before ticket 2; no pass for ticket 2 had begun)",
+		],
+	);
 	release.notify_one();
 	task.await.unwrap();
 	wake.finish(1);
@@ -533,11 +646,11 @@ async fn an_older_running_pass_is_not_the_answer_to_a_newer_ticket() {
 }
 
 #[tokio::test]
-async fn a_pass_captured_running_reads_changed_once_it_finishes_or_is_cancelled() {
+async fn a_pass_published_at_the_history_read_reads_terminal_once_finished_or_cancelled() {
 	let wake = armed();
 	wake.request();
-	// Finished between the history read and the pass read.
-	let (task, entered, release) = hold(&wake, 1, "client_write");
+	// Finished after the history read and before the pass read.
+	let (task, entered, release) = hold(&wake, 1, past_client_write, nothing);
 	entered.notified().await;
 	let captured = wake.capture_leases();
 	release.notify_one();
@@ -546,7 +659,7 @@ async fn a_pass_captured_running_reads_changed_once_it_finishes_or_is_cancelled(
 	assert!(
 		matches!(
 			s.in_flight,
-			InFlight::Changed {
+			InFlight::Terminal {
 				seq: 1,
 				state: State::Finished,
 				..
@@ -555,12 +668,16 @@ async fn a_pass_captured_running_reads_changed_once_it_finishes_or_is_cancelled(
 		"{s:?}"
 	);
 	let out = render(&s, ticket(1), Instant::now());
-	assert!(
-		out.contains("finished by its read") && !out.contains("running pass"),
-		"{out}"
+	present(
+		&out,
+		&[
+			"was published as current at the history read",
+			"under its lock was finished",
+		],
 	);
-	// Cancelled between the two reads: no record, and the current entry is cleared.
-	let (task, entered, _release) = hold(&wake, 1, "stamp");
+	absent(&out, &["read Running", "spans the bound"]);
+	// Cancelled after the history read: no record, and the current entry is cleared.
+	let (task, entered, _release) = hold(&wake, 1, select_chunk, nothing);
 	entered.notified().await;
 	let captured = wake.capture_leases();
 	task.abort();
@@ -569,7 +686,7 @@ async fn a_pass_captured_running_reads_changed_once_it_finishes_or_is_cancelled(
 	assert!(
 		matches!(
 			s.in_flight,
-			InFlight::Changed {
+			InFlight::Terminal {
 				seq: 2,
 				state: State::Cancelled,
 				..
@@ -578,10 +695,8 @@ async fn a_pass_captured_running_reads_changed_once_it_finishes_or_is_cancelled(
 		"{s:?}"
 	);
 	let out = render(&s, ticket(1), Instant::now());
-	assert!(
-		out.contains("cancelled by its read") && !out.contains("running pass"),
-		"{out}"
-	);
+	present(&out, &["under its lock was cancelled"]);
+	absent(&out, &["read Running", "spans the bound"]);
 	let after = wake.sample_leases();
 	assert!(matches!(after.in_flight, InFlight::None), "{after:?}");
 	assert_eq!(
@@ -596,9 +711,9 @@ async fn a_pass_captured_running_reads_changed_once_it_finishes_or_is_cancelled(
 async fn a_cancelled_pass_clears_only_its_own_current_entry() {
 	let wake = armed();
 	wake.request();
-	let (older, entered, _keep_older) = hold(&wake, 1, "leader read");
+	let (older, entered, _keep_older) = hold(&wake, 1, nothing, nothing);
 	entered.notified().await;
-	let (newer, entered, _keep_newer) = hold(&wake, 1, "targets read");
+	let (newer, entered, _keep_newer) = hold(&wake, 1, nothing, nothing);
 	entered.notified().await;
 	older.abort();
 	assert!(older.await.unwrap_err().is_cancelled());
@@ -612,4 +727,64 @@ async fn a_cancelled_pass_clears_only_its_own_current_entry() {
 	let s = wake.sample_leases();
 	assert!(matches!(s.in_flight, InFlight::None), "{s:?}");
 	assert!(s.history.records.is_empty());
+}
+
+/// K9b's late-success rejection goes through the same sample as its timeout, with the end
+/// and observation instants against the bound.
+#[tokio::test]
+async fn a_late_observed_grant_is_refused_with_its_instants_and_the_sample() {
+	let time = TestTime::new();
+	let wake = &time.wakes(41).leases;
+	wake.watch_leases();
+	let t = ticket(wake.request());
+	let by = Instant::now() + Duration::from_millis(50);
+	let granted = LeaseTarget {
+		holder: 41,
+		range: 7,
+		generation: Some(2),
+		incarnation: None,
+	};
+	wake.watch_leases()
+		.lock()
+		.unwrap()
+		.records
+		.push_back(Arc::new(Finished {
+			seq: 1,
+			prior: 0,
+			begun: t.number,
+			start: by,
+			end: by + Duration::from_millis(1),
+			pass: Pass {
+				leader: Some(42),
+				targets: Some(1),
+				stop: "completed",
+				chunks: vec![Chunk {
+					leader: 42,
+					selected_at: by,
+					targets: vec![granted],
+					outcome: Outcome::Answered {
+						granted: [7].into(),
+						denied: BTreeSet::new(),
+					},
+				}],
+				..Pass::default()
+			},
+		}));
+	let later = later_grant(&time, t, 0, by).await;
+	assert!(matches!(later, Later::Late { .. }), "{}", later.reason(by));
+	let message = format!(
+		"{}{}",
+		later.reason(by),
+		render_sample(41, t, by, 0, &wake.sample_leases(), false)
+	);
+	present(
+		&message,
+		&[
+			"late grant: seq 1 ended 1ms after the bound, observed",
+			"before the bound",
+			"holder 41: counters read",
+			"seq 1 (0, 1] started",
+			"granted 1 denied 0",
+		],
+	);
 }

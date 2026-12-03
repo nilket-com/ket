@@ -2,10 +2,10 @@
 //! call, a different node, or an overlapping transport task cannot write its record.
 //!
 //! While a pass runs, its record is published as the owner's `current` pass (D1), so a
-//! sample can tell a pass that is still running, and the stage it is in, from one that
-//! completed. A sample reads `current` under the history lock, releases it, and only then
-//! reads the pass; a pass that finished or was cancelled in between reads as changed,
-//! never as running. No lock is held across an await or inside another.
+//! sample can tell a pass that was still running from one that completed. Each reading
+//! carries the instant taken while its lock was held: the counters, the history (with
+//! `current`), and the pass itself, in that order, never two locks at once and never a
+//! lock across an await. A marker is the last point the pass reached, not a wait.
 use super::PassWake;
 use crate::consensus::StoreIncarnation;
 use crate::schema::{LeaseDescriptor, LeaseStatus};
@@ -27,9 +27,9 @@ pub(crate) struct Target {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-	/// The chunk was sent and its answer has not been handled yet. Only a running or
-	/// cancelled pass can hold one; it is never a completed outcome.
-	Pending,
+	/// The chunk was selected and no outcome has been observed for it yet. Whether it
+	/// was submitted is not observed: the pass budget may refuse it before any poll.
+	Selected,
 	Unanswered,
 	Error(String),
 	Refused(LeaseStatus),
@@ -42,7 +42,7 @@ pub(crate) enum Outcome {
 #[derive(Clone, Debug)]
 pub(crate) struct Chunk {
 	pub(crate) leader: u32,
-	pub(crate) start: Instant,
+	pub(crate) selected_at: Instant,
 	pub(crate) targets: Vec<Target>,
 	pub(crate) outcome: Outcome,
 }
@@ -62,8 +62,8 @@ pub(crate) struct Pass {
 	pub(crate) targets: Option<usize>,
 	pub(crate) stop: &'static str,
 	pub(crate) chunks: Vec<Chunk>,
-	/// The awaited stage the pass entered last, and when.
-	pub(crate) stage: Option<(&'static str, Instant)>,
+	/// The last marker the pass reached, and when. Not a claim about a wait.
+	pub(crate) marker: Option<(&'static str, Instant)>,
 	pub(crate) state: State,
 }
 
@@ -77,9 +77,9 @@ pub(crate) fn note(f: impl FnOnce(&mut Pass)) {
 	let _ = ACTIVE.try_with(|pass| f(&mut locked(pass)));
 }
 
-/// The pass is about to await `name`.
-pub(crate) fn stage(name: &'static str) {
-	note(|pass| pass.stage = Some((name, Instant::now())));
+/// The pass reached `name`, immediately before the call it names.
+pub(crate) fn marker(name: &'static str) {
+	note(|pass| pass.marker = Some((name, Instant::now())));
 }
 
 /// The pass read `leader` and is about to read its targets.
@@ -87,24 +87,17 @@ pub(crate) fn targets_read(leader: Option<u32>) {
 	note(|pass| {
 		pass.leader = leader;
 		pass.stop = "targets read expired";
-		pass.stage = Some(("targets read", Instant::now()));
+		pass.marker = Some(("targets read", Instant::now()));
 	});
 }
 
 pub(crate) fn start_chunk(holder: u32, leader: u32, chunk: &[(u64, u64, Option<u64>)]) {
 	note(|pass| {
-		let start = Instant::now();
-		pass.stage = Some((
-			if leader == holder {
-				"own chunk"
-			} else {
-				"remote rpc"
-			},
-			start,
-		));
+		let selected_at = Instant::now();
+		pass.marker = Some(("chunk selected", selected_at));
 		pass.chunks.push(Chunk {
 			leader,
-			start,
+			selected_at,
 			targets: chunk
 				.iter()
 				.map(|&(range, _, generation)| Target {
@@ -114,7 +107,7 @@ pub(crate) fn start_chunk(holder: u32, leader: u32, chunk: &[(u64, u64, Option<u
 					incarnation: None,
 				})
 				.collect(),
-			outcome: Outcome::Pending,
+			outcome: Outcome::Selected,
 		});
 	});
 }
@@ -192,12 +185,12 @@ pub(crate) struct History {
 	pub(crate) current: Option<Current>,
 }
 
-/// What a sample found running, read after the history lock was released.
+/// What the pass published as current at the history read was, when read under its own lock.
 #[derive(Clone, Debug)]
 pub(crate) enum InFlight {
-	/// No pass was current when the history was read.
+	/// No pass was published as current at the history read.
 	None,
-	/// The current pass was still running when it was read at `read_at`.
+	/// The pass was Running when read at `read_at`, under its lock.
 	Running {
 		seq: u64,
 		begun: u64,
@@ -205,8 +198,9 @@ pub(crate) enum InFlight {
 		read_at: Instant,
 		pass: Pass,
 	},
-	/// The pass current at the history read had finished or been cancelled by `read_at`.
-	Changed {
+	/// The pass was already finished or cancelled when read at `read_at`, under its lock.
+	/// It may have been so already at the history read.
+	Terminal {
 		seq: u64,
 		begun: u64,
 		start: Instant,
@@ -220,27 +214,34 @@ pub(crate) enum InFlight {
 pub(crate) struct Captured {
 	pub(crate) requested: u64,
 	pub(crate) completed: u64,
-	pub(crate) captured_at: Instant,
+	/// Taken right after both counters were loaded.
+	pub(crate) counters_at: Instant,
 	pub(crate) history: History,
+	/// Taken while the history lock was held.
+	pub(crate) history_at: Instant,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Sample {
 	pub(crate) requested: u64,
 	pub(crate) completed: u64,
-	pub(crate) captured_at: Instant,
+	pub(crate) counters_at: Instant,
 	pub(crate) history: History,
+	pub(crate) history_at: Instant,
 	pub(crate) in_flight: InFlight,
 }
 
 impl Captured {
-	/// The second half: the current pass, read with the history lock already released.
+	/// The second half: the current pass, read with the history lock already released;
+	/// its state and the instant are taken under the pass's own lock.
 	pub(crate) fn read(self) -> Sample {
 		let in_flight = match &self.history.current {
 			None => InFlight::None,
 			Some(current) => {
-				let pass = locked(&current.pass).clone();
-				let read_at = Instant::now();
+				let (pass, read_at) = {
+					let pass = locked(&current.pass);
+					(pass.clone(), Instant::now())
+				};
 				match pass.state {
 					State::Running => InFlight::Running {
 						seq: current.seq,
@@ -249,7 +250,7 @@ impl Captured {
 						read_at,
 						pass,
 					},
-					state => InFlight::Changed {
+					state => InFlight::Terminal {
 						seq: current.seq,
 						begun: current.begun,
 						start: current.start,
@@ -262,8 +263,9 @@ impl Captured {
 		Sample {
 			requested: self.requested,
 			completed: self.completed,
-			captured_at: self.captured_at,
+			counters_at: self.counters_at,
 			history: self.history,
+			history_at: self.history_at,
 			in_flight,
 		}
 	}
@@ -274,17 +276,21 @@ impl PassWake {
 		self.lease_passes.get_or_init(Mutex::default)
 	}
 
-	/// The counters and the history, each read once; the current pass is not read yet.
+	/// The counters, then the history; the current pass is not read yet.
 	pub(crate) fn capture_leases(&self) -> Captured {
 		let requested = self.requested.load(Ordering::Acquire);
 		let completed = self.completed.load(Ordering::Acquire);
-		let captured_at = Instant::now();
-		let history = locked(self.watch_leases()).clone();
+		let counters_at = Instant::now();
+		let (history, history_at) = {
+			let history = locked(self.watch_leases());
+			(history.clone(), Instant::now())
+		};
 		Captured {
 			requested,
 			completed,
-			captured_at,
+			counters_at,
 			history,
+			history_at,
 		}
 	}
 
@@ -326,11 +332,7 @@ pub(crate) async fn observed(
 		return refresh.await;
 	};
 	let start = Instant::now();
-	// A lease pass's first await is its control-leader read; only synchronous work precedes it.
-	let pass = Arc::new(Mutex::new(Pass {
-		stage: Some(("leader read", start)),
-		..Pass::default()
-	}));
+	let pass = Arc::new(Mutex::new(Pass::default()));
 	let seq = {
 		let mut history = locked(history);
 		history.last_seq += 1;
@@ -350,8 +352,8 @@ pub(crate) async fn observed(
 		recorded: false,
 	};
 	ACTIVE.scope(pass.clone(), refresh).await;
-	// Out of Running before the record exists: a sample that read `current` earlier
-	// now reads the pass as changed, never as running.
+	// Out of Running before the record exists: a later read of the pass, through a
+	// `current` cloned earlier, reads it as terminal, never as running.
 	let mut done = std::mem::replace(
 		&mut *locked(&pass),
 		Pass {

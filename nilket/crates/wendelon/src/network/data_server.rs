@@ -3684,6 +3684,8 @@ impl WendelonDataServer {
 		}
 
 		// Expiry before any target is attempted leaves the continuation as it was.
+		#[cfg(test)]
+		crate::node::test_time::lease_passes::marker("leader read");
 		let Some(current_leader) = pass.bounded(self.leader_slot()).await else {
 			#[cfg(test)]
 			crate::node::test_time::lease_passes::note(|p| p.stop = "leader read expired");
