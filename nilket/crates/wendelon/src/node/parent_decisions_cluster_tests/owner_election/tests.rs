@@ -124,6 +124,10 @@ async fn without_tick_elections<T>(
 	work.await
 }
 
+fn same_follower(expected: Vote<u32>, actual: (Vote<u32>, ServerState)) -> bool {
+	actual == (expected, ServerState::Follower)
+}
+
 /// Ticks use a separate queue. Disable their election action before the first core read,
 /// then order the manual command and both reads on Raft's FIFO API queue.
 async fn trigger(
@@ -131,15 +135,16 @@ async fn trigger(
 	votes: &Recording,
 	owner: u32,
 	peers: [u32; 2],
+	expected: Vote<u32>,
 	deadline: Instant,
 ) -> Result<Campaign, String> {
 	let pre = raft
 		.with_raft_state(|st| (*st.vote_ref(), st.server_state))
 		.await
 		.map_err(|e| e.to_string())?;
-	if pre.1 == ServerState::Leader || Instant::now() >= deadline {
+	if !same_follower(expected, pre) || Instant::now() >= deadline {
 		return Err(format!(
-			"owner already leading or trigger deadline reached: {pre:?}"
+			"owner no longer follows {expected:?} or trigger deadline reached: {pre:?}"
 		));
 	}
 	let first_seq = votes.lock().unwrap().next_sequence();
@@ -339,7 +344,14 @@ impl Observation {
 				{
 					match without_tick_elections(
 						|enabled| node.raft.runtime_config().elect(enabled),
-						trigger(&node.raft, &self.votes, instance, peers, deadline),
+						trigger(
+							&node.raft,
+							&self.votes,
+							instance,
+							peers,
+							metrics.vote,
+							deadline,
+						),
 					)
 					.await
 					{
@@ -406,9 +418,17 @@ async fn a_stale_owner_receives_two_refusals_then_leads_after_catching_up() {
 		)
 		.await
 		.unwrap();
-		let c = trigger(&node.raft, &observe.votes, instance, peers, deadline)
-			.await
-			.unwrap();
+		let expected = node.raft.metrics().borrow().vote;
+		let c = trigger(
+			&node.raft,
+			&observe.votes,
+			instance,
+			peers,
+			expected,
+			deadline,
+		)
+		.await
+		.unwrap();
 		let v = c
 			.vote
 			.expect("control not constructed: manual owner campaign unbound");
@@ -466,6 +486,9 @@ async fn only_the_bound_campaign_losing_both_voters_permits_a_second_trigger() {
 	let vote = Vote::new(8, 41);
 	let same = Vote::new_committed(8, 42);
 	let later = Vote::new_committed(9, 42);
+	assert!(same_follower(later, (later, ServerState::Follower)));
+	assert!(!same_follower(later, (same, ServerState::Follower)));
+	assert!(!same_follower(later, (later, ServerState::Candidate)));
 	let c = Campaign {
 		first_seq: 0,
 		vote: Some(vote),
