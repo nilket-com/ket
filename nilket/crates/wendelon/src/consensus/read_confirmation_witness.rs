@@ -521,6 +521,14 @@ pub(crate) fn groups_in(bracket: &Bracket) -> Vec<Group> {
 	.unwrap_or_default()
 }
 
+/// Whether the current task runs inside a read confirmation's per-voter span. Only the
+/// observer's spans are enabled, so the innermost entered span is that one when it applies.
+pub(crate) fn in_read_confirmation() -> bool {
+	tracing::Span::current()
+		.metadata()
+		.is_some_and(|metadata| metadata.name() == "spawn_is_leader")
+}
+
 /// The faults applied so far.
 pub(crate) fn faults() -> Vec<AppliedFault> {
 	with_state(|state| state.faults.clone()).unwrap_or_default()

@@ -34,6 +34,10 @@ pub struct InjectedSimulatedTransportFault {
 	target: Option<NodeId>,
 	after_matches: usize,
 	action: SimulatedTransportFaultAction,
+	/// Test-only (Codex 01a23a4d): matches only inside an OpenRaft read confirmation's per-voter
+	/// span, so background traffic on the same session cannot consume it.
+	#[cfg(test)]
+	read_confirmation_only: bool,
 }
 
 impl InjectedSimulatedTransportFault {
@@ -44,7 +48,16 @@ impl InjectedSimulatedTransportFault {
 			target: None,
 			after_matches: 0,
 			action,
+			#[cfg(test)]
+			read_confirmation_only: false,
 		}
+	}
+
+	/// Test-only (Codex 01a23a4d): see `read_confirmation_only`.
+	#[cfg(test)]
+	pub(crate) fn in_read_confirmation(mut self) -> Self {
+		self.read_confirmation_only = true;
+		self
 	}
 
 	pub fn from(mut self, source: NodeId) -> Self {
@@ -72,6 +85,18 @@ impl InjectedSimulatedTransportFault {
 				.target
 				.map(|candidate| candidate == target)
 				.unwrap_or(true)
+			&& self.in_scope()
+	}
+
+	#[cfg(test)]
+	fn in_scope(&self) -> bool {
+		!self.read_confirmation_only
+			|| crate::consensus::read_confirmation_witness::in_read_confirmation()
+	}
+
+	#[cfg(not(test))]
+	fn in_scope(&self) -> bool {
+		true
 	}
 }
 

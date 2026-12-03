@@ -1,6 +1,10 @@
 //! Codex 01a23a4d: a directed CUT is joined to its own leader handler and, for a quorum miss, to
 //! the one read confirmation that handler's barrier created, with each voter's actual vote and
 //! error. Faults are checked to have been consumed by the intended confirmation or attempt.
+//!
+//! A node's Raft network dials through `TransportProviderFactory`, which caches one session per
+//! peer, so a read confirmation opens a stream on the cached session rather than dialing: its
+//! faults are on `OpenBi`, matched only inside a read confirmation's per-voter span.
 
 use super::time_advance::{
 	TokenedAttempt, attempts_report, directed_sample, leading, tokened_attempt,
@@ -30,6 +34,14 @@ fn refused() -> Action {
 
 fn delayed() -> Action {
 	Action::Delay(std::time::Duration::from_millis(300))
+}
+
+/// A fault on `leader`'s streams to `target`, consumed only by a read confirmation's voter.
+fn confirming(action: Action, leader: u32, target: u32) -> Fault {
+	Fault::on(Op::OpenBi, action)
+		.from(id(leader))
+		.to(id(target))
+		.in_read_confirmation()
 }
 
 /// The faults consumed inside read confirmations created in `bracket`, by voter.
@@ -69,7 +81,7 @@ fn joined(attempt: &TokenedAttempt) -> (witness::Bracket, Option<witness::Group>
 /// sending the leader's vote with no entries; replication traffic is outside it.
 /// (2) A deliberately mixed two-voter miss, run through `directed_sample` itself: its first
 /// attempt and its one retry are joined separately, each to exactly one read confirmation, with
-/// one voter refused at its dial (Unreachable) and the other delayed past the bound (Timeout)
+/// one voter refused at its stream (Unreachable) and the other delayed past the bound (Timeout)
 /// under the same event message, the faults swapped between the two attempts and each consumed
 /// by the intended confirmation. (3) A token naming another destination is never joined, and
 /// (4) two attempts whose read confirmations overlap are not attributed to an ambiguous census.
@@ -123,10 +135,10 @@ async fn a_directed_cut_is_joined_to_its_own_read_confirmation() {
 
 	// (2) A mixed miss, first and retry, faults swapped between them.
 	for fault in [
-		Fault::on(Op::Connect, refused()).from(id(leader)).to(id(x)),
-		Fault::on(Op::Connect, delayed()).from(id(leader)).to(id(y)),
-		Fault::on(Op::Connect, delayed()).from(id(leader)).to(id(x)),
-		Fault::on(Op::Connect, refused()).from(id(leader)).to(id(y)),
+		confirming(refused(), leader, x),
+		confirming(delayed(), leader, y),
+		confirming(delayed(), leader, x),
+		confirming(refused(), leader, y),
 	] {
 		network.inject(fault);
 	}
@@ -144,7 +156,14 @@ async fn a_directed_cut_is_joined_to_its_own_read_confirmation() {
 	let attempts = attempts.into_inner().unwrap();
 	let report = attempts_report(&attempts);
 	eprintln!("{report}");
-	let why = sampled.expect_err("two quorum misses fail the sample");
+	let why = match sampled {
+		Err(why) => why,
+		Ok(how) => panic!(
+			"two quorum misses fail the sample, but it gave {how:?}: the control missed its \
+			 exposure; faults {:?}{report}",
+			witness::faults()
+		),
+	};
 	assert!(why.contains("its retry: Indeterminate"), "{why}");
 	assert_eq!(attempts.len(), 2, "first and retry: {report}");
 	assert_ne!(attempts[0].0, attempts[1].0, "separate tokens");
@@ -212,11 +231,7 @@ async fn a_directed_cut_is_joined_to_its_own_read_confirmation() {
 
 	// (4) Two attempts whose read confirmations overlap: no ambiguous census is attributed.
 	for target in [x, y, x, y] {
-		network.inject(
-			Fault::on(Op::Connect, delayed())
-				.from(id(leader))
-				.to(id(target)),
-		);
+		network.inject(confirming(delayed(), leader, target));
 	}
 	let overlapping = Mutex::new(Vec::new());
 	let _ = tokio::join!(
@@ -237,7 +252,7 @@ async fn a_directed_cut_is_joined_to_its_own_read_confirmation() {
 	}
 	assert!(
 		ambiguous >= 1,
-		"the overlapping brackets yield an ambiguous census: {report}"
+		"the control missed its exposure: the two brackets did not overlap: {report}"
 	);
 	assert!(
 		report.contains("UNKNOWN: not exactly one multi-voter read confirmation"),
