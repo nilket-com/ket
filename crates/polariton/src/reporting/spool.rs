@@ -31,7 +31,18 @@ pub(super) struct Spool {
 fn io(e: impl std::fmt::Display) -> String {
 	e.to_string()
 }
-fn lock(root: &Path, wait: bool) -> Result<File, String> {
+#[must_use = "keep the reporting lock for the duration of the queue operation"]
+struct ReportingLock(File);
+
+impl Drop for ReportingLock {
+	fn drop(&mut self) {
+		// A child between fork and exec can still hold a duplicate of this file.
+		// Release ownership here, before the file is closed.
+		let _ = self.0.unlock();
+	}
+}
+
+fn lock(root: &Path, wait: bool) -> Result<ReportingLock, String> {
 	let file = OpenOptions::new()
 		.create(true)
 		.truncate(false)
@@ -53,7 +64,7 @@ fn lock(root: &Path, wait: bool) -> Result<File, String> {
 			}
 		})?;
 	}
-	Ok(file)
+	Ok(ReportingLock(file))
 }
 #[cfg(unix)]
 fn sync_dir(root: &Path) -> Result<(), String> {
@@ -375,6 +386,8 @@ impl Spool {
 				retire(&path)?;
 				continue;
 			}
+			#[cfg(all(test, unix))]
+			tests::capture_delivery_lock(&_lock.0);
 			send(&reports[i])?;
 			let name = path.file_name().unwrap().to_string_lossy().into_owned();
 			let progress = Progress {
@@ -485,29 +498,76 @@ mod tests {
 	}
 	#[test]
 	fn unknown_ack_retries_identical_values_and_then_retires() {
+		check_unknown_ack_retry(|| ());
+	}
+
+	#[cfg(unix)]
+	thread_local! {
+		static NEXT_DELIVERY: std::cell::Cell<Option<std::sync::mpsc::Sender<File>>> =
+			const { std::cell::Cell::new(None) };
+	}
+
+	#[cfg(unix)]
+	pub(super) fn capture_delivery_lock(file: &File) {
+		if let Some(sender) = NEXT_DELIVERY.take() {
+			let _ = sender.send(file.try_clone().unwrap());
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_duplicate_of_the_first_delivery_lock_does_not_block_a_lost_ack_retry() {
+		let (sender, receiver) = std::sync::mpsc::channel();
+		NEXT_DELIVERY.set(Some(sender));
+		check_unknown_ack_retry(|| receiver.try_recv().expect("first delivery's descriptor"));
+	}
+
+	fn check_unknown_ack_retry<T>(after_loss: impl FnOnce() -> T) {
 		let root = Scratch::new();
 		let mut spool = Spool::open(root.0.clone(), destination()).unwrap();
 		let row = report(&spool, 0);
 		spool.persist("run", 0, std::slice::from_ref(&row)).unwrap();
-		let mut rows = std::collections::HashMap::new();
-		assert!(
+		let mut sent = Vec::new();
+		assert_eq!(
 			spool
 				.drain(|r| {
-					rows.insert(r.report_id.clone(), r.clone());
+					sent.push(r.clone());
 					Err("lost ack".into())
 				})
-				.is_err()
+				.unwrap_err(),
+			"lost ack"
 		);
-		assert_eq!(entries(&root.0, "sealed").unwrap().len(), 1);
+		assert_eq!(sent.as_slice(), std::slice::from_ref(&row));
+		let sealed = entries(&root.0, "sealed").unwrap();
+		assert_eq!(sealed.len(), 1);
+		assert!(!progress_path(&sealed[0]).try_exists().unwrap());
+		let _held_during_retry = after_loss();
 		spool
 			.drain(|r| {
-				assert_eq!(r, &row);
-				rows.insert(r.report_id.clone(), r.clone());
+				sent.push(r.clone());
 				Ok(())
 			})
 			.unwrap();
-		assert_eq!(rows.len(), 1);
+		assert_eq!(sent, [row.clone(), row]);
 		assert!(entries(&root.0, "sealed").unwrap().is_empty());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn an_inherited_descriptor_does_not_keep_a_released_reporting_lock() {
+		let root = Scratch::new();
+		fs::create_dir(&root.0).unwrap();
+		let owner = lock(&root.0, false).unwrap();
+		let inherited = owner.0.try_clone().unwrap();
+		drop(owner);
+
+		let next = lock(&root.0, false).unwrap();
+		let busy = Some("reporting queue is owned by another drainer");
+		assert_eq!(lock(&root.0, false).err().as_deref(), busy);
+		drop(inherited);
+		assert_eq!(lock(&root.0, false).err().as_deref(), busy);
+		drop(next);
+		drop(lock(&root.0, false).unwrap());
 	}
 	#[test]
 	fn progress_is_bound_and_in_range_corruption_replays() {
