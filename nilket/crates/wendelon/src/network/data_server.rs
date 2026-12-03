@@ -858,6 +858,9 @@ pub struct WendelonDataServer {
 	lease_gate_enabled: bool,
 	decision_mode: crate::consensus::decision_mode::DecisionMode,
 	/// ADR 0699 S3b: parent locks and this store's decision signer.
+	#[cfg(test)]
+	watched_queries:
+		Arc<std::sync::Mutex<Vec<std::sync::Weak<tests::table_query_capture::TableQueryCapture>>>>,
 	decisions: child_writes::DecisionPeer,
 	/// Local lease signing key plus trusted issuer verifier set.
 	lease_authority: Arc<LeaseAuthority>,
@@ -1245,6 +1248,8 @@ impl Clone for WendelonDataServer {
 			lease_grants: self.lease_grants.clone(),
 			lease_gate_enabled: self.lease_gate_enabled,
 			decision_mode: self.decision_mode,
+			#[cfg(test)]
+			watched_queries: self.watched_queries.clone(),
 			decisions: self.decisions.clone(),
 			lease_authority: self.lease_authority.clone(),
 			migration_registry: self.migration_registry.clone(),
@@ -2330,6 +2335,8 @@ impl WendelonDataServer {
 			lease_grants: watch::Sender::new(0),
 			lease_gate_enabled: false,
 			decision_mode: Default::default(),
+			#[cfg(test)]
+			watched_queries: Default::default(),
 			decisions: Default::default(),
 			lease_authority: Arc::new(LeaseAuthority::dev_single_node(local_node)),
 			migration_registry: Arc::new(MigrationRegistry::new()),
@@ -7536,8 +7543,12 @@ impl DataRingServer for WendelonDataServer {
 						return Ok(());
 					}
 				};
-				self.handle_table_query_stream(&context.actor, frame, stream)
-					.await
+				let serve = self.handle_table_query_stream(&context.actor, frame, stream);
+				#[cfg(test)]
+				if let Some(watch) = self.watched_attempt(meta.request_id) {
+					return watch.serve(serve).await;
+				}
+				serve.await
 			}
 			MsgType::CDC_SUBSCRIBE_REQ => {
 				if frame.meta.len() < std::mem::size_of::<CdcSubscribeRequestMeta>() {
@@ -16112,3 +16123,5 @@ fn format_bytes_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::table_query_capture::{QueryHold, QueryPoint, TableQueryCapture};

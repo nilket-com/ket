@@ -77,8 +77,66 @@ pub(crate) struct ClientTerminal {
 	pub(crate) batches: usize,
 }
 
+/// A one-shot barrier in the server task for one real export attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QueryPoint {
+	AfterCut,
+	AfterFirstBatch,
+}
+
+pub(crate) struct QueryHold {
+	pub(crate) at: QueryPoint,
+	pub(crate) reached: tokio::sync::oneshot::Sender<()>,
+	pub(crate) release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Only the server executing the matching request inherits this scope.
+pub(crate) async fn pause_at(point: QueryPoint) {
+	let hold = ARMED.try_with(|watch| {
+		let mut hold = watch.hold.lock().unwrap();
+		if hold.as_ref().is_some_and(|hold| hold.at == point) {
+			hold.take()
+		} else {
+			None
+		}
+	});
+	if let Ok(Some(hold)) = hold {
+		let _ = hold.reached.send(());
+		let _ = hold.release.await;
+	}
+}
+
+impl crate::network::data_server::WendelonDataServer {
+	pub(crate) fn watch_query_attempt(
+		&self,
+		id: TableQueryRequestId,
+		hold: Option<QueryHold>,
+	) -> Arc<TableQueryCapture> {
+		let record = Arc::new(TableQueryCapture::new(self.local_node.id, id));
+		*record.hold.lock().unwrap() = hold;
+		let mut watches = self.watched_queries.lock().unwrap();
+		watches.retain(|watch| watch.strong_count() != 0);
+		assert!(watches.len() < 64, "too many explicitly watched queries");
+		watches.push(Arc::downgrade(&record));
+		record
+	}
+
+	pub(crate) fn watched_attempt(
+		&self,
+		id: TableQueryRequestId,
+	) -> Option<Arc<TableQueryCapture>> {
+		self.watched_queries
+			.lock()
+			.unwrap()
+			.iter()
+			.filter_map(std::sync::Weak::upgrade)
+			.find(|watch| watch.request_id == id && watch.node == self.local_node.id)
+	}
+}
+
 /// One armed invocation's record.
 pub(crate) struct TableQueryCapture {
+	hold: Mutex<Option<QueryHold>>,
 	node: u32,
 	request_id: TableQueryRequestId,
 	observations: Mutex<Vec<(u64, Observation)>>,
@@ -102,6 +160,7 @@ impl TableQueryCapture {
 		Self {
 			node,
 			request_id,
+			hold: Mutex::new(None),
 			observations: Mutex::new(Vec::new()),
 			foreign: Mutex::new(0),
 			overflow: Mutex::new(0),
@@ -139,6 +198,33 @@ impl TableQueryCapture {
 			return Attribution::Unknown("observations past the bound were dropped".into());
 		}
 		attribute(&self.observations(), self.client().as_ref())
+	}
+
+	pub(crate) async fn serve<T>(self: Arc<Self>, f: impl std::future::Future<Output = T>) -> T {
+		ARMED.scope(self, f).await
+	}
+
+	pub(crate) fn terminal_for(&self, status: ReadStatus, batches: usize) -> Option<String> {
+		if *self.foreign.lock().unwrap() != 0 || *self.overflow.lock().unwrap() != 0 {
+			return None;
+		}
+		let observations = self.observations();
+		match attribute_status(&observations, status, batches) {
+			Attribution::Cause { path, by } => Some(format!("{path:?}: {by}")),
+			Attribution::Answered(_) => Some("OK".to_string()),
+			Attribution::Unknown(_) => None,
+		}
+	}
+
+	pub(crate) fn admission_refused_because(&self, reason: &str) -> bool {
+		self.attribution()
+			== Attribution::Cause {
+				path: ResponsePath::AdmissionRefused,
+				by: format!(
+					"{:?}: read admission refused: {reason}",
+					ReadStatus::BACKPRESSURED
+				),
+			}
 	}
 
 	/// For a failure message.
@@ -260,7 +346,7 @@ pub(crate) fn attribute(
 	observations: &[Observation],
 	client: Option<&ClientTerminal>,
 ) -> Attribution {
-	use Attribution::{Answered, Cause, Unknown};
+	use Attribution::Unknown;
 	let Some(client) = client else {
 		return Unknown("no client terminal: the invocation did not complete".into());
 	};
@@ -270,6 +356,15 @@ pub(crate) fn attribute(
 	let Some(status) = client.status else {
 		return Unknown("the client received no terminal".into());
 	};
+	attribute_status(observations, status, client.batches)
+}
+
+fn attribute_status(
+	observations: &[Observation],
+	status: ReadStatus,
+	batches: usize,
+) -> Attribution {
+	use Attribution::{Answered, Cause, Unknown};
 	let sent: Vec<_> = observations
 		.iter()
 		.filter_map(|observation| match observation {
@@ -287,11 +382,11 @@ pub(crate) fn attribute(
 		[] => return Unknown("no server terminal observed".into()),
 		many => return Unknown(format!("{} server terminals observed", many.len())),
 	};
-	if sent_status != status || sent_batches != client.batches {
+	if sent_status != status || sent_batches != batches {
 		return Unknown(format!(
 			"inconsistent: the server wrote {sent_status:?} after {sent_batches} batches, the \
 			 client received {status:?} after {}",
-			client.batches
+			batches
 		));
 	}
 	if status == ReadStatus::OK {

@@ -1058,6 +1058,8 @@ impl<'a> TableQueryResponseStreamWriter<'a> {
 			write_frame(self.stream, &header, meta_bytes, Some(&arrow), None).await?;
 			self.first_frame_sent = true;
 			self.batch_count = self.batch_count.saturating_add(1);
+			#[cfg(test)]
+			super::tests::table_query_capture::pause_at(super::QueryPoint::AfterFirstBatch).await;
 			self.total_arrow_bytes = self.total_arrow_bytes.saturating_add(arrow.len());
 			return self.check_read().await;
 		};

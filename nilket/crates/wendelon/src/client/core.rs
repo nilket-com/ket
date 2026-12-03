@@ -1245,6 +1245,12 @@ impl WendelonClient {
 		&self,
 		request: TableQueryRequest,
 	) -> std::io::Result<StreamingQueryResult> {
+		#[cfg(test)]
+		if let Ok(observer) = WATCH_QUERY_ATTEMPTS.try_with(Arc::clone) {
+			return self
+				.table_query_with_attempt_hook(request, move |attempt| observer(attempt))
+				.await;
+		}
 		self.table_query_with_attempt_hook_internal(request, None)
 			.await
 	}
@@ -3186,6 +3192,11 @@ pub struct TableQueryAttempt {
 }
 
 pub type TableQueryAttemptGuard = Box<dyn Any + Send + Sync + 'static>;
+#[cfg(test)]
+tokio::task_local! {
+	pub(crate) static WATCH_QUERY_ATTEMPTS: Arc<dyn Fn(TableQueryAttempt) -> std::io::Result<TableQueryAttemptGuard> + Send + Sync>;
+}
+
 pub type TableQueryAttemptHook<'a> =
 	dyn FnMut(TableQueryAttempt) -> std::io::Result<TableQueryAttemptGuard> + Send + 'a;
 

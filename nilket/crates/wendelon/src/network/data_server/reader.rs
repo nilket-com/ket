@@ -1232,6 +1232,8 @@ impl WendelonDataServer {
 		self.decisions
 			.pause_at(super::child_writes::PauseStage::ReaderAfterCut)
 			.await;
+		#[cfg(test)]
+		super::tests::table_query_capture::pause_at(super::QueryPoint::AfterCut).await;
 		let authority = ReadAuthority {
 			slab: self.slab.clone(),
 			state_machine: self.state_machine.clone(),

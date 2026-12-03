@@ -3797,12 +3797,7 @@ async fn a_reopened_member_answers_every_query_with_a_typed_terminal() {
 	}
 }
 
-/// ADR 0700 (s6-inst2: "stale location in slab 0: fenced" closed a table
-/// query stream bare at a reopened member): a query refused at admission
-/// because the tier authority is not ready is answered with a typed,
-/// retryable terminal, then served once the authority is ready.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_query_before_the_tier_authority_is_ready_gets_a_typed_retryable_terminal() {
+async fn tier_query_setup() -> (Cluster, u32, TableSchemaDescriptor) {
 	let (cluster, leader, descriptor) = ready().await;
 	assert_committed(
 		&write_through(
@@ -3815,26 +3810,142 @@ async fn a_query_before_the_tier_authority_is_ready_gets_a_typed_retryable_termi
 		"a row",
 	);
 	let node = NODES.into_iter().find(|id| *id != leader).unwrap();
-	cluster.node(node).slab.set_awaiting_cluster_for_test(true);
-	let held = cluster
+	(cluster, node, descriptor)
+}
+
+async fn held_tier_query(
+	cluster: &Cluster,
+	node: u32,
+	descriptor: &TableSchemaDescriptor,
+	reason: &str,
+) {
+	let (answer, capture) = cluster
 		.node(node)
 		.data_server
-		.table_query_for_test(query_meta(&cluster, node, &descriptor))
-		.await
-		.expect("a typed terminal, not a bare close");
-	assert_eq!(held.status, Some(crate::schema::ReadStatus::BACKPRESSURED));
-	assert!(held.batches.is_empty());
-	cluster.node(node).slab.set_awaiting_cluster_for_test(false);
+		.table_query_captured_for_test(query_meta(cluster, node, descriptor))
+		.await;
+	let answer = answer.expect("a typed terminal");
+	assert_eq!(
+		answer.status,
+		Some(crate::schema::ReadStatus::BACKPRESSURED),
+		"{}",
+		capture.report()
+	);
+	assert!(answer.batches.is_empty());
+	assert!(
+		capture.admission_refused_because(reason),
+		"{}",
+		capture.report()
+	);
+}
+
+async fn exact_tier_row(cluster: &Cluster, node: u32, descriptor: &TableSchemaDescriptor) {
 	expect_at(
-		&cluster,
+		cluster,
 		node,
-		&descriptor,
+		descriptor,
 		&[(1, "a".to_string())].into(),
 		"once ready",
 	)
 	.await;
+}
+
+/// ADR 0700 (s6-inst2: "stale location in slab 0: fenced" closed a table
+/// query stream bare at a reopened member): a query refused at admission
+/// because the tier authority is not ready is answered with a typed,
+/// retryable terminal, then served once the authority is ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_query_before_the_tier_authority_is_ready_gets_a_typed_retryable_terminal() {
+	let (cluster, node, descriptor) = tier_query_setup().await;
+	let slab = &cluster.node(node).slab;
+	let replay = slab.replay_control_for_test();
+	let end = tokio::time::Instant::now() + BOUND;
+	tokio::time::timeout_at(end, async {
+		replay.suppress(true);
+		while replay.entered() != 0 {
+			tokio::task::yield_now().await;
+		}
+		slab.set_awaiting_cluster_for_test(true);
+		held_tier_query(&cluster, node, &descriptor, "TierAuthorityAwaitingCluster").await;
+		slab.set_awaiting_cluster_for_test(false);
+		replay.suppress(false);
+		exact_tier_row(&cluster, node, &descriptor).await;
+	})
+	.await
+	.expect("tier query fixture deadline");
+	assert!(tokio::time::Instant::now() < end);
 	for node in cluster.nodes {
-		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
+		let _ = tokio::time::timeout(BOUND, node.shutdown()).await;
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_held_replacement_replay_fences_the_query_after_awaiting_is_cleared() {
+	let (cluster, node, descriptor) = tier_query_setup().await;
+	let slab = &cluster.node(node).slab;
+	let replay = slab.replay_control_for_test();
+	let end = tokio::time::Instant::now() + BOUND;
+	tokio::time::timeout_at(end, async {
+		let (reached, release) = replay.pause_after_fence();
+		slab.set_awaiting_cluster_for_test(true);
+		let epoch = reached
+			.await
+			.expect("the replacement replay raised its fence");
+		slab.set_awaiting_cluster_for_test(false);
+		assert_eq!(slab.snapshot_fence_epochs_for_test(), [epoch]);
+		held_tier_query(
+			&cluster,
+			node,
+			&descriptor,
+			"stale location in slab 0: fenced",
+		)
+		.await;
+		assert_eq!(slab.snapshot_fence_epochs_for_test(), [epoch]);
+		release.send(()).expect("replay still held");
+		while replay.entered() != 0 {
+			tokio::task::yield_now().await;
+		}
+		assert!(slab.snapshot_fence_epochs_for_test().is_empty());
+		exact_tier_row(&cluster, node, &descriptor).await;
+	})
+	.await
+	.expect("held replay control was not completed");
+	assert!(tokio::time::Instant::now() < end);
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(BOUND, node.shutdown()).await;
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_suppressed_confirmation_cannot_raise_a_replay_fence() {
+	let (cluster, node, _) = tier_query_setup().await;
+	let slab = &cluster.node(node).slab;
+	let replay = slab.replay_control_for_test();
+	let end = tokio::time::Instant::now() + BOUND;
+	tokio::time::timeout_at(end, async {
+		replay.suppress(true);
+		while replay.entered() != 0 {
+			tokio::task::yield_now().await;
+		}
+		let (mut reached, _release) = replay.pause_after_fence();
+		slab.set_awaiting_cluster_for_test(true);
+		let before = replay.hits();
+		while replay.hits() - before < 2 || replay.entered() != 0 {
+			tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+		}
+		assert_eq!(
+			reached.try_recv(),
+			Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+		);
+		assert!(slab.snapshot_fence_epochs_for_test().is_empty());
+		slab.set_awaiting_cluster_for_test(false);
+		replay.suppress(false);
+	})
+	.await
+	.expect("confirmation did not reach the suppression switch");
+	assert!(tokio::time::Instant::now() < end);
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(BOUND, node.shutdown()).await;
 	}
 }
 

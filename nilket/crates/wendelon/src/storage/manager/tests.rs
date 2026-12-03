@@ -57114,8 +57114,7 @@ impl ReopenedGc {
 		op_driver(&self.cluster, &self.mgr, committer)
 	}
 
-	/// Drive with the plain committer until nothing is left, or report what is.
-	async fn finish(&self, label: impl std::fmt::Debug) {
+	async fn original_finish_passes(&self) -> std::io::Result<()> {
 		let driver = self.driver(self.plain.clone());
 		let mut last = Ok(());
 		for _ in 0..12 {
@@ -57132,8 +57131,70 @@ impl ReopenedGc {
 				break;
 			}
 		}
+		last
+	}
+
+	/// Drive with the plain committer until nothing is left, or report what is.
+	async fn finish(&self, label: impl std::fmt::Debug) {
+		let last = self.original_finish_passes().await;
+		self.assert_finished((label, last)).await;
+	}
+
+	/// The entry-gone fixture grants twelve passes to the owning leader. An
+	/// unchanged ticket on a witnessed follower is the sole reason to elect it.
+	async fn finish_entry_gone(&self) -> (usize, usize) {
+		use openraft::ServerState::{Follower, Leader};
+		let endpoint = &self.cluster.nodes[0];
+		let role = || {
+			let view = endpoint.metrics().borrow().clone();
+			(view.state, view.current_term, view.current_leader)
+		};
+		let driver = self.driver(self.plain.clone());
+		let mut passes = Vec::new();
+		let end = tokio::time::Instant::now() + Duration::from_secs(60);
+		let result = tokio::time::timeout_at(end, async {
+            let mut owner_passes = 0;
+            let mut elections = 0;
+            while owner_passes < 12 {
+                let original_rows = self.rows().await;
+                let before = role();
+                let drive = driver.drive_once().await;
+                let reason = self.mgr.tier_authority_readiness_reason();
+                let sweep = self.mgr.sweep_lsm_delete_pending_once_via_control_ring(
+                    &new_gc(&self.mgr), self.plain.as_ref()).await;
+                let after = role();
+                let remaining = self.rows().await;
+                passes.push(format!("{before:?} -> {after:?}, drive={drive:?}, sweep={sweep:?}, readiness={reason:?}, remaining={remaining:?}"));
+                if before == after && before.0 == Leader {
+                    owner_passes += 1;
+                }
+                if remaining.is_empty() && !self.original().exists() {
+                    break;
+                }
+                if before == after && before.0 == Follower {
+                    assert!(drive.is_ok() && reason.as_deref() == Some("AwaitingLeadership")
+                        && original_rows == remaining
+                        && (sweep.is_ok() || sweep.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)),
+                        "unexplained follower pass: {passes:?}");
+                    self.cluster.elect(1).await;
+                    elections += 1;
+                } else if before != after || before.0 != Leader {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            self.assert_finished(&passes).await;
+            (owner_passes, elections)
+        }).await;
+		assert!(
+			result.is_ok() && tokio::time::Instant::now() < end,
+			"entry-gone recovery deadline: {passes:?}"
+		);
+		result.unwrap()
+	}
+
+	async fn assert_finished(&self, label: impl std::fmt::Debug) {
 		let rows = self.rows().await;
-		assert!(rows.is_empty(), "{label:?}: {last:?}: {rows:?}");
+		assert!(rows.is_empty(), "{label:?}: {rows:?}");
 		assert!(!self.original().exists(), "{label:?}: the original is gone");
 		assert!(
 			std::fs::read_dir(&*self.dir).unwrap().all(|entry| !entry
@@ -57400,7 +57461,11 @@ async fn assert_gc_stopped_at(gc: &ReopenedGc, stop: GcStop) {
 async fn assert_gc_finishes_from(stop: GcStop) {
 	let gc = reopen_gc_at(stop).await;
 	let opened = gc.mgr.compaction_manifest_snapshot();
-	gc.finish(stop).await;
+	if stop == GcStop::PurgeAuthorizedEntryGone {
+		gc.finish_entry_gone().await;
+	} else {
+		gc.finish(stop).await;
+	}
 	// The removal's epoch reaches the floor with the drop, so whichever side of that transaction
 	// the store stopped on, it counts once: here if the run was still there, already if not.
 	let finished = gc.mgr.compaction_manifest_snapshot().manifest_epoch;
@@ -57450,6 +57515,48 @@ async fn a_gc_resumes_from_purge_authorized_with_its_entry_after_a_reopen() {
 async fn a_gc_resumes_from_purge_authorized_with_its_entry_already_gone() {
 	assert_gc_finishes_from(GcStop::PurgeAuthorizedEntryGone).await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_gone_follower_keeps_its_ticket_for_twelve_original_passes() {
+	let gc = reopen_gc_at(GcStop::PurgeAuthorizedEntryGone).await;
+	let end = tokio::time::Instant::now() + Duration::from_secs(60);
+	tokio::time::timeout_at(end, async {
+		gc.cluster.elect(2).await;
+		let view = gc.cluster.nodes[0].metrics().borrow().clone();
+		assert_eq!(view.state, openraft::ServerState::Follower);
+		let rows = gc.rows().await;
+		gc.original_finish_passes().await.unwrap();
+		let after = gc.cluster.nodes[0].metrics().borrow().clone();
+		assert_eq!(
+			(after.state, after.current_term, after.current_leader),
+			(view.state, view.current_term, Some(2))
+		);
+		assert_eq!(gc.rows().await, rows);
+		assert_eq!(
+			gc.mgr.tier_authority_readiness_reason().as_deref(),
+			Some("AwaitingLeadership")
+		);
+	})
+	.await
+	.expect("bound for twelve observed follower passes");
+	assert!(tokio::time::Instant::now() < end);
+	gc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_gone_follower_resumes_the_removal_when_elected() {
+	let gc = reopen_gc_at(GcStop::PurgeAuthorizedEntryGone).await;
+	let end = tokio::time::Instant::now() + Duration::from_secs(60);
+	tokio::time::timeout_at(end, async {
+		gc.cluster.elect(2).await;
+		let (owner_passes, elections) = gc.finish_entry_gone().await;
+		assert!(elections >= 1 && (1..=12).contains(&owner_passes));
+	})
+	.await
+	.expect("bound for entry-gone owner handover");
+	assert!(tokio::time::Instant::now() < end);
+	gc.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_gc_resumes_from_p4_after_a_reopen() {
 	assert_gc_finishes_from(GcStop::Purged).await;

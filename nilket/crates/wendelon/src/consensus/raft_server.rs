@@ -113,6 +113,10 @@ impl WendelonRaftInternalServer {
 		let Some(confirmed) = confirmed else {
 			return;
 		};
+		#[cfg(test)]
+		let Some(_confirmation) = slab.replay_control_for_test().enter() else {
+			return;
+		};
 		if !slab.is_awaiting_cluster() || self.raft.current_leader().await != Some(leader) {
 			return;
 		}

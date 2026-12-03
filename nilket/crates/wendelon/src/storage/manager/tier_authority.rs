@@ -2674,6 +2674,8 @@ impl SlabManager {
 			}
 		}
 		let _fence = ReplayFence(self, epoch);
+		#[cfg(test)]
+		self.replay_control_for_test().fence_raised(epoch).await;
 		self.finish_tier_comparison_at_epoch(pointers, Some(applied), epoch, Some(confirmed), None)
 			.await
 	}
@@ -3049,7 +3051,19 @@ impl SlabManager {
 	/// awaiting the cluster does.
 	#[cfg(test)]
 	pub(crate) fn set_awaiting_cluster_for_test(&self, awaiting: bool) {
-		self.awaiting_cluster.store(awaiting, Ordering::Release);
+		self.awaiting_cluster.store(awaiting, Ordering::SeqCst);
+	}
+
+	#[cfg(test)]
+	pub(crate) fn snapshot_fence_epochs_for_test(&self) -> Vec<u64> {
+		self.tier_authority
+			.snapshot_fences
+			.0
+			.lock()
+			.unwrap()
+			.iter()
+			.copied()
+			.collect()
 	}
 
 	pub(crate) fn is_awaiting_cluster(&self) -> bool {

@@ -329,16 +329,32 @@ async fn a_backup_restores_into_a_fresh_cluster_that_then_takes_new_writes() {
 	));
 }
 
-/// Tenant 1's table as a sorted row multiset (duplicates kept).
-async fn read_multiset(
+#[derive(Debug)]
+enum MultisetFailure {
+	Open(BackupRefusal),
+	Stream {
+		batches: usize,
+		error: std::io::Error,
+	},
+}
+
+type Multiset = Vec<(i64, String)>;
+
+async fn query_multiset(
 	clients: &Clients,
 	descriptor: &TableSchemaDescriptor,
-) -> Vec<(i64, String)> {
+) -> Result<Multiset, MultisetFailure> {
 	let mut result = export::query_table(&clients.data[&TENANT], TENANT, descriptor)
 		.await
-		.unwrap();
+		.map_err(MultisetFailure::Open)?;
 	let mut rows = Vec::new();
-	while let Some(batch) = result.next_batch().await.unwrap() {
+	let mut batches = 0;
+	while let Some(batch) = result
+		.next_batch()
+		.await
+		.map_err(|error| MultisetFailure::Stream { batches, error })?
+	{
+		batches += 1;
 		let ids = batch
 			.column_by_name("id")
 			.and_then(|column| column.as_any().downcast_ref::<Int64Array>())
@@ -352,7 +368,178 @@ async fn read_multiset(
 		}
 	}
 	rows.sort();
-	rows
+	Ok(rows)
+}
+
+/// Tenant 1's table as a sorted row multiset (duplicates kept).
+async fn read_multiset(clients: &Clients, descriptor: &TableSchemaDescriptor) -> Multiset {
+	query_multiset(clients, descriptor).await.unwrap()
+}
+
+type QueryAttempts = Vec<(
+	crate::client::core::TableQueryAttempt,
+	Arc<crate::network::data_server::TableQueryCapture>,
+)>;
+
+async fn watched_multiset(
+	cluster: &Cluster,
+	clients: &Clients,
+	descriptor: &TableSchemaDescriptor,
+	hold: Option<crate::network::data_server::QueryHold>,
+) -> (Result<Multiset, MultisetFailure>, QueryAttempts) {
+	let servers: std::collections::BTreeMap<_, _> = cluster
+		.nodes
+		.iter()
+		.map(|node| (node.local_node.id, node.data_server.clone()))
+		.collect();
+	let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let saved = attempts.clone();
+	let hold = std::sync::Mutex::new(hold);
+	let observe = move |attempt: crate::client::core::TableQueryAttempt| -> std::io::Result<crate::client::core::TableQueryAttemptGuard> {
+        let server = servers.get(&attempt.target.id).ok_or_else(|| std::io::Error::other("query picked an unknown fixture node"))?;
+        let capture = server.watch_query_attempt(attempt.request_id,hold.lock().unwrap().take());
+        saved.lock().unwrap().push((attempt,capture));
+        Ok(Box::new(()))
+    };
+	let result = crate::client::core::WATCH_QUERY_ATTEMPTS
+		.scope(Arc::new(observe), query_multiset(clients, descriptor))
+		.await;
+	let attempts = std::mem::take(&mut *attempts.lock().unwrap());
+	(result, attempts)
+}
+
+async fn ctas_multiset(
+	label: &str,
+	cluster: &Cluster,
+	clients: &Clients,
+	descriptor: &TableSchemaDescriptor,
+) -> Multiset {
+	let (result, attempts) = watched_multiset(cluster, clients, descriptor, None).await;
+	match result {
+		Ok(rows) => rows,
+		Err(MultisetFailure::Open(error)) => panic!(
+			"{label}: open: {error:?}, attempts {:?}; terminal cause unknown",
+			attempts
+				.iter()
+				.map(|(attempt, _)| attempt)
+				.collect::<Vec<_>>()
+		),
+		Err(MultisetFailure::Stream { batches, error }) => {
+			let terminal = error
+				.get_ref()
+				.and_then(|inner| inner.downcast_ref::<crate::client::core::QueryStatusError>())
+				.and_then(|typed| attempts.last()?.1.terminal_for(typed.status, batches));
+			panic!(
+				"{label}: stream after {batches} batches, attempt {:?}: {error:?}, {}",
+				attempts.last().map(|(attempt, _)| attempt),
+				terminal
+					.as_deref()
+					.unwrap_or("server terminal not recorded for this attempt; cause unknown")
+			);
+		}
+	}
+}
+
+/// Hold the first attempt of a real export on its own server task. A certificate
+/// committed after this task's cut makes the exact same read authority expire.
+async fn export_across_generation(at: crate::network::data_server::QueryPoint) {
+	use crate::network::data_server::{QueryHold, QueryPoint};
+	use crate::schema::ReadStatus;
+	let (cluster, clients, table) = source_with_table().await;
+	for node in &cluster.nodes {
+		node.data_server.pause_generations_for_test(true);
+	}
+	write(&clients, &table, &[(17, "check")]).await;
+	let (entered, reached) = tokio::sync::oneshot::channel();
+	let (resume, release) = tokio::sync::oneshot::channel();
+	let hold = QueryHold {
+		at,
+		reached: entered,
+		release,
+	};
+	let end = tokio::time::Instant::now() + BOUND;
+	tokio::time::timeout_at(end, async {
+		let read = watched_multiset(&cluster, &clients, &table, Some(hold));
+		let commit = async {
+			reached
+				.await
+				.expect("first export attempt reached the serving pause");
+			let leader = cluster.leader().await;
+			let applied = cluster
+				.node(leader)
+				.state_machine
+				.read_state(|s| s.last_applied_log_id.unwrap().index)
+				.await;
+			let now = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_millis() as u64;
+			jump_floor(&cluster, now + 60_000).await;
+			for node in &cluster.nodes {
+				node.data_server.pause_generations_for_test(false);
+			}
+			cluster
+				.until("a certificate committed after the held cut", |state| {
+					state.decisions.as_ref().unwrap().generations().k_min() > applied
+				})
+				.await;
+			let gid = generations_at_leader(&cluster).await.current_gid();
+			until_active(&cluster, gid).await;
+			resume
+				.send(())
+				.expect("the serving attempt is still waiting");
+		};
+		let ((result, attempts), ()) = tokio::join!(read, commit);
+		let first = &attempts[0].1;
+		match at {
+			QueryPoint::AfterFirstBatch => {
+				assert_eq!(attempts.len(), 1);
+				let Err(MultisetFailure::Stream { batches, error }) = result else {
+					panic!("expected a stream refusal, got {result:?}");
+				};
+				assert_eq!(batches, 1);
+				assert_eq!(
+					error
+						.get_ref()
+						.and_then(
+							|inner| inner.downcast_ref::<crate::client::core::QueryStatusError>()
+						)
+						.map(|e| e.status),
+					Some(ReadStatus::BACKPRESSURED)
+				);
+				let terminal = first
+					.terminal_for(ReadStatus::BACKPRESSURED, 1)
+					.unwrap_or_else(|| panic!("missing post-batch terminal: {}", first.report()));
+				assert!(terminal.contains("below K_min"), "{terminal}");
+			}
+			QueryPoint::AfterCut => {
+				assert_eq!(
+					attempts.len(),
+					2,
+					"one real retry after the first-frame refusal"
+				);
+				assert_ne!(attempts[0].0.request_id, attempts[1].0.request_id);
+				let terminal = first
+					.terminal_for(ReadStatus::BACKPRESSURED, 0)
+					.unwrap_or_else(|| panic!("missing first-frame terminal: {}", first.report()));
+				assert!(terminal.contains("below K_min"), "{terminal}");
+				assert_eq!(result.unwrap(), [(17, "check".to_owned())]);
+			}
+		}
+	})
+	.await
+	.expect("export/generation control not completed within its budget");
+	assert!(tokio::time::Instant::now() < end);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_export_cut_expiring_before_frame_one_retries_the_read() {
+	export_across_generation(crate::network::data_server::QueryPoint::AfterCut).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_export_cut_expiring_after_a_batch_reports_the_stream_refusal() {
+	export_across_generation(crate::network::data_server::QueryPoint::AfterFirstBatch).await;
 }
 
 /// Wendelon ADR 0119 (acceptance 13): a named AppendOnly table holding
@@ -2151,27 +2338,40 @@ async fn a_published_ctas_round_trips_and_an_abandoned_ones_rows_never_do() {
 	);
 	let expected_p = sorted(&[&ROWS, &MORE]);
 	let expected_q = sorted(&[&ROWS]);
-	// DC-281, the captured failure: a node activated the newly committed
-	// generation (here the one A's retirement triggers) some 50-100 ms after the
-	// others, and a read it received meanwhile was refused on each of the
-	// client's three attempts (two 20 ms backoffs; the refusal hints the same
-	// node). Its fix is a separate follow-up; this control reads once every node
-	// serves the committed generation.
-	let committed = source
-		.node(leader)
-		.state_machine
-		.read_state(|state| {
-			state
-				.decisions
-				.as_ref()
-				.unwrap()
-				.generations()
-				.current_gid()
-		})
-		.await;
-	until_active(&source, committed).await;
-	assert_eq!(read_multiset(&clients, &p).await, expected_p);
-	assert_eq!(read_multiset(&clients, &q).await, expected_q);
+	// DC-281 covers activation during admission. These source reads require the
+	// generation excluding this particular abandoned object to have activated.
+	let end = tokio::time::Instant::now() + BOUND;
+	tokio::time::timeout_at(end, async {
+		let covering_gid = loop {
+			let leader = source.leader().await;
+			let gid = source
+				.node(leader)
+				.state_machine
+				.read_state(|state| {
+					let decisions = state.decisions.as_ref()?;
+					let retired = decisions.ctas().retired(TENANT, a.table_object_id)?;
+					let generations = decisions.generations();
+					(retired.at <= generations.fr()).then(|| generations.current_gid())
+				})
+				.await;
+			if let Some(gid) = gid {
+				break gid;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+		};
+		until_active(&source, covering_gid).await;
+	})
+	.await
+	.expect("A's retirement covered and the excluding generation active on all members");
+	assert!(tokio::time::Instant::now() < end);
+	assert_eq!(
+		ctas_multiset("source P", &source, &clients, &p).await,
+		expected_p
+	);
+	assert_eq!(
+		ctas_multiset("source Q", &source, &clients, &q).await,
+		expected_q
+	);
 
 	let root = crate::test_support::TestDir::new("adr0120-artifact");
 	let dir = root.to_path_buf().join("backup");
@@ -2208,8 +2408,14 @@ async fn a_published_ctas_round_trips_and_an_abandoned_ones_rows_never_do() {
 		.await
 		.unwrap_or_else(|error| panic!("restore: {error}"));
 	assert_eq!((restored.tables, restored.rows), (3, 9), "{restored:?}");
-	assert_eq!(read_multiset(&target_clients, &backup_p).await, expected_p);
-	assert_eq!(read_multiset(&target_clients, &backup_q).await, expected_q);
+	assert_eq!(
+		ctas_multiset("restored P", &target, &target_clients, &backup_p).await,
+		expected_p
+	);
+	assert_eq!(
+		ctas_multiset("restored Q", &target, &target_clients, &backup_q).await,
+		expected_q
+	);
 	assert_eq!(
 		read(&target_clients, &ordinary).await,
 		Expected::from([(1, "a".to_owned())])
@@ -2230,5 +2436,14 @@ async fn a_published_ctas_round_trips_and_an_abandoned_ones_rows_never_do() {
 	let mut appended = expected_p.clone();
 	appended.push((1, "same".to_owned()));
 	appended.sort();
-	assert_eq!(read_multiset(&target_clients, &backup_p).await, appended);
+	assert_eq!(
+		ctas_multiset(
+			"restored P after append",
+			&target,
+			&target_clients,
+			&backup_p
+		)
+		.await,
+		appended
+	);
 }

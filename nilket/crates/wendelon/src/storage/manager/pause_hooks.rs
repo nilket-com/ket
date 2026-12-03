@@ -7,6 +7,7 @@ pub(crate) mod fence_tests;
 /// Every armed pause slot of one manager.
 #[derive(Default)]
 pub(crate) struct TestPauses {
+	pub(super) replay: ReplayControl,
 	pub(super) candidate_after_clear_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
 	pub(super) candidate_reconcile_before_rewrite_pause:
 		std::sync::Mutex<Option<IndexRelocationPause>>,
@@ -37,6 +38,81 @@ pub(crate) struct TestPauses {
 	pub(super) empty_secondary_reference_slab_removal_pause:
 		std::sync::Mutex<Option<EmptyKeyRemovalPause>>,
 	pub(super) migration_after_same_hlc_check_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
+}
+
+type ReplayStop = (
+	tokio::sync::oneshot::Sender<u64>,
+	tokio::sync::oneshot::Receiver<()>,
+);
+
+#[derive(Default)]
+pub(crate) struct ReplayControl {
+	suppressed: AtomicBool,
+	entered: std::sync::atomic::AtomicUsize,
+	suppressed_hits: std::sync::atomic::AtomicUsize,
+	stop: std::sync::Mutex<Option<ReplayStop>>,
+}
+
+impl SlabManager {
+	pub(crate) fn replay_control_for_test(&self) -> &ReplayControl {
+		&self.test_pauses.replay
+	}
+}
+
+impl ReplayControl {
+	// Enter before sampling the switch. After suppression and a zero count, no
+	// confirmation that saw the old switch can still inspect the fixture flag.
+	pub(crate) fn enter(&self) -> Option<impl Drop + '_> {
+		struct Confirmation<'a>(&'a std::sync::atomic::AtomicUsize);
+		impl Drop for Confirmation<'_> {
+			fn drop(&mut self) {
+				self.0.fetch_sub(1, Ordering::SeqCst);
+			}
+		}
+		self.entered.fetch_add(1, Ordering::SeqCst);
+		let guard = Confirmation(&self.entered);
+		if self.suppressed.load(Ordering::SeqCst) {
+			self.suppressed_hits.fetch_add(1, Ordering::SeqCst);
+			return None;
+		}
+		Some(guard)
+	}
+
+	pub(crate) fn suppress(&self, value: bool) {
+		self.suppressed.store(value, Ordering::SeqCst);
+	}
+	pub(crate) fn entered(&self) -> usize {
+		self.entered.load(Ordering::SeqCst)
+	}
+	pub(crate) fn hits(&self) -> usize {
+		self.suppressed_hits.load(Ordering::SeqCst)
+	}
+
+	pub(crate) fn pause_after_fence(
+		&self,
+	) -> (
+		tokio::sync::oneshot::Receiver<u64>,
+		tokio::sync::oneshot::Sender<()>,
+	) {
+		let (reached, epoch) = tokio::sync::oneshot::channel();
+		let (resume, release) = tokio::sync::oneshot::channel();
+		assert!(
+			self.stop
+				.lock()
+				.unwrap()
+				.replace((reached, release))
+				.is_none()
+		);
+		(epoch, resume)
+	}
+
+	pub(super) async fn fence_raised(&self, epoch: u64) {
+		let stop = self.stop.lock().unwrap().take();
+		if let Some((reached, release)) = stop {
+			let _ = reached.send(epoch);
+			let _ = release.await;
+		}
+	}
 }
 
 /// Handles for a one-shot pause inside an install's in-memory index
