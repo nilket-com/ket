@@ -350,18 +350,10 @@ async fn ready_with(
 	start: impl std::future::Future<Output = Cluster>,
 ) -> (Cluster, u32, TableSchemaDescriptor) {
 	let cluster = start.await;
-	let leader = cluster.leader().await;
 	let descriptor = descriptor();
-	cluster
-		.node(leader)
-		.raft
-		.client_write(crate::consensus::WendelonRequest::SchemaUpdate(
-			schema_update(&descriptor),
-		))
-		.await
-		.unwrap();
-	// Every node registered, bound its key and holds its primary ranges.
-	until_settled(&cluster, &descriptor).await;
+	let leader =
+		setup_leadership::create_table(&cluster, &descriptor, tokio::time::Instant::now() + BOUND)
+			.await;
 	(cluster, leader, descriptor)
 }
 

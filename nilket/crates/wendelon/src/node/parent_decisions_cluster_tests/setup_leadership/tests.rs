@@ -4,14 +4,49 @@ use super::*;
 use openraft::{ServerState, Vote};
 use tokio::time::Instant;
 
-pub(super) struct ElectionGuard<'a>(Vec<&'a WendelonRaft>);
+pub(super) struct ElectionGuard<'a>(Box<dyn Fn(bool) + Send + Sync + 'a>);
 
 impl Drop for ElectionGuard<'_> {
 	fn drop(&mut self) {
-		for raft in &self.0 {
-			raft.runtime_config().elect(true);
-		}
+		(self.0)(true);
 	}
+}
+
+/// The guard already owns restoration when the first election is disabled.
+/// Dropping the acquisition future at a core barrier therefore restores it too.
+async fn guard_all<'a>(
+	set_elect: impl Fn(bool) + Send + Sync + 'a,
+	barriers: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<ElectionGuard<'a>, String> {
+	let guard = ElectionGuard(Box::new(set_elect));
+	(guard.0)(false);
+	barriers.await?;
+	Ok(guard)
+}
+
+async fn guard_members(cl: &Cluster, owner: Option<u32>) -> Result<ElectionGuard<'_>, String> {
+	let members = move || {
+		cl.nodes
+			.iter()
+			.filter(move |n| Some(n.local_node.id) != owner)
+	};
+	guard_all(
+		move |enabled| {
+			for node in members() {
+				node.raft.runtime_config().elect(enabled);
+			}
+		},
+		async {
+			for node in members() {
+				node.raft
+					.with_raft_state(|_| ())
+					.await
+					.map_err(|e| format!("election barrier: {e}"))?;
+			}
+			Ok(())
+		},
+	)
+	.await
 }
 
 pub(super) fn views(cl: &Cluster) -> Vec<(u32, u32, ServerState, u64, Option<u32>, Vote<u32>)> {
@@ -68,22 +103,8 @@ pub(super) async fn pin(
 	stable: std::time::Duration,
 	deadline: Instant,
 ) -> Result<(ElectionGuard<'_>, u32), String> {
-	let guard = ElectionGuard(
-		cl.nodes
-			.iter()
-			.filter(|n| Some(n.local_node.id) != owner)
-			.map(|n| &n.raft)
-			.collect(),
-	);
-	for raft in &guard.0 {
-		raft.runtime_config().elect(false);
-	}
 	let establish = async {
-		for raft in &guard.0 {
-			raft.with_raft_state(|_| ())
-				.await
-				.map_err(|e| format!("election barrier: {e}"))?;
-		}
+		let guard = guard_members(cl, owner).await?;
 		let mut prior = None;
 		let mut since = Instant::now();
 		loop {
@@ -100,16 +121,70 @@ pub(super) async fn pin(
 					));
 				}
 				if since.elapsed() >= stable {
-					return Ok(slot);
+					return Ok((guard, slot));
 				}
 			}
 			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 		}
 	};
-	let slot = time_advance::within(deadline, "establish setup leader", establish)
+	time_advance::within(deadline, "establish setup leader", establish)
 		.await
-		.map_err(|e| format!("setup not constructed: {e}; {:?}", views(cl)))??;
-	Ok((guard, slot))
+		.map_err(|e| format!("setup not constructed: {e}; {:?}", views(cl)))?
+}
+
+type LeaderVote = (u32, Vote<u32>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum SchemaStep {
+	Acquiring(LeaderVote),
+	Released(Option<LeaderVote>),
+	Accepted(LeaderVote),
+}
+
+/// Only observations may repeat. Once the schema submission starts its result
+/// is final, including a redirect or an ambiguous timeout.
+async fn submit_schema_once<G, O, A, S>(
+	deadline: Instant,
+	steps: &mut Vec<SchemaStep>,
+	mut observe: impl FnMut() -> O,
+	mut acquire: impl FnMut() -> A,
+	submit: impl FnOnce(u32) -> S,
+) -> Result<u32, String>
+where
+	O: std::future::Future<Output = Option<LeaderVote>>,
+	A: std::future::Future<Output = Result<G, String>>,
+	S: std::future::Future<Output = Result<(), String>>,
+{
+	let establish = async {
+		loop {
+			let Some(observed) = observe().await else {
+				tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+				continue;
+			};
+			steps.push(SchemaStep::Acquiring(observed));
+			let guard = acquire().await?;
+			let guarded = observe().await;
+			if guarded == Some(observed) {
+				steps.push(SchemaStep::Accepted(observed));
+				return Ok::<_, String>((guard, observed.0));
+			}
+			drop(guard);
+			steps.push(SchemaStep::Released(guarded));
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	};
+	let (guard, slot) = time_advance::within(deadline, "no agreed guarded leader", establish)
+		.await
+		.map_err(|e| format!("setup not constructed: {e}"))??;
+	if Instant::now() >= deadline {
+		return Err("setup not constructed: deadline before submission".into());
+	}
+	let result = time_advance::within(deadline, "schema Create", submit(slot))
+		.await
+		.map_err(|e| format!("setup not constructed: uncertain schema submission: {e}"))?;
+	result?;
+	drop(guard);
+	Ok(slot)
 }
 
 /// Submit the fixture's schema once at an established leader, then verify its
@@ -119,36 +194,39 @@ pub(super) async fn create_table(
 	descriptor: &TableSchemaDescriptor,
 	deadline: Instant,
 ) -> u32 {
-	let (elections, leader) = pin(cluster, None, std::time::Duration::ZERO, deadline)
-		.await
-		.unwrap();
-	let create =
-		cluster
-			.node(leader)
-			.raft
-			.client_write(crate::consensus::WendelonRequest::SchemaUpdate(
-				schema_update(descriptor),
-			));
-	let submitted = time_advance::within(deadline, "schema Create", create)
-		.await
-		.unwrap_or_else(|e| {
-			panic!(
-				"setup not constructed: uncertain schema submission: {e}; {:?}",
-				views(cluster)
-			)
-		})
-		.unwrap_or_else(|e| {
-			panic!(
-				"setup not constructed: uncertain schema submission: {e:?}; {:?}",
-				views(cluster)
-			)
-		});
-	assert_eq!(
-		submitted.data,
-		crate::consensus::WendelonResponse::Success,
-		"schema Create application response"
+	// All callers enter with ordinary runtime elections enabled. The Raft config
+	// records the construction setting; the runtime handle has no getter.
+	assert!(
+		cluster.nodes.iter().all(|n| n.raft.config().enable_elect),
+		"setup not constructed: elections disabled by configuration"
 	);
-	drop(elections);
+	let mut steps = Vec::new();
+	let leader = submit_schema_once(
+		deadline,
+		&mut steps,
+		|| agreed(cluster),
+		|| guard_members(cluster, None),
+		|slot| async move {
+			let response = cluster
+				.node(slot)
+				.raft
+				.client_write(crate::consensus::WendelonRequest::SchemaUpdate(
+					schema_update(descriptor),
+				))
+				.await
+				.map_err(|e| {
+					format!("setup not constructed: uncertain schema submission: {e:?}")
+				})?;
+			assert_eq!(
+				response.data,
+				crate::consensus::WendelonResponse::Success,
+				"schema Create application response"
+			);
+			Ok(())
+		},
+	)
+	.await
+	.unwrap_or_else(|e| panic!("{e}; schema setup {steps:?}; {:?}", views(cluster)));
 	until_settled(cluster, descriptor).await;
 	let applied_by = tokio::time::Instant::now() + BOUND;
 	for node in &cluster.nodes {
@@ -236,6 +314,131 @@ async fn an_observed_new_leader_disqualifies_the_previous_gc_owner_at_setup() {
 		Ok(_) => panic!("the previous owner passed the leadership recheck"),
 	}
 	for node in cl.nodes {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
+	}
+}
+
+/// K8. The scripted clock controls the observation order and the deadline. The
+/// election guard and the single-submission path are the ones used by create_table.
+#[tokio::test(start_paused = true)]
+async fn schema_setup_rechecks_the_vote_and_restores_elections_before_retry_or_timeout() {
+	use std::collections::VecDeque;
+	use std::sync::Mutex;
+
+	let a = (41, Vote::new_committed(2, 41));
+	let b = (43, Vote::new_committed(3, 43));
+	let newer_a = (41, Vote::new_committed(4, 41));
+	for (name, samples, block_barrier, expected_steps, expected_setters, expected_slot) in [
+		(
+			"leader lost between observations",
+			vec![
+				(true, None),
+				(true, Some(a)),
+				(false, None),
+				(true, Some(b)),
+				(false, Some(b)),
+			],
+			false,
+			vec![
+				SchemaStep::Acquiring(a),
+				SchemaStep::Released(None),
+				SchemaStep::Acquiring(b),
+				SchemaStep::Accepted(b),
+			],
+			vec![false, true, false, true],
+			Some(43),
+		),
+		("no elected leader", vec![], false, vec![], vec![], None),
+		(
+			"deadline while waiting for the election barrier",
+			vec![(true, Some(a))],
+			true,
+			vec![SchemaStep::Acquiring(a)],
+			vec![false, true],
+			None,
+		),
+		(
+			"same slot but newer committed vote",
+			vec![
+				(true, Some(a)),
+				(false, Some(newer_a)),
+				(true, Some(newer_a)),
+				(false, Some(newer_a)),
+			],
+			false,
+			vec![
+				SchemaStep::Acquiring(a),
+				SchemaStep::Released(Some(newer_a)),
+				SchemaStep::Acquiring(newer_a),
+				SchemaStep::Accepted(newer_a),
+			],
+			vec![false, true, false, true],
+			Some(41),
+		),
+	] {
+		let setters = Mutex::new(Vec::new());
+		let mut steps = Vec::new();
+		let mut submissions = Vec::new();
+		let mut samples = VecDeque::from(samples);
+		let result = submit_schema_once(
+			Instant::now() + std::time::Duration::from_millis(250),
+			&mut steps,
+			|| {
+				let (ordinary, observed) = samples.pop_front().unwrap_or((true, None));
+				assert_eq!(
+					setters.lock().unwrap().last().copied().unwrap_or(true),
+					ordinary,
+					"{name}: election setting when observing {observed:?}"
+				);
+				std::future::ready(observed)
+			},
+			|| {
+				guard_all(|on| setters.lock().unwrap().push(on), async {
+					if block_barrier {
+						std::future::pending::<()>().await;
+					}
+					Ok(())
+				})
+			},
+			|slot| {
+				assert_eq!(
+					setters.lock().unwrap().last(),
+					Some(&false),
+					"{name}: guarded submission"
+				);
+				submissions.push(slot);
+				std::future::ready(Ok(()))
+			},
+		)
+		.await;
+		if let Some(slot) = expected_slot {
+			assert_eq!(result, Ok(slot), "{name}");
+		} else {
+			assert!(
+				result.unwrap_err().contains("no agreed guarded leader"),
+				"{name}"
+			);
+		}
+		assert!(samples.is_empty(), "{name}: unused scripted observation");
+		assert_eq!(steps, expected_steps, "{name}");
+		assert_eq!(*setters.lock().unwrap(), expected_setters, "{name}");
+		assert_eq!(
+			submissions,
+			expected_slot.into_iter().collect::<Vec<_>>(),
+			"{name}"
+		);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_first_schema_can_be_created_directly_after_cluster_start() {
+	let cluster = Cluster::start().await;
+	let slot = create_table(&cluster, &descriptor(), Instant::now() + BOUND).await;
+	assert!(NODES.contains(&slot));
+	for node in cluster.nodes {
 		tokio::time::timeout(BOUND, node.shutdown())
 			.await
 			.unwrap()
