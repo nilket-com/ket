@@ -5201,15 +5201,22 @@ async fn an_orderly_close_waits_for_a_held_certified_lsm_step_and_records_clean(
 	}
 }
 
-/// ADR 0745, the reproduced defect (ADR 0706's fixture and step): the certified LSM step is
-/// released and publishes with exactly the obsolete versions elided; the leader's GC is held at
-/// its disposal entry for a delete-pending input; the leader closes in order and records clean.
-/// The reopen succeeds; a read before recovery is exact or refused retryably; after the ordinary
-/// recovery reads are exact everywhere, every winner is stored once and the obsolete versions
-/// are gone; a second close and reopen answer the same.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_reopens_and_recovers()
-{
+/// What `close_with_the_leaders_gc_held` leaves: the cluster with its owner closed, the
+/// owner's interrupted GC removal as its store recorded it, and what reads must find.
+struct HeldGcClose {
+	cluster: Cluster,
+	owner: u32,
+	descriptor: TableSchemaDescriptor,
+	expected: Expected,
+	obsolete: [(crate::schema::Identity, HybridTimestamp); 3],
+	winners: [(crate::schema::Identity, HybridTimestamp); 2],
+	intents: Vec<crate::storage::index::LsmInstallIntent>,
+}
+
+/// ADR 0745's set-up (ADR 0706's fixture and step): the certified LSM step is released and
+/// publishes with exactly the obsolete versions elided; the leader's GC is held at its disposal
+/// entry for a delete-pending input; the leader closes in order and records clean.
+async fn close_with_the_leaders_gc_held() -> HeldGcClose {
 	use crate::network::data_server::child_writes::{HeldStepOutcome, PauseStage};
 	use std::sync::atomic::Ordering::Release;
 	let (mut cluster, leader, descriptor) = ready().await;
@@ -5360,48 +5367,353 @@ async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_re
 			durable.lsm_runs
 		);
 	}
+	let intents = durable.lsm_install_intents.clone();
 	drop((durable, leader_slab));
 	assert!(
 		cluster.close(leader).await,
 		"the close recorded a clean shutdown"
 	);
 	drop(gc_hold);
+	HeldGcClose {
+		cluster,
+		owner: leader,
+		descriptor,
+		expected,
+		obsolete,
+		winners,
+		intents,
+	}
+}
+
+/// One phase of a bounded wait (Codex 01a239f9): every sample, its awaited work included, is
+/// taken within the phase's one `deadline` and observed before it (`time_advance::within`), and
+/// only an in-time sample that `done` accepts is success. A failure says whether any in-time
+/// sample was taken, and gives the last one.
+async fn phase_within<T: std::fmt::Debug, Fut: std::future::Future<Output = T>>(
+	deadline: tokio::time::Instant,
+	what: &str,
+	mut sample: impl FnMut() -> Fut,
+	done: impl Fn(&T) -> bool,
+) -> Result<T, String> {
+	let mut last = None;
+	loop {
+		match time_advance::within(deadline, what, sample()).await {
+			Ok(value) if done(&value) => return Ok(value),
+			Ok(value) => last = Some(value),
+			Err(expired) => {
+				return Err(match last {
+					None => format!("{expired}; no in-time sample"),
+					Some(last) => format!("{expired}; last in-time sample {last:?}"),
+				});
+			}
+		}
+		let next = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+		tokio::time::sleep_until(next.min(deadline)).await;
+	}
+}
+
+/// The phase wait refuses a success it observes after its deadline, from awaited work that
+/// finishes late and from work that is ready at once after expiry, and says so; an in-time
+/// success passes, and an in-time sample that never succeeds is reported as the last one.
+#[tokio::test]
+async fn a_phase_wait_takes_only_an_in_time_success() {
+	let short = std::time::Duration::from_millis(200);
+	let late = phase_within(
+		tokio::time::Instant::now() + short,
+		"a late snapshot",
+		|| async {
+			tokio::time::sleep(short * 2).await;
+			true
+		},
+		|done| *done,
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		late.contains("a late snapshot: not done by its deadline; no in-time sample"),
+		"{late}"
+	);
+	let state = tokio::sync::RwLock::new(false);
+	let guard = state.write().await;
+	let lock = &state;
+	let held = phase_within(
+		tokio::time::Instant::now() + short,
+		"a held state lock",
+		move || async move { *lock.read().await },
+		|done| *done,
+	)
+	.await;
+	drop(guard);
+	assert!(held.unwrap_err().contains("no in-time sample"));
+	let expired = tokio::time::Instant::now();
+	tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+	let ready = phase_within(expired, "a ready sample", || async { true }, |done| *done)
+		.await
+		.unwrap_err();
+	assert!(
+		ready.contains("after its deadline") || ready.contains("not done by its deadline"),
+		"{ready}"
+	);
+	let never = phase_within(
+		tokio::time::Instant::now() + short,
+		"a pending removal",
+		|| async { vec![7] },
+		|now| now.is_empty(),
+	)
+	.await
+	.unwrap_err();
+	assert!(never.contains("last in-time sample [7]"), "{never}");
+	assert_eq!(
+		phase_within(
+			tokio::time::Instant::now() + short,
+			"an in-time success",
+			|| async { 3 },
+			|value| *value == 3,
+		)
+		.await,
+		Ok(3)
+	);
+}
+
+/// One reading of the leader's slot, without waiting: `Cluster::leader`'s lookup, for a wait that
+/// carries its own deadline.
+async fn leader_slot_now(cluster: &Cluster) -> Option<u32> {
+	let leader = cluster.nodes[0].raft.current_leader().await?;
+	cluster.nodes[0]
+		.state_machine
+		.read_state(move |state| {
+			crate::consensus::decisions::instances::slot_of(state, leader).ok()
+		})
+		.await
+}
+
+/// A read before recovery: exact, or refused retryably with nothing in it. Prints what it answered.
+async fn early_read(
+	cluster: &Cluster,
+	owner: u32,
+	descriptor: &TableSchemaDescriptor,
+	expected: &Expected,
+	round: &str,
+) {
+	let early = read_at(cluster, owner, descriptor).await;
+	eprintln!(
+		"{round}: early read {:?}, {} batches",
+		early.status,
+		early.batches.len()
+	);
+	match early.status {
+		Some(crate::schema::ReadStatus::OK) => {
+			assert_eq!(answered(&early), *expected, "{round}: an early read")
+		}
+		Some(crate::schema::ReadStatus::BACKPRESSURED) => {
+			assert!(early.batches.is_empty(), "{round}: {early:?}")
+		}
+		other => panic!("{round}: an early read answered {other:?}: {early:?}"),
+	}
+}
+
+/// A member's Raft role as its own metrics report it: state, term, the leader's instance.
+fn raft_role(cluster: &Cluster, id: u32) -> (openraft::ServerState, u64, Option<u32>) {
+	let metrics = cluster.node(id).raft.metrics().borrow().clone();
+	(metrics.state, metrics.current_term, metrics.current_leader)
+}
+
+/// ADR 0745, the reproduced defect (ADR 0706's fixture and step), with the owner's role made
+/// explicit (Codex 01a239c1, 01a239ec; ADR 0697 §6 step 4, §9.2). The certified LSM step is
+/// released and publishes with exactly the obsolete versions elided; the leader's GC is held at
+/// its disposal entry for a delete-pending input; the leader closes in order and records clean.
+/// Another member leads before the owner reopens. The reopen succeeds; a read before recovery
+/// is exact or refused retryably. Following that member's instance in one term, the owner keeps
+/// exactly the interrupted removal and its store reports `AwaitingLeadership`. Elected, it leads
+/// and its ordinary services resolve the removal under that leadership; reads are then exact
+/// everywhere, every winner is stored once and the obsolete versions are gone; a second close
+/// and reopen answer the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_reopens_and_recovers()
+{
+	use crate::metrics::observability::ReadinessReporter;
+	use openraft::ServerState::{Follower, Leader};
+	let HeldGcClose {
+		mut cluster,
+		owner,
+		descriptor,
+		expected,
+		obsolete,
+		winners,
+		intents,
+	} = close_with_the_leaders_gc_held().await;
+	let phase = || tokio::time::Instant::now() + BOUND;
+	let cl = &cluster;
+
+	// Another member leads before the owner reopens.
+	let other = phase_within(
+		phase(),
+		"another member leads",
+		move || leader_slot_now(cl),
+		|leader| leader.is_some_and(|leader| leader != owner),
+	)
+	.await
+	.unwrap_or_else(|failure| panic!("no other member led after the owner closed: {failure}"))
+	.unwrap();
+	let other_instance = cluster.node(other).raft.metrics().borrow().id;
+	cluster.reopen(owner).await;
+	assert!(
+		!cluster.node(owner).recovered_after_unclean_shutdown(),
+		"the first reopen: a clean close, no recovery"
+	);
+	let cl = &cluster;
+	let owner_instance = cl.node(owner).raft.metrics().borrow().id;
+	// The owner follows that member's instance.
+	let following = phase_within(
+		phase(),
+		"the owner follows",
+		move || async move { raft_role(cl, owner) },
+		|role| role.0 == Follower && role.2 == Some(other_instance),
+	)
+	.await
+	.unwrap_or_else(|failure| {
+		panic!("the reopened owner never followed {other} ({other_instance}): {failure}")
+	});
+	eprintln!("owner {owner} ({owner_instance}) following {following:?}");
+	early_read(cl, owner, &descriptor, &expected, "the first reopen").await;
+	let restarted = cl.node(owner).slab.clone();
+	let store = &restarted;
+	// Following: the same removal stands, and the store says what it waits for. The whole
+	// follower observation is one phase.
+	let deadline = phase();
+	phase_within(
+		deadline,
+		"the following owner's store reason",
+		move || async move {
+			(
+				store.tier_authority_readiness_reason(),
+				raft_role(cl, owner),
+			)
+		},
+		|(reason, _)| reason.as_deref() == Some("AwaitingLeadership"),
+	)
+	.await
+	.unwrap_or_else(|failure| {
+		panic!("the following owner never reported AwaitingLeadership: {failure}")
+	});
+	let readiness = time_advance::within(
+		deadline,
+		"the following owner's node readiness",
+		cl.node(owner).readiness_reporter().snapshot(),
+	)
+	.await
+	.unwrap_or_else(|failure| panic!("{failure}"))
+	.degraded_reason;
+	eprintln!("owner {owner} following: node readiness {readiness:?}");
+	assert!(
+		readiness.is_some(),
+		"a following owner with a removal is not ready"
+	);
+	let held = time_advance::within(
+		deadline,
+		"the following owner's durable intents",
+		store.durable_index_snapshot_for_test(),
+	)
+	.await
+	.unwrap_or_else(|failure| panic!("{failure}"))
+	.lsm_install_intents;
+	assert_eq!(
+		held, intents,
+		"the following owner keeps exactly the interrupted removal"
+	);
+	assert_eq!(
+		store.tier_authority_readiness_reason().as_deref(),
+		Some("AwaitingLeadership")
+	);
+	assert_eq!(
+		raft_role(cl, owner),
+		following,
+		"premise: the owner followed the same instance in the same term throughout"
+	);
+	assert!(
+		tokio::time::Instant::now() <= deadline,
+		"the follower observation outlasted its phase"
+	);
+
+	// Elected, it leads; its ordinary services resolve the removal under that leadership.
+	let deadline = phase();
+	time_advance::within(
+		deadline,
+		"the election",
+		cl.node(owner).raft.trigger().elect(),
+	)
+	.await
+	.unwrap_or_else(|failure| panic!("{failure}"))
+	.unwrap();
+	let (leading, _) = phase_within(
+		deadline,
+		"the owner leads",
+		move || async move { (raft_role(cl, owner), leader_slot_now(cl).await) },
+		|(role, slot)| role.0 == Leader && role.2 == Some(owner_instance) && *slot == Some(owner),
+	)
+	.await
+	.unwrap_or_else(|failure| panic!("the owner never led: {failure}"));
+	eprintln!("owner {owner} leading {leading:?}");
+	let recorded = &intents;
+	let (resolved_under, _, _) = phase_within(
+		phase(),
+		"the removal resolves",
+		move || async move {
+			let ops = match store.require_op_index() {
+				Ok(index) => index.load_op_intents().await.map(|ops| format!("{ops:?}")),
+				Err(error) => Err(error),
+			};
+			let now = store
+				.durable_index_snapshot_for_test()
+				.await
+				.lsm_install_intents;
+			(
+				raft_role(cl, owner),
+				now,
+				(store.tier_authority_readiness_reason(), ops),
+			)
+		},
+		|(role, now, _)| {
+			assert_eq!(
+				*role,
+				leading,
+				"the leadership premise was lost before the removal resolved; remaining intents \
+				 are the recorded ones: {}; {now:?}",
+				now == recorded
+			);
+			now.is_empty()
+		},
+	)
+	.await
+	.unwrap_or_else(|failure| {
+		panic!("the removal stayed pending under confirmed leadership {leading:?}: {failure}")
+	});
+	eprintln!("owner {owner}: the removal resolved while leading {resolved_under:?}");
+	drop(restarted);
 	for round in ["the first reopen", "the second reopen"] {
-		cluster.reopen(leader).await;
-		assert!(
-			!cluster.node(leader).recovered_after_unclean_shutdown(),
-			"{round}: a clean close, no recovery"
-		);
-		// Before recovery: exact, or refused retryably with nothing in it.
-		let early = read_at(&cluster, leader, &descriptor).await;
-		match early.status {
-			Some(crate::schema::ReadStatus::OK) => {
-				assert_eq!(answered(&early), expected, "{round}: an early read")
-			}
-			Some(crate::schema::ReadStatus::BACKPRESSURED) => {
-				assert!(early.batches.is_empty(), "{round}: {early:?}")
-			}
-			other => panic!("{round}: an early read answered {other:?}: {early:?}"),
+		if round == "the second reopen" {
+			assert!(cluster.close(owner).await, "the second close is clean");
+			cluster.reopen(owner).await;
+			assert!(
+				!cluster.node(owner).recovered_after_unclean_shutdown(),
+				"{round}: a clean close, no recovery"
+			);
+			early_read(&cluster, owner, &descriptor, &expected, round).await;
 		}
 		until_settled(&cluster, &descriptor).await;
-		let restarted = cluster.node(leader).slab.clone();
-		let bound = tokio::time::Instant::now() + BOUND;
-		while !restarted
-			.durable_index_snapshot_for_test()
-			.await
-			.lsm_install_intents
-			.is_empty()
-		{
-			assert!(
-				tokio::time::Instant::now() < bound,
-				"{round}: the GC removal never resolved"
-			);
-			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-		}
+		let restarted = cluster.node(owner).slab.clone();
+		assert!(
+			restarted
+				.durable_index_snapshot_for_test()
+				.await
+				.lsm_install_intents
+				.is_empty(),
+			"{round}: nothing left to resolve"
+		);
 		assert_eq!(
-			cluster.read_once_validated(leader, &descriptor).await,
+			cluster.read_once_validated(owner, &descriptor).await,
 			expected,
-			"{round}: at the leader"
+			"{round}: at the owner"
 		);
 		expect_everywhere(&cluster, &descriptor, &expected, round).await;
 		assert_eq!(stored(&restarted, &obsolete), [0, 0, 0], "{round}: elided");
@@ -5410,10 +5722,12 @@ async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_re
 			[1, 1],
 			"{round}: every winner once"
 		);
+		assert_eq!(
+			restarted.tier_authority_readiness_reason(),
+			None,
+			"{round}: the store's fence has cleared"
+		);
 		drop(restarted);
-		if round == "the first reopen" {
-			assert!(cluster.close(leader).await, "the second close is clean");
-		}
 	}
 	for node in cluster.nodes {
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
