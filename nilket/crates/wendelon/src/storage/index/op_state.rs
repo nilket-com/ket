@@ -1068,6 +1068,11 @@ enum HandoffEvidence {
 
 impl PersistentLocalIndex {
 	#[cfg(test)]
+	pub(crate) fn op_held_for_test(&self, sequence: u64) -> bool {
+		self.live_ops.contains(&sequence)
+	}
+
+	#[cfg(test)]
 	pub(crate) fn cut_next_run_publication(&self, cut: OpTxnCut) {
 		*self.run_publication_cut.lock().unwrap() = Some(cut);
 	}

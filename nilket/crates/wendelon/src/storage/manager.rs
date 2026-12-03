@@ -259,7 +259,7 @@ pub use slab_file_quarantine::{
 mod pause_hooks;
 mod query_tails;
 #[cfg(test)]
-pub(crate) use pause_hooks::{GcSweepCut, LsmPublicationForTest};
+pub(crate) use pause_hooks::{GcSweepCut, LsmPublicationForTest, fence_tests};
 pub(crate) use query_tails::QueryTails;
 #[cfg(test)]
 use tiered_io::build_tiered_object_metadata;

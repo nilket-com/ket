@@ -2064,6 +2064,10 @@ impl SlabManager {
 			}
 		}
 		drop(lease);
-		self.release_resolved_op_fence().await
+		self.release_resolved_op_fence(
+			#[cfg(test)]
+			"hand_off_rejected_tier_op",
+		)
+		.await
 	}
 }

@@ -1,0 +1,425 @@
+use super::*;
+use crate::storage::manager::fence_tests::{Outcome, observe};
+use tokio::time::Instant;
+
+pub(super) async fn fail_with_observation<F: Future<Output = String> + Send + 'static>(
+	message: String,
+	started: Instant,
+	deadline: Instant,
+	observer: impl FnOnce(tokio::sync::watch::Sender<String>) -> F + Send + 'static,
+) -> ! {
+	let end = deadline.min(started + Duration::from_secs(30));
+	let mut tasks = tokio::task::JoinSet::new();
+	let (checkpoint, latest) = tokio::sync::watch::channel(String::new());
+	let result = if end.saturating_duration_since(Instant::now()) < Duration::from_millis(1) {
+		Err("no time left".to_owned())
+	} else {
+		tasks.spawn(async move { observer(checkpoint).await });
+		match tokio::time::timeout_at(end, tasks.join_next()).await {
+			Ok(Some(Ok(report))) if Instant::now() < end => Ok(report),
+			Ok(Some(Ok(_))) => Err("observer completed after the deadline".into()),
+			Ok(Some(Err(error))) if error.is_panic() => Err(format!("observer panicked: {error}")),
+			Ok(other) => Err(format!("observer did not finish: {other:?}")),
+			Err(_) => Err("observer timed out".into()),
+		}
+	};
+	let report = result.unwrap_or_else(|why| {
+		format!(
+			"incomplete: {why}; remaining at Fail {:?}, observed for {:?}\n{}",
+			deadline.saturating_duration_since(started),
+			started.elapsed(),
+			latest.borrow()
+		)
+	});
+	panic!("{message}\n{report}")
+}
+
+#[tokio::test(start_paused = true)]
+async fn dc283_the_original_failure_survives_an_incomplete_observation() {
+	const ORIGINAL: &str = "the startup GC obligations []: an obstruction outside the restart's GC obligations: readiness \"UnresolvedOpIntent\", pending false";
+	for mode in ["observer panicked", "observer timed out", "no time left"] {
+		let now = Instant::now();
+		let end = if mode == "no time left" {
+			now
+		} else {
+			now + Duration::from_millis(50)
+		};
+		let err = tokio::spawn(fail_with_observation(
+			ORIGINAL.into(),
+			now,
+			end,
+			move |checkpoint| async move {
+				checkpoint.send_replace("prior observation".into());
+				if mode == "observer timed out" {
+					std::future::pending::<()>().await;
+				}
+				panic!("secondary fault")
+			},
+		))
+		.await
+		.unwrap_err()
+		.into_panic();
+		let message = err.downcast_ref::<String>().expect("formatted panic");
+		eprintln!("DC283 C4 {message}");
+		let (original, appended) = message.split_once('\n').unwrap();
+		assert_eq!(original, ORIGINAL);
+		assert!(
+			appended.starts_with(&format!("incomplete: {mode}")),
+			"{message}"
+		);
+		assert_eq!(
+			appended.contains("prior observation"),
+			mode != "no time left"
+		);
+	}
+}
+
+/// DC-283 targeted real-reopen control (test-only; one run; a witness, not a fix). The node's
+/// own GC sweep runs as in DC-259 until a removal's run is durably dropped (progress
+/// `RunDropped`, its linked LSM intent completed) and held there, before the manifest is told,
+/// by the existing run-drop pause. The node's tasks are aborted, the hold is released (it
+/// lives in the detached disposal, which the abort does not drop, and holds the canonical
+/// lease), the node shuts down the harness's way, and a fresh node reopens on the same store.
+/// The same-store release check must record the actual clearance. All confirmed rows
+/// must still be readable after the ordinary driver resolves the fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_a_gc_removal_held_after_its_run_drop_reopens_and_its_fence_resolves_or_stays() {
+	// DC-259's declared bound (`a_gc_step_cut_at_restart_is_resolved_after_reopen`).
+	const BOUND: Duration = Duration::from_secs(240);
+	let deadline = tokio::time::Instant::now() + BOUND;
+	let mut slot = None;
+	let mut held_release = None;
+	let outcome = dc283_case(deadline, &mut slot, &mut held_release).await;
+	if let Err(why) = outcome {
+		// The original outcome first; cleanup is bounded on its own.
+		eprintln!("DC283-W {why}");
+		if let Some(node) = slot.as_ref() {
+			node.handles.abort();
+		}
+		if let Some(release) = held_release.take() {
+			// A still-held run drop keeps the canonical lease; after the abort, let it go
+			// before the shutdown.
+			release.close();
+		}
+		if let Some(node) = slot.take() {
+			let cleanup =
+				tokio::time::timeout(Duration::from_secs(30), shutdown_lease_node(node)).await;
+			eprintln!("DC283-W cleanup after the failure: {cleanup:?}");
+		}
+		panic!("DC283-W {why}");
+	}
+}
+
+async fn dc283_case(
+	deadline: tokio::time::Instant,
+	slot: &mut Option<WendelonNode>,
+	held_release: &mut Option<std::sync::Arc<tokio::sync::Semaphore>>,
+) -> Result<(), String> {
+	use crate::consensus::slab_ops::SlabCommand;
+	use crate::storage::index::{LoadedOp, OpProgress};
+	use crate::storage::manager::GcSweepCut;
+	let setup = |why: String| format!("SETUP: {why}");
+	// One loaded op's local state, for printing and comparison.
+	let state_of = |op: &LoadedOp| {
+		let state = match op {
+			LoadedOp::Submittable(_) => "Submittable",
+			LoadedOp::Reserved(_) => "Reserved",
+		};
+		format!("{state} progress {:?}", op.progress())
+	};
+	let dir = bootstrap_tempdir("dc283-gc-run-dropped");
+	let mut cfg = NodeBootstrapConfig::dev(38, dir.to_path_buf(), "127.0.0.1:0".into());
+	cfg.slab_max_bytes = 8 * 1024;
+	let node = dc259_within(
+		deadline,
+		"bootstrap",
+		WendelonNode::bootstrap_single_node(cfg.clone()),
+	)
+	.await?
+	.map_err(|error| format!("FAILED: bootstrap: {error}"))?;
+	let node = slot.insert(node);
+	while dc259_within(deadline, "leadership", node.raft.current_leader()).await?
+		!= Some(node.local_node.id)
+	{
+		dc259_within(
+			deadline,
+			"leadership",
+			tokio::time::sleep(Duration::from_millis(20)),
+		)
+		.await?;
+	}
+	dc259_within(
+		deadline,
+		"lease refresh",
+		node.data_server
+			.refresh_leases_once(&node.ring, &*node.clock, 600_000),
+	)
+	.await?;
+	let descriptor = typed_table_descriptor();
+	dc259_within(
+		deadline,
+		"schema",
+		node.raft
+			.client_write(WendelonRequest::SchemaUpdate(typed_table_schema_update(
+				&descriptor,
+			))),
+	)
+	.await?
+	.map_err(|error| format!("FAILED: schema: {error}"))?;
+	node.slab.record_lsm_publication_evidence_for_test();
+	let (entered, release) = node
+		.slab
+		.hold_gc_sweep_at_for_test(GcSweepCut::AfterRunDropped);
+	*held_release = Some(release.clone());
+
+	// The node's own compaction and GC run until a removal's run drop is held. The held
+	// disposal keeps the canonical lease, so a write in flight when it is reached may not
+	// finish: it is abandoned, and its row is neither expected nor excluded.
+	let mut expected = std::collections::BTreeMap::new();
+	let mut uncertain = None;
+	let mut as_of = hlc(1, 0, 1);
+	let mut id = 0_i64;
+	while entered.try_acquire().is_err() {
+		id += 1;
+		let name = format!("value-{id}-{}", "x".repeat(256));
+		let batch = typed_table_batch_with_names(vec![(id, name.as_str())]);
+		let mut meta = typed_table_meta(&descriptor, batch.num_rows());
+		meta.parent_write_id.sequence_no = 10_000 + id as u64;
+		let what = format!("write {id} (the sweep has not reached AfterRunDropped)");
+		let written = tokio::select! {
+			biased;
+			_ = entered.acquire() => None,
+			written = dc259_within(deadline, &what, node.data_server.table_write(meta, batch)) => {
+				Some(written?)
+			}
+		};
+		let Some(written) = written else {
+			uncertain = Some((id, name));
+			break;
+		};
+		let (written, _) = written.map_err(|error| format!("FAILED: write {id}: {error}"))?;
+		if written.write.status != WriteStatus::OK {
+			return Err(format!("FAILED: write {id}: {written:?}"));
+		}
+		as_of = written.write.commit_hlc;
+		expected.insert(id, name);
+		dc259_within(
+			deadline,
+			"write pacing",
+			tokio::time::sleep(Duration::from_millis(5)),
+		)
+		.await?;
+	}
+	eprintln!(
+		"DC283-W held after {} confirmed writes; abandoned in flight: {:?}",
+		expected.len(),
+		uncertain.as_ref().map(|(id, _)| *id)
+	);
+
+	// Setup, from the durable index only (the held disposal keeps the canonical lease, so no
+	// ring read is made while held): exactly one GC removal is at `RunDropped`, its own
+	// progress row says so, and no durable LSM intent is linked to its job or op.
+	let index = node
+		.slab
+		.persistent_index()
+		.ok_or_else(|| setup("no index".into()))?;
+	let loaded = dc259_within(deadline, "the loaded ops", index.load_op_intents())
+		.await?
+		.map_err(|error| format!("FAILED: the loaded ops: {error}"))?;
+	let dropped: Vec<LoadedOp> = loaded
+		.iter()
+		.filter(|op| {
+			matches!(op.command(), SlabCommand::GcRemove(_))
+				&& matches!(op.progress(), Some(OpProgress::RunDropped(_)))
+		})
+		.cloned()
+		.collect();
+	let [held] = dropped.as_slice() else {
+		return Err(setup(format!(
+			"not exactly one GC removal at RunDropped while held: {:?}",
+			loaded
+				.iter()
+				.map(|op| (op.key(), state_of(op)))
+				.collect::<Vec<_>>()
+		)));
+	};
+	let held = held.clone();
+	let SlabCommand::GcRemove(remove) = held.command().clone() else {
+		return Err(setup("the held op is not a GC removal".into()));
+	};
+	let key = held.key();
+	let job = remove.job_id;
+	let slab_id = remove.slab.local_id();
+	let progress = dc259_within(
+		deadline,
+		"the removal's progress",
+		index.op_progress(key.op_seq),
+	)
+	.await?
+	.map_err(|error| format!("FAILED: the removal's progress: {error}"))?;
+	if !matches!(progress, Some(OpProgress::RunDropped(_))) {
+		return Err(setup(format!(
+			"op {key:?} (job {job:?}): durable progress {progress:?}, not RunDropped"
+		)));
+	}
+	let linked: Vec<_> = dc259_within(
+		deadline,
+		"the durable snapshot",
+		node.slab.durable_index_snapshot_for_test(),
+	)
+	.await?
+	.lsm_install_intents
+	.into_iter()
+	.filter(|intent| intent.commit.job_id == job || intent.ops.contains(&key))
+	.map(|intent| (intent.commit.job_id, intent.kind, intent.phase, intent.ops))
+	.collect();
+	if !linked.is_empty() {
+		return Err(setup(format!(
+			"op {key:?} (job {job:?}) still has durable linked LSM intents: {linked:?}"
+		)));
+	}
+	eprintln!(
+		"DC283-W held: job {job:?} slab {:?} op {key:?} loaded {}; durable progress \
+		 {progress:?}; durable linked LSM intents {linked:?}; manifest still names the run {}; \
+		 live readiness {:?}",
+		remove.slab,
+		state_of(&held),
+		node.slab
+			.compaction_manifest_snapshot()
+			.run(slab_id)
+			.is_some(),
+		node.slab.tier_authority_readiness_reason(),
+	);
+	drop(index);
+	drop(loaded);
+	drop(dropped);
+
+	// The restart: the node's tasks aborted first (the sweep goes, and with it any Complete),
+	// then the held disposal released so it gives the canonical lease back (its remaining
+	// steps are in memory), then the harness's shutdown, then a fresh node on the same store.
+	let node = slot.take().expect("the live node");
+	let old_manager = std::sync::Arc::downgrade(&node.slab);
+	node.handles.abort();
+	release.close();
+	*held_release = None;
+	let told_by = std::cmp::min(
+		deadline,
+		tokio::time::Instant::now() + Duration::from_secs(30),
+	);
+	let told = loop {
+		if node
+			.slab
+			.compaction_manifest_snapshot()
+			.run(slab_id)
+			.is_none()
+		{
+			break true;
+		}
+		if tokio::time::Instant::now() >= told_by {
+			break false;
+		}
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	};
+	eprintln!("DC283-W released after the abort; the old manifest dropped the run: {told}");
+	dc259_within(deadline, "the shutdown", shutdown_lease_node(node)).await?;
+	let gone_by = std::cmp::min(
+		deadline,
+		tokio::time::Instant::now() + Duration::from_secs(30),
+	);
+	let gone = loop {
+		if old_manager.strong_count() == 0 {
+			break true;
+		}
+		if tokio::time::Instant::now() >= gone_by {
+			break false;
+		}
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	};
+	eprintln!(
+		"DC283-W shut down; the old manager is dropped: {gone} ({} strong references left)",
+		old_manager.strong_count()
+	);
+	let reopened = dc259_within(
+		deadline,
+		"the reopen",
+		WendelonNode::bootstrap_single_node(cfg),
+	)
+	.await?
+	.map_err(|error| format!("FAILED: the reopen: {error}"))?;
+	let reopened = slot.insert(reopened);
+
+	let open = reopened
+		.slab
+		.startup_op_fence_witness_for_test()
+		.ok_or("missing open witness")?;
+	if !open.fenced
+		|| !open.contributors.iter().any(|row| {
+			row.key == key
+				&& row.command.starts_with("GcRemove ")
+				&& row.progress == format!("{:?}", held.progress())
+		}) {
+		return Err(format!(
+			"open did not record the held RunDropped removal {key:?}: {open:?}"
+		));
+	}
+	let started = tokio::time::Instant::now();
+	let report = observe(&reopened.slab, started, deadline, None).await;
+	eprintln!("DC283 C1 {report}");
+	if report.outcome != Outcome::Cleared || report.clearing_site().is_none() {
+		return Err(format!(
+			"missing observed clearance or its release check: {report}"
+		));
+	}
+	while dc259_within(
+		deadline,
+		"leadership after the reopen",
+		reopened.raft.current_leader(),
+	)
+	.await? != Some(reopened.local_node.id)
+	{
+		dc259_within(
+			deadline,
+			"leadership wait",
+			tokio::time::sleep(Duration::from_millis(20)),
+		)
+		.await?;
+	}
+	dc259_within(
+		deadline,
+		"lease refresh after the reopen",
+		reopened
+			.data_server
+			.refresh_leases_once(&reopened.ring, &*reopened.clock, 600_000),
+	)
+	.await?;
+	let rows = dc259_within(
+		deadline,
+		"the read after resolution",
+		all_rows_through_the_query_path(reopened, &descriptor, as_of),
+	)
+	.await?;
+	let mut with_abandoned = expected.clone();
+	if let Some((id, name)) = &uncertain {
+		with_abandoned.insert(*id, name.clone());
+	}
+	if rows != expected && rows != with_abandoned {
+		return Err(format!(
+			"FAILED: the read after resolution: {} rows, {} expected (abandoned in flight {:?})",
+			rows.len(),
+			expected.len(),
+			uncertain.as_ref().map(|(id, _)| *id)
+		));
+	}
+	eprintln!(
+		"DC283-W read back {} rows exactly as written before the cut",
+		rows.len()
+	);
+	let reopened = slot.take().expect("the reopened node");
+	dc259_within(
+		deadline,
+		"the final shutdown",
+		shutdown_lease_node(reopened),
+	)
+	.await?;
+	Ok(())
+}

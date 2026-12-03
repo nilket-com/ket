@@ -82,7 +82,7 @@ impl GcRemoveReservation {
 /// whose linked intent went with the run: a restart has not re-established that
 /// phase's authority, reserved or not. Any other LSM operation has its linked
 /// intent fencing its own scope, and any other reserved one was never sent.
-fn op_needs_receipt(op: &LoadedOp) -> bool {
+pub(super) fn op_needs_receipt(op: &LoadedOp) -> bool {
 	use crate::storage::index::OpProgress;
 	if matches!(
 		op.progress(),
@@ -111,7 +111,19 @@ impl SlabManager {
 	/// recovery of the rest is ADR 0697 §6.
 	pub(super) async fn fence_unresolved_ops_at_open(&self) -> std::io::Result<()> {
 		if let Some(index) = self.persistent_index.as_deref() {
-			let unresolved = index.load_op_intents().await?.iter().any(op_needs_receipt);
+			let loaded = index.load_op_intents().await?;
+			let unresolved = loaded.iter().any(op_needs_receipt);
+			// DC-283: what this decision read, recorded once; passive.
+			#[cfg(test)]
+			self.record_startup_op_fence_for_test(
+				unresolved,
+				loaded
+					.iter()
+					.filter(|op| op_needs_receipt(op))
+					.map(super::pause_hooks::StartupOpState::of)
+					.collect(),
+				&loaded,
+			);
 			self.tier_authority
 				.unresolved_op_fence
 				.store(unresolved, Ordering::Release);
@@ -129,24 +141,35 @@ impl SlabManager {
 	}
 
 	/// Lift the reopen fence once no such operation remains.
-	pub(crate) async fn release_resolved_op_fence(&self) -> std::io::Result<()> {
-		if self
+	pub(crate) async fn release_resolved_op_fence(
+		&self,
+		#[cfg(test)] site: &'static str,
+	) -> std::io::Result<()> {
+		let bit_before = self
 			.tier_authority
 			.unresolved_op_fence
-			.load(Ordering::Acquire)
-			&& !self
-				.require_op_index()?
-				.load_op_intents()
-				.await?
-				.iter()
-				.any(op_needs_receipt)
-		{
+			.load(Ordering::Acquire);
+		let rows = if bit_before {
+			async { self.require_op_index()?.load_op_intents().await }
+				.await
+				.map(Some)
+		} else {
+			Ok(None)
+		};
+		let clear = matches!(&rows, Ok(Some(loaded)) if !loaded.iter().any(op_needs_receipt));
+		// Serialize only the test record with its store, so a reader that observed
+		// the cleared bit can also retrieve the check that performed the store.
+		#[cfg(test)]
+		let mut trace = self.continuity_test_holds.op_fence_trace.lock().unwrap();
+		if clear {
 			self.tier_authority
 				.unresolved_op_fence
 				.store(false, Ordering::Release);
 			self.tier_authority.notify_publication_change();
 		}
-		Ok(())
+		#[cfg(test)]
+		trace.record(site, bit_before, &rows, clear);
+		rows.map(|_| ())
 	}
 
 	/// Whether an Applied operation's local effects are durable (ADR 0697 §6.1,

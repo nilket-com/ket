@@ -1,6 +1,8 @@
 //! Test-only pause points that let controls observe the index between
 //! the steps of a relocation, a removal, a publication or a read.
 use super::*;
+#[path = "pause_hooks/fence_tests.rs"]
+pub(crate) mod fence_tests;
 
 /// Every armed pause slot of one manager.
 #[derive(Default)]
@@ -753,6 +755,9 @@ pub(crate) enum GcSweepCut {
 	/// R0: the removal's intent is durably stored, before its file identity is read and its
 	/// detached disposal starts.
 	RemovalIntentStored,
+	/// DC-283 R3: the removal's run is durably dropped (progress `RunDropped`, linked intent
+	/// completed), before the manifest is told; the existing run-drop pause, not a sweep cut.
+	AfterRunDropped,
 }
 
 /// DC-259 (test-only): one LSM intent exactly as open seeded it, recorded at open and never
@@ -771,10 +776,82 @@ pub(crate) struct StartupLsmSeed {
 	pub(crate) remove: usize,
 }
 
+/// DC-283 (test-only): one loaded operation, as open's unresolved-op fence read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartupOpState {
+	pub(crate) key: crate::consensus::slab_ops::OpKey,
+	/// The command's variant, with its job and slab where it has them.
+	pub(crate) command: String,
+	/// `Reserved` or `Submittable`.
+	pub(crate) state: &'static str,
+	/// Its durable progress, as `{:?}`.
+	pub(crate) progress: String,
+}
+
+impl StartupOpState {
+	pub(super) fn of(op: &crate::storage::index::LoadedOp) -> Self {
+		use crate::consensus::slab_ops::SlabCommand;
+		use crate::storage::index::LoadedOp;
+		let command = match op.command() {
+			SlabCommand::Tier(tier) => format!("Tier slab {:?}", tier.tier.slab),
+			SlabCommand::Retire(retire) => format!("Retire slab {:?}", retire.slab),
+			SlabCommand::Compaction(commit) => format!("Compaction job {:?}", commit.job_id),
+			SlabCommand::GcRemove(remove) => format!(
+				"GcRemove job {:?} slab {:?} expected_run {:?}",
+				remove.job_id, remove.slab, remove.expected_run
+			),
+			SlabCommand::Claim(claim) => {
+				format!("Claim job {:?} slab {:?}", claim.job_id, claim.slab)
+			}
+			SlabCommand::Complete(complete) => {
+				format!(
+					"Complete job {:?} slab {:?}",
+					complete.job_id, complete.slab
+				)
+			}
+			SlabCommand::BurnReserved(burn) => format!("BurnReserved slab {:?}", burn.slab),
+		};
+		let state = match op {
+			LoadedOp::Submittable(_) => "Submittable",
+			LoadedOp::Reserved(_) => "Reserved",
+		};
+		Self {
+			key: op.key(),
+			command,
+			state,
+			progress: format!("{:?}", op.progress()),
+		}
+	}
+}
+
+/// DC-283 (test-only): one linked op of an LSM intent open seeded, as open loaded it
+/// (`None`: no op row was loaded for it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartupSeedLinkedOp {
+	pub(crate) job: crate::schema::CompactionJobId,
+	pub(crate) op: crate::consensus::slab_ops::OpKey,
+	pub(crate) loaded: Option<StartupOpState>,
+}
+
+/// DC-283 (test-only): what open's unresolved-op fence decided from, from the same loaded
+/// intents, recorded once at open and never changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartupOpFenceWitness {
+	/// Whether open set the fence.
+	pub(crate) fenced: bool,
+	/// Every loaded op that needed a receipt: the fence's contributors.
+	pub(crate) contributors: Vec<StartupOpState>,
+	/// Every linked op of every LSM intent open seeded.
+	pub(crate) seed_linked_ops: Vec<StartupSeedLinkedOp>,
+}
+
 #[derive(Default)]
 pub(super) struct TestHolds {
+	pub(super) op_fence_trace: std::sync::Mutex<fence_tests::Trace>,
 	/// DC-259: every LSM intent open seeded, as it seeded it.
 	pub(super) startup_lsm_seed: std::sync::Mutex<Vec<StartupLsmSeed>>,
+	/// DC-283: what open's unresolved-op fence decided from, set once.
+	pub(super) startup_op_fence: std::sync::OnceLock<StartupOpFenceWitness>,
 	/// DC-259: one armed GC sweep cut, and the job the sweep held there.
 	pub(super) gc_sweep_cut_hold: std::sync::Mutex<
 		Option<(
@@ -956,14 +1033,25 @@ impl SlabManager {
 
 	/// DC-259: arms ONE hold at `cut`. `entered` gets a permit when a sweep is held there;
 	/// it continues only when `release` gets one (a node's task abort drops it instead).
+	/// DC-283: `AfterRunDropped` arms the existing `pause_gc_after_run_dropped_for_test`
+	/// instead, unchanged: it holds every run drop of this manager while armed, in the
+	/// detached disposal task, which a node's task abort does not drop.
 	pub(crate) fn hold_gc_sweep_at_for_test(
 		&self,
 		cut: GcSweepCut,
 	) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
 		let entered = Arc::new(tokio::sync::Semaphore::new(0));
 		let release = Arc::new(tokio::sync::Semaphore::new(0));
-		*self.continuity_test_holds.gc_sweep_cut_hold.lock().unwrap() =
-			Some((cut, entered.clone(), release.clone()));
+		if cut == GcSweepCut::AfterRunDropped {
+			*self
+				.continuity_test_holds
+				.gc_after_run_dropped_hold
+				.lock()
+				.unwrap() = Some((entered.clone(), release.clone()));
+		} else {
+			*self.continuity_test_holds.gc_sweep_cut_hold.lock().unwrap() =
+				Some((cut, entered.clone(), release.clone()));
+		}
 		(entered, release)
 	}
 
@@ -974,6 +1062,47 @@ impl SlabManager {
 			.lock()
 			.unwrap()
 			.clone()
+	}
+
+	/// DC-283: records, once, what open's unresolved-op fence decided from: its decision,
+	/// its contributors, and each open-seeded LSM intent's linked ops as `loaded` has them.
+	/// Passive: a later call changes nothing.
+	pub(super) fn record_startup_op_fence_for_test(
+		&self,
+		fenced: bool,
+		contributors: Vec<StartupOpState>,
+		loaded: &[crate::storage::index::LoadedOp],
+	) {
+		let seed_linked_ops = self
+			.continuity_test_holds
+			.startup_lsm_seed
+			.lock()
+			.unwrap()
+			.iter()
+			.flat_map(|seed| seed.ops.iter().map(move |op| (seed.job, *op)))
+			.map(|(job, op)| StartupSeedLinkedOp {
+				job,
+				op,
+				loaded: loaded
+					.iter()
+					.find(|candidate| candidate.key() == op)
+					.map(StartupOpState::of),
+			})
+			.collect();
+		let _ = self
+			.continuity_test_holds
+			.startup_op_fence
+			.set(StartupOpFenceWitness {
+				fenced,
+				contributors,
+				seed_linked_ops,
+			});
+	}
+
+	/// DC-283: what this manager's open fenced its unresolved ops on, as recorded then
+	/// (`None`: open had no durable index, so it decided nothing).
+	pub(crate) fn startup_op_fence_witness_for_test(&self) -> Option<StartupOpFenceWitness> {
+		self.continuity_test_holds.startup_op_fence.get().cloned()
 	}
 
 	/// DC-259: the job a sweep was held with, once one was.

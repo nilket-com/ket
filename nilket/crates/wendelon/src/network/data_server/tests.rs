@@ -19087,7 +19087,28 @@ async fn wait_for_startup_gc_obligations(
 				return named;
 			}
 			StartupObligation::Fail(why) => {
-				panic!("the startup GC obligations {named:?}: {why}")
+				let message = format!("the startup GC obligations {named:?}: {why}");
+				if readiness.as_deref() == Some("UnresolvedOpIntent") {
+					let started = tokio::time::Instant::now();
+					let slab = node.slab.clone();
+					op_fence::fail_with_observation(
+						message,
+						started,
+						deadline,
+						move |checkpoint| async move {
+							crate::storage::manager::fence_tests::observe(
+								&slab,
+								started,
+								deadline,
+								Some(&checkpoint),
+							)
+							.await
+							.to_string()
+						},
+					)
+					.await;
+				}
+				panic!("{message}")
 			}
 			StartupObligation::Wait => {
 				assert!(
@@ -19479,6 +19500,12 @@ async fn dc259_case(
 			}
 			format!("removal {:?} progress None; ring {view:?}", removal.key())
 		}
+		// DC-283's cut has its own control below; DC-259's controls never arm it.
+		GcSweepCut::AfterRunDropped => {
+			return Err(setup(
+				"AfterRunDropped is DC-283's cut, not a DC-259 case".into(),
+			));
+		}
 	};
 	let live_scope = node
 		.slab
@@ -19642,6 +19669,9 @@ async fn dc259_a_gc_removal_cut_with_its_intent_stored_is_resolved_after_reopen(
 	)
 	.await;
 }
+
+#[path = "tests/op_fence/tests.rs"]
+mod op_fence;
 
 async fn compaction_workflow(stage: std::sync::Arc<std::sync::Mutex<String>>) {
 	let enter = |now: String| *stage.lock().unwrap() = now;

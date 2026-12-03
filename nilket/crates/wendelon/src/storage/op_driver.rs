@@ -21,6 +21,8 @@ impl OpDriver {
 	/// One pass. Only the owner's node as leader can append an Ack, so a
 	/// follower waits; a superseded owner resolves nothing, and its Ack is refused.
 	pub async fn drive_once(&self) -> std::io::Result<()> {
+		#[cfg(test)]
+		self.slab.record_op_driver_entry_for_test();
 		let index = self.slab.require_op_index()?;
 		// §6 step 4: a follower resolves nothing. With unresolved rows it says so; a
 		// clean follower is not made unready by being a follower.
@@ -111,7 +113,12 @@ impl OpDriver {
 		if let Err(error) = self.slab.drive_reserved_ids(self.committer.as_ref()).await {
 			unresolved.get_or_insert(error);
 		}
-		self.slab.release_resolved_op_fence().await?;
+		self.slab
+			.release_resolved_op_fence(
+				#[cfg(test)]
+				"leader drive_once",
+			)
+			.await?;
 		let pending = index.load_ack_pending().await?;
 		let unacked: Vec<u64> = pending
 			.iter()
@@ -178,7 +185,12 @@ impl OpDriver {
 		}
 		// The reopen fence lifts as on the leader: only when no tier or retire
 		// intent of any kind is left, so a leader-only one keeps it raised.
-		self.slab.release_resolved_op_fence().await?;
+		self.slab
+			.release_resolved_op_fence(
+				#[cfg(test)]
+				"follower drive_offload_once",
+			)
+			.await?;
 		let pending = index.load_ack_pending().await?;
 		let unacked: Vec<u64> = pending
 			.iter()
@@ -209,6 +221,8 @@ impl OpDriver {
 		loop {
 			tokio::time::sleep(interval).await;
 			if let Err(error) = self.drive_once().await {
+				#[cfg(test)]
+				self.slab.record_op_driver_error_for_test(&error);
 				tracing::debug!(%error, "operation driver pass did not finish; retrying");
 			}
 		}

@@ -81196,3 +81196,68 @@ mod replayable_deferral_replacement {
 		assert_eq!(published.as_deref(), Some("second.wnd"));
 	}
 }
+
+#[tokio::test]
+async fn dc283_a_held_receipt_row_remains_visible_through_the_observation() {
+	use super::fence_tests::{Outcome, observe};
+	use crate::consensus::slab_ops::{SlabCommand, TierOp};
+
+	let (dirs, mgr, l2, _, _, pointer) = unpublished_drop_fixture_serving(1).await;
+	let key = mgr
+		.require_op_index()
+		.unwrap()
+		.allocate_ops(
+			vec![SlabCommand::Tier(TierOp {
+				tier: b10_tier(&mgr, &pointer),
+				replaces: None,
+			})],
+			None,
+		)
+		.await
+		.unwrap()
+		.first
+		.key();
+	let mgr = try_restart_tier_manager(mgr, &dirs, &l2).await.unwrap();
+	let witness = mgr
+		.startup_op_fence_witness_for_test()
+		.expect("real reopen");
+	assert!(witness.fenced && witness.contributors.iter().any(|op| op.key == key));
+	let idx = mgr.require_op_index().unwrap();
+	let _hold = idx
+		.try_acquire_ops(vec![key.op_seq])
+		.expect("control owns sequence");
+	let started = tokio::time::Instant::now();
+	let report = observe(&mgr, started, started + Duration::from_millis(400), None).await;
+	eprintln!("DC283 C2 {report}");
+	assert_eq!(report.outcome, Outcome::StillSet);
+	assert!(report.held_pending(key));
+}
+
+#[tokio::test]
+async fn dc283_an_artificial_fence_without_a_receipt_row_is_inconclusive() {
+	use super::fence_tests::{Outcome, observe};
+
+	let dir = fresh_dir("dc283-artificial-fence");
+	let mgr = SlabManager::initialize_new_store(gc_owned_test_config(&dir))
+		.await
+		.unwrap();
+	mgr.fence_unresolved_op_for_test();
+	let started = tokio::time::Instant::now();
+	let report = observe(&mgr, started, started + Duration::from_millis(400), None).await;
+	eprintln!("DC283 C3 {report}");
+	assert_eq!(
+		report.outcome,
+		Outcome::Incomplete("no row explains the bit".into())
+	);
+	mgr.release_resolved_op_fence("artificial-fence control")
+		.await
+		.unwrap();
+	let started = tokio::time::Instant::now();
+	let cleared = observe(&mgr, started, started + Duration::from_secs(1), None).await;
+	eprintln!("DC283 C3 release {cleared}");
+	assert_eq!(cleared.clearing_site(), Some("artificial-fence control"));
+	assert_eq!(
+		cleared.outcome,
+		Outcome::Incomplete("no row explains the bit".into())
+	);
+}
