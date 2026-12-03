@@ -1921,6 +1921,7 @@ mod tests {
 	use crate::engine::rune_host::autocmd::{
 		RuneAutocmdBaseline, RuneAutocmdEvent, RuneAutocmdRef,
 	};
+	use crate::engine::rune_host::diagnostics::is_fatal_diagnostic_status;
 	use crate::engine::rune_host::facade::{HostServices, lock_services};
 	use crate::engine::rune_host::registration::RuneCallbackRef;
 	use crate::engine::runtime_registry::{
@@ -1945,6 +1946,46 @@ mod tests {
 			.unwrap()
 			.as_nanos();
 		std::env::temp_dir().join(format!("baryon-rune-{name}-{}-{nonce}", std::process::id()))
+	}
+
+	/// Control for the engine's reload test: the status a source request
+	/// returns at once names Rune but is not an outcome; the compiler's result
+	/// for a malformed source arrives later on the request stream, and only it
+	/// carries the fatal diagnostic.
+	#[test]
+	fn a_pending_source_status_names_rune_but_only_the_compiler_result_is_fatal() {
+		let source = temp_path("pending-status-source");
+		fs::write(&source, "pub fn main(").expect("write malformed source");
+		let (_commands, _input, internal, requests) = crate::engine::request::channel();
+		let mut host = RuneHost::new(
+			RuneHostConfig::new(temp_path("pending-status-init")),
+			Arc::new(Mutex::new(HostServices::default())),
+			internal,
+		)
+		.expect("Rune host");
+
+		let pending = host
+			.request_source(source.clone())
+			.expect("dispatch the compile");
+		assert!(pending.contains("Rune"), "{pending:?}");
+		assert!(!is_fatal_diagnostic_status(&pending), "{pending:?}");
+
+		let result = match requests
+			.recv_timeout(std::time::Duration::from_secs(30))
+			.expect("compiler result")
+		{
+			crate::engine::request::EngineRequest::Internal(
+				crate::engine::request::InternalEvent::RuneCompile(result),
+			) => result,
+			_ => panic!("expected the compiler result on the request stream"),
+		};
+		let error = result
+			.result
+			.as_ref()
+			.err()
+			.expect("a malformed source fails to compile");
+		assert!(is_fatal_diagnostic_status(error), "{error}");
+		let _ = fs::remove_file(source);
 	}
 
 	#[test]

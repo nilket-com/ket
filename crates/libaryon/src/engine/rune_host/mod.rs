@@ -10,6 +10,8 @@ mod registration;
 mod source_worker;
 
 pub(crate) use self::autocmd::RuneAutocmdRef;
+#[cfg(test)]
+pub(crate) use self::diagnostics::is_fatal_diagnostic_status;
 pub(crate) use self::facade::{EditorHost, HostServices, lock_services};
 pub(crate) use self::lifecycle::{RuneHost, RuneHostConfig, StartupScriptReport};
 pub(crate) use self::registration::RuneCallbackRef;

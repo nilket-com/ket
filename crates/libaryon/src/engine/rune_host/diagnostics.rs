@@ -33,6 +33,13 @@ pub(crate) fn render_diagnostics(diagnostics: &Diagnostics) -> Vec<String> {
 	rendered
 }
 
+/// Whether a status begins with a fatal diagnostic as `render_diagnostics`
+/// writes it: a compiler outcome, unlike the pending status of a source request.
+#[cfg(test)]
+pub(crate) fn is_fatal_diagnostic_status(status: &str) -> bool {
+	status.starts_with("Rune error: ")
+}
+
 pub(crate) fn render_error(label: &str, error: &dyn fmt::Display) -> String {
 	let mut message = BoundedString::new(MAX_DIAGNOSTIC_BYTES);
 	let _ = write!(message, "{label}: {error}");

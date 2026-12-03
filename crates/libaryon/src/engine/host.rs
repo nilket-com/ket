@@ -1636,6 +1636,46 @@ mod tests {
 		}
 	}
 
+	/// Reloads `source` as malformed Rune and waits for the compiler's fatal
+	/// diagnostic. `SourceRune` first shows a pending status that also names
+	/// Rune; the compiler's result arrives later on the engine's request stream
+	/// and would replace any status a command produced in between.
+	fn request_broken_rune_reload(
+		commands: &super::CommandSender,
+		viewports: &crate::engine::viewport_channel::ViewportReceiver,
+		source: &std::path::Path,
+	) {
+		fs::write(source, "pub fn main(").expect("write broken reload");
+		commands
+			.send(EditorCommand::SourceRune(
+				source.to_string_lossy().into_owned(),
+			))
+			.expect("request broken reload");
+		recv_viewport_until(viewports, "broken reload diagnostic", |viewport| {
+			viewport
+				.status_message
+				.as_deref()
+				.is_some_and(crate::engine::rune_host::is_fatal_diagnostic_status)
+		});
+	}
+
+	/// Types `:{command}` and returns how it ended: the callback's own status
+	/// (`generation-…`) or the prompt's unknown-command refusal.
+	fn typed_rune_callback_outcome(
+		input: &super::InputSender,
+		viewports: &crate::engine::viewport_channel::ViewportReceiver,
+		command: &str,
+	) -> String {
+		type_ex_command(input, command);
+		recv_viewport_until(viewports, "typed Rune command outcome", |viewport| {
+			viewport.status_message.as_deref().is_some_and(|status| {
+				status.starts_with("generation-") || status.starts_with("Unknown command")
+			})
+		})
+		.status_message
+		.expect("typed command outcome status")
+	}
+
 	/// A throwaway repository whose `file_name` receives one commit per entry
 	/// of `committed`, then `worktree` as the final uncommitted content.
 	fn git_fixture_repo(
@@ -4687,22 +4727,12 @@ pub fn main(editor) {{
 			viewport.status_message.as_deref() == Some("generation-two")
 		});
 
-		fs::write(&source, "pub fn main(").expect("write broken reload");
-		commands
-			.send(EditorCommand::SourceRune(
-				source.to_string_lossy().into_owned(),
-			))
-			.expect("request broken reload");
-		recv_viewport_until(&viewports, "broken reload diagnostic", |viewport| {
-			viewport
-				.status_message
-				.as_deref()
-				.is_some_and(|status| status.contains("Rune"))
-		});
-		type_ex_command(&input, "livecallback");
-		recv_viewport_until(&viewports, "last good callback", |viewport| {
-			viewport.status_message.as_deref() == Some("generation-two")
-		});
+		request_broken_rune_reload(&commands, &viewports, &source);
+		assert_eq!(
+			typed_rune_callback_outcome(&input, &viewports, "livecallback"),
+			"generation-two",
+			"a failed reload must keep the last good generation's callback"
+		);
 
 		commands
 			.send(EditorCommand::UnloadRune(
@@ -4722,6 +4752,86 @@ pub fn main(editor) {{
 
 		handle.shutdown().expect("join engine");
 		let _ = fs::remove_file(source);
+	}
+
+	/// How the control below loses `livecallback` before the failed reload.
+	#[derive(Clone, Copy, Debug)]
+	enum LostRuneCallback {
+		/// The second generation never registers it.
+		Omitted,
+		/// The source is unloaded after the failed reload.
+		Unloaded,
+	}
+
+	/// Control for the reload test's last-good check: with the same waits,
+	/// a callback that is not retained ends in a refusal, not `generation-two`.
+	#[test]
+	fn a_lost_rune_callback_fails_the_last_good_check_after_a_failed_reload() {
+		for lost in [LostRuneCallback::Omitted, LostRuneCallback::Unloaded] {
+			let source = temp_path("rune-lost-callback", "rn");
+			let write_source = |name: &str, result: &str| {
+				fs::write(
+					&source,
+					format!(
+						r#"
+pub fn main(editor) {{
+    baryon::command(editor, "{name}", |editor, args, bang| {{ "{result}" }});
+}}
+"#
+					),
+				)
+				.expect("write Rune source");
+			};
+			let mut handle = EngineHandle::spawn(EngineConfig {
+				init_script: Some(temp_path("rune-lost-callback-init", "rn")),
+				..EngineConfig::default()
+			});
+			let commands = handle.command_sender();
+			let input = handle.input_sender();
+			let viewports = handle.take_viewports().expect("viewport receiver");
+			commands
+				.send(EditorCommand::Resize(80, 24))
+				.expect("render engine");
+			let _ = viewports.recv_timeout(Duration::from_secs(10)).unwrap();
+			let load = |description: &str| {
+				commands
+					.send(EditorCommand::SourceRune(
+						source.to_string_lossy().into_owned(),
+					))
+					.expect("source Rune");
+				recv_viewport_until(&viewports, description, |viewport| {
+					viewport.status_message.as_deref() == Some("Rune source loaded")
+				});
+			};
+
+			write_source("livecallback", "generation-one");
+			load("first Rune source");
+			match lost {
+				LostRuneCallback::Omitted => write_source("othercallback", "generation-two"),
+				LostRuneCallback::Unloaded => write_source("livecallback", "generation-two"),
+			}
+			load("second Rune source");
+			request_broken_rune_reload(&commands, &viewports, &source);
+			if let LostRuneCallback::Unloaded = lost {
+				commands
+					.send(EditorCommand::UnloadRune(
+						source.to_string_lossy().into_owned(),
+					))
+					.expect("unload Rune source");
+				recv_viewport_until(&viewports, "Rune source unload", |viewport| {
+					viewport.status_message.as_deref() == Some("Rune source unloaded")
+				});
+			}
+			let outcome = typed_rune_callback_outcome(&input, &viewports, "livecallback");
+			assert_ne!(outcome, "generation-two", "{lost:?}");
+			assert!(
+				outcome.starts_with("Unknown command"),
+				"{lost:?}: {outcome}"
+			);
+
+			handle.shutdown().expect("join engine");
+			let _ = fs::remove_file(source);
+		}
 	}
 
 	#[test]
