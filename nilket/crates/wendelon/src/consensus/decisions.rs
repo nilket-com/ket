@@ -4385,6 +4385,8 @@ pub(crate) mod tests;
 pub mod ctas;
 pub mod generations;
 pub mod instances;
+#[cfg(test)]
+pub(crate) mod reserve_witness;
 pub mod settlement;
 pub use generations::{Certificate, ChunkSum, Generations, ReportBody, Target};
 

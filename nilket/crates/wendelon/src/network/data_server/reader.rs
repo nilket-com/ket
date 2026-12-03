@@ -59,14 +59,17 @@ pub(super) enum ReadRefusal {
 impl ReadRefusal {
 	#[cfg_attr(test, track_caller)]
 	fn plan(self, meta: &QueryRequestMeta, local: NodeId) -> std::io::Result<QueryExecutionPlan> {
+		// Test-only (Codex 01a23a20): the refusal and the line that answered with it.
 		#[cfg(test)]
-		witness_in_flight(
-			format!(
-				"reader.rs:{} refusal",
-				std::panic::Location::caller().line()
-			),
-			format!("{self:?}"),
-		);
+		{
+			let line = std::panic::Location::caller().line();
+			super::table_query_capture::observe(|| {
+				super::table_query_capture::Observation::Refusal {
+					line,
+					refusal: format!("{self:?}"),
+				}
+			});
+		}
 		match self {
 			ReadRefusal::Transient(why) => {
 				tracing::debug!(reason = %why, "ParentDecisions read refused, retryable");
@@ -186,73 +189,6 @@ impl std::fmt::Display for AuthorityRefusal {
 pub(crate) static READ_REFUSALS: std::sync::Mutex<Vec<(u32, u64, String)>> =
 	std::sync::Mutex::new(Vec::new());
 
-/// Test-only (Codex 01a239fe): what one table query met, by responding node and request id,
-/// in order: each event's unix ms, its site and what it saw.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct TableQueryWitnessEvent {
-	pub(crate) node: u32,
-	pub(crate) request_id: crate::schema::TableQueryRequestId,
-	pub(crate) at_ms: u64,
-	pub(crate) site: String,
-	pub(crate) detail: String,
-}
-
-#[cfg(test)]
-pub(crate) static TABLE_QUERY_WITNESS: std::sync::Mutex<Vec<TableQueryWitnessEvent>> =
-	std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-tokio::task_local! {
-	/// Test-only: the table query the current task serves, for refusals that carry no id.
-	pub(crate) static TABLE_QUERY_IN_FLIGHT: (u32, crate::schema::TableQueryRequestId);
-}
-
-/// Test-only: records one event of a table query.
-#[cfg(test)]
-pub(crate) fn witness_table_query(
-	node: u32,
-	request_id: crate::schema::TableQueryRequestId,
-	site: impl Into<String>,
-	detail: impl Into<String>,
-) {
-	let at_ms = std::time::SystemTime::now()
-		.duration_since(std::time::UNIX_EPOCH)
-		.map_or(0, |since| since.as_millis() as u64);
-	TABLE_QUERY_WITNESS
-		.lock()
-		.unwrap()
-		.push(TableQueryWitnessEvent {
-			node,
-			request_id,
-			at_ms,
-			site: site.into(),
-			detail: detail.into(),
-		});
-}
-
-/// Test-only: records one event of the table query this task serves, if any.
-#[cfg(test)]
-pub(crate) fn witness_in_flight(site: impl Into<String>, detail: impl Into<String>) {
-	let _ = TABLE_QUERY_IN_FLIGHT
-		.try_with(|(node, request_id)| witness_table_query(*node, *request_id, site, detail));
-}
-
-/// Test-only: every event recorded for (`node`, `request_id`).
-#[cfg(test)]
-pub(crate) fn table_query_witness(
-	node: u32,
-	request_id: crate::schema::TableQueryRequestId,
-) -> Vec<TableQueryWitnessEvent> {
-	TABLE_QUERY_WITNESS
-		.lock()
-		.unwrap()
-		.iter()
-		.filter(|event| event.node == node && event.request_id == request_id)
-		.cloned()
-		.collect()
-}
-
 pub(crate) fn generation_authority(committed: u64, active: u64) -> Result<(), AuthorityRefusal> {
 	match active.cmp(&committed) {
 		std::cmp::Ordering::Equal => Ok(()),
@@ -322,12 +258,11 @@ impl ReadAuthority {
 						// Test-only: every admission, a first check's included.
 						#[cfg(test)]
 						{
-							witness_table_query(
-								self.signer.node,
-								request_id,
-								"activation admitted",
-								format!("k {}", self.k),
-							);
+							super::table_query_capture::observe(|| {
+								super::table_query_capture::Observation::ActivationAdmitted {
+									k: self.k,
+								}
+							});
 							peer.record_activation_wait(ActivationWaitEvent::Admitted {
 								request_id,
 								k: self.k,
@@ -341,12 +276,13 @@ impl ReadAuthority {
 					Err(lag @ AuthorityRefusal::ActivationLag { committed, active }) => {
 						#[cfg(test)]
 						{
-							witness_table_query(
-								self.signer.node,
-								request_id,
-								"activation lag",
-								format!("k {} committed {committed} active {active}", self.k),
-							);
+							super::table_query_capture::observe(|| {
+								super::table_query_capture::Observation::ActivationLag {
+									k: self.k,
+									committed,
+									active,
+								}
+							});
 							peer.record_activation_wait(ActivationWaitEvent::Lag {
 								request_id,
 								k: self.k,
@@ -1270,7 +1206,9 @@ impl WendelonDataServer {
 			Err(refusal) => return refusal.plan(&range_meta, local),
 		};
 		#[cfg(test)]
-		witness_in_flight("cut", format!("{cut:?}"));
+		super::table_query_capture::observe(|| {
+			super::table_query_capture::Observation::Cut(format!("{cut:?}"))
+		});
 		let k = match cut {
 			CutResponse::Cut(k) => k,
 			CutResponse::NotLeader { .. } | CutResponse::Indeterminate(_) => {
@@ -2012,6 +1950,24 @@ impl WendelonDataServer {
 	) -> std::io::Result<TestQueryAnswer> {
 		self.table_query_as_for_test(meta, ActorIdentity::data_node(self.local_node))
 			.await
+	}
+
+	/// Test-only (Codex 01a23a20): `table_query_for_test` with a recorder armed for this
+	/// invocation alone, returned with its result.
+	pub(crate) async fn table_query_captured_for_test(
+		&self,
+		meta: TableQueryRequestMeta,
+	) -> (
+		std::io::Result<TestQueryAnswer>,
+		std::sync::Arc<super::table_query_capture::TableQueryCapture>,
+	) {
+		super::table_query_capture::capture(
+			self.local_node.id,
+			meta.request_id,
+			self.table_query_for_test(meta),
+			|answer| (answer.status, answer.batches.len()),
+		)
+		.await
 	}
 
 	/// `table_query_for_test`, as the caller `actor`.

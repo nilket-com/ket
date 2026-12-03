@@ -448,6 +448,17 @@ impl WendelonDataServer {
 				ReadStatus::TABLE_REFERENCE_INTEGRITY_FAILED,
 				self.local_node,
 			);
+			#[cfg(test)]
+			super::table_query_capture::observe_request(
+				self.local_node.id,
+				meta.request_id,
+				|| super::table_query_capture::Observation::Sent {
+					path: super::table_query_capture::ResponsePath::IntegrityAtStart,
+					status: response.status,
+					plan_status: None,
+					batches: 0,
+				},
+			);
 			let mut writer = TableQueryResponseStreamWriter::new(
 				&mut *stream,
 				frame.header.stream_id,
@@ -485,6 +496,17 @@ impl WendelonDataServer {
 					0,
 					trace_started_at,
 				);
+				#[cfg(test)]
+				super::table_query_capture::observe_request(
+					self.local_node.id,
+					meta.request_id,
+					|| super::table_query_capture::Observation::Sent {
+						path: super::table_query_capture::ResponsePath::CancelledBeforeStart,
+						status: response.status,
+						plan_status: None,
+						batches: 0,
+					},
+				);
 				let mut writer = TableQueryResponseStreamWriter::new(
 					&mut *stream,
 					frame.header.stream_id,
@@ -504,7 +526,7 @@ impl WendelonDataServer {
 			provisional_response,
 		)
 		.with_read_check_slot(&read_check);
-		let prepared = self
+		let plan = match self
 			.prepare_table_query_execution_plan_with_migration_with_cancellation_and_stream(
 				&meta,
 				&bytecode,
@@ -512,19 +534,19 @@ impl WendelonDataServer {
 				&cancellation_token,
 				Some(&mut writer),
 			)
-			.instrument(span);
-		#[cfg(test)]
-		let prepared = super::reader::TABLE_QUERY_IN_FLIGHT
-			.scope((self.local_node.id, meta.request_id), prepared);
-		let plan = match prepared.await {
+			.instrument(span)
+			.await
+		{
 			Ok(plan) => plan,
 			Err(err) => {
 				#[cfg(test)]
-				super::reader::witness_table_query(
+				super::table_query_capture::observe_request(
 					self.local_node.id,
 					meta.request_id,
-					"plan error",
-					format!("kind {:?}: {err}", err.kind()),
+					|| super::table_query_capture::Observation::PlanError {
+						kind: format!("{:?}", err.kind()),
+						text: err.to_string(),
+					},
 				);
 				if let Some(failure) = self
 					.slab
@@ -534,6 +556,17 @@ impl WendelonDataServer {
 						&audit_meta,
 						ReadStatus::TABLE_REFERENCE_INTEGRITY_FAILED,
 						self.local_node,
+					);
+					#[cfg(test)]
+					super::table_query_capture::observe_request(
+						self.local_node.id,
+						meta.request_id,
+						|| super::table_query_capture::Observation::Sent {
+							path: super::table_query_capture::ResponsePath::IntegrityAfterPlanError,
+							status: response.status,
+							plan_status: None,
+							batches: writer.batch_count(),
+						},
 					);
 					writer
 						.emit_terminal_with_integrity(response, failure.wire_meta())
@@ -576,6 +609,17 @@ impl WendelonDataServer {
 					ReadStatus::QUERY_EXECUTION_FAILED
 				};
 				let response = query_error_meta(&audit_meta, status, self.local_node);
+				#[cfg(test)]
+				super::table_query_capture::observe_request(
+					self.local_node.id,
+					meta.request_id,
+					|| super::table_query_capture::Observation::Sent {
+						path: super::table_query_capture::ResponsePath::PlanError,
+						status: response.status,
+						plan_status: None,
+						batches: writer.batch_count(),
+					},
+				);
 				self.emit_query_completion_audit(actor, &audit_meta, &response, 0)?;
 				match writer.emit_terminal(response).await {
 					Ok(()) => {
@@ -602,6 +646,17 @@ impl WendelonDataServer {
 				ReadStatus::TABLE_REFERENCE_INTEGRITY_FAILED,
 				self.local_node,
 			);
+			#[cfg(test)]
+			super::table_query_capture::observe_request(
+				self.local_node.id,
+				meta.request_id,
+				|| super::table_query_capture::Observation::Sent {
+					path: super::table_query_capture::ResponsePath::IntegrityAfterPlan,
+					status: response.status,
+					plan_status: None,
+					batches: writer.batch_count(),
+				},
+			);
 			writer
 				.emit_terminal_with_integrity(response, failure.wire_meta())
 				.await?;
@@ -623,11 +678,12 @@ impl WendelonDataServer {
 		if response.status == ReadStatus::OK {
 			if let Err(error) = writer.check_read().await {
 				#[cfg(test)]
-				super::reader::witness_table_query(
+				super::table_query_capture::observe_request(
 					self.local_node.id,
 					meta.request_id,
-					"terminal read check",
-					format!("{error}"),
+					|| super::table_query_capture::Observation::TerminalReadCheck {
+						error: error.to_string(),
+					},
 				);
 				tracing::warn!(%error, "table query read authority lost before its terminal");
 				response =
@@ -647,15 +703,14 @@ impl WendelonDataServer {
 		let arrow_bytes = writer.total_arrow_bytes();
 		let batch_count = writer.batch_count();
 		#[cfg(test)]
-		super::reader::witness_table_query(
-			self.local_node.id,
-			meta.request_id,
-			"terminal",
-			format!(
-				"{:?}, {batch_count} batches, plan status {:?}",
-				response.status, plan.response.status
-			),
-		);
+		super::table_query_capture::observe_request(self.local_node.id, meta.request_id, || {
+			super::table_query_capture::Observation::Sent {
+				path: super::table_query_capture::ResponsePath::Planned,
+				status: response.status,
+				plan_status: Some(plan.response.status),
+				batches: batch_count,
+			}
+		});
 		self.emit_query_completion_audit(actor, &audit_meta, &response, arrow_bytes as u64)?;
 		record_linked_table_query_span_response(
 			&linked_span,

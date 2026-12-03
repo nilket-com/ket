@@ -1,0 +1,440 @@
+//! Test-only (Codex 01a239fe, 01a23a20): one table query's observations, owned by the test
+//! invocation that armed them.
+//!
+//! [`capture`] arms a recorder for one invocation's serving and reading futures (joined in
+//! one task) and returns it with the invocation's result. Nothing outside that scope is
+//! recorded, and nothing is kept after the invocation: a cancelled or failed invocation drops
+//! its recorder with it. A cause is attributed only when exactly one server terminal was
+//! observed and it agrees with what the client received; anything else is unknown, with the
+//! branch observations kept as observations.
+
+use crate::schema::{ReadStatus, TableQueryRequestId};
+use std::sync::{Arc, Mutex};
+
+/// The bound on one invocation's observations.
+const MAX_OBSERVATIONS: usize = 256;
+
+/// Which response the server wrote as the statement's terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResponsePath {
+	AuthorizationFailed,
+	AdmissionRefused,
+	IntegrityAtStart,
+	CancelledBeforeStart,
+	IntegrityAfterPlanError,
+	PlanError,
+	IntegrityAfterPlan,
+	Planned,
+}
+
+/// What one table query met, in order.
+#[derive(Clone, Debug)]
+pub(crate) enum Observation {
+	AdmissionRefused {
+		status: ReadStatus,
+		reason: String,
+	},
+	Cut(String),
+	ActivationLag {
+		k: u64,
+		committed: u64,
+		active: u64,
+	},
+	ActivationAdmitted {
+		k: u64,
+	},
+	/// A `ReadRefusal` answered by its caller's line.
+	Refusal {
+		line: u32,
+		refusal: String,
+	},
+	PlanError {
+		kind: String,
+		text: String,
+	},
+	TerminalReadCheck {
+		error: String,
+	},
+	/// The terminal the server is about to write: its path, its status, the plan's status
+	/// (planned path only) and the batches written before it.
+	Sent {
+		path: ResponsePath,
+		status: ReadStatus,
+		plan_status: Option<ReadStatus>,
+		batches: usize,
+	},
+}
+
+/// What the client side of the invocation received.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClientTerminal {
+	pub(crate) served: Result<(), String>,
+	pub(crate) status: Option<ReadStatus>,
+	pub(crate) batches: usize,
+}
+
+/// One armed invocation's record.
+pub(crate) struct TableQueryCapture {
+	node: u32,
+	request_id: TableQueryRequestId,
+	observations: Mutex<Vec<(u64, Observation)>>,
+	foreign: Mutex<u64>,
+	overflow: Mutex<u64>,
+	client: Mutex<Option<ClientTerminal>>,
+}
+
+tokio::task_local! {
+	static ARMED: Arc<TableQueryCapture>;
+}
+
+fn unix_ms() -> u64 {
+	std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |since| since.as_millis() as u64)
+}
+
+impl TableQueryCapture {
+	fn new(node: u32, request_id: TableQueryRequestId) -> Self {
+		Self {
+			node,
+			request_id,
+			observations: Mutex::new(Vec::new()),
+			foreign: Mutex::new(0),
+			overflow: Mutex::new(0),
+			client: Mutex::new(None),
+		}
+	}
+
+	fn push(&self, observation: Observation) {
+		let mut observations = self.observations.lock().unwrap();
+		if observations.len() >= MAX_OBSERVATIONS {
+			*self.overflow.lock().unwrap() += 1;
+			return;
+		}
+		observations.push((unix_ms(), observation));
+	}
+
+	pub(crate) fn observations(&self) -> Vec<Observation> {
+		self.observations
+			.lock()
+			.unwrap()
+			.iter()
+			.map(|(_, observation)| observation.clone())
+			.collect()
+	}
+
+	pub(crate) fn client(&self) -> Option<ClientTerminal> {
+		self.client.lock().unwrap().clone()
+	}
+
+	pub(crate) fn attribution(&self) -> Attribution {
+		if *self.foreign.lock().unwrap() > 0 {
+			return Attribution::Unknown("a different request was observed in this scope".into());
+		}
+		if *self.overflow.lock().unwrap() > 0 {
+			return Attribution::Unknown("observations past the bound were dropped".into());
+		}
+		attribute(&self.observations(), self.client().as_ref())
+	}
+
+	/// For a failure message.
+	pub(crate) fn report(&self) -> String {
+		let mut out = format!(
+			"\nTABLE-QUERY-CAPTURE node {} request {:?}:",
+			self.node, self.request_id
+		);
+		for (at_ms, observation) in self.observations.lock().unwrap().iter() {
+			out.push_str(&format!("\n  {at_ms} ms {observation:?}"));
+		}
+		out.push_str(&format!("\n  client: {:?}", self.client()));
+		out.push_str(&format!("\n  attribution: {:?}", self.attribution()));
+		out
+	}
+}
+
+/// Whether the current task serves an armed invocation.
+pub(crate) fn armed() -> bool {
+	ARMED.try_with(|_| ()).is_ok()
+}
+
+/// Records an observation of the armed invocation, if any.
+pub(crate) fn observe(make: impl FnOnce() -> Observation) {
+	let _ = ARMED.try_with(|capture| capture.push(make()));
+}
+
+/// Records an observation of the request `(node, request_id)`, if it is the armed one.
+pub(crate) fn observe_request(
+	node: u32,
+	request_id: TableQueryRequestId,
+	make: impl FnOnce() -> Observation,
+) {
+	let _ = ARMED.try_with(|capture| {
+		if capture.node == node && capture.request_id == request_id {
+			capture.push(make());
+		} else {
+			*capture.foreign.lock().unwrap() += 1;
+		}
+	});
+}
+
+/// Runs `invocation` for `(node, request_id)` with a recorder armed for it alone.
+pub(crate) async fn capture<T>(
+	node: u32,
+	request_id: TableQueryRequestId,
+	invocation: impl std::future::Future<Output = std::io::Result<T>>,
+	client: impl FnOnce(&T) -> (Option<ReadStatus>, usize),
+) -> (std::io::Result<T>, Arc<TableQueryCapture>) {
+	let armed = Arc::new(TableQueryCapture::new(node, request_id));
+	let result = ARMED.scope(armed.clone(), invocation).await;
+	let terminal = match &result {
+		Ok(answer) => {
+			let (status, batches) = client(answer);
+			ClientTerminal {
+				served: Ok(()),
+				status,
+				batches,
+			}
+		}
+		Err(error) => ClientTerminal {
+			served: Err(error.to_string()),
+			status: None,
+			batches: 0,
+		},
+	};
+	*armed.client.lock().unwrap() = Some(terminal);
+	(result, armed)
+}
+
+/// What answered one invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Attribution {
+	/// A success terminal, consistent on both sides.
+	Answered(ReadStatus),
+	/// A refusal, by the server path that wrote it and what that path observed.
+	Cause { path: ResponsePath, by: String },
+	/// No single consistent account.
+	Unknown(String),
+}
+
+/// The account of one invocation from its observations and its client terminal.
+pub(crate) fn attribute(
+	observations: &[Observation],
+	client: Option<&ClientTerminal>,
+) -> Attribution {
+	use Attribution::{Answered, Cause, Unknown};
+	let Some(client) = client else {
+		return Unknown("no client terminal: the invocation did not complete".into());
+	};
+	if let Err(error) = &client.served {
+		return Unknown(format!("the serving side failed: {error}"));
+	}
+	let Some(status) = client.status else {
+		return Unknown("the client received no terminal".into());
+	};
+	let sent: Vec<_> = observations
+		.iter()
+		.filter_map(|observation| match observation {
+			Observation::Sent {
+				path,
+				status,
+				plan_status,
+				batches,
+			} => Some((*path, *status, *plan_status, *batches)),
+			_ => None,
+		})
+		.collect();
+	let (path, sent_status, plan_status, sent_batches) = match sent.as_slice() {
+		[one] => *one,
+		[] => return Unknown("no server terminal observed".into()),
+		many => return Unknown(format!("{} server terminals observed", many.len())),
+	};
+	if sent_status != status || sent_batches != client.batches {
+		return Unknown(format!(
+			"inconsistent: the server wrote {sent_status:?} after {sent_batches} batches, the \
+			 client received {status:?} after {}",
+			client.batches
+		));
+	}
+	if status == ReadStatus::OK {
+		return Answered(status);
+	}
+	let only = |pick: &dyn Fn(&Observation) -> Option<String>, what: &str| {
+		let found: Vec<String> = observations.iter().filter_map(pick).collect();
+		match found.as_slice() {
+			[one] => Cause {
+				path,
+				by: one.clone(),
+			},
+			[] => Unknown(format!(
+				"{path:?} wrote {status:?}, but no {what} was observed"
+			)),
+			many => Unknown(format!(
+				"{path:?} wrote {status:?}; {} {what}s observed",
+				many.len()
+			)),
+		}
+	};
+	match path {
+		ResponsePath::AdmissionRefused => only(
+			&|observation| match observation {
+				Observation::AdmissionRefused { status, reason } => {
+					Some(format!("{status:?}: {reason}"))
+				}
+				_ => None,
+			},
+			"admission refusal",
+		),
+		ResponsePath::PlanError => only(
+			&|observation| match observation {
+				Observation::PlanError { kind, text } => Some(format!("{kind}: {text}")),
+				_ => None,
+			},
+			"plan error",
+		),
+		ResponsePath::Planned if plan_status != Some(status) => only(
+			&|observation| match observation {
+				Observation::TerminalReadCheck { error } => Some(error.clone()),
+				_ => None,
+			},
+			"terminal read check",
+		),
+		ResponsePath::Planned => only(
+			&|observation| match observation {
+				Observation::Refusal { line, refusal } => {
+					Some(format!("reader.rs:{line} {refusal}"))
+				}
+				_ => None,
+			},
+			"refusal",
+		),
+		path => Cause {
+			path,
+			by: format!("{path:?}"),
+		},
+	}
+}
+
+#[test]
+fn the_capture_attributes_only_a_consistent_terminal() {
+	use Attribution::{Answered, Cause, Unknown};
+	let backpressured = ReadStatus::BACKPRESSURED;
+	let client = |status: Option<ReadStatus>, batches| ClientTerminal {
+		served: Ok(()),
+		status,
+		batches,
+	};
+	let sent = |path, status, plan_status, batches| Observation::Sent {
+		path,
+		status,
+		plan_status,
+		batches,
+	};
+	let refusal = Observation::Refusal {
+		line: 7,
+		refusal: "Transient(\"x\")".into(),
+	};
+	let planned = sent(ResponsePath::Planned, backpressured, Some(backpressured), 0);
+	let unknown = |attribution: Attribution| matches!(attribution, Unknown(_));
+
+	// The consistent cases.
+	assert_eq!(
+		attribute(
+			&[refusal.clone(), planned.clone()],
+			Some(&client(Some(backpressured), 0))
+		),
+		Cause {
+			path: ResponsePath::Planned,
+			by: "reader.rs:7 Transient(\"x\")".into()
+		}
+	);
+	assert_eq!(
+		attribute(
+			&[
+				Observation::TerminalReadCheck {
+					error: "lost".into()
+				},
+				sent(
+					ResponsePath::Planned,
+					backpressured,
+					Some(ReadStatus::OK),
+					2
+				)
+			],
+			Some(&client(Some(backpressured), 2))
+		),
+		Cause {
+			path: ResponsePath::Planned,
+			by: "lost".into()
+		}
+	);
+	assert_eq!(
+		attribute(
+			&[
+				Observation::AdmissionRefused {
+					status: backpressured,
+					reason: "saturated".into()
+				},
+				sent(ResponsePath::AdmissionRefused, backpressured, None, 0)
+			],
+			Some(&client(Some(backpressured), 0))
+		),
+		Cause {
+			path: ResponsePath::AdmissionRefused,
+			by: format!("{backpressured:?}: saturated")
+		}
+	);
+	assert_eq!(
+		attribute(
+			&[sent(
+				ResponsePath::Planned,
+				ReadStatus::OK,
+				Some(ReadStatus::OK),
+				1
+			)],
+			Some(&client(Some(ReadStatus::OK), 1))
+		),
+		Answered(ReadStatus::OK)
+	);
+
+	// Missing or inconsistent terminals, and unobserved or ambiguous branches.
+	assert!(unknown(attribute(
+		&[refusal.clone(), planned.clone()],
+		None
+	)));
+	assert!(unknown(attribute(
+		&[refusal.clone(), planned.clone()],
+		Some(&ClientTerminal {
+			served: Err("transport".into()),
+			status: None,
+			batches: 0
+		})
+	)));
+	assert!(unknown(attribute(
+		&[refusal.clone(), planned.clone()],
+		Some(&client(None, 0))
+	)));
+	assert!(unknown(attribute(
+		&[refusal.clone(), planned.clone()],
+		Some(&client(Some(ReadStatus::OK), 0))
+	)));
+	assert!(unknown(attribute(
+		&[refusal.clone(), planned.clone()],
+		Some(&client(Some(backpressured), 1))
+	)));
+	assert!(unknown(attribute(
+		&[refusal.clone()],
+		Some(&client(Some(backpressured), 0))
+	)));
+	assert!(unknown(attribute(
+		&[refusal.clone(), planned.clone(), planned.clone()],
+		Some(&client(Some(backpressured), 0))
+	)));
+	assert!(unknown(attribute(
+		&[planned.clone()],
+		Some(&client(Some(backpressured), 0))
+	)));
+	assert!(unknown(attribute(
+		&[refusal.clone(), refusal.clone(), planned.clone()],
+		Some(&client(Some(backpressured), 0))
+	)));
+}

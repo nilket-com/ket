@@ -6476,7 +6476,34 @@ fn apply_entry_to_state(
 		EntryPayload::Blank => (WendelonResponse::Success, None),
 		EntryPayload::Normal(req) => {
 			let author = slot_of(state, entry.log_id.leader_id.node_id)?;
-			apply_request_at_log_index(state, req.clone(), entry.log_id.index, author)
+			let applied =
+				apply_request_at_log_index(state, req.clone(), entry.log_id.index, author);
+			// Test-only (Codex 01a23a20): a refused Reserve, bound to this entry's command
+			// and the leader that appended it.
+			#[cfg(test)]
+			if let (
+				WendelonRequest::Decision(crate::consensus::decisions::DecisionCommand::Reserve {
+					claim,
+					stamp_ms,
+				}),
+				WendelonResponse::Decision(crate::consensus::decisions::DecisionResult::Refused(
+					refusal,
+				)),
+			) = (req, &applied.0)
+			{
+				crate::consensus::decisions::reserve_witness::record_refusal(
+					claim.body.key,
+					crate::consensus::decisions::reserve_witness::AppliedRefusal {
+						log_index: entry.log_id.index,
+						leader_term: entry.log_id.leader_id.term,
+						leader_node: entry.log_id.leader_id.node_id,
+						stamp_ms: *stamp_ms,
+						commit_hlc: claim.body.commit_hlc,
+						refusal: *refusal,
+					},
+				);
+			}
+			applied
 		}
 		EntryPayload::Membership(membership) => {
 			// Readiness counts slots: receipts are slot-keyed, and a replacement

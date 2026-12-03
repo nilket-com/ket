@@ -823,6 +823,17 @@ impl WendelonDataServer {
 						.read_state(move |state| tenure_floor(state, &floor_positions))
 						.await;
 					let commit_hlc = self.merge_commit_hlc(above_floor(meta.client_hlc, floor_ms));
+					// Test-only (Codex 01a23a20): the floor this claim was built above.
+					#[cfg(test)]
+					crate::consensus::decisions::reserve_witness::record_claim_floor(
+						key,
+						commit_hlc,
+						crate::consensus::decisions::reserve_witness::ClaimFloor {
+							coordinator: self.local_node.id,
+							client_hlc: meta.client_hlc,
+							floor_ms,
+						},
+					);
 					let local = signer.signer;
 					let claim_descriptor = descriptor.clone();
 					let built = self
