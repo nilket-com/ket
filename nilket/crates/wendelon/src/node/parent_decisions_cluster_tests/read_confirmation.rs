@@ -84,6 +84,15 @@ fn attributed(attempt: &Attempt, report: &str) -> witness::Group {
 /// the first stays attributed. (4) A token naming another destination is not joined.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_directed_cut_is_joined_to_its_own_read_confirmation() {
+	// Codex 01a23a78: the observer claims the global subscriber, so this runs in its own child.
+	let test = concat!(
+		module_path!(),
+		"::a_directed_cut_is_joined_to_its_own_read_confirmation"
+	)
+	.trim_start_matches("wendelon::");
+	if !witness::isolated(test).await {
+		return;
+	}
 	witness::install().expect("the observer installs before the cluster");
 	let (cluster, leader, _descriptor) = ready().await;
 	let followers: Vec<u32> = NODES.iter().copied().filter(|n| *n != leader).collect();

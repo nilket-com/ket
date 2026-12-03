@@ -1082,8 +1082,17 @@ async fn a_fast_coordinator_clock_commits_no_effect_until_the_leaders_stamp_reac
 	use crate::consensus::decisions::DecisionRefusal;
 	use crate::network::decision_proposals::SettlementReply;
 	const DELTA: u64 = 60_000;
-	// Codex 01a23a4d: the read-confirmation observer, before the fixture builds its Raft cores;
-	// it is reported only in a directed sample's failure, and its absence is reported there.
+	// Codex 01a23a4d, 01a23a78: the read-confirmation observer, before the fixture builds its
+	// Raft cores, in this test's own child process (it claims the global subscriber); it is
+	// reported only in a directed sample's failure, and its absence is reported there.
+	let test = concat!(
+		module_path!(),
+		"::a_fast_coordinator_clock_commits_no_effect_until_the_leaders_stamp_reaches_t"
+	)
+	.trim_start_matches("wendelon::");
+	if !crate::consensus::read_confirmation_witness::isolated(test).await {
+		return;
+	}
 	let _ = crate::consensus::read_confirmation_witness::install();
 	let time = TestTime::new();
 	let (cluster, leader, descriptor) = three_voters_on(&time).await;

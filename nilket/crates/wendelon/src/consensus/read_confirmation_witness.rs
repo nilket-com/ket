@@ -125,14 +125,55 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
 
+/// The environment variable naming the one observer fixture a child process runs.
+const CHILD: &str = "WENDELON_READ_CONFIRMATION_CHILD";
+/// The child's hang bound: nextest's own terminate bound for one test (20 x 60 s), so the
+/// isolation adds no tighter deadline. The fixture's own deadlines are unchanged inside it.
+const CHILD_BOUND: std::time::Duration = std::time::Duration::from_secs(1200);
+
+/// Codex 01a23a78: an observer fixture claims the global subscriber, so it runs alone in a child
+/// process of this test binary (`test`, the exact libtest name), never in a process that libtest
+/// shares with other fixtures. Returns `true` in that child: the caller then runs its body. In
+/// the parent it runs the child, fails with the child's whole output unless the child ran
+/// exactly that one test and passed, prints the output otherwise, and returns `false`.
+pub(crate) async fn isolated(test: &str) -> bool {
+	if std::env::var_os(CHILD).is_some_and(|named| named == test) {
+		return true;
+	}
+	let exe = std::env::current_exe().expect("the test binary's own path");
+	let mut command = std::process::Command::new(exe);
+	command
+		.args([test, "--exact", "--nocapture"])
+		.env(CHILD, test);
+	let output = crate::test_support::run_test_child(&mut command, CHILD_BOUND)
+		.await
+		.unwrap_or_else(|error| panic!("the observer child for {test} did not finish: {error}"));
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	assert!(
+		output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+		"the observer child for {test} failed ({}):\n--- child stdout ---\n{stdout}\n--- child \
+		 stderr ---\n{stderr}",
+		output.status
+	);
+	eprintln!("--- observer child for {test} ---\n{stdout}{stderr}");
+	false
+}
+
 /// Installs the observer as this process's global subscriber, once. Call it before the fixture
-/// builds its Raft cores.
+/// builds its Raft cores, and only in an [`isolated`] child.
 pub(crate) fn install() -> Result<(), String> {
 	INSTALLED
 		.get_or_init(|| {
 			*STATE.lock().unwrap() = Some(State::default());
-			tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Observer))
-				.map_err(|error| format!("another global subscriber is set: {error}"))
+			let installed = tracing::subscriber::set_global_default(
+				tracing_subscriber::registry().with(Observer),
+			)
+			.map_err(|error| format!("another global subscriber is set: {error}"));
+			if installed.is_err() {
+				*STATE.lock().unwrap() = None;
+			}
+			installed
 		})
 		.clone()
 }
@@ -536,8 +577,9 @@ pub(crate) enum Typed {
 }
 
 /// At the leader: records the barrier's typed result for the bracket the current task is in.
-pub(crate) fn record_typed(typed: Typed) {
-	let _ = TYPED.try_with(|slot| *slot.lock().unwrap() = Some(typed));
+/// `typed` is evaluated only inside a bracket.
+pub(crate) fn record_typed(typed: impl FnOnce() -> Typed) {
+	let _ = TYPED.try_with(|slot| *slot.lock().unwrap() = Some(typed()));
 }
 
 /// One CUT handler run under an attempt token.
@@ -1078,13 +1120,13 @@ mod tests {
 		assert!(unknown(&untyped, &decoded()).contains("no typed result"));
 	}
 
-	/// Unarmed (this process never installs the observer; nextest gives each test its own),
-	/// an attempt runs plainly and a tokened handler stores no bracket.
+	/// Unarmed (no test installs the observer outside its own child process), an attempt runs
+	/// plainly and a tokened handler stores no bracket.
 	#[tokio::test]
 	async fn an_unarmed_attempt_stores_nothing() {
 		assert!(
 			INSTALLED.get().is_none(),
-			"this control needs its own process, with no observer installed"
+			"no fixture installs the observer in a shared test process"
 		);
 		let attempts = Attempts::default();
 		let response = attempt(&attempts, 1, 42, SLOT, async {
@@ -1103,5 +1145,63 @@ mod tests {
 		assert!(attempts.lock().unwrap().is_empty());
 		assert!(BRACKETS.lock().unwrap().is_empty());
 		assert_eq!(report(&attempts), "");
+	}
+
+	/// Codex 01a23a78: the shared-process orderings. A subscriber another fixture installed
+	/// first (the sweeper fixtures' fmt `try_init`) stays this process's, an unrelated caller
+	/// here stays unarmed and stores nothing, and the observer still installs and records in
+	/// its own child process, after which this process is still unarmed.
+	#[tokio::test]
+	async fn a_prior_subscriber_and_an_unrelated_caller_leave_the_observer_to_its_child() {
+		let test = concat!(
+			module_path!(),
+			"::a_prior_subscriber_and_an_unrelated_caller_leave_the_observer_to_its_child"
+		)
+		.trim_start_matches("wendelon::");
+		if std::env::var_os(CHILD).is_some_and(|named| named == test) {
+			install().expect("the child process's own global subscriber");
+			assert!(armed());
+			let stored = ATTEMPT
+				.scope(
+					token(),
+					bracket(42, SLOT, SLOT, async { CutResponse::Cut(1) }),
+				)
+				.await;
+			assert_eq!(stored, CutResponse::Cut(1));
+			assert_eq!(
+				BRACKETS.lock().unwrap().len(),
+				1,
+				"armed, the child records"
+			);
+			return;
+		}
+		let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+		assert!(tracing::dispatcher::has_been_set());
+		let unrelated = |label: &'static str| async move {
+			let attempts = Attempts::default();
+			let served = attempt(&attempts, 1, 42, SLOT, async {
+				ATTEMPT
+					.scope(
+						token(),
+						bracket(42, SLOT, SLOT, async { CutResponse::Cut(2) }),
+					)
+					.await
+			})
+			.await;
+			assert_eq!(served, CutResponse::Cut(2));
+			assert!(!armed(), "{label}: this process is unarmed");
+			assert!(attempts.lock().unwrap().is_empty(), "{label}");
+			assert!(BRACKETS.lock().unwrap().is_empty(), "{label}");
+		};
+		unrelated("before the child").await;
+		assert!(
+			!isolated(test).await,
+			"the parent does not run the child's body"
+		);
+		unrelated("after the child").await;
+		assert!(
+			INSTALLED.get().is_none(),
+			"nothing installed the observer here"
+		);
 	}
 }

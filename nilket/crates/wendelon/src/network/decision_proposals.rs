@@ -1772,7 +1772,8 @@ impl DecisionProposals {
 		{
 			use crate::consensus::read_confirmation_witness::{Typed, record_typed};
 			use openraft::error::{CheckIsLeaderError, RaftError};
-			record_typed(match &result {
+			// Built only inside a witnessed bracket.
+			record_typed(|| match &result {
 				Ok(read) => Typed::Granted(read.map(|log_id| log_id.index)),
 				Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(quorum))) => {
 					Typed::QuorumNotEnough {
