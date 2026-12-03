@@ -58,11 +58,13 @@ pub(crate) struct Watch {
 
 /// Watches `key`. A key already watched is a fixture error.
 pub(crate) fn watch(key: ParentKey) -> Watch {
-	let fresh = WATCHED
-		.lock()
-		.unwrap()
-		.insert(key, Evidence::default())
-		.is_none();
+	let fresh = match WATCHED.lock().unwrap().entry(key) {
+		std::collections::btree_map::Entry::Vacant(slot) => {
+			slot.insert(Evidence::default());
+			true
+		}
+		std::collections::btree_map::Entry::Occupied(_) => false,
+	};
 	assert!(fresh, "{key:?} is already watched");
 	Watch { key }
 }
@@ -154,6 +156,13 @@ pub(crate) fn report_of(
 		out.push_str("\n  no refused Reserve observed for this key while watched");
 		return out;
 	};
+	if evidence.conflicting {
+		out.push_str(&format!(
+			"\n  AMBIGUOUS: conflicting refusal observations at lowest log index {}",
+			lowest.log_index
+		));
+		return out;
+	}
 	out.push_str(&format!(
 		"\n  lowest refused log index observed {}: {:?}, appended by leader term {} node {}, \
 		 stamp_ms {}, claim commit_hlc {:?} (leads the stamp by {} ms)",
@@ -165,8 +174,12 @@ pub(crate) fn report_of(
 		lowest.commit_hlc,
 		i128::from(lowest.commit_hlc.physical_ms) - i128::from(lowest.stamp_ms),
 	));
-	if evidence.conflicting {
-		out.push_str("\n  AMBIGUOUS: a different command was observed at the same log index");
+	if evidence.floors_dropped > 0 {
+		out.push_str(&format!(
+			"\n  that claim's floor: UNKNOWN ({} observations exceeded the bound)",
+			evidence.floors_dropped
+		));
+		return out;
 	}
 	let matching: Vec<&ClaimFloor> = evidence
 		.floors
@@ -193,12 +206,6 @@ pub(crate) fn report_of(
 			many.len()
 		),
 	});
-	if evidence.floors_dropped > 0 {
-		out.push_str(&format!(
-			"\n  {} proposed-claim floors past the bound were not kept",
-			evidence.floors_dropped
-		));
-	}
 	out
 }
 
@@ -252,11 +259,24 @@ fn a_report_refuses_an_echo_mismatch_and_names_absent_or_ambiguous_floors() {
 		..evidence.clone()
 	};
 	assert!(report_of(&key, &ambiguous, [7; 16], 1).contains("AMBIGUOUS"));
+	let truncated = Evidence {
+		floors_dropped: 1,
+		..evidence.clone()
+	};
+	let report = report_of(&key, &truncated, [7; 16], 1);
+	assert!(
+		report.contains("UNKNOWN") && !report.contains("floor_ms 4999"),
+		"{report}"
+	);
 	let conflicting = Evidence {
 		conflicting: true,
 		..evidence
 	};
-	assert!(report_of(&key, &conflicting, [7; 16], 1).contains("AMBIGUOUS"));
+	let report = report_of(&key, &conflicting, [7; 16], 1);
+	assert!(
+		report.contains("AMBIGUOUS") && !report.contains("appended by"),
+		"{report}"
+	);
 	assert!(
 		report_of(&key, &Evidence::default(), [7; 16], 1).contains("no refused Reserve observed")
 	);
@@ -292,6 +312,7 @@ fn a_report_refuses_an_echo_mismatch_and_names_absent_or_ambiguous_floors() {
 			..refusal.clone()
 		},
 	);
+	assert!(std::panic::catch_unwind(|| watch(key)).is_err());
 	assert_eq!(
 		watched.evidence().lowest.as_ref().map(|r| r.log_index),
 		Some(3)

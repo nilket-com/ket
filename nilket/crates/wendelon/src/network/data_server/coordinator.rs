@@ -893,30 +893,28 @@ impl WendelonDataServer {
 					if !child_sections_fit(&built, &descriptor, batch, positions) {
 						return Settled::Refused(WriteStatus::PAYLOAD_TOO_LARGE);
 					}
-					// Test-only (Codex 01a23a32): for a watched key, the claim about to be
-					// proposed and the floor it was built above.
-					#[cfg(test)]
-					crate::consensus::decisions::reserve_witness::record_claim_floor(
-						built.key,
-						crate::consensus::decisions::reserve_witness::ClaimFloor {
-							coordinator: self.local_node.id,
-							commit_hlc: built.commit_hlc,
-							client_hlc: meta.client_hlc,
-							floor_ms,
-						},
+					let claim = crate::consensus::decisions::evidence::sign(
+						&signer.key,
+						built,
+						signer.signer,
 					);
-					let reserve = ForwardedDecision::Reserve {
-						claim: crate::consensus::decisions::evidence::sign(
-							&signer.key,
-							built,
-							signer.signer,
-						),
-					};
 					// The Reserve boundary: nothing is awaited between this claim
 					// and the proposal's first poll.
 					let Some(claimed) = gate.claim() else {
 						return Settled::Deadline;
 					};
+					// Capture the signed claim only after the attempt owns the proposal.
+					#[cfg(test)]
+					crate::consensus::decisions::reserve_witness::record_claim_floor(
+						claim.body.key,
+						crate::consensus::decisions::reserve_witness::ClaimFloor {
+							coordinator: self.local_node.id,
+							commit_hlc: claim.body.commit_hlc,
+							client_hlc: meta.client_hlc,
+							floor_ms,
+						},
+					);
+					let reserve = ForwardedDecision::Reserve { claim };
 					let reserved = propose_owned(&proposals, &claimed, reserve).await;
 					owned = Some(claimed);
 					match reserved {
