@@ -1,7 +1,7 @@
 //! Test-only pause points that let controls observe the index between
 //! the steps of a relocation, a removal, a publication or a read.
 use super::*;
-#[path = "pause_hooks/fence_tests.rs"]
+#[path = "pause_hooks/tests.rs"]
 pub(crate) mod fence_tests;
 
 /// Every armed pause slot of one manager.
