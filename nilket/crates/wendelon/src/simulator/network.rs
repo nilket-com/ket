@@ -248,6 +248,17 @@ impl SimulatedTransportNetwork {
 			}
 			matched_action
 		};
+		// Test-only (Codex 01a23a4d): where an injected fault was consumed.
+		#[cfg(test)]
+		if let Some(action) = &action {
+			tracing::trace!(
+				target: "wendelon::read_confirmation",
+				kind = "fault",
+				detail = %format!("{op:?} {} -> {}: {action:?}", source.id, target.id),
+				token = crate::consensus::read_confirmation_witness::current_attempt()
+					.map_or(0, |token| token.id),
+			);
+		}
 
 		match action {
 			Some(action) => {
@@ -402,7 +413,10 @@ impl TransportConnection for SimulatedTransportConnection {
 			.caller
 			.clone()
 			.unwrap_or_else(|| ActorIdentity::data_node(remote));
-		tokio::spawn(async move {
+		// Test-only (Codex 01a23a4d): an attempt token rides into this stream's service.
+		#[cfg(test)]
+		let token = crate::consensus::read_confirmation_witness::current_attempt();
+		let serving = async move {
 			let _ = service
 				.handle_stream(
 					Box::new(SimulatedTransportStream { inner: server_side }),
@@ -413,7 +427,10 @@ impl TransportConnection for SimulatedTransportConnection {
 					},
 				)
 				.await;
-		});
+		};
+		#[cfg(test)]
+		let serving = crate::consensus::read_confirmation_witness::carried(token, serving);
+		tokio::spawn(serving);
 		Ok(Box::new(SimulatedTransportStream { inner: client_side }))
 	}
 

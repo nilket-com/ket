@@ -7537,6 +7537,8 @@ mod control_only;
 mod replacement;
 
 /// DST stage 1: the wall-time advancer and its protocol controls.
+#[path = "parent_decisions_cluster_tests/read_confirmation.rs"]
+mod read_confirmation;
 #[path = "parent_decisions_cluster_tests/time_advance.rs"]
 mod time_advance;
 

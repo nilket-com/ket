@@ -1082,6 +1082,9 @@ async fn a_fast_coordinator_clock_commits_no_effect_until_the_leaders_stamp_reac
 	use crate::consensus::decisions::DecisionRefusal;
 	use crate::network::decision_proposals::SettlementReply;
 	const DELTA: u64 = 60_000;
+	// Codex 01a23a4d: the read-confirmation observer, before the fixture builds its Raft cores;
+	// it is reported only in a directed sample's failure, and its absence is reported there.
+	let _ = crate::consensus::read_confirmation_witness::install();
 	let time = TestTime::new();
 	let (cluster, leader, descriptor) = three_voters_on(&time).await;
 	let (follower, meta, _, record) =

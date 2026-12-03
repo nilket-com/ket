@@ -1766,7 +1766,26 @@ impl DecisionProposals {
 				leader_hint: leader,
 			};
 		}
-		match self.raft.ensure_linearizable().await {
+		let result = self.raft.ensure_linearizable().await;
+		// Test-only (Codex 01a23a4d): the typed result, before it becomes text.
+		#[cfg(test)]
+		{
+			use crate::consensus::read_confirmation_witness::{Typed, record_typed};
+			use openraft::error::{CheckIsLeaderError, RaftError};
+			record_typed(match &result {
+				Ok(read) => Typed::Granted(read.map(|log_id| log_id.index)),
+				Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(quorum))) => {
+					Typed::QuorumNotEnough {
+						got: quorum.got.iter().copied().collect(),
+					}
+				}
+				Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(forward))) => {
+					Typed::ForwardToLeader(forward.leader_id)
+				}
+				Err(other) => Typed::Other(other.to_string()),
+			});
+		}
+		match result {
 			Ok(read) => CutResponse::Cut(read.map_or(0, |log_id| log_id.index)),
 			Err(error) => CutResponse::Indeterminate(error.to_string()),
 		}

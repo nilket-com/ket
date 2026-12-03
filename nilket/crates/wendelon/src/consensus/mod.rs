@@ -13,6 +13,8 @@ pub mod owner_ops;
 pub mod raft_network;
 pub mod raft_server;
 pub mod raft_storage;
+#[cfg(test)]
+pub(crate) mod read_confirmation_witness;
 pub mod retention;
 pub mod slab_ops;
 pub mod timing;

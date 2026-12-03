@@ -5762,7 +5762,17 @@ impl WendelonControlServer {
 			Some(proposals) => match decode_bounded::<CutRequest>(frame.meta.as_ref()) {
 				Ok(request) => {
 					proposals.observe_sender_clock(remote.id, request.sent_ms);
-					proposals.cut_as_leader().await
+					// Test-only (Codex 01a23a4d): a directed attempt's own handler, bracketed.
+					#[cfg(test)]
+					let cut = crate::consensus::read_confirmation_witness::bracket(
+						remote.id,
+						self.local_node.id,
+						proposals.cut_as_leader(),
+					)
+					.await;
+					#[cfg(not(test))]
+					let cut = proposals.cut_as_leader().await;
+					cut
 				}
 				Err(_) => CutResponse::Refused(ProposalRefusal::Malformed),
 			},

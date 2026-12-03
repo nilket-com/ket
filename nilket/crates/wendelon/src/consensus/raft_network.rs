@@ -326,15 +326,38 @@ impl RaftNetwork<WendelonTypeConfig> for WendelonRaftNetwork {
 		_option: RPCOption,
 	) -> Result<AppendEntriesResponse<u32>, RPCError<u32, BasicNode, RaftError<u32>>> {
 		let target = self.target;
-		let envelope: Result<AppendEntriesResponse<u32>, RaftError<u32>> = self
-			.call(
-				MsgType::APPEND_ENTRIES_REQ,
-				MsgType::APPEND_ENTRIES_RESP,
-				&rpc,
-			)
-			.await
-			.map_err(unreachable)?;
-		envelope.map_err(|e| RPCError::RemoteError(RemoteError::new(target, e)))
+		// Test-only (Codex 01a23a4d): the vote actually sent, in whatever span sends it.
+		#[cfg(test)]
+		tracing::trace!(
+			target: "wendelon::read_confirmation",
+			kind = "sent",
+			term = rpc.vote.leader_id.term,
+			leader = rpc.vote.leader_id.node_id,
+			committed = rpc.vote.committed,
+			entries = rpc.entries.len() as u64,
+		);
+		let result = async {
+			let envelope: Result<AppendEntriesResponse<u32>, RaftError<u32>> = self
+				.call(
+					MsgType::APPEND_ENTRIES_REQ,
+					MsgType::APPEND_ENTRIES_RESP,
+					&rpc,
+				)
+				.await
+				.map_err(unreachable)?;
+			envelope.map_err(|e| RPCError::RemoteError(RemoteError::new(target, e)))
+		}
+		.await;
+		#[cfg(test)]
+		tracing::trace!(
+			target: "wendelon::read_confirmation",
+			kind = "outcome",
+			outcome = %match &result {
+				Ok(response) => format!("{response:?}"),
+				Err(error) => format!("error: {error}"),
+			},
+		);
+		result
 	}
 
 	async fn install_snapshot(
