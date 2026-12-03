@@ -124,6 +124,31 @@ async fn without_tick_elections<T>(
 	work.await
 }
 
+#[derive(Debug)]
+enum TriggerError {
+	BeforeSend(String),
+	Unbound(String),
+}
+
+fn record_trigger(
+	result: Result<Campaign, TriggerError>,
+	campaign: &mut Option<Campaign>,
+	latched: &mut Option<&'static str>,
+) -> String {
+	match result {
+		Ok(c) => {
+			let message = format!("trigger {c:?}");
+			*campaign = Some(c);
+			message
+		}
+		Err(TriggerError::BeforeSend(reason)) => format!("no trigger sent: {reason}"),
+		Err(TriggerError::Unbound(reason)) => {
+			*latched = Some("manual vote unbound");
+			format!("trigger binding inconclusive: {reason}")
+		}
+	}
+}
+
 fn same_follower(expected: Vote<u32>, actual: (Vote<u32>, ServerState)) -> bool {
 	actual == (expected, ServerState::Follower)
 }
@@ -137,22 +162,25 @@ async fn trigger(
 	peers: [u32; 2],
 	expected: Vote<u32>,
 	deadline: Instant,
-) -> Result<Campaign, String> {
+) -> Result<Campaign, TriggerError> {
 	let pre = raft
 		.with_raft_state(|st| (*st.vote_ref(), st.server_state))
 		.await
-		.map_err(|e| e.to_string())?;
+		.map_err(|e| TriggerError::BeforeSend(e.to_string()))?;
 	if !same_follower(expected, pre) || Instant::now() >= deadline {
-		return Err(format!(
+		return Err(TriggerError::BeforeSend(format!(
 			"owner no longer follows {expected:?} or trigger deadline reached: {pre:?}"
-		));
+		)));
 	}
 	let first_seq = votes.lock().unwrap().next_sequence();
-	raft.trigger().elect().await.map_err(|e| e.to_string())?;
+	raft.trigger()
+		.elect()
+		.await
+		.map_err(|e| TriggerError::Unbound(e.to_string()))?;
 	let after = raft
 		.with_raft_state(|st| *st.vote_ref())
 		.await
-		.map_err(|e| e.to_string())?;
+		.map_err(|e| TriggerError::Unbound(e.to_string()))?;
 	let vote = (after.leader_id.node_id == owner && after.leader_id.term > pre.0.leader_id.term)
 		.then_some(after);
 	Ok(Campaign {
@@ -342,7 +370,7 @@ impl Observation {
 					&& stable_from.elapsed() >= std::time::Duration::from_secs(1)
 					&& fresh
 				{
-					match without_tick_elections(
+					let result = without_tick_elections(
 						|enabled| node.raft.runtime_config().elect(enabled),
 						trigger(
 							&node.raft,
@@ -353,17 +381,9 @@ impl Observation {
 							deadline,
 						),
 					)
-					.await
-					{
-						Ok(c) => {
-							attempts.push(format!("{last}; trigger {c:?}"));
-							campaign = Some(c);
-						}
-						Err(e) => {
-							latched = Some("manual vote unbound");
-							attempts.push(e);
-						}
-					}
+					.await;
+					let outcome = record_trigger(result, &mut campaign, &mut latched);
+					attempts.push(format!("{last}; {outcome}"));
 					prior_leader = None;
 				}
 				tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -603,6 +623,38 @@ async fn only_the_bound_campaign_losing_both_voters_permits_a_second_trigger() {
 		assert_eq!(failure.lines().next(), Some("the owner never led"));
 		assert!(failure.contains(reason));
 	}
+	// A pre-send failure preserves the earlier campaign's evidence. Once the
+	// premises return, that very campaign still has to qualify the next dispatch.
+	let mut prior = Some(Campaign { first_seq: 15, ..c });
+	let mut latched = None;
+	record_trigger(
+		Err(TriggerError::BeforeSend("follower changed".into())),
+		&mut prior,
+		&mut latched,
+	);
+	let prior_campaign = prior.as_ref().unwrap();
+	assert_eq!(prior_campaign.first_seq, 15);
+	assert_eq!(
+		prior_campaign.action(false, latched, true, false, later, Some(42), &rejected),
+		Trigger
+	);
+	record_trigger(
+		Ok(Campaign {
+			first_seq: 18,
+			vote: Some(Vote::new(10, 41)),
+			peers: [42, 43],
+		}),
+		&mut prior,
+		&mut latched,
+	);
+	assert_eq!(prior.as_ref().unwrap().first_seq, 18);
+	assert_eq!(latched, None);
+	record_trigger(
+		Err(TriggerError::Unbound("post-read failed".into())),
+		&mut prior,
+		&mut latched,
+	);
+	assert_eq!(latched, Some("manual vote unbound"));
 	let unbound = Campaign { vote: None, ..c };
 	assert_eq!(
 		unbound.action(false, None, true, false, later, Some(42), &rejected),
