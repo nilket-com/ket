@@ -4494,11 +4494,11 @@ async fn aged_cleanup_owner(background: bool) {
 	};
 	let check_lsm = || {
 		assert!(
-			node.lsm_compaction_control.is_paused(),
+			node.handles.lsm_compaction_control.is_paused(),
 			"control not constructed: LSM running"
 		);
 		assert_eq!(
-			node.lsm_compaction_control.admitted_ticks(),
+			node.handles.lsm_compaction_control.admitted_ticks(),
 			0,
 			"control not constructed: LSM admitted a tick"
 		);
@@ -4517,7 +4517,7 @@ async fn aged_cleanup_owner(background: bool) {
 	let original = copies();
 	assert_eq!(original.len(), 1);
 	assert_eq!(aged_tally(&cluster, &[id], AgedLevel::L1), aged_data(0));
-	if background {
+	let parked = if background {
 		pause.store(false, Ordering::Release);
 		phase_within(
 			deadline,
@@ -4542,8 +4542,8 @@ async fn aged_cleanup_owner(background: bool) {
 		.await
 		.unwrap()
 		.unwrap();
-		release.add_permits(1);
 		assert_eq!(result, 0);
+		Some(release)
 	} else {
 		let ticket = wake.maintenance.request();
 		wake.maintenance.completed(ticket, deadline).await.unwrap();
@@ -4567,13 +4567,16 @@ async fn aged_cleanup_owner(background: bool) {
 			.unwrap(),
 			1
 		);
-	}
+		None
+	};
 	{
 		let seen = calls.lock().unwrap();
 		assert!(
 			seen.len() <= 256 && seen.iter().all(|(_, r)| r.is_ok()),
 			"incomplete background record {seen:?}"
 		);
+		// A record's offset is its pass sequence since arming; its ticket may repeat on periodic passes.
+		eprintln!("background cleanup at {id}, in pass order (request ticket, return): {seen:?}");
 		let positive: Vec<_> = seen
 			.iter()
 			.filter_map(|(_, r)| r.as_ref().ok().copied().filter(|n| *n > 0))
@@ -4591,6 +4594,9 @@ async fn aged_cleanup_owner(background: bool) {
 		"cleanup control at {id}: {before:?} -> {:?}, LSM paused, zero admitted ticks",
 		raft_role(&cluster, id)
 	);
+	if let Some(release) = parked {
+		release.add_permits(1);
+	}
 	shut_down(cluster, &time).await;
 }
 

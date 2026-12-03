@@ -115,6 +115,15 @@ impl<F: Fn()> Drop for Restore<F> {
 	}
 }
 
+async fn without_tick_elections<T>(
+	set: impl Fn(bool),
+	work: impl std::future::Future<Output = T>,
+) -> T {
+	set(false);
+	let _restore = Restore(|| set(true));
+	work.await
+}
+
 /// Ticks use a separate queue. Disable their election action before the first core read,
 /// then order the manual command and both reads on Raft's FIFO API queue.
 async fn trigger(
@@ -273,7 +282,9 @@ impl Observation {
 				}
 				let action = match &campaign {
 					None if latched.is_none() => Action::Trigger,
-					None => Action::NoRetry("membership changed"),
+					None => {
+						Action::NoRetry(latched.expect("a stopped initial election has a reason"))
+					}
 					Some(c) => {
 						let (incomplete, calls) = self.ballots(c);
 						c.action(
@@ -326,9 +337,12 @@ impl Observation {
 					&& stable_from.elapsed() >= std::time::Duration::from_secs(1)
 					&& fresh
 				{
-					node.raft.runtime_config().elect(false);
-					let _restore = Restore(|| node.raft.runtime_config().elect(true));
-					match trigger(&node.raft, &self.votes, instance, peers, deadline).await {
+					match without_tick_elections(
+						|enabled| node.raft.runtime_config().elect(enabled),
+						trigger(&node.raft, &self.votes, instance, peers, deadline),
+					)
+					.await
+					{
 						Ok(c) => {
 							attempts.push(format!("{last}; trigger {c:?}"));
 							campaign = Some(c);
@@ -445,8 +459,8 @@ async fn a_stale_owner_receives_two_refusals_then_leads_after_catching_up() {
 	}
 }
 
-#[test]
-fn only_the_bound_campaign_losing_both_voters_permits_a_second_trigger() {
+#[tokio::test]
+async fn only_the_bound_campaign_losing_both_voters_permits_a_second_trigger() {
 	use Action::*;
 	use Reply::*;
 	let vote = Vote::new(8, 41);
@@ -583,10 +597,11 @@ fn only_the_bound_campaign_losing_both_voters_permits_a_second_trigger() {
 		),
 		Done
 	);
-	let enabled = std::cell::Cell::new(false);
-	let fail = || -> Result<(), ()> {
-		let _restore = Restore(|| enabled.set(true));
-		Err(())
-	};
-	assert!(fail().is_err() && enabled.get());
+	let enabled = std::cell::Cell::new(true);
+	let failure = without_tick_elections(|value| enabled.set(value), async {
+		assert!(!enabled.get());
+		Err::<(), _>("inconclusive core read")
+	})
+	.await;
+	assert!(failure.is_err() && enabled.get());
 }
