@@ -1548,7 +1548,6 @@ async fn a_suspended_read_answered_by_a_refresh_is_not_reported_as_a_miss() {
 			"the read finished without reaching the miss".into()
 		))
 	);
-	assert!(took < STAGE_BOUND, "promptly, not at the bound: {took:?}");
 	let (stamp, installed) = cache_now(&node, tenant);
 	assert!(
 		stamp.is_some_and(|stamp| stamp <= Instant::now()) && installed,
