@@ -335,6 +335,16 @@ fn incomplete_identity_eviction_and_late_evidence_withhold_attribution() {
 		report.contains("pass did not finish before the last in-time judgment began"),
 		"{report}"
 	);
+	let observed = w.last.take();
+	report.clear();
+	w.holder_report(&mut report, t, &h);
+	assert!(
+		report.contains("missing range identities unobserved")
+			&& !report.contains("0 missing pre-step identities")
+			&& !report.contains("missing identities by this pass's outcome"),
+		"{report}"
+	);
+	w.last = observed;
 	h.records.drain(..2);
 	h.evicted = 2;
 	report.clear();

@@ -102,15 +102,18 @@ impl Window {
 			.flat_map(|j| &j.missing)
 			.filter(|id| id.holder == t.holder)
 			.collect();
-		write!(
-			out,
-			"\nholder {} ticket {}: {} missing pre-step identities (first {:?})",
-			t.holder,
-			t.number,
-			missing.len(),
-			missing.first()
-		)
-		.unwrap();
+		write!(out, "\nholder {} ticket {}", t.holder, t.number).unwrap();
+		if self.last.is_some() {
+			write!(
+				out,
+				": {} missing pre-step identities (first {:?})",
+				missing.len(),
+				missing.first()
+			)
+			.unwrap();
+		} else {
+			out.push_str(": no in-time judgment; missing range identities unobserved");
+		}
 		let in_time = history
 			.records
 			.iter()
@@ -165,6 +168,9 @@ impl Window {
 				continue;
 			}
 			*window_outcomes.entry(p.stop).or_default() += 1;
+			if self.last.is_none() {
+				continue;
+			}
 			for id in &missing {
 				let seen = p.chunks.iter().find(|c| {
 					c.targets
