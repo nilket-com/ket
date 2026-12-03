@@ -774,15 +774,10 @@ async fn write_retrying(
 }
 
 fn assert_committed(response: &crate::schema::TableWriteResponseMeta, what: &str) {
-	// Codex 01a23a20: a failed write also reports its recorded Reserve refusals.
 	assert_eq!(
 		response.write.status,
 		WriteStatus::OK,
-		"{what}: {response:?}{}",
-		crate::consensus::decisions::reserve_witness::report(
-			response.write.echoed_write_id.client_uuid,
-			response.write.echoed_write_id.sequence_no,
-		)
+		"{what}: {response:?}"
 	);
 	assert_eq!(
 		response.write.mutation_commit_knowledge(),

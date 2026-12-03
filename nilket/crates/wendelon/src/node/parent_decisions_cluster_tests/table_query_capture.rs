@@ -135,46 +135,86 @@ async fn a_table_query_capture_holds_only_its_own_invocation() {
 	expect_at(&cluster, target, &descriptor, &expected, "authority back").await;
 }
 
-/// A coordinated write whose claim leads the leader's stamp is refused at Reserve; its first
-/// refusal is bound to the applied command (stamp, claim HLC, log index, appending leader) and
-/// to the floor its coordinator built the same claim above. A write never refused has none.
+/// Two coordinated writes share one write identity (UUID and sequence) in two tables, and both
+/// claims lead the leader's stamp, so both are refused at Reserve. Only the watched exact key is
+/// recorded: its lowest refused command (stamp, claim HLC, log index, appending leader) and
+/// the floor its coordinator proposed that same claim above; the other table's refusal
+/// contributes nothing. A mismatched echo refuses attribution, and the watch's registration is
+/// released with it. After the fixture's rewind, a watched write that commits has no evidence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_refused_reserve_is_bound_to_its_command_and_its_claims_floor() {
-	use crate::consensus::decisions::reserve_witness::{refusals_of, report};
+async fn a_refused_reserve_is_bound_to_its_watched_key_command_and_floor() {
+	use crate::consensus::decisions::reserve_witness::watch;
 	let (cluster, leader, descriptor) = ready().await;
-	let batch = || named_rows(&descriptor, &[(7, "f")]);
-	let primary = cluster
-		.node(leader)
+	let other_table = super::resolve::second_table(&cluster, leader).await;
+	let batch = |descriptor: &TableSchemaDescriptor| named_rows(descriptor, &[(7, "f")]);
+	let primary_of = async |descriptor: &TableSchemaDescriptor| {
+		cluster
+			.node(leader)
+			.data_server
+			.primary_for_test(TenantId::ZERO, descriptor, &batch(descriptor))
+			.await
+			.unwrap()
+	};
+	let primary = primary_of(&descriptor).await;
+	let other_primary = primary_of(&other_table).await;
+	let identity = uuid_v7();
+	let ahead_meta = |descriptor: &TableSchemaDescriptor| {
+		let mut meta = write_meta(descriptor, 1, identity);
+		meta.client_hlc = crate::schema::HybridTimestamp {
+			physical_ms: std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_millis() as u64
+				+ 600_000,
+			logical: 0,
+			node_id: 0,
+		};
+		meta
+	};
+	let ahead = ahead_meta(&descriptor);
+	let watched = watch(key_of(&descriptor, &ahead));
+
+	// The other table's write, same identity, refused first and unwatched.
+	let other = ahead_meta(&other_table);
+	assert_ne!(key_of(&other_table, &other), watched.key());
+	let (refused_other, _) = cluster
+		.node(other_primary)
 		.data_server
-		.primary_for_test(TenantId::ZERO, &descriptor, &batch())
+		.table_write_for_test(other, batch(&other_table))
 		.await
 		.unwrap();
-	let server = &cluster.node(primary).data_server;
-	let mut ahead = write_meta(&descriptor, 1, uuid_v7());
-	ahead.client_hlc = crate::schema::HybridTimestamp {
-		physical_ms: std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.unwrap()
-			.as_millis() as u64
-			+ 600_000,
-		logical: 0,
-		node_id: 0,
-	};
-	let (refused, _) = server.table_write_for_test(ahead, batch()).await.unwrap();
+	assert_eq!(
+		refused_other.write.status,
+		WriteStatus::WRITE_STALLED,
+		"{refused_other:?}"
+	);
+	let evidence = watched.evidence();
+	assert!(
+		evidence.lowest.is_none() && evidence.floors.is_empty(),
+		"another table's key contributes nothing: {evidence:?}"
+	);
+
+	// The watched write.
+	let (refused, _) = cluster
+		.node(primary)
+		.data_server
+		.table_write_for_test(ahead, batch(&descriptor))
+		.await
+		.unwrap();
 	assert_eq!(
 		refused.write.status,
 		WriteStatus::WRITE_STALLED,
 		"{refused:?}"
 	);
-	let id = refused.write.echoed_write_id;
-	let found = refusals_of(id.client_uuid, id.sequence_no);
-	let text = report(id.client_uuid, id.sequence_no);
+	let echoed = refused.write.echoed_write_id;
+	let text = watched.report(echoed.client_uuid, echoed.sequence_no);
 	eprintln!("{text}");
-	let [(key, refusals, floor)] = found.as_slice() else {
-		panic!("one refused key: {text}");
-	};
-	assert_eq!(*key, key_of(&descriptor, &ahead), "{text}");
-	let first = &refusals.first;
+	let evidence = watched.evidence();
+	let first = evidence
+		.lowest
+		.as_ref()
+		.unwrap_or_else(|| panic!("a refusal: {text}"));
+	assert!(!evidence.conflicting, "{text}");
 	assert_eq!(
 		first.refusal,
 		crate::consensus::decisions::DecisionRefusal::CommitFromFuture,
@@ -191,19 +231,51 @@ async fn a_refused_reserve_is_bound_to_its_command_and_its_claims_floor() {
 		first.commit_hlc > ahead.client_hlc,
 		"the claim's HLC is merged after the client's: {text}"
 	);
-	let floor = floor
-		.as_ref()
-		.unwrap_or_else(|| panic!("the claim's floor: {text}"));
+	let floors: Vec<_> = evidence
+		.floors
+		.iter()
+		.filter(|floor| floor.commit_hlc == first.commit_hlc)
+		.collect();
+	let [floor] = floors.as_slice() else {
+		panic!("exactly one proposed claim with that HLC: {text}");
+	};
 	assert_eq!(floor.coordinator, primary, "{text}");
 	assert_eq!(floor.client_hlc, ahead.client_hlc, "{text}");
-	assert!(!text.contains("UNAVAILABLE"), "{text}");
+	assert!(
+		evidence
+			.floors
+			.iter()
+			.all(|floor| floor.coordinator == primary),
+		"only the watched key's coordinator: {text}"
+	);
+	assert!(
+		!text.contains("ABSENT") && !text.contains("AMBIGUOUS") && !text.contains("REFUSED"),
+		"{text}"
+	);
+	let mismatch = watched.report(echoed.client_uuid, echoed.sequence_no + 1);
+	assert!(mismatch.contains("ATTRIBUTION REFUSED"), "{mismatch}");
+	let key = watched.key();
+	drop(watched);
+	assert!(
+		watch(key).evidence().lowest.is_none(),
+		"released with its watch"
+	);
 
-	// Fixture cleanup only, then a write never refused.
-	server.rewind_hlc_for_test();
+	// Fixture cleanup only, then a watched write that commits.
+	cluster.node(primary).data_server.rewind_hlc_for_test();
+	cluster
+		.node(other_primary)
+		.data_server
+		.rewind_hlc_for_test();
 	let ordinary = write_meta(&descriptor, 1, uuid_v7());
-	let written = write_through(&cluster, leader, ordinary, batch()).await;
+	let watched = watch(key_of(&descriptor, &ordinary));
+	let written = write_through(&cluster, leader, ordinary, batch(&descriptor)).await;
 	assert_committed(&written, "after the fixture's rewind");
-	let id = written.write.echoed_write_id;
-	assert!(refusals_of(id.client_uuid, id.sequence_no).is_empty());
-	assert!(report(id.client_uuid, id.sequence_no).contains("no applied Reserve refusal recorded"));
+	let echoed = written.write.echoed_write_id;
+	assert!(watched.evidence().lowest.is_none());
+	assert!(
+		watched
+			.report(echoed.client_uuid, echoed.sequence_no)
+			.contains("no refused Reserve observed")
+	);
 }

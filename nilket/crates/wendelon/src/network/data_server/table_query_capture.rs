@@ -27,8 +27,12 @@ pub(crate) enum ResponsePath {
 	Planned,
 }
 
-/// What one table query met, in order.
+/// What one table query met, in order. The observation-only fields are read through `Debug`.
 #[derive(Clone, Debug)]
+#[allow(
+	dead_code,
+	reason = "observation fields are read through Debug in reports"
+)]
 pub(crate) enum Observation {
 	AdmissionRefused {
 		status: ReadStatus,
@@ -422,7 +426,7 @@ fn the_capture_attributes_only_a_consistent_terminal() {
 		Some(&client(Some(backpressured), 1))
 	)));
 	assert!(unknown(attribute(
-		&[refusal.clone()],
+		std::slice::from_ref(&refusal),
 		Some(&client(Some(backpressured), 0))
 	)));
 	assert!(unknown(attribute(
@@ -430,7 +434,7 @@ fn the_capture_attributes_only_a_consistent_terminal() {
 		Some(&client(Some(backpressured), 0))
 	)));
 	assert!(unknown(attribute(
-		&[planned.clone()],
+		std::slice::from_ref(&planned),
 		Some(&client(Some(backpressured), 0))
 	)));
 	assert!(unknown(attribute(

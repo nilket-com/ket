@@ -1,22 +1,25 @@
-//! Test-only (Codex 01a23a20): passive attribution of a coordinated write's Reserve refusals.
+//! Test-only (Codex 01a23a20, 01a23a32): passive attribution of one watched write's Reserve
+//! refusals.
 //!
-//! Each applied Reserve that is refused is bound, at its apply, to the actual command: its
-//! `stamp_ms`, its claim's `commit_hlc`, its log index and the Raft identity (term, node) of the
-//! leader that appended it. The coordinator records the lineage floor it read for that same
-//! claim, keyed by the claim's key and commit HLC. Nothing is read later: a field with no
-//! observation stays unavailable. One entry per key (an operation identity; a retry of the
-//! same write shares it), the first refusal kept, at most [`MAX_KEYS`] keys.
+//! A test watches the exact `ParentKey` it sends; only watched keys are recorded, and the
+//! watch's registration is released when it is dropped (on completion or unwind). For a
+//! watched key the coordinator records the floor of each claim it actually proposes (its
+//! commit HLC, client HLC and the floor read for it), and each applied Reserve refused for it
+//! is bound to that command: its `stamp_ms`, its claim's `commit_hlc`, its log index and the
+//! Raft identity (term, node) of the leader that appended the entry. Of the refused applies
+//! observed, the lowest log index is kept. Nothing is read later; absent or ambiguous evidence
+//! is reported as such.
 
 use super::{DecisionRefusal, ParentKey};
 use crate::schema::HybridTimestamp;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-/// The bound on recorded keys, for refusals and for claim floors alike.
-const MAX_KEYS: usize = 4096;
+/// The bound on one watched key's proposed-claim floors.
+const MAX_FLOORS: usize = 16;
 
 /// One applied Reserve refusal, as its command and its log entry carried it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AppliedRefusal {
 	pub(crate) log_index: u64,
 	pub(crate) leader_term: u64,
@@ -26,130 +29,274 @@ pub(crate) struct AppliedRefusal {
 	pub(crate) refusal: DecisionRefusal,
 }
 
-/// A key's refusals: the first (lowest log index) and how many distinct entries.
-#[derive(Clone, Debug)]
-pub(crate) struct KeyRefusals {
-	pub(crate) first: AppliedRefusal,
-	pub(crate) last_log_index: u64,
-	pub(crate) entries: u64,
-}
-
-/// What a coordinator read when it built one claim.
-#[derive(Clone, Debug)]
+/// What a coordinator read for one claim it proposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaimFloor {
 	pub(crate) coordinator: u32,
+	pub(crate) commit_hlc: HybridTimestamp,
 	pub(crate) client_hlc: HybridTimestamp,
 	pub(crate) floor_ms: u64,
 }
 
-struct Witness {
-	refusals: BTreeMap<ParentKey, KeyRefusals>,
-	floors: BTreeMap<(ParentKey, HybridTimestamp), ClaimFloor>,
-	dropped: u64,
+/// One watched key's evidence.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Evidence {
+	/// The refused apply with the lowest log index observed.
+	pub(crate) lowest: Option<AppliedRefusal>,
+	/// A second, different command observed at that same index (no single account).
+	pub(crate) conflicting: bool,
+	pub(crate) floors: Vec<ClaimFloor>,
+	pub(crate) floors_dropped: u64,
 }
 
-static WITNESS: Mutex<Witness> = Mutex::new(Witness {
-	refusals: BTreeMap::new(),
-	floors: BTreeMap::new(),
-	dropped: 0,
-});
+static WATCHED: Mutex<BTreeMap<ParentKey, Evidence>> = Mutex::new(BTreeMap::new());
 
-/// At apply: a refused Reserve. Every node applies the same entry; each node applies in log
-/// order, so the first insert is the key's lowest refused index and a later entry counts once.
+/// A watch on one exact key; dropping it releases the registration and its evidence.
+pub(crate) struct Watch {
+	key: ParentKey,
+}
+
+/// Watches `key`. A key already watched is a fixture error.
+pub(crate) fn watch(key: ParentKey) -> Watch {
+	let fresh = WATCHED
+		.lock()
+		.unwrap()
+		.insert(key, Evidence::default())
+		.is_none();
+	assert!(fresh, "{key:?} is already watched");
+	Watch { key }
+}
+
+impl Drop for Watch {
+	fn drop(&mut self) {
+		if let Ok(mut watched) = WATCHED.lock() {
+			watched.remove(&self.key);
+		}
+	}
+}
+
+/// At apply: a refused Reserve for `key`, if watched.
 pub(crate) fn record_refusal(key: ParentKey, refusal: AppliedRefusal) {
-	let mut witness = WITNESS.lock().unwrap();
-	let full = witness.refusals.len() >= MAX_KEYS;
-	match witness.refusals.get_mut(&key) {
-		Some(known) => {
-			if refusal.log_index > known.last_log_index {
-				known.last_log_index = refusal.log_index;
-				known.entries += 1;
+	let mut watched = WATCHED.lock().unwrap();
+	let Some(evidence) = watched.get_mut(&key) else {
+		return;
+	};
+	match &evidence.lowest {
+		Some(lowest) if lowest.log_index < refusal.log_index => {}
+		Some(lowest) if lowest.log_index == refusal.log_index => {
+			// The same entry applied at another node; a different command there is no account.
+			if *lowest != refusal {
+				evidence.conflicting = true;
 			}
 		}
-		None if full => witness.dropped += 1,
-		None => {
-			witness.refusals.insert(
-				key,
-				KeyRefusals {
-					last_log_index: refusal.log_index,
-					entries: 1,
-					first: refusal,
-				},
-			);
+		_ => {
+			evidence.lowest = Some(refusal);
+			evidence.conflicting = false;
 		}
 	}
 }
 
-/// At the coordinator: the floor it read for the claim `(key, commit_hlc)` it built.
-pub(crate) fn record_claim_floor(key: ParentKey, commit_hlc: HybridTimestamp, floor: ClaimFloor) {
-	let mut witness = WITNESS.lock().unwrap();
-	if witness.floors.len() >= MAX_KEYS && !witness.floors.contains_key(&(key, commit_hlc)) {
-		witness.dropped += 1;
+/// At the coordinator: the floor of a claim it is about to propose for `key`, if watched.
+pub(crate) fn record_claim_floor(key: ParentKey, floor: ClaimFloor) {
+	let mut watched = WATCHED.lock().unwrap();
+	let Some(evidence) = watched.get_mut(&key) else {
 		return;
+	};
+	if evidence.floors.len() < MAX_FLOORS {
+		evidence.floors.push(floor);
+	} else {
+		evidence.floors_dropped += 1;
 	}
-	witness.floors.entry((key, commit_hlc)).or_insert(floor);
 }
 
-/// The refusals recorded for the write `(client_uuid, sequence_no)`, by key, with the floor
-/// recorded for the first refusal's own claim, if any.
-pub(crate) fn refusals_of(
-	client_uuid: [u8; 16],
-	sequence_no: u64,
-) -> Vec<(ParentKey, KeyRefusals, Option<ClaimFloor>)> {
-	let witness = WITNESS.lock().unwrap();
-	witness
-		.refusals
-		.iter()
-		.filter(|(key, _)| key.client_uuid == client_uuid && key.sequence_no == sequence_no)
-		.map(|(key, refusals)| {
-			let floor = witness
-				.floors
-				.get(&(*key, refusals.first.commit_hlc))
-				.cloned();
-			(*key, refusals.clone(), floor)
-		})
-		.collect()
+impl Watch {
+	pub(crate) fn key(&self) -> ParentKey {
+		self.key
+	}
+
+	pub(crate) fn evidence(&self) -> Evidence {
+		WATCHED
+			.lock()
+			.unwrap()
+			.get(&self.key)
+			.cloned()
+			.unwrap_or_default()
+	}
+
+	/// A failure message's account of the watched write, given the identity the response
+	/// echoed. An echo that is not the sent key's identity refuses attribution.
+	pub(crate) fn report(&self, echoed_uuid: [u8; 16], echoed_sequence_no: u64) -> String {
+		report_of(&self.key, &self.evidence(), echoed_uuid, echoed_sequence_no)
+	}
 }
 
-/// A failure message's account of the write `(client_uuid, sequence_no)`.
-pub(crate) fn report(client_uuid: [u8; 16], sequence_no: u64) -> String {
-	let found = refusals_of(client_uuid, sequence_no);
-	let dropped = WITNESS.lock().unwrap().dropped;
+/// The account of `evidence` for the sent `key` and the echoed identity.
+pub(crate) fn report_of(
+	key: &ParentKey,
+	evidence: &Evidence,
+	echoed_uuid: [u8; 16],
+	echoed_sequence_no: u64,
+) -> String {
 	let mut out = format!(
-		"\nRESERVE-WITNESS write {} seq {sequence_no}:",
-		uuid::Uuid::from_bytes(client_uuid)
+		"\nRESERVE-WITNESS sent key tenant {:?} namespace {:?} write {} seq {}; echoed write {} \
+		 seq {echoed_sequence_no}:",
+		key.tenant,
+		key.namespace,
+		uuid::Uuid::from_bytes(key.client_uuid),
+		key.sequence_no,
+		uuid::Uuid::from_bytes(echoed_uuid),
 	);
-	if found.is_empty() {
-		out.push_str(" no applied Reserve refusal recorded for this write");
+	if (echoed_uuid, echoed_sequence_no) != (key.client_uuid, key.sequence_no) {
+		out.push_str("\n  ATTRIBUTION REFUSED: the echoed identity is not the sent key's");
+		return out;
 	}
-	for (key, refusals, floor) in &found {
-		let first = &refusals.first;
-		out.push_str(&format!(
-			"\n  key {:?}: first refusal {:?} at log index {} (leader term {} node {}), \
-			 stamp_ms {}, claim commit_hlc {:?} (lead {} ms); {} refused entries, last at {}",
-			key.namespace,
-			first.refusal,
-			first.log_index,
-			first.leader_term,
-			first.leader_node,
-			first.stamp_ms,
-			first.commit_hlc,
-			i128::from(first.commit_hlc.physical_ms) - i128::from(first.stamp_ms),
-			refusals.entries,
-			refusals.last_log_index,
-		));
-		out.push_str(&match floor {
-			Some(floor) => format!(
-				"\n  that claim's coordinator {}: floor_ms {}, client_hlc {:?}",
-				floor.coordinator, floor.floor_ms, floor.client_hlc
-			),
-			None => "\n  that claim's coordinator floor: UNAVAILABLE (not recorded)".into(),
-		});
+	let Some(lowest) = &evidence.lowest else {
+		out.push_str("\n  no refused Reserve observed for this key while watched");
+		return out;
+	};
+	out.push_str(&format!(
+		"\n  lowest refused log index observed {}: {:?}, appended by leader term {} node {}, \
+		 stamp_ms {}, claim commit_hlc {:?} (leads the stamp by {} ms)",
+		lowest.log_index,
+		lowest.refusal,
+		lowest.leader_term,
+		lowest.leader_node,
+		lowest.stamp_ms,
+		lowest.commit_hlc,
+		i128::from(lowest.commit_hlc.physical_ms) - i128::from(lowest.stamp_ms),
+	));
+	if evidence.conflicting {
+		out.push_str("\n  AMBIGUOUS: a different command was observed at the same log index");
 	}
-	if dropped > 0 {
+	let matching: Vec<&ClaimFloor> = evidence
+		.floors
+		.iter()
+		.filter(|floor| floor.commit_hlc == lowest.commit_hlc)
+		.collect();
+	out.push_str(&match matching.as_slice() {
+		[] => format!(
+			"\n  that claim's floor: ABSENT (no proposed claim with that commit HLC among {} \
+			 recorded)",
+			evidence.floors.len()
+		),
+		[floor, rest @ ..] if rest.iter().all(|other| other == floor) => format!(
+			"\n  that claim's coordinator {}: floor_ms {} (leads the stamp by {} ms), client_hlc \
+			 {:?}",
+			floor.coordinator,
+			floor.floor_ms,
+			i128::from(floor.floor_ms) - i128::from(lowest.stamp_ms),
+			floor.client_hlc
+		),
+		many => format!(
+			"\n  that claim's floor: AMBIGUOUS ({} differing proposed claims share its commit \
+			 HLC)",
+			many.len()
+		),
+	});
+	if evidence.floors_dropped > 0 {
 		out.push_str(&format!(
-			"\n  {dropped} records dropped at the bound: absence above is not proof"
+			"\n  {} proposed-claim floors past the bound were not kept",
+			evidence.floors_dropped
 		));
 	}
 	out
+}
+
+#[test]
+fn a_report_refuses_an_echo_mismatch_and_names_absent_or_ambiguous_floors() {
+	let key = ParentKey {
+		tenant: crate::schema::TenantId::ZERO,
+		namespace: super::ParentNamespace::Kv,
+		client_uuid: [7; 16],
+		sequence_no: 1,
+	};
+	let hlc = |physical_ms| HybridTimestamp {
+		physical_ms,
+		logical: 1,
+		node_id: 41,
+	};
+	let refusal = AppliedRefusal {
+		log_index: 9,
+		leader_term: 1,
+		leader_node: 41,
+		stamp_ms: 1_000,
+		commit_hlc: hlc(5_000),
+		refusal: DecisionRefusal::CommitFromFuture,
+	};
+	let floor = |floor_ms| ClaimFloor {
+		coordinator: 42,
+		commit_hlc: hlc(5_000),
+		client_hlc: hlc(0),
+		floor_ms,
+	};
+	let evidence = Evidence {
+		lowest: Some(refusal),
+		conflicting: false,
+		floors: vec![floor(4_999)],
+		floors_dropped: 0,
+	};
+	assert!(report_of(&key, &evidence, [8; 16], 1).contains("ATTRIBUTION REFUSED"));
+	assert!(report_of(&key, &evidence, [7; 16], 2).contains("ATTRIBUTION REFUSED"));
+	let named = report_of(&key, &evidence, [7; 16], 1);
+	assert!(
+		named.contains("floor_ms 4999 (leads the stamp by 3999 ms)"),
+		"{named}"
+	);
+	let absent = Evidence {
+		floors: Vec::new(),
+		..evidence.clone()
+	};
+	assert!(report_of(&key, &absent, [7; 16], 1).contains("ABSENT"));
+	let ambiguous = Evidence {
+		floors: vec![floor(4_999), floor(4_998)],
+		..evidence.clone()
+	};
+	assert!(report_of(&key, &ambiguous, [7; 16], 1).contains("AMBIGUOUS"));
+	let conflicting = Evidence {
+		conflicting: true,
+		..evidence
+	};
+	assert!(report_of(&key, &conflicting, [7; 16], 1).contains("AMBIGUOUS"));
+	assert!(
+		report_of(&key, &Evidence::default(), [7; 16], 1).contains("no refused Reserve observed")
+	);
+
+	// Only a watched key is recorded, and only while watched.
+	let refusal = AppliedRefusal {
+		log_index: 3,
+		leader_term: 1,
+		leader_node: 41,
+		stamp_ms: 1_000,
+		commit_hlc: hlc(5_000),
+		refusal: DecisionRefusal::CommitFromFuture,
+	};
+	let other = ParentKey {
+		tenant: crate::schema::TenantId::new(9),
+		..key
+	};
+	let watched = watch(key);
+	record_refusal(other, refusal.clone());
+	assert!(watched.evidence().lowest.is_none(), "another tenant's key");
+	record_refusal(
+		key,
+		AppliedRefusal {
+			log_index: 5,
+			..refusal.clone()
+		},
+	);
+	record_refusal(key, refusal.clone());
+	record_refusal(
+		key,
+		AppliedRefusal {
+			log_index: 4,
+			..refusal.clone()
+		},
+	);
+	assert_eq!(
+		watched.evidence().lowest.as_ref().map(|r| r.log_index),
+		Some(3)
+	);
+	drop(watched);
+	let again = watch(key);
+	assert!(again.evidence().lowest.is_none(), "released with its watch");
 }

@@ -64,20 +64,33 @@ async fn write_rows(
 	for id in ids {
 		for descriptor in tables {
 			let leader = cluster.leader().await;
-			assert_committed(
-				&write_through(
-					cluster,
-					leader,
-					write_meta(
-						descriptor,
-						1,
-						after_ms.map_or_else(uuid_v7, |ms| uuid_v7_at(ms + id as u64)),
-					),
-					named_rows(descriptor, &[(id, value)]),
-				)
-				.await,
-				"a row",
+			let meta = write_meta(
+				descriptor,
+				1,
+				after_ms.map_or_else(uuid_v7, |ms| uuid_v7_at(ms + id as u64)),
 			);
+			// Codex 01a23a20 / 01a23a32: the exact outgoing key, watched for this write only.
+			let watched =
+				crate::consensus::decisions::reserve_witness::watch(key_of(descriptor, &meta));
+			let response = write_through(
+				cluster,
+				leader,
+				meta,
+				named_rows(descriptor, &[(id, value)]),
+			)
+			.await;
+			let echoed = response.write.echoed_write_id;
+			assert_eq!(
+				response.write.status,
+				WriteStatus::OK,
+				"a row: fixture row id {id}, table {:?}, sent write {} seq {}: {response:?}{}",
+				descriptor.table_object_id,
+				uuid::Uuid::from_bytes(meta.parent_write_id.client_uuid),
+				meta.parent_write_id.sequence_no,
+				watched.report(echoed.client_uuid, echoed.sequence_no)
+			);
+			drop(watched);
+			assert_committed(&response, "a row");
 		}
 	}
 }
