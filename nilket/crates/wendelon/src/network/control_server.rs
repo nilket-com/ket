@@ -5767,6 +5767,7 @@ impl WendelonControlServer {
 					let cut = crate::consensus::read_confirmation_witness::bracket(
 						remote.id,
 						self.local_node.id,
+						proposals.raft_id_for_test(),
 						proposals.cut_as_leader(),
 					)
 					.await;

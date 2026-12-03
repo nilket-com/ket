@@ -34,10 +34,19 @@ pub struct InjectedSimulatedTransportFault {
 	target: Option<NodeId>,
 	after_matches: usize,
 	action: SimulatedTransportFaultAction,
-	/// Test-only (Codex 01a23a4d): matches only inside an OpenRaft read confirmation's per-voter
-	/// span, so background traffic on the same session cannot consume it.
+	/// Test-only (Codex 01a23a4d, 01a23a66): narrows which calls the fault can match, so
+	/// background traffic on the same session cannot consume it.
 	#[cfg(test)]
-	read_confirmation_only: bool,
+	scope: FaultScope,
+}
+
+/// Test-only: which calls a fault can match.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultScope {
+	Any,
+	ReadConfirmation,
+	DirectedAttempt,
 }
 
 impl InjectedSimulatedTransportFault {
@@ -49,14 +58,22 @@ impl InjectedSimulatedTransportFault {
 			after_matches: 0,
 			action,
 			#[cfg(test)]
-			read_confirmation_only: false,
+			scope: FaultScope::Any,
 		}
 	}
 
-	/// Test-only (Codex 01a23a4d): see `read_confirmation_only`.
+	/// Test-only (Codex 01a23a4d): matches only inside an OpenRaft read confirmation's
+	/// per-voter span.
 	#[cfg(test)]
 	pub(crate) fn in_read_confirmation(mut self) -> Self {
-		self.read_confirmation_only = true;
+		self.scope = FaultScope::ReadConfirmation;
+		self
+	}
+
+	/// Test-only (Codex 01a23a66): matches only a call made under a witnessed directed attempt.
+	#[cfg(test)]
+	pub(crate) fn in_directed_attempt(mut self) -> Self {
+		self.scope = FaultScope::DirectedAttempt;
 		self
 	}
 
@@ -90,8 +107,12 @@ impl InjectedSimulatedTransportFault {
 
 	#[cfg(test)]
 	fn in_scope(&self) -> bool {
-		!self.read_confirmation_only
-			|| crate::consensus::read_confirmation_witness::in_read_confirmation()
+		use crate::consensus::read_confirmation_witness as witness;
+		match self.scope {
+			FaultScope::Any => true,
+			FaultScope::ReadConfirmation => witness::in_read_confirmation(),
+			FaultScope::DirectedAttempt => witness::current_attempt().is_some(),
+		}
 	}
 
 	#[cfg(not(test))]

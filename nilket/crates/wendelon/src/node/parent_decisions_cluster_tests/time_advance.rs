@@ -810,46 +810,23 @@ pub(super) fn plan(
 	}
 }
 
-/// Codex 01a23a4d: one directed attempt as its client saw it: its token, the slot it routed
-/// to and the response it decoded.
-pub(super) type TokenedAttempt = (
-	crate::consensus::read_confirmation_witness::AttemptToken,
-	Option<u32>,
-	String,
-);
-
-/// One directed attempt from `follower`, under a fresh token naming `leader`, recorded in
-/// `attempts` once its answer is decoded.
-pub(super) async fn tokened_attempt(
+/// Codex 01a23a4d, 01a23a66: one witnessed directed attempt (ordinal `n`) from `follower` to
+/// `leader`, recorded in `attempts` at entry.
+pub(super) async fn witnessed_attempt(
 	proposals: Arc<crate::network::decision_proposals::DecisionProposals>,
 	follower: u32,
 	leader: u32,
-	attempts: &std::sync::Mutex<Vec<TokenedAttempt>>,
+	n: u32,
+	attempts: &crate::consensus::read_confirmation_witness::Attempts,
 ) -> (Option<u32>, CutResponse) {
-	use crate::consensus::read_confirmation_witness::{new_attempt, under};
-	let token = new_attempt(follower, leader);
-	let (to, response) = under(token, proposals.test_directed_sample_routed()).await;
-	attempts
-		.lock()
-		.unwrap()
-		.push((token, to, format!("{response:?}")));
-	(to, response)
-}
-
-/// Each attempt's join, first and retry apart, for a failure message.
-pub(super) fn attempts_report(attempts: &[TokenedAttempt]) -> String {
-	attempts
-		.iter()
-		.enumerate()
-		.map(|(n, (token, to, decoded))| {
-			crate::consensus::read_confirmation_witness::report(
-				if n == 0 { "first" } else { "retry" },
-				*token,
-				*to,
-				decoded,
-			)
-		})
-		.collect()
+	crate::consensus::read_confirmation_witness::attempt(
+		attempts,
+		n,
+		follower,
+		leader,
+		proposals.test_directed_sample_routed(),
+	)
+	.await
 }
 
 /// How a step's directed sample for one follower succeeded.
@@ -1079,19 +1056,41 @@ async fn one_step(
 				.node(*follower)
 				.data_server
 				.decision_proposals_for_test();
-			// Codex 01a23a4d: each attempt under its own token; joined only in a failure.
-			let attempts = std::sync::Mutex::new(Vec::new());
-			let sampled = directed_sample(
-				cluster,
-				*follower,
-				leader,
-				at_selection,
-				w,
-				restore_deadline,
-				|_| tokened_attempt(proposals.clone(), *follower, leader, &attempts),
-			)
-			.await
-			.map_err(|why| format!("{why}{}", attempts_report(&attempts.lock().unwrap())))?;
+			// Codex 01a23a4d, 01a23a66: armed, each attempt runs under its own token and its
+			// account joins a failure; unarmed, the original directed sample runs.
+			let sampled = if crate::consensus::read_confirmation_witness::armed() {
+				let attempts = crate::consensus::read_confirmation_witness::Attempts::default();
+				directed_sample(
+					cluster,
+					*follower,
+					leader,
+					at_selection,
+					w,
+					restore_deadline,
+					|n| witnessed_attempt(proposals.clone(), *follower, leader, n, &attempts),
+				)
+				.await
+				.map_err(|why| {
+					format!(
+						"{why}{}",
+						crate::consensus::read_confirmation_witness::report(&attempts)
+					)
+				})?
+			} else {
+				directed_sample(
+					cluster,
+					*follower,
+					leader,
+					at_selection,
+					w,
+					restore_deadline,
+					|_| {
+						let proposals = proposals.clone();
+						async move { proposals.test_directed_sample_routed().await }
+					},
+				)
+				.await?
+			};
 			if let Directed::Retried { first } = sampled {
 				record
 					.directed_retries

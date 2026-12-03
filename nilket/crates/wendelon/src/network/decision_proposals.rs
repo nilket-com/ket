@@ -1800,24 +1800,55 @@ impl DecisionProposals {
 	/// the leader slot the request was sent to otherwise, `None` when no leader was known. The
 	/// slot is the one this very call routed to, read once.
 	async fn routed_cut(&self) -> (Option<u32>, CutResponse) {
+		// Test-only (Codex 01a23a66): how a witnessed attempt ended, typed, before text.
+		#[cfg(test)]
+		use crate::consensus::read_confirmation_witness::{ClientOutcome, record_client};
 		match self.leader_slot().await {
-			Some(leader) if leader == self.local.id => (Some(leader), self.cut_as_leader().await),
-			Some(leader) => (
-				Some(leader),
-				self.round_trip(
-					leader,
-					MsgType::DECISION_CUT_REQ,
-					MsgType::DECISION_CUT_RESP,
-					crate::schema::HRFT_ENVELOPE_VERSION,
-					&CutRequest {
-						sent_ms: self.now_ms(),
+			Some(leader) if leader == self.local.id => {
+				#[cfg(test)]
+				record_client(|| ClientOutcome::Local);
+				(Some(leader), self.cut_as_leader().await)
+			}
+			Some(leader) => {
+				let result: std::io::Result<CutResponse> = self
+					.round_trip(
+						leader,
+						MsgType::DECISION_CUT_REQ,
+						MsgType::DECISION_CUT_RESP,
+						crate::schema::HRFT_ENVELOPE_VERSION,
+						&CutRequest {
+							sent_ms: self.now_ms(),
+						},
+					)
+					.await;
+				#[cfg(test)]
+				record_client(|| match &result {
+					Ok(response) => ClientOutcome::Decoded {
+						slot: leader,
+						response: response.clone(),
 					},
+					Err(error) => ClientOutcome::Failed {
+						slot: leader,
+						error: error.to_string(),
+					},
+				});
+				(
+					Some(leader),
+					result.unwrap_or_else(|error| CutResponse::Indeterminate(error.to_string())),
 				)
-				.await
-				.unwrap_or_else(|error| CutResponse::Indeterminate(error.to_string())),
-			),
-			None => (None, CutResponse::NotLeader { leader_hint: None }),
+			}
+			None => {
+				#[cfg(test)]
+				record_client(|| ClientOutcome::NotRouted);
+				(None, CutResponse::NotLeader { leader_hint: None })
+			}
 		}
+	}
+
+	/// Test-only (Codex 01a23a66): this node's own Raft id.
+	#[cfg(test)]
+	pub(crate) fn raft_id_for_test(&self) -> u32 {
+		self.raft.metrics().borrow().id
 	}
 
 	/// DST stage 1 (Codex 01a1e61e): the recorded clock samples with their monotonic ages, as

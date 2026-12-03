@@ -326,11 +326,12 @@ impl RaftNetwork<WendelonTypeConfig> for WendelonRaftNetwork {
 		_option: RPCOption,
 	) -> Result<AppendEntriesResponse<u32>, RPCError<u32, BasicNode, RaftError<u32>>> {
 		let target = self.target;
-		// Test-only (Codex 01a23a4d): the vote actually sent, in whatever span sends it.
+		// Test-only (Codex 01a23a4d, 01a23a66): the vote this call attempts, observed before the
+		// stream opens, in whatever span makes it; its outcome follows.
 		#[cfg(test)]
 		tracing::trace!(
 			target: "wendelon::read_confirmation",
-			kind = "sent",
+			kind = "attempted",
 			term = rpc.vote.leader_id.term,
 			leader = rpc.vote.leader_id.node_id,
 			committed = rpc.vote.committed,
