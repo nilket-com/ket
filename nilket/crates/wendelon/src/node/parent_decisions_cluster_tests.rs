@@ -5338,6 +5338,14 @@ async fn close_with_the_leaders_gc_held() -> HeldGcClose {
 	use crate::network::data_server::child_writes::{HeldStepOutcome, PauseStage};
 	use std::sync::atomic::Ordering::Release;
 	let (mut cluster, leader, descriptor) = ready().await;
+	let (elections, _) = setup_leadership::pin(
+		&cluster,
+		Some(leader),
+		std::time::Duration::ZERO,
+		tokio::time::Instant::now() + BOUND,
+	)
+	.await
+	.unwrap();
 	let server = cluster.node(leader).data_server.clone();
 	let peer = server.decision_peer_for_test();
 	let (pause, pause_local) = (peer.pause_cleanup.clone(), peer.pause_local_cleanup.clone());
@@ -5401,12 +5409,22 @@ async fn close_with_the_leaders_gc_held() -> HeldGcClose {
 	assert_eq!(stored(&slab, &obsolete), [1, 1, 1], "premise: stored once");
 	// The leader's next certified LSM step holds after taking its permit.
 	let (reached, release) = server.pause_coordinator_for_test(PauseStage::CertifiedLsmStep);
+	let at_arm = setup_leadership::lsm_sample(&cluster, leader);
 	pause.store(false, Release);
 	drop(slab);
 	drop(server);
-	tokio::time::timeout(BOUND, reached.notified())
-		.await
-		.expect("the certified LSM step holds its permit");
+	time_advance::within(
+		tokio::time::Instant::now() + BOUND,
+		"the certified LSM step holds its permit",
+		reached.notified(),
+	)
+	.await
+	.unwrap_or_else(|e| {
+		panic!(
+			"{e}; armed: {at_arm}; expiry: {}",
+			setup_leadership::lsm_sample(&cluster, leader)
+		)
+	});
 	// ADR 0745: the step is released without a close and publishes; the leader's own GC then
 	// reaches its disposal entry for a delete-pending input and is held there; then the orderly
 	// close, which ends the GC where it stands.
@@ -5487,6 +5505,7 @@ async fn close_with_the_leaders_gc_held() -> HeldGcClose {
 	}
 	let intents = durable.lsm_install_intents.clone();
 	drop((durable, leader_slab));
+	drop(elections);
 	assert!(
 		cluster.close(leader).await,
 		"the close recorded a clean shutdown"
@@ -8615,3 +8634,6 @@ fn drain_timeout_captures_render_per_service_and_field() {
 
 #[path = "parent_decisions_cluster_tests/owner_election/tests.rs"]
 mod owner_election;
+
+#[path = "parent_decisions_cluster_tests/setup_leadership/tests.rs"]
+mod setup_leadership;

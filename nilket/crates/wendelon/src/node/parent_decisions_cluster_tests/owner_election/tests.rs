@@ -398,12 +398,16 @@ impl Observation {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_stale_owner_receives_two_refusals_then_leads_after_catching_up() {
-	let (cl, l, _) = ready().await;
+	let (cl, _, _) = ready().await;
+	let deadline = Instant::now() + BOUND;
+	let (elections, l) =
+		setup_leadership::pin(&cl, None, std::time::Duration::from_secs(1), deadline)
+			.await
+			.unwrap();
 	let mut followers = NODES.into_iter().filter(|id| *id != l);
 	let o = followers.next().unwrap();
 	let f = followers.next().unwrap();
 	let observe = Observation::new(&cl, o);
-	let deadline = Instant::now() + BOUND;
 	let node = cl.node(o);
 	let peers = [
 		cl.node(l).raft.metrics().borrow().id,
@@ -411,8 +415,6 @@ async fn a_stale_owner_receives_two_refusals_then_leads_after_catching_up() {
 	];
 	let instance = node.raft.metrics().borrow().id;
 	let forced = async {
-		node.raft.runtime_config().elect(false);
-		let _restore = Restore(|| node.raft.runtime_config().elect(true));
 		cl.network.block_route(node_id(l), node_id(o));
 		let _heal = Restore(|| cl.network.heal_route(node_id(l), node_id(o)));
 		let descriptor = append_only::append_only_descriptor();
@@ -421,7 +423,13 @@ async fn a_stale_owner_receives_two_refusals_then_leads_after_catching_up() {
 			.raft
 			.client_write(WendelonRequest::SchemaUpdate(schema_update(&descriptor)))
 			.await
-			.unwrap();
+			.unwrap_or_else(|e| {
+				panic!(
+					"control not constructed: blocked write on leader {l} failed: {e:?}; {:?}",
+					setup_leadership::views(&cl)
+				)
+			});
+		assert_eq!(commit.data, crate::consensus::WendelonResponse::Success);
 		let index = commit.log_id().index;
 		phase_within(
 			deadline,
@@ -490,6 +498,7 @@ async fn a_stale_owner_receives_two_refusals_then_leads_after_catching_up() {
 	time_advance::within(deadline, "real stale campaign", forced)
 		.await
 		.unwrap_or_else(|e| panic!("control not constructed: {e}\n{}", observe.report()));
+	drop(elections);
 	observe.elect_owner(&cl, o, Instant::now() + BOUND).await;
 	for node in cl.nodes {
 		tokio::time::timeout(BOUND, node.shutdown())
