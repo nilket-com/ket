@@ -81,16 +81,16 @@ async fn the_table_query_witness_names_the_refused_request_beside_another() {
 	);
 	let target_events = table_query_witness(target, target_id);
 	assert!(
-		target_events
-			.iter()
-			.any(|event| event.site == "terminal" && event.detail.starts_with("BACKPRESSURED")),
+		target_events.iter().any(|event| event.site == "terminal"
+			&& event
+				.detail
+				.starts_with(&format!("{:?},", ReadStatus::BACKPRESSURED))),
 		"{target_events:?}"
 	);
 	let other_events = table_query_witness(other, other_id);
 	assert!(
-		other_events
-			.iter()
-			.any(|event| event.site == "terminal" && event.detail.starts_with("OK")),
+		other_events.iter().any(|event| event.site == "terminal"
+			&& event.detail.starts_with(&format!("{:?},", ReadStatus::OK))),
 		"{other_events:?}"
 	);
 	assert!(
