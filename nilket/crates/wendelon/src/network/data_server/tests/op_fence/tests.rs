@@ -28,7 +28,7 @@ pub(super) async fn fail_with_observation<F: Future<Output = String> + Send + 's
 			"incomplete: {why}; remaining at Fail {:?}, observed for {:?}\n{}",
 			deadline.saturating_duration_since(started),
 			started.elapsed(),
-			latest.borrow()
+			latest.borrow().as_str()
 		)
 	});
 	panic!("{message}\n{report}")

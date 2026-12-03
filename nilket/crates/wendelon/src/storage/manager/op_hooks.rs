@@ -160,7 +160,7 @@ impl SlabManager {
 		// Serialize only the test record with its store, so a reader that observed
 		// the cleared bit can also retrieve the check that performed the store.
 		#[cfg(test)]
-		let mut trace = self.continuity_test_holds.op_fence_trace.lock().unwrap();
+		let mut trace = self.op_fence_trace_for_test();
 		if clear {
 			self.tier_authority
 				.unresolved_op_fence

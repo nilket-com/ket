@@ -66,19 +66,21 @@ impl Trace {
 }
 
 impl SlabManager {
-	pub(crate) fn record_op_driver_entry_for_test(&self) {
+	pub(in crate::storage::manager) fn op_fence_trace_for_test(
+		&self,
+	) -> std::sync::MutexGuard<'_, Trace> {
 		self.continuity_test_holds
 			.op_fence_trace
 			.lock()
-			.unwrap()
-			.driver_entries += 1;
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	pub(crate) fn record_op_driver_entry_for_test(&self) {
+		self.op_fence_trace_for_test().driver_entries += 1;
 	}
 	pub(crate) fn record_op_driver_error_for_test(&self, error: &std::io::Error) {
-		self.continuity_test_holds
-			.op_fence_trace
-			.lock()
-			.unwrap()
-			.last_driver_error = Some((Instant::now(), error.to_string()));
+		self.op_fence_trace_for_test().last_driver_error =
+			Some((Instant::now(), error.to_string()));
 	}
 	fn raw_op_fence(&self) -> bool {
 		self.tier_authority
@@ -229,10 +231,8 @@ pub(crate) async fn observe(
 				begin - started
 			);
 			manager
-				.continuity_test_holds
-				.op_fence_trace
-				.lock()
-				.unwrap()
+				.op_fence_trace_for_test()
+				.clone()
 				.write_to(&mut evidence, started)
 				.unwrap();
 			checkpoint.send_replace(evidence);
@@ -306,7 +306,11 @@ pub(crate) async fn observe(
 		}
 		if let Some(why) = unread {
 			writeln!(events, "sample {bracket:?}: unread: {why}").unwrap();
-			break Outcome::Incomplete(why);
+			break Outcome::Incomplete(if bit {
+				why
+			} else {
+				format!("raw fence observed clear; {why}")
+			});
 		}
 		if !bit || finish + Duration::from_millis(100) >= end {
 			writeln!(events, "last sample {bracket:?}: raw bit {bit}").unwrap();
@@ -323,12 +327,7 @@ pub(crate) async fn observe(
 			break Outcome::Incomplete("sample interval expired at deadline".into());
 		}
 	};
-	let trace = manager
-		.continuity_test_holds
-		.op_fence_trace
-		.lock()
-		.unwrap()
-		.clone();
+	let trace = manager.op_fence_trace_for_test().clone();
 	let saw_release_rows = trace
 		.checks
 		.iter()
