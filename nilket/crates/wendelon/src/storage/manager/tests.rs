@@ -59648,6 +59648,792 @@ async fn reopen_install_seeded_on_ring(
 	}
 }
 
+/// ADR 0745 test helper: a run in `state` at `slab`.
+fn adr0745_run(slab: u64, state: crate::storage::lsm::SlabState) -> LsmRunSummary {
+	let mut run = LsmRunSummary::new(
+		SlabId::new(slab),
+		CompactionLevelIndex::L0,
+		hlc(1),
+		hlc(2),
+		ByteCount::new(1),
+		RowCount::new(1),
+		crate::schema::ManifestEpoch::ZERO,
+	);
+	run.state = state;
+	run
+}
+
+/// ADR 0745 test helper: a location of one version.
+fn adr0745_location(slab: u64, offset: u64, ms: u64, is_tombstone: bool) -> RecordLocation {
+	RecordLocation {
+		slab_id: SlabId::new(slab),
+		offset,
+		length: 64,
+		hlc: hlc(ms),
+		record_row_index: RecordRowIndex::ZERO,
+		is_tombstone,
+		placement: PlacementSemantics::RawLocality,
+		partition: None,
+	}
+}
+
+/// ADR 0745 D1, D2: only a positively identified GC-only recovery has a superseded set, and it
+/// holds exactly the durable runs that are not live, never the active slab.
+#[test]
+fn only_a_gc_only_recovery_has_a_superseded_set_of_non_live_runs() {
+	use crate::storage::lsm::SlabState;
+	let runs = [
+		adr0745_run(1, SlabState::DeletePending),
+		adr0745_run(
+			2,
+			SlabState::Retired {
+				successors: vec![SlabId::new(3)],
+			},
+		),
+		adr0745_run(3, SlabState::Live),
+		adr0745_run(9, SlabState::DeletePending),
+	];
+	let superseded = |gc_only, authority, awaiting, active| {
+		super::open::gc_only_recovery_superseded_slabs(
+			gc_only,
+			authority,
+			awaiting,
+			&runs,
+			SlabId::new(active),
+		)
+	};
+	assert_eq!(
+		superseded(true, true, false, 4),
+		Some(HashSet::from([
+			SlabId::new(1),
+			SlabId::new(2),
+			SlabId::new(9)
+		]))
+	);
+	// The active slab is never superseded, whatever the manifest says.
+	assert_eq!(
+		superseded(true, true, false, 9),
+		Some(HashSet::from([SlabId::new(1), SlabId::new(2)]))
+	);
+	// A data install or mixed intents, unavailable authority, or a store awaiting the cluster:
+	// the whole check.
+	assert_eq!(
+		superseded(false, true, false, 4),
+		None,
+		"mixed or data install"
+	);
+	assert_eq!(
+		superseded(true, false, false, 4),
+		None,
+		"no index authority"
+	);
+	assert_eq!(
+		superseded(true, true, true, 4),
+		None,
+		"awaiting the cluster"
+	);
+}
+
+/// ADR 0745 D3: the projection leaves out only superseded locations without an exact durable row,
+/// keeps the order, collapses nothing, and refuses adjacency it exposes.
+#[test]
+fn the_projected_chain_keeps_durable_rows_and_refuses_exposed_adjacency() {
+	let key = (TenantId::ZERO, id(0x7450));
+	let superseded = HashSet::from([SlabId::new(1)]);
+	let check = |versions: Vec<RecordLocation>, durable: &[RecordLocation]| {
+		let index = DashMap::new();
+		index.insert(key, versions);
+		let durable = durable
+			.iter()
+			.map(|location| ((key.0, key.1, *location), None))
+			.collect::<HashMap<_, _>>();
+		super::open::validate_projected_row_tombstone_chains(&index, &superseded, &durable)
+	};
+	let input_tomb = adr0745_location(1, 0, 20, true);
+	let output_row = adr0745_location(3, 0, 10, false);
+	let output_tomb = adr0745_location(3, 4096, 20, true);
+	// The rewrite's shape: the superseded input copy is left out.
+	check(
+		vec![output_row, input_tomb, output_tomb],
+		&[output_row, output_tomb],
+	)
+	.expect("a superseded copy without a durable row is left out");
+	// A durable row at the superseded location is a conflict: it stays, and the chain is refused.
+	let refused = check(
+		vec![output_row, input_tomb, output_tomb],
+		&[output_row, input_tomb, output_tomb],
+	)
+	.unwrap_err();
+	assert_eq!(refused.kind(), ErrorKind::InvalidData);
+	// Adjacency the projection exposes: live tombstones separated only by a superseded row.
+	let superseded_row = adr0745_location(1, 0, 15, false);
+	let refused = check(
+		vec![
+			adr0745_location(3, 0, 10, true),
+			superseded_row,
+			adr0745_location(3, 4096, 20, true),
+		],
+		&[],
+	)
+	.unwrap_err();
+	assert_eq!(refused.kind(), ErrorKind::InvalidData);
+	// Equal HLCs in live slabs are not collapsed: two live copies of one tombstone are refused.
+	let refused = check(vec![output_tomb, adr0745_location(4, 0, 20, true)], &[]).unwrap_err();
+	assert_eq!(refused.kind(), ErrorKind::InvalidData);
+	// Unknown slabs are never superseded.
+	let refused = check(vec![adr0745_location(7, 0, 20, true), output_tomb], &[]).unwrap_err();
+	assert_eq!(refused.kind(), ErrorKind::InvalidData);
+}
+
+/// ADR 0745: a store whose key K has a row (hlc 10) and its row tombstone (hlc 20), and whose key L
+/// has two rows (hlc 11, 21), sealed in two L0 inputs and rewritten by a completed real control
+/// install under retention floor hlc 25: the older versions are elided, and K's tombstone and
+/// L's newer row, the winners, are copied to the output.
+struct Adr0745Rewrite {
+	dir: crate::test_support::TestDir,
+	owner: DataDirectoryOwner,
+	mgr: Arc<SlabManager>,
+	cluster: ControlCluster,
+	plain: Arc<crate::storage::RaftCommitter>,
+	keys: [Identity; 2],
+	inputs: [SlabId; 2],
+	output: SlabId,
+}
+
+impl Adr0745Rewrite {
+	async fn completed(tag: &str) -> Self {
+		let dir = fresh_dir(tag);
+		let owner = DataDirectoryOwner::acquire_existing(&dir).unwrap();
+		let mgr =
+			SlabManager::initialize_new_store_with_owner(gc_owned_test_config(&dir), owner.clone())
+				.await
+				.unwrap();
+		let cluster = control_cluster_observing(&[(1, &mgr)]).await;
+		register_owner(&cluster.nodes[0], &mgr).await;
+		seed_ring_keysets(&cluster.state_machines, &[&mgr]).await;
+		let plain = Arc::new(op_committer(&cluster, 1));
+		// Real primary-key table rows: K (id 7) at hlc 10, L (id 8) at hlc 11; then K's row tombstone
+		// at hlc 20 and L at hlc 21.
+		let table = secondary_index_table_descriptor_for_test();
+		let k = append_secondary_index_table_row_for_test(&mgr, &table, 7, Some(10), hlc(10)).await;
+		let l = append_secondary_index_table_row_for_test(&mgr, &table, 8, Some(11), hlc(11)).await;
+		let keys = [k, l];
+		let first = mgr.force_seal_active_for_test().await;
+		let locality = mgr
+			.routing_locality_for_existing_key(tenant(), k)
+			.unwrap()
+			.expect("K's locality");
+		let (tombstone, tombstone_entries) =
+			encode_test_pk_tombstone_marker_frame(&table, k, locality, hlc(20));
+		mgr.append_durable_multirow_with_locality(tenant(), &tombstone, &tombstone_entries)
+			.await
+			.unwrap();
+		assert_eq!(
+			append_secondary_index_table_row_for_test(&mgr, &table, 8, Some(21), hlc(21)).await,
+			l
+		);
+		let second = mgr.force_seal_active_for_test().await;
+		let plan = CompactionPlan {
+			job_id: CompactionJobId::new(0x745),
+			source_level: CompactionLevelIndex::L0,
+			target_level: CompactionLevelIndex::L1,
+			manifest_epoch_pre: mgr.compaction_manifest_snapshot().manifest_epoch,
+			input_slabs: vec![first, second],
+			overlapping_slabs: Vec::new(),
+			elision: crate::storage::PlanElision::RetentionFloor(hlc(25)),
+			compaction_start_hlc: hlc(101),
+			dominant_reason: crate::storage::DominantReason::Operator,
+		};
+		let worker = LsmCompactionWorker::new(LsmConfig::default(), mgr.slab_pin_table()).unwrap();
+		// Elision decides from the table's schema, as the node's certified step does.
+		let mut schemas = TableSchemaCatalog::default();
+		schemas.upsert(tenant(), table.clone()).unwrap();
+		let secondary_indexes = SecondaryIndexCatalog::default();
+		let outcome = mgr
+			.run_lsm_compaction_once_via_control_ring_with_context(
+				&worker,
+				plan,
+				plain.as_ref(),
+				Some(SecondaryIndexCompactionContext {
+					table_schemas: &schemas,
+					secondary_indexes: &secondary_indexes,
+				}),
+			)
+			.await
+			.unwrap_or_else(|failure| panic!("the rewrite: {failure:?}"));
+		assert_eq!(outcome.elided_versions, 2, "{outcome:?}");
+		let [output] = outcome.output_slabs.as_slice() else {
+			panic!("one output: {outcome:?}");
+		};
+		let rewrite = Self {
+			dir,
+			owner,
+			mgr,
+			cluster,
+			plain,
+			keys,
+			inputs: [first, second],
+			output: output.slab_id,
+		};
+		rewrite.assert_winners_once(&rewrite.mgr, "after the rewrite");
+		rewrite
+	}
+
+	/// Each key indexed once, at its winner in the output; the elided versions absent.
+	fn assert_winners_once(&self, mgr: &Arc<SlabManager>, at: &str) {
+		let chain = |key| {
+			mgr.key_index
+				.get(&(tenant(), key))
+				.map(|versions| {
+					versions
+						.iter()
+						.map(|v| (v.slab_id, v.hlc.physical_ms, v.is_tombstone))
+						.collect::<Vec<_>>()
+				})
+				.unwrap_or_default()
+		};
+		assert_eq!(
+			(chain(self.keys[0]), chain(self.keys[1])),
+			(
+				vec![(self.output, 20, true)],
+				vec![(self.output, 21, false)]
+			),
+			"{at}"
+		);
+		for (key, at_ms) in [(self.keys[0], 10), (self.keys[1], 11)] {
+			assert!(
+				mgr.version_locations(tenant(), key, hlc(at_ms))
+					.unwrap()
+					.is_empty(),
+				"{at}: the elided version at {at_ms} is absent"
+			);
+		}
+	}
+
+	/// The store's GC removal of a delete-pending input held at its disposal entry, with its intent
+	/// durable, and stopped there.
+	async fn interrupt_gc_at_disposal(&self) {
+		self.hold_gc_at_disposal().await.stop().await;
+	}
+
+	/// The store's GC removal of a delete-pending input held, still running, at its disposal
+	/// entry, with its intent durable: only GC removal intents stand.
+	async fn hold_gc_at_disposal(&self) -> HeldAdr0745Gc {
+		self.mgr.bind_control_node(1).unwrap();
+		let (entered, release) = hold_gc_disposal_entry(&self.mgr);
+		let mut sweep = {
+			let (mgr, plain) = (self.mgr.clone(), self.plain.clone());
+			tokio::spawn(async move {
+				mgr.sweep_lsm_delete_pending_once_via_control_ring(&new_gc(&mgr), plain.as_ref())
+					.await
+			})
+		};
+		tokio::select! {
+			reached = entered.acquire() => reached.unwrap().forget(),
+			result = &mut sweep => panic!("the GC sweep returned before its disposal entry: {result:?}"),
+			_ = tokio::time::sleep(Duration::from_secs(60)) => panic!("the GC sweep never reached its disposal entry"),
+		}
+		let durable = self
+			.mgr
+			.require_op_index()
+			.unwrap()
+			.load_snapshot()
+			.await
+			.unwrap();
+		assert!(
+			durable.lsm_install_intents.len() == 1
+				&& durable.lsm_install_intents[0]
+					.commit
+					.is_lsm_gc_removal_commit(),
+			"premise: one GC removal intent stands, and only it: {:?}",
+			durable.lsm_install_intents
+		);
+		let state_of = |slab: SlabId| {
+			durable
+				.lsm_runs
+				.iter()
+				.find(|run| run.slab_id == slab)
+				.map(|run| run.state.clone())
+		};
+		for input in self.inputs {
+			assert!(
+				state_of(input).is_some_and(|state| state.is_delete_pending()),
+				"premise: input {input:?} is present and delete-pending: {:?}",
+				durable.lsm_runs
+			);
+		}
+		assert!(
+			state_of(self.output).is_some_and(|state| state.is_live()),
+			"premise: the output {:?} is present and live: {:?}",
+			self.output,
+			durable.lsm_runs
+		);
+		HeldAdr0745Gc { sweep, release }
+	}
+
+	/// A distinct data install held after its durable intent, beside the held GC removal: two
+	/// fresh L0 slabs with their own key, compacted through the ring and stopped before its
+	/// rename. Both intents are operation-linked, so open does not reconcile either away.
+	/// Two fresh sealed L0 slabs with their own key, for a data install; written before the GC
+	/// is held, since appends wait for an unresolved install.
+	async fn seed_a_data_install(&self) -> [SlabId; 2] {
+		let table = secondary_index_table_descriptor_for_test();
+		append_secondary_index_table_row_for_test(&self.mgr, &table, 10, Some(30), hlc(30)).await;
+		let first = self.mgr.force_seal_active_for_test().await;
+		append_secondary_index_table_row_for_test(&self.mgr, &table, 10, Some(31), hlc(31)).await;
+		let second = self.mgr.force_seal_active_for_test().await;
+		[first, second]
+	}
+
+	/// Held after its durable intent, before its rename; `stop` ends it there.
+	async fn hold_a_data_install(&self, [first, second]: [SlabId; 2]) -> HeldAdr0745Install {
+		let plan = CompactionPlan {
+			job_id: CompactionJobId::new(0x7451),
+			source_level: CompactionLevelIndex::L0,
+			target_level: CompactionLevelIndex::L1,
+			manifest_epoch_pre: self.mgr.compaction_manifest_snapshot().manifest_epoch,
+			input_slabs: vec![first, second],
+			overlapping_slabs: Vec::new(),
+			elision: crate::storage::PlanElision::RetentionFloor(hlc(1)),
+			compaction_start_hlc: hlc(102),
+			dominant_reason: crate::storage::DominantReason::Operator,
+		};
+		let entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*self.mgr.lsm_control_install_hold.lock().unwrap() = Some((
+			lsm_driver::ControlLsmInstallCut::BeforeRename,
+			entered.clone(),
+			release.clone(),
+		));
+		let mut install = {
+			let (mgr, plain) = (self.mgr.clone(), self.plain.clone());
+			tokio::spawn(async move {
+				let worker =
+					LsmCompactionWorker::new(LsmConfig::default(), mgr.slab_pin_table()).unwrap();
+				mgr.run_lsm_compaction_once_via_control_ring(&worker, plan, plain.as_ref())
+					.await
+			})
+		};
+		tokio::select! {
+			reached = entered.acquire() => reached.unwrap().forget(),
+			result = &mut install => panic!("the data install returned before its rename: {result:?}"),
+			_ = tokio::time::sleep(Duration::from_secs(60)) => panic!("the data install never reached its rename"),
+		}
+		let durable = self
+			.mgr
+			.require_op_index()
+			.unwrap()
+			.load_snapshot()
+			.await
+			.unwrap();
+		assert!(
+			durable.lsm_install_intents.len() == 1
+				&& durable.lsm_install_intents[0].commit.job_id == CompactionJobId::new(0x7451),
+			"premise: the data install's intent is durable: {:?}",
+			durable.lsm_install_intents
+		);
+		HeldAdr0745Install { install, release }
+	}
+
+	async fn close_and_reopen(
+		self,
+	) -> Result<(Self, ()), (std::io::Error, crate::test_support::TestDir)> {
+		let Self {
+			dir,
+			owner,
+			mgr,
+			cluster,
+			plain,
+			keys,
+			inputs,
+			output,
+		} = self;
+		drop(mgr);
+		let _ = owner.close(Duration::from_secs(5)).await;
+		let owner = DataDirectoryOwner::acquire_existing(&dir).expect("released");
+		match SlabManager::open_with_owner(gc_owned_test_config(&dir), owner.clone()).await {
+			Ok(mgr) => {
+				mgr.bind_control_node(1).unwrap();
+				mgr.bind_canonical_tier_source(
+					cluster.state_machines[0].tier_snapshot_source_for_test(),
+				);
+				Ok((
+					Self {
+						dir,
+						owner,
+						mgr,
+						cluster,
+						plain,
+						keys,
+						inputs,
+						output,
+					},
+					(),
+				))
+			}
+			Err(error) => {
+				let _ = owner.close(Duration::from_secs(2)).await;
+				Err((error, dir))
+			}
+		}
+	}
+
+	/// The ordinary recovery: the driver and the GC sweep, until no intent stands, both inputs
+	/// are gone, and the store is ready.
+	async fn recover(&self) {
+		let driver = op_driver(&self.cluster, &self.mgr, self.plain.clone());
+		for _ in 0..24 {
+			let _ = driver.drive_once().await;
+			let _ = self
+				.mgr
+				.sweep_lsm_delete_pending_once_via_control_ring(
+					&new_gc(&self.mgr),
+					self.plain.as_ref(),
+				)
+				.await;
+			let durable = self.mgr.require_op_index().unwrap().load_snapshot().await;
+			if durable.is_ok_and(|durable| durable.lsm_install_intents.is_empty())
+				&& self
+					.inputs
+					.iter()
+					.all(|input| !slab_path(&self.dir, *input).exists())
+				&& self.mgr.require_tier_authority_ready().is_ok()
+			{
+				return;
+			}
+		}
+		panic!(
+			"the ordinary recovery did not finish: {:?}",
+			self.mgr.tier_authority_readiness_reason()
+		);
+	}
+}
+
+/// A data install held before its rename.
+struct HeldAdr0745Install {
+	install:
+		tokio::task::JoinHandle<Result<crate::storage::lsm::CompactionOutcome, CompactionFailure>>,
+	release: Arc<tokio::sync::Semaphore>,
+}
+
+impl HeldAdr0745Install {
+	async fn stop(self) {
+		self.install.abort();
+		let _ = self.install.await;
+		drop(self.release);
+	}
+}
+
+/// A GC sweep held at its disposal entry; `stop` ends it there, as a stopping store does.
+struct HeldAdr0745Gc {
+	sweep: tokio::task::JoinHandle<std::io::Result<Vec<SlabId>>>,
+	release: Arc<tokio::sync::Semaphore>,
+}
+
+impl HeldAdr0745Gc {
+	async fn stop(self) {
+		self.sweep.abort();
+		let _ = self.sweep.await;
+		drop(self.release);
+	}
+}
+
+/// ADR 0745 baseline: a completed tombstone rewrite with no GC interruption reopens with each winner
+/// once and the elided versions absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completed_tombstone_rewrite_reopens_with_its_winners_once() {
+	let rewrite = Adr0745Rewrite::completed("adr0745-baseline").await;
+	let (reopened, ()) = rewrite
+		.close_and_reopen()
+		.await
+		.unwrap_or_else(|(error, _)| panic!("the baseline reopens: {error}"));
+	reopened.assert_winners_once(&reopened.mgr, "after the reopen");
+	let _ = reopened.owner.close(Duration::from_secs(2)).await;
+}
+
+/// ADR 0745: the same rewrite with its GC removal interrupted at the disposal entry reopens, fenced
+/// for readers until the ordinary recovery has resolved the GC and finished the deferred open;
+/// then each winner is indexed once and the elided versions are absent, and a second reopen
+/// answers the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tombstone_rewrite_whose_gc_was_interrupted_reopens_fenced_and_recovers_its_winners_once()
+{
+	let rewrite = Adr0745Rewrite::completed("adr0745-held-gc").await;
+	rewrite.interrupt_gc_at_disposal().await;
+	let (reopened, ()) = rewrite
+		.close_and_reopen()
+		.await
+		.unwrap_or_else(|(error, _)| panic!("the GC-only recovery reopens: {error}"));
+	assert!(
+		reopened.mgr.require_tier_authority_ready().is_err(),
+		"readers are refused while the recovery stands"
+	);
+	assert!(
+		matches!(
+			reopened.mgr.tier_authority_readiness_reason().as_deref(),
+			Some("TierAuthorityLsmUnresolved" | "DeferredOpenIncomplete")
+		),
+		"{:?}",
+		reopened.mgr.tier_authority_readiness_reason()
+	);
+	reopened.recover().await;
+	reopened.assert_winners_once(&reopened.mgr, "after the recovery");
+	let (again, ()) = reopened
+		.close_and_reopen()
+		.await
+		.unwrap_or_else(|(error, _)| panic!("the second reopen: {error}"));
+	again.recover().await;
+	again.assert_winners_once(&again.mgr, "after the second reopen");
+	let _ = again.owner.close(Duration::from_secs(2)).await;
+}
+
+/// ADR 0745: with the GC-only recovery's rule in force, a genuinely malformed live chain (two
+/// row tombstones of one key with nothing between them, in one slab or across slabs) still
+/// refuses the open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_malformed_live_chain_refuses_the_open_under_a_gc_only_recovery() {
+	for across_slabs in [false, true] {
+		let rewrite = Adr0745Rewrite::completed("adr0745-malformed").await;
+		let descriptor = secondary_index_table_descriptor_for_test();
+		let mgr = &rewrite.mgr;
+		let key =
+			append_secondary_index_table_row_for_test(mgr, &descriptor, 9, Some(30), hlc(30)).await;
+		let locality = mgr
+			.routing_locality_for_existing_key(tenant(), key)
+			.unwrap()
+			.expect("its locality");
+		for (at, seal_after) in [(40, across_slabs), (50, false)] {
+			let (tombstone, entries) =
+				encode_test_pk_tombstone_marker_frame(&descriptor, key, locality, hlc(at));
+			mgr.append_durable_multirow_with_locality(tenant(), &tombstone, &entries)
+				.await
+				.unwrap();
+			if seal_after {
+				mgr.force_seal_active_for_test().await;
+			}
+		}
+		mgr.fsync_all_local_slabs().await.unwrap();
+		rewrite.interrupt_gc_at_disposal().await;
+		let Err((error, _dir)) = rewrite.close_and_reopen().await else {
+			panic!("a malformed live chain opened (across slabs: {across_slabs})");
+		};
+		assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+		assert!(
+			error
+				.to_string()
+				.contains("duplicate row tombstone recovered for the same tenant/key"),
+			"{error}"
+		);
+	}
+}
+
+/// ADR 0745 D1: the same interrupted-GC store, whose aggregate the GC-only projection accepts
+/// (the previous test), with a distinct data install also standing at open: the open is not
+/// GC-only, so the whole check runs and refuses the superseded tombstone copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_install_beside_the_interrupted_gc_keeps_the_whole_chain_check_at_open() {
+	let rewrite = Adr0745Rewrite::completed("adr0745-mixed").await;
+	let data_inputs = rewrite.seed_a_data_install().await;
+	let index = rewrite.mgr.require_op_index().unwrap();
+	// Live paths admit one manifest-changing LSM job at a time (a GC mark waits for an
+	// unresolved install; an install beside a held GC removal races the ring's manifest), so
+	// the mixed durable set is assembled from two intents the product wrote: the data install's,
+	// written at its rename and set aside while the GC runs, then restored beside the GC's.
+	let install = rewrite.hold_a_data_install(data_inputs).await;
+	let data_intent = index
+		.load_snapshot()
+		.await
+		.unwrap()
+		.lsm_install_intents
+		.remove(0);
+	install.stop().await;
+	index
+		.clear_lsm_install_intent(data_intent.clone())
+		.await
+		.unwrap();
+	rewrite
+		.mgr
+		.lsm_install_unresolved
+		.remove(&data_intent.commit.job_id);
+	rewrite.interrupt_gc_at_disposal().await;
+	index
+		.put_lsm_install_intent(data_intent.clone())
+		.await
+		.unwrap();
+	let durable = index.load_snapshot().await.unwrap();
+	assert!(
+		durable.lsm_install_intents.len() == 2
+			&& durable.lsm_install_intents.iter().all(|intent| {
+				intent.kind == crate::storage::index::LsmInstallKind::Control
+					&& !intent.ops.is_empty()
+			}) && durable
+			.lsm_install_intents
+			.iter()
+			.any(|intent| intent.commit.is_lsm_gc_removal_commit())
+			&& durable.lsm_install_intents.iter().any(|intent| {
+				*intent == data_intent
+					&& !intent.commit.is_lsm_gc_lifecycle_commit()
+					&& !intent.commit.slabs_to_add.is_empty()
+			}),
+		"premise: an operation-linked GC removal and a distinct operation-linked data install: {:?}",
+		durable.lsm_install_intents
+	);
+	let Err((error, _dir)) = rewrite.close_and_reopen().await else {
+		panic!("a store with a data install beside its GC removal took the GC-only check");
+	};
+	assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+	assert!(
+		error
+			.to_string()
+			.contains("duplicate row tombstone recovered for the same tenant/key"),
+		"{error}"
+	);
+}
+
+/// ADR 0745 D5: the deferred open checks the chain it is about to publish, before it rebuilds
+/// the durable rows. A valid row whose durable row was lost before the stop is the witness: the
+/// rebuild is what restores it. With one key's final chain malformed after the open, the
+/// deferred open refuses on every pass, the store stays deferred and refused to readers, and
+/// the witness stays unrestored; with the chain repaired, a later pass finishes and restores
+/// exactly that row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_deferred_open_refuses_a_malformed_final_chain_and_finishes_once_it_is_repaired() {
+	let rewrite = Adr0745Rewrite::completed("adr0745-deferred").await;
+	let witness = id(0x745009);
+	rewrite
+		.mgr
+		.append_durable(tenant(), witness, hlc(40), b"adr0745-unmirrored")
+		.await
+		.unwrap();
+	let index = rewrite.mgr.require_op_index().unwrap();
+	let row = index
+		.load_snapshot()
+		.await
+		.unwrap()
+		.record_rows
+		.into_iter()
+		.find(|row| row.key_identity == witness)
+		.expect("premise: the witness is mirrored before its row is lost");
+	index
+		.apply(PersistentIndexUpdate {
+			delete_records: vec![row],
+			..Default::default()
+		})
+		.await
+		.unwrap();
+	rewrite.interrupt_gc_at_disposal().await;
+	let mirrored = async |mgr: &Arc<SlabManager>| {
+		mgr.require_op_index()
+			.unwrap()
+			.load_snapshot()
+			.await
+			.unwrap()
+			.record_rows
+			.iter()
+			.any(|row| row.key_identity == witness)
+	};
+	let (reopened, ()) = rewrite
+		.close_and_reopen()
+		.await
+		.unwrap_or_else(|(error, _)| panic!("the GC-only recovery reopens: {error}"));
+	let key = (tenant(), reopened.keys[0]);
+	let winner = reopened
+		.mgr
+		.key_index
+		.get(&key)
+		.unwrap()
+		.iter()
+		.copied()
+		.find(|location| location.slab_id == reopened.output)
+		.expect("the output's tombstone");
+	assert!(
+		!mirrored(&reopened.mgr).await,
+		"premise: the witness has no durable row after the open"
+	);
+	// The same tombstone a second time, in a live slab: a chain no recovery may publish.
+	reopened.mgr.key_index.get_mut(&key).unwrap().push(winner);
+	let index = reopened.mgr.require_op_index().unwrap();
+	let driver = op_driver(&reopened.cluster, &reopened.mgr, reopened.plain.clone());
+	for _ in 0..24 {
+		let _ = driver.drive_once().await;
+		let _ = reopened
+			.mgr
+			.sweep_lsm_delete_pending_once_via_control_ring(
+				&new_gc(&reopened.mgr),
+				reopened.plain.as_ref(),
+			)
+			.await;
+		if index
+			.load_snapshot()
+			.await
+			.unwrap()
+			.lsm_install_intents
+			.is_empty()
+			&& reopened
+				.inputs
+				.iter()
+				.all(|input| !slab_path(&reopened.dir, *input).exists())
+		{
+			break;
+		}
+	}
+	let rows_before = index.load_snapshot().await.unwrap().record_rows.len();
+	assert!(
+		!mirrored(&reopened.mgr).await,
+		"the recovery passes that refused did not rebuild the durable rows"
+	);
+	let refused = reopened.mgr.complete_deferred_open().await.unwrap_err();
+	assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+	assert_eq!(
+		reopened.mgr.tier_authority_readiness_reason().as_deref(),
+		Some("DeferredOpenIncomplete")
+	);
+	assert!(reopened.mgr.require_tier_authority_ready().is_err());
+	assert_eq!(
+		index.load_snapshot().await.unwrap().record_rows.len(),
+		rows_before,
+		"the durable rows were not rebuilt"
+	);
+	assert!(
+		!mirrored(&reopened.mgr).await,
+		"the first refusal did not rebuild the durable rows"
+	);
+	// A retry refuses the same chain again.
+	assert_eq!(
+		reopened
+			.mgr
+			.complete_deferred_open()
+			.await
+			.unwrap_err()
+			.kind(),
+		ErrorKind::InvalidData
+	);
+	assert!(
+		!mirrored(&reopened.mgr).await,
+		"the second refusal did not rebuild the durable rows"
+	);
+	// Repaired, the next pass finishes.
+	let mut versions = reopened.mgr.key_index.get_mut(&key).unwrap();
+	let at = versions
+		.iter()
+		.rposition(|location| *location == winner)
+		.unwrap();
+	versions.remove(at);
+	drop(versions);
+	reopened.recover().await;
+	reopened.assert_winners_once(&reopened.mgr, "after the repaired pass");
+	assert!(
+		mirrored(&reopened.mgr).await,
+		"the finished deferred open restored the witness's durable row"
+	);
+	let location = reopened.mgr.lookup(tenant(), witness).unwrap().unwrap();
+	assert_eq!(
+		reopened.mgr.read(location).await.unwrap(),
+		b"adr0745-unmirrored"
+	);
+	let _ = reopened.owner.close(Duration::from_secs(2)).await;
+}
+
 /// What `open` does with an output under a Prepared intent: the first thing stage 3 must
 /// know. Each cut says what this store holds in memory and on disk for each output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

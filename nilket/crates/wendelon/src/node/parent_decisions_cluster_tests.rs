@@ -5201,6 +5201,225 @@ async fn an_orderly_close_waits_for_a_held_certified_lsm_step_and_records_clean(
 	}
 }
 
+/// ADR 0745, the reproduced defect (ADR 0706's fixture and step): the certified LSM step is
+/// released and publishes with exactly the obsolete versions elided; the leader's GC is held at
+/// its disposal entry for a delete-pending input; the leader closes in order and records clean.
+/// The reopen succeeds; a read before recovery is exact or refused retryably; after the ordinary
+/// recovery reads are exact everywhere, every winner is stored once and the obsolete versions
+/// are gone; a second close and reopen answer the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_reopens_and_recovers()
+{
+	use crate::network::data_server::child_writes::{HeldStepOutcome, PauseStage};
+	use std::sync::atomic::Ordering::Release;
+	let (mut cluster, leader, descriptor) = ready().await;
+	let server = cluster.node(leader).data_server.clone();
+	let peer = server.decision_peer_for_test();
+	let (pause, pause_local) = (peer.pause_cleanup.clone(), peer.pause_local_cleanup.clone());
+	pause.store(true, Release);
+	pause_local.store(true, Release);
+	let slab = cluster.node(leader).slab.clone();
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	let mut first_run = None;
+	for value in ["a", "b", "c"] {
+		assert_committed(
+			&write_through(
+				&cluster,
+				leader,
+				write_meta(&descriptor, 1, uuid_v7()),
+				named_rows(&descriptor, &[(1, value)]),
+			)
+			.await,
+			"an overwrite",
+		);
+		slab.force_seal_active_for_test().await;
+		first_run.get_or_insert_with(tokio::time::Instant::now);
+	}
+	assert_committed(
+		&write_through(
+			&cluster,
+			leader,
+			write_meta(&descriptor, 1, uuid_v7()),
+			named_rows(&descriptor, &[(2, "a")]),
+		)
+		.await,
+		"a row to delete",
+	);
+	slab.force_seal_active_for_test().await;
+	let row_of = |id: i64| {
+		server
+			.row_identity_and_locality_for_test(
+				TenantId::ZERO,
+				&descriptor,
+				&named_rows(&descriptor, &[(id, "x")]),
+			)
+			.0
+	};
+	let deleted = delete_through(&cluster, leader, delete_meta(&descriptor), vec![row_of(2)]).await;
+	assert_eq!(counts(&deleted), [1, 0, 0], "{deleted:?}");
+	slab.force_seal_active_for_test().await;
+	let expected = Expected::from([(1, "c".to_string())]);
+	expect_everywhere(&cluster, &descriptor, &expected, "before any generation").await;
+	let (one, two) = (row_of(1), row_of(2));
+	let ones = owned_versions(&cluster, leader, one).await;
+	let twos = owned_versions(&cluster, leader, two).await;
+	assert_eq!((ones.len(), twos.len()), (3, 2), "every version owned");
+	let obsolete = [(one, ones[0]), (one, ones[1]), (two, twos[0])];
+	let winners = [(one, ones[2]), (two, twos[1])];
+	jump_floor(&cluster, now + 60_000).await;
+	until_active(&cluster, 1).await;
+	// The default picker also wants its oldest L0 run five seconds old.
+	tokio::time::sleep_until(first_run.unwrap() + std::time::Duration::from_secs(6)).await;
+	assert_eq!(stored(&slab, &obsolete), [1, 1, 1], "premise: stored once");
+	// The leader's next certified LSM step holds after taking its permit.
+	let (reached, release) = server.pause_coordinator_for_test(PauseStage::CertifiedLsmStep);
+	pause.store(false, Release);
+	drop(slab);
+	drop(server);
+	tokio::time::timeout(BOUND, reached.notified())
+		.await
+		.expect("the certified LSM step holds its permit");
+	// ADR 0745: the step is released without a close and publishes; the leader's own GC then
+	// reaches its disposal entry for a delete-pending input and is held there; then the orderly
+	// close, which ends the GC where it stands.
+	let leader_slab = cluster.node(leader).slab.clone();
+	let gc_hold = leader_slab.hold_gc_disposal_entry_for_test();
+	let outcomes = cluster
+		.node(leader)
+		.data_server
+		.decision_peer_for_test()
+		.held_outcomes
+		.clone();
+	release.notify_one();
+	let bound = tokio::time::Instant::now() + BOUND;
+	let outcome = loop {
+		if let Some(outcome) = outcomes.lock().unwrap().first().cloned() {
+			break outcome;
+		}
+		assert!(
+			tokio::time::Instant::now() < bound,
+			"the released step never ended"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	};
+	let outcome = match outcome {
+		HeldStepOutcome::Lsm(Ok(Some(outcome))) => outcome,
+		other => panic!("the released step's terminal return: {other:?}"),
+	};
+	assert_eq!(
+		outcome.elided_versions,
+		obsolete.len() as u64,
+		"exactly the obsolete versions: {outcome:?}"
+	);
+	let outputs: Vec<_> = outcome.output_slabs.iter().map(|run| run.slab_id).collect();
+	tokio::time::timeout(BOUND, gc_hold.0.acquire())
+		.await
+		.expect("the leader's GC reaches its disposal entry")
+		.unwrap()
+		.forget();
+	let durable = leader_slab.durable_index_snapshot_for_test().await;
+	assert!(
+		!durable.lsm_install_intents.is_empty()
+			&& durable
+				.lsm_install_intents
+				.iter()
+				.all(|intent| intent.commit.is_lsm_gc_removal_commit()),
+		"premise: the leader's GC removal stands, and only it: {:?}",
+		durable.lsm_install_intents
+	);
+	let removing: Vec<_> = durable
+		.lsm_install_intents
+		.iter()
+		.flat_map(|intent| intent.commit.slabs_to_remove.clone())
+		.collect();
+	let state_of = |slab| {
+		durable
+			.lsm_runs
+			.iter()
+			.find(|run| run.slab_id == slab)
+			.map(|run| run.state.clone())
+	};
+	assert!(
+		!removing.is_empty() && !outputs.is_empty(),
+		"premise: a removal and an output to witness: {removing:?} {outputs:?}"
+	);
+	for slab in &removing {
+		assert!(
+			state_of(*slab).is_some_and(|state| state.is_delete_pending()),
+			"premise: removed input {slab:?} is present and delete-pending: {:?}",
+			durable.lsm_runs
+		);
+	}
+	for slab in &outputs {
+		assert!(
+			state_of(*slab).is_some_and(|state| state.is_live()),
+			"premise: output {slab:?} is present and live: {:?}",
+			durable.lsm_runs
+		);
+	}
+	drop((durable, leader_slab));
+	assert!(
+		cluster.close(leader).await,
+		"the close recorded a clean shutdown"
+	);
+	drop(gc_hold);
+	for round in ["the first reopen", "the second reopen"] {
+		cluster.reopen(leader).await;
+		assert!(
+			!cluster.node(leader).recovered_after_unclean_shutdown(),
+			"{round}: a clean close, no recovery"
+		);
+		// Before recovery: exact, or refused retryably with nothing in it.
+		let early = read_at(&cluster, leader, &descriptor).await;
+		match early.status {
+			Some(crate::schema::ReadStatus::OK) => {
+				assert_eq!(answered(&early), expected, "{round}: an early read")
+			}
+			Some(crate::schema::ReadStatus::BACKPRESSURED) => {
+				assert!(early.batches.is_empty(), "{round}: {early:?}")
+			}
+			other => panic!("{round}: an early read answered {other:?}: {early:?}"),
+		}
+		until_settled(&cluster, &descriptor).await;
+		let restarted = cluster.node(leader).slab.clone();
+		let bound = tokio::time::Instant::now() + BOUND;
+		while !restarted
+			.durable_index_snapshot_for_test()
+			.await
+			.lsm_install_intents
+			.is_empty()
+		{
+			assert!(
+				tokio::time::Instant::now() < bound,
+				"{round}: the GC removal never resolved"
+			);
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+		assert_eq!(
+			cluster.read_once_validated(leader, &descriptor).await,
+			expected,
+			"{round}: at the leader"
+		);
+		expect_everywhere(&cluster, &descriptor, &expected, round).await;
+		assert_eq!(stored(&restarted, &obsolete), [0, 0, 0], "{round}: elided");
+		assert_eq!(
+			stored(&restarted, &winners),
+			[1, 1],
+			"{round}: every winner once"
+		);
+		drop(restarted);
+		if round == "the first reopen" {
+			assert!(cluster.close(leader).await, "the second close is clean");
+		}
+	}
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
+	}
+}
+
 /// ADR 0706 (acceptance 2): a certified step held and never released, with
 /// the lifecycle drain bound shortened: the close aborts the LSM service at
 /// the bound and joins it, reports the interruption, never records the

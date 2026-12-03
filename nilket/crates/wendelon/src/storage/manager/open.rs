@@ -43,6 +43,51 @@ impl std::error::Error for UnaccountedDurableVersions {}
 /// Each durable version with the table it is attributed to, if any.
 type DurableVersions = HashMap<(TenantId, Identity, RecordLocation), Option<TableObjectId>>;
 
+/// ADR 0745 D1, D2: on a positively identified GC-only recovery (every standing intent a GC
+/// lifecycle commit, index authority available, not awaiting the cluster), the slabs the durable
+/// manifest records as no longer live (`Retired` or `DeletePending`), never the active slab.
+/// These are the slabs whose locations the ordinary prune, and the deferred open once the intents
+/// resolve, remove. `None` on every other open: it keeps the whole check.
+pub(super) fn gc_only_recovery_superseded_slabs(
+	every_standing_intent_gc_lifecycle: bool,
+	index_authority_available: bool,
+	awaiting_cluster: bool,
+	durable_runs: &[LsmRunSummary],
+	active_slab: SlabId,
+) -> Option<HashSet<SlabId>> {
+	if !every_standing_intent_gc_lifecycle || !index_authority_available || awaiting_cluster {
+		return None;
+	}
+	Some(
+		durable_runs
+			.iter()
+			.filter(|run| !run.state.is_live() && run.slab_id != active_slab)
+			.map(|run| run.slab_id)
+			.collect(),
+	)
+}
+
+/// ADR 0745 D3: each key's chain without the locations in a superseded slab that have no exact
+/// durable row, in order, checked by the same rule (`validate_row_tombstone_sequence`, without
+/// a copy). A location with an exact durable row stays whatever its slab; equal HLCs are not
+/// collapsed; adjacency the projection exposes is checked like any other.
+pub(super) fn validate_projected_row_tombstone_chains(
+	key_index: &DashMap<TenantKey, Vec<RecordLocation>>,
+	superseded: &HashSet<SlabId>,
+	durable_versions: &DurableVersions,
+) -> std::io::Result<()> {
+	for entry in key_index.iter() {
+		let (tenant_id, key_identity) = *entry.key();
+		crate::storage::core::validate_row_tombstone_sequence(entry.value().iter().filter(
+			|location| {
+				!superseded.contains(&location.slab_id)
+					|| durable_versions.contains_key(&(tenant_id, key_identity, **location))
+			},
+		))?;
+	}
+	Ok(())
+}
+
 /// A typed row the recovered index lacks is accounted for only by its table's
 /// published-reference fence: that fence refuses every read of the table and
 /// keeps the durable index from being rebuilt. Untyped rows have no such
@@ -508,6 +553,14 @@ impl SlabManager {
 			}
 		}
 		let lsm_install_unresolved = !lsm_install_intents.is_empty();
+		// ADR 0745 D1: whether every intent left standing after local reconciliation is a GC
+		// lifecycle commit (marks or removals; no retire, add or sidecar swap).
+		let every_intent_gc_lifecycle = snapshot.as_ref().is_some_and(|snapshot| {
+			snapshot
+				.lsm_install_intents
+				.iter()
+				.all(|intent| intent.commit.is_lsm_gc_lifecycle_commit())
+		});
 		// ADR 0703: a certificate whose install intent is gone is not reused or
 		// cleared here; it fences certified LSM on this store until an operator
 		// resolves it.
@@ -998,8 +1051,26 @@ impl SlabManager {
 				key_localities.insert((tenant_id, key_identity), locality);
 			}
 		}
-		for entry in key_index.iter() {
-			validate_row_tombstone_chain(entry.value())?;
+		// ADR 0745 D1-D3: a GC-only recovery checks the chain its deferred open will publish;
+		// every other open checks the whole recovered index, as before.
+		match (
+			gc_only_recovery_superseded_slabs(
+				lsm_install_unresolved && every_intent_gc_lifecycle,
+				!index_authority_unavailable,
+				awaiting_cluster,
+				&recovered_lsm_runs,
+				active_id,
+			),
+			&durable_versions,
+		) {
+			(Some(superseded), Some(durable_versions)) => {
+				validate_projected_row_tombstone_chains(&key_index, &superseded, durable_versions)?;
+			}
+			_ => {
+				for entry in key_index.iter() {
+					validate_row_tombstone_chain(entry.value())?;
+				}
+			}
 		}
 		let locality_index = build_locality_index(&key_localities);
 		let recovered_manifest_epoch = recovered_lsm_runs

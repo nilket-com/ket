@@ -2326,14 +2326,23 @@ fn validate_recovered_row_tombstone_chains(
 }
 
 pub(crate) fn validate_row_tombstone_chain(versions: &[RecordLocation]) -> std::io::Result<()> {
-	if versions
-		.windows(2)
-		.any(|pair| pair[0].is_tombstone && pair[1].is_tombstone)
-	{
-		return Err(Error::new(
-			ErrorKind::InvalidData,
-			"duplicate row tombstone recovered for the same tenant/key",
-		));
+	validate_row_tombstone_sequence(versions)
+}
+
+/// The same check over any ordered sequence of one key's versions: no two consecutive row
+/// tombstones. A caller that checks a projection of a chain passes it filtered, in order.
+pub(crate) fn validate_row_tombstone_sequence<'a>(
+	versions: impl IntoIterator<Item = &'a RecordLocation>,
+) -> std::io::Result<()> {
+	let mut previous_was_tombstone = false;
+	for version in versions {
+		if previous_was_tombstone && version.is_tombstone {
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"duplicate row tombstone recovered for the same tenant/key",
+			));
+		}
+		previous_was_tombstone = version.is_tombstone;
 	}
 	Ok(())
 }

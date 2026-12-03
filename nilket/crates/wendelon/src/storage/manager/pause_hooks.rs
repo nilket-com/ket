@@ -61,6 +61,21 @@ pub(crate) struct EmptyKeyRemovalPause {
 }
 
 impl SlabManager {
+	/// Test-only: hold this store's next GC removal at its disposal entry; the first permit of
+	/// `entered` says it arrived, `release` lets it go on.
+	pub(crate) fn hold_gc_disposal_entry_for_test(
+		&self,
+	) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+		let entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*self
+			.continuity_test_holds
+			.gc_disposal_entry_hold
+			.lock()
+			.unwrap() = Some((entered.clone(), release.clone()));
+		(entered, release)
+	}
+
 	/// Refuse every append from the `(skip+1)`th on at its head, as readiness would, until cleared.
 	pub(crate) fn refuse_append_after_for_test(&self, skip: u64) {
 		self.continuity_test_holds

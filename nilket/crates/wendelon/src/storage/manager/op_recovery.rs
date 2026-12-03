@@ -1485,6 +1485,11 @@ impl SlabManager {
 		#[cfg(test)]
 		self.pause_deferred_open_stage_for_test(2).await;
 		self.remove_rows_of_slabs_no_longer_here(&durable).await;
+		// ADR 0745 D5: the chain the mirror and readiness are about to publish, checked first.
+		// A refusal leaves the store deferred and fenced; the next pass tries again.
+		for entry in self.key_index.iter() {
+			crate::storage::core::validate_row_tombstone_chain(entry.value())?;
+		}
 		// `open` builds this last, from the final localities of the keys that remain.
 		self.key_localities
 			.retain(|key, _| self.key_index.contains_key(key));
