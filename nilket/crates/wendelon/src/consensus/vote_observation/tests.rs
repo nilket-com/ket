@@ -1,5 +1,5 @@
 //! A test can arm one network factory. Clients already created by that factory share
-//! the same weak handle. Dropping the recording disarms even those existing clients.
+//! the same weak handle. An outstanding RPC holds no strong reference to the recording across its await.
 use super::*;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, Weak};
@@ -43,7 +43,10 @@ impl VoteObserver {
 			returned: None,
 		});
 		drop(votes);
-		Some(Attempt { recording, seq })
+		Some(Attempt {
+			recording: Arc::downgrade(&recording),
+			seq,
+		})
 	}
 }
 
@@ -65,7 +68,7 @@ pub(crate) struct VoteCall {
 }
 
 pub(super) struct Attempt {
-	recording: Recording,
+	recording: Weak<Mutex<Votes>>,
 	seq: u64,
 }
 
@@ -75,7 +78,10 @@ impl Attempt {
 		result: &Result<VoteResponse<u32>, RPCError<u32, BasicNode, RaftError<u32>>>,
 	) {
 		let end = Instant::now();
-		let mut votes = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+		let Some(recording) = self.recording.upgrade() else {
+			return;
+		};
+		let mut votes = recording.lock().unwrap_or_else(|e| e.into_inner());
 		let Some(call) = votes.attempts.iter_mut().find(|c| c.seq == self.seq) else {
 			votes.returns_after_eviction += 1;
 			return;
@@ -102,7 +108,7 @@ impl Votes {
 	pub(crate) fn report(&self, start: Instant) -> String {
 		use std::fmt::Write;
 		let mut out = format!(
-			"outgoing votes: {} retained, {} dropped, {} returns after eviction\n",
+			"outgoing votes (routed calls on this factory only): {} retained, {} dropped, {} returns after eviction\n",
 			self.attempts.len(),
 			self.dropped,
 			self.returns_after_eviction
@@ -193,6 +199,20 @@ fn replacement_vote_witness_reports_ambiguous_refusals_delayed_grants_and_missin
 	assert_eq!(votes.dropped, 5);
 	assert_eq!(votes.returns_after_eviction, 1);
 	assert!(votes.attempts.iter().all(|c| c.returned.is_none()));
+	drop(votes);
+	let pending = factory.begin(43, 41, &req).unwrap();
+	let weak = Arc::downgrade(&recording);
+	drop(recording);
+	assert!(
+		weak.upgrade().is_none(),
+		"a pending RPC must not own the recording"
+	);
+	assert!(factory.begin(43, 42, &later).is_none());
+	pending.finish(&Ok(VoteResponse {
+		vote: req.vote,
+		last_log_id: req.last_log_id,
+		vote_granted: true,
+	}));
 }
 
 impl VoteCall {

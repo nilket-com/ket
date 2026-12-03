@@ -215,11 +215,19 @@ impl LeadershipWatch {
 				let _ = writeln!(out, "  +{:?}..+{:?} {:?}", at(s.begin), at(s.end), s.view);
 			}
 			if *slot == self.lost {
-				let positive = samples
+				if let Some(leader) = samples
 					.rows
 					.iter()
-					.any(|s| s.view.id == self.replacement && s.view.state == ServerState::Leader);
-				if !positive {
+					.find(|s| s.view.id == self.replacement && s.view.state == ServerState::Leader)
+				{
+					let _ = writeln!(
+						out,
+						"first retained observation of replacement as Leader at term {} +{:?}..+{:?}",
+						leader.view.term,
+						at(leader.begin),
+						at(leader.end)
+					);
+				} else {
 					out.push_str(
 						"no positive observation of replacement leading in retained watch samples\n",
 					);
@@ -317,6 +325,7 @@ async fn replacement_election_witness_distinguishes_the_two_checks_and_watched_l
 		});
 	}
 	let report = w.report((start, start));
+	assert!(report.contains("first retained observation of replacement as Leader at term 5"));
 	assert!(report.contains("2x (a) Some(41)"));
 	assert!(report.contains("(b) skipped (own check missed)"));
 	assert!(report.contains("(b) slot 42"));
