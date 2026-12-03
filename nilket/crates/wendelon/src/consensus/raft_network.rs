@@ -74,6 +74,10 @@ use serde::de::DeserializeOwned;
 use std::io::{Error, ErrorKind};
 use std::sync::Arc;
 
+#[cfg(test)]
+#[path = "vote_observation/tests.rs"]
+pub(crate) mod vote_observation;
+
 // ============================================================
 //  FACTORY
 // ============================================================
@@ -84,6 +88,8 @@ use std::sync::Arc;
 /// can hand in an in-process `TransportProvider` without spinning
 /// up a real QUIC endpoint.
 pub struct WendelonRaftNetworkFactory {
+	#[cfg(test)]
+	pub(crate) vote_observer: vote_observation::VoteObserver,
 	/// Dial side of the transport. Today always
 	/// [`crate::network::quic_transport::QuicTransportProvider`];
 	/// Slice 3 will wrap it in a tier-negotiating adapter.
@@ -126,6 +132,8 @@ impl WendelonRaftNetworkFactory {
 			pool,
 			decision_mode: DecisionMode::Today,
 			routing: None,
+			#[cfg(test)]
+			vote_observer: Default::default(),
 		}
 	}
 
@@ -153,6 +161,8 @@ impl RaftNetworkFactory<WendelonTypeConfig> for WendelonRaftNetworkFactory {
 			suspect: false,
 			decision_mode: self.decision_mode,
 			routing: self.routing.clone(),
+			#[cfg(test)]
+			vote_observer: self.vote_observer.clone(),
 		}
 	}
 }
@@ -166,6 +176,8 @@ impl RaftNetworkFactory<WendelonTypeConfig> for WendelonRaftNetworkFactory {
 /// the future) is invisible to this struct — everything goes
 /// through the trait object.
 pub struct WendelonRaftNetwork {
+	#[cfg(test)]
+	vote_observer: vote_observation::VoteObserver,
 	/// openraft peer id — used to attribute logical errors via
 	/// [`RemoteError::new`] when the peer responds with a `RaftError`,
 	/// and also the `NodeId.id` the provider dials against.
@@ -387,11 +399,27 @@ impl RaftNetwork<WendelonTypeConfig> for WendelonRaftNetwork {
 		_option: RPCOption,
 	) -> Result<VoteResponse<u32>, RPCError<u32, BasicNode, RaftError<u32>>> {
 		let target = self.target;
-		let envelope: Result<VoteResponse<u32>, RaftError<u32>> = self
-			.call(MsgType::VOTE_REQ, MsgType::VOTE_RESP, &rpc)
+		#[cfg(test)]
+		let attempt = self
+			.routing
+			.as_ref()
+			.and_then(|route| self.vote_observer.begin(route.local_instance, target, &rpc));
+		let result = self
+			.call::<_, Result<VoteResponse<u32>, RaftError<u32>>>(
+				MsgType::VOTE_REQ,
+				MsgType::VOTE_RESP,
+				&rpc,
+			)
 			.await
-			.map_err(unreachable)?;
-		envelope.map_err(|e| RPCError::RemoteError(RemoteError::new(target, e)))
+			.map_err(unreachable)
+			.and_then(|envelope| {
+				envelope.map_err(|e| RPCError::RemoteError(RemoteError::new(target, e)))
+			});
+		#[cfg(test)]
+		if let Some(attempt) = attempt {
+			attempt.finish(&result);
+		}
+		result
 	}
 }
 

@@ -1187,6 +1187,8 @@ impl NodeBootstrapConfig {
 /// subsystem so `main.rs` (or a test) can introspect state and drive
 /// the QUIC listener without reaching across module boundaries.
 pub struct WendelonNode {
+	#[cfg(test)]
+	pub(crate) vote_observer: crate::consensus::raft_network::vote_observation::VoteObserver,
 	_directory_owner: DataDirectoryOwner,
 	storage_shutdown_timeout: Duration,
 	recovered_after_unclean_shutdown: bool,
@@ -3100,6 +3102,8 @@ impl WendelonNode {
 		let consensus_timing = cfg.consensus_timing.status_of(&raft_config);
 		#[cfg(feature = "test-support")]
 		let test_automatic_elections = raft_config.enable_elect;
+		#[cfg(test)]
+		let vote_observer = raft_network.vote_observer.clone();
 		let raft = WendelonRaft::new(
 			identity.instance,
 			raft_config,
@@ -3905,6 +3909,8 @@ impl WendelonNode {
 			}
 		}
 		let parts = startup::NodeParts {
+			#[cfg(test)]
+			vote_observer,
 			_directory_owner: owner,
 			storage_shutdown_timeout: cfg.storage_shutdown_timeout,
 			recovered_after_unclean_shutdown: unclean_previous_shutdown,

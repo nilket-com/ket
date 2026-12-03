@@ -1305,6 +1305,8 @@ impl NodeHandlesBuilder {
 	}
 }
 pub(super) struct NodeParts {
+	#[cfg(test)]
+	pub(super) vote_observer: crate::consensus::raft_network::vote_observation::VoteObserver,
 	pub(super) _directory_owner: DataDirectoryOwner,
 	pub(super) storage_shutdown_timeout: Duration,
 	pub(super) recovered_after_unclean_shutdown: bool,
@@ -1344,6 +1346,8 @@ impl NodeParts {
 		WendelonNode {
 			handles,
 			transport_servers,
+			#[cfg(test)]
+			vote_observer: self.vote_observer,
 			_directory_owner: self._directory_owner,
 			storage_shutdown_timeout: self.storage_shutdown_timeout,
 			recovered_after_unclean_shutdown: self.recovered_after_unclean_shutdown,

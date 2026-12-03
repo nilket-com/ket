@@ -6,6 +6,8 @@
 //! where it serves, restarts, certifies and may lead.
 
 use super::*;
+#[path = "replacement_election/tests.rs"]
+mod election_observation;
 use crate::node::replacement_preparation::{PANIC_AFTER_ACTIVATION, PAUSE_BEFORE_ACTIVATION};
 use crate::node::replacement_recovery::ACTIVATION_ENABLED;
 
@@ -171,16 +173,28 @@ async fn an_activated_replacement_hands_over_and_serves_as_a_full_member() {
 	jump_floor(&cluster, now + 200_000).await;
 	until_active(&cluster, before + 1).await;
 	// Leadership moves to the replacement's instance, and the cluster commits.
-	cluster.node(lost).raft.trigger().elect().await.unwrap();
-	let deadline = tokio::time::Instant::now() + BOUND;
-	while cluster.node(lost).raft.current_leader().await != Some(ALLOCATED_BASE)
-		|| cluster.leader().await != lost
 	{
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the replacement never led"
-		);
-		tokio::time::sleep(TICK).await;
+		let mut history = election_observation::LeadershipWatch::start(&cluster, lost);
+		let elect_start = tokio::time::Instant::now();
+		cluster.node(lost).raft.trigger().elect().await.unwrap();
+		let elect_return = tokio::time::Instant::now();
+		let deadline = elect_return + BOUND;
+		loop {
+			let began = tokio::time::Instant::now();
+			let own = cluster.node(lost).raft.current_leader().await;
+			let own_end = tokio::time::Instant::now();
+			let mapped = if own == Some(ALLOCATED_BASE) {
+				Some(cluster.leader().await)
+			} else {
+				None
+			};
+			history.poll(began, own_end, own, mapped);
+			if mapped == Some(lost) {
+				break;
+			}
+			history.check_deadline(deadline, (elect_start, elect_return));
+			tokio::time::sleep(TICK).await;
+		}
 	}
 	let (id, name) = write_current(&cluster, &descriptor, now + 240_000, 200, "led").await;
 	expected.insert(id, name);
