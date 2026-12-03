@@ -50,69 +50,7 @@ async fn configured_window(
 	.await;
 	let append = append_only_descriptor();
 	let deadline = tokio::time::Instant::now() + BOUND;
-	let (elections, leader) = setup_leadership::pin(&cluster, None, Duration::ZERO, deadline)
-		.await
-		.unwrap();
-	let create =
-		cluster
-			.node(leader)
-			.raft
-			.client_write(crate::consensus::WendelonRequest::SchemaUpdate(
-				schema_update(&append),
-			));
-	let submitted = time_advance::within(deadline, "schema Create", create)
-		.await
-		.unwrap_or_else(|e| {
-			panic!(
-				"setup not constructed: uncertain schema submission: {e}; {:?}",
-				setup_leadership::views(&cluster)
-			)
-		})
-		.unwrap_or_else(|e| {
-			panic!(
-				"setup not constructed: uncertain schema submission: {e:?}; {:?}",
-				setup_leadership::views(&cluster)
-			)
-		});
-	assert_eq!(
-		submitted.data,
-		crate::consensus::WendelonResponse::Success,
-		"schema Create application response"
-	);
-	drop(elections);
-	until_settled(&cluster, &append).await;
-	let applied_by = tokio::time::Instant::now() + BOUND;
-	for node in &cluster.nodes {
-		phase_within(
-			applied_by,
-			"each voter applies the exact append table",
-			|| {
-				node.state_machine.read_state(|state| {
-					state
-						.table_schemas
-						.latest_by_id(TenantId::ZERO, append.table_object_id)
-						.map(|d| {
-							(
-								d.table_object_id,
-								d.namespace.clone(),
-								d.table_name.clone(),
-								d.schema_generation,
-							)
-						})
-				})
-			},
-			|actual| {
-				actual.as_ref().is_some_and(|(id, ns, name, gen_no)| {
-					*id == append.table_object_id
-						&& ns == &append.namespace
-						&& name == &append.table_name
-						&& *gen_no == append.schema_generation
-				})
-			},
-		)
-		.await
-		.unwrap_or_else(|e| panic!("slot {} schema: {e}", node.local_node.id));
-	}
+	let leader = setup_leadership::create_table(&cluster, &append, deadline).await;
 	let bound = cluster
 		.node(leader)
 		.state_machine

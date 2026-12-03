@@ -342,7 +342,7 @@ async fn a_resolve_survives_a_leader_change_and_a_restart_and_is_unavailable_wit
 }
 
 /// A second table, installed beside the fixture's.
-pub(super) async fn second_table(cluster: &Cluster, leader: u32) -> TableSchemaDescriptor {
+pub(super) async fn second_table(cluster: &Cluster) -> TableSchemaDescriptor {
 	let other = TableSchemaDescriptor::new_with_layout(
 		TableObjectId::new([0x52; 16]),
 		SchemaGeneration::new(1).get(),
@@ -358,15 +358,7 @@ pub(super) async fn second_table(cluster: &Cluster, leader: u32) -> TableSchemaD
 		SchemaEvolutionPolicy::AdditiveOnly,
 	)
 	.unwrap();
-	cluster
-		.node(leader)
-		.raft
-		.client_write(crate::consensus::WendelonRequest::SchemaUpdate(
-			schema_update(&other),
-		))
-		.await
-		.unwrap();
-	until_settled(cluster, &other).await;
+	setup_leadership::create_table(cluster, &other, tokio::time::Instant::now() + BOUND).await;
 	other
 }
 
@@ -377,7 +369,7 @@ pub(super) async fn second_table(cluster: &Cluster, leader: u32) -> TableSchemaD
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_reused_identity_on_another_table_conflicts_with_no_effect() {
 	let (cluster, leader, table_a) = ready().await;
-	let table_b = second_table(&cluster, leader).await;
+	let table_b = second_table(&cluster).await;
 	let mut expected_a = Expected::new();
 
 	// A, then B.

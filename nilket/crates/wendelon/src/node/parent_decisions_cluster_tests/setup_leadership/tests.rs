@@ -112,6 +112,79 @@ pub(super) async fn pin(
 	Ok((guard, slot))
 }
 
+/// Submit the fixture's schema once at an established leader, then verify its
+/// catalog identity at every voter with ordinary elections restored.
+pub(super) async fn create_table(
+	cluster: &Cluster,
+	descriptor: &TableSchemaDescriptor,
+	deadline: Instant,
+) -> u32 {
+	let (elections, leader) = pin(cluster, None, std::time::Duration::ZERO, deadline)
+		.await
+		.unwrap();
+	let create =
+		cluster
+			.node(leader)
+			.raft
+			.client_write(crate::consensus::WendelonRequest::SchemaUpdate(
+				schema_update(descriptor),
+			));
+	let submitted = time_advance::within(deadline, "schema Create", create)
+		.await
+		.unwrap_or_else(|e| {
+			panic!(
+				"setup not constructed: uncertain schema submission: {e}; {:?}",
+				views(cluster)
+			)
+		})
+		.unwrap_or_else(|e| {
+			panic!(
+				"setup not constructed: uncertain schema submission: {e:?}; {:?}",
+				views(cluster)
+			)
+		});
+	assert_eq!(
+		submitted.data,
+		crate::consensus::WendelonResponse::Success,
+		"schema Create application response"
+	);
+	drop(elections);
+	until_settled(cluster, descriptor).await;
+	let applied_by = tokio::time::Instant::now() + BOUND;
+	for node in &cluster.nodes {
+		phase_within(
+			applied_by,
+			"each voter applies the requested table",
+			|| {
+				node.state_machine.read_state(|state| {
+					state
+						.table_schemas
+						.latest_by_id(TenantId::ZERO, descriptor.table_object_id)
+						.map(|d| {
+							(
+								d.table_object_id,
+								d.namespace.clone(),
+								d.table_name.clone(),
+								d.schema_generation,
+							)
+						})
+				})
+			},
+			|actual| {
+				actual.as_ref().is_some_and(|(id, ns, name, gen_no)| {
+					*id == descriptor.table_object_id
+						&& ns == &descriptor.namespace
+						&& name == &descriptor.table_name
+						&& *gen_no == descriptor.schema_generation
+				})
+			},
+		)
+		.await
+		.unwrap_or_else(|e| panic!("slot {} schema: {e}", node.local_node.id));
+	}
+	leader
+}
+
 pub(super) fn lsm_sample(cl: &Cluster, owner: u32) -> String {
 	let control = &cl.node(owner).handles.lsm_compaction_control;
 	format!(

@@ -145,7 +145,7 @@ async fn a_table_query_capture_holds_only_its_own_invocation() {
 async fn a_refused_reserve_is_bound_to_its_watched_key_command_and_floor() {
 	use crate::consensus::decisions::reserve_witness::watch;
 	let (cluster, leader, descriptor) = ready().await;
-	let other_table = super::resolve::second_table(&cluster, leader).await;
+	let other_table = super::resolve::second_table(&cluster).await;
 	let batch = |descriptor: &TableSchemaDescriptor| named_rows(descriptor, &[(7, "f")]);
 	let primary_of = async |descriptor: &TableSchemaDescriptor| {
 		cluster

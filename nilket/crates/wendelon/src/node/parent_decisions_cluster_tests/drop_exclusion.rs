@@ -98,8 +98,8 @@ async fn write_rows(
 /// A ParentDecisions cluster with `rows` rows in each of T and U, certified into
 /// generation 1 (policy 1: no drop yet).
 async fn certified(rows: i64) -> Certified {
-	let (cluster, leader, table_t) = ready_with(Cluster::start_with(|_, _| None)).await;
-	let table_u = super::resolve::second_table(&cluster, leader).await;
+	let (cluster, _, table_t) = ready_with(Cluster::start_with(|_, _| None)).await;
+	let table_u = super::resolve::second_table(&cluster).await;
 	let now = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.unwrap()
