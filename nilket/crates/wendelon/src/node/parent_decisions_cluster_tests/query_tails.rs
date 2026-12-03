@@ -132,6 +132,98 @@ async fn a_query_asks_the_store_for_each_objects_size_and_tail_once() {
 	}
 }
 
+type Attempt = (
+	crate::schema::TableQueryRequestId,
+	std::sync::Arc<crate::network::data_server::TableQueryCapture>,
+);
+
+struct CompletedQuery<'a> {
+	cluster: &'a Cluster,
+	slot: u32,
+	descriptor: &'a TableSchemaDescriptor,
+	expected: &'a Expected,
+	uris: &'a [String],
+	log: &'a RequestLog,
+}
+
+impl CompletedQuery<'_> {
+	/// Establish the completed read for the lifetime test, recording every terminal.
+	/// A single absolute deadline covers each invocation, the pacing and leader discovery.
+	async fn run(
+		&self,
+		mut meta: crate::schema::TableQueryRequestMeta,
+		injected_first: Option<&std::sync::Arc<crate::network::data_server::TableQueryCapture>>,
+		attempts: &mut Vec<Attempt>,
+	) -> Result<(), String> {
+		let node = self.cluster.node(self.slot);
+		let prior = node.slab.last_query_tails_for_test();
+		let deadline = tokio::time::Instant::now() + BOUND;
+		let mut pending = None;
+		let run = async {
+			loop {
+				if tokio::time::Instant::now() >= deadline {
+					return Err("attempt deadline elapsed before submission".to_owned());
+				}
+				let id = meta.request_id;
+				pending = Some(id);
+				self.log.take();
+				let (answer, capture) = node.data_server.table_query_captured_for_test(meta).await;
+				let reads = of_objects(self.log, self.uris);
+				let injection = injected_first.filter(|_| attempts.is_empty());
+				attempts.push((id, capture.clone()));
+				pending = None;
+				if let Some(armed) = injection
+					&& (!std::sync::Arc::ptr_eq(armed, &capture) || !capture.cut_was_overridden())
+				{
+					return Err("control not constructed: first invocation did not consume its own cut override".to_owned());
+				}
+				let answer = answer.map_err(|e| format!("query failed: {e}"))?;
+				if answer.status == Some(crate::schema::ReadStatus::OK) {
+					assert_eq!(
+						&answered(&answer),
+						self.expected,
+						"completed query on slot {}",
+						self.slot
+					);
+					let holder = node.slab.last_query_tails_for_test();
+					if holder.ptr_eq(&prior) || holder.strong_count() != 0 {
+						return Err(
+							"completed query did not make and release its own holder".into()
+						);
+					}
+					return Ok(());
+				}
+				if !capture.refused_at_leaderless_cut(injection.is_some()) {
+					return Err(format!("unqualified query terminal {:?}", answer.status));
+				}
+				if !prior.ptr_eq(&node.slab.last_query_tails_for_test()) || !reads.is_empty() {
+					return Err(format!(
+						"refused query changed the holder or read a target object: {reads:?}"
+					));
+				}
+				loop {
+					tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+					if leader_slot_now(self.cluster).await.is_some() {
+						break;
+					}
+				}
+				meta = query_meta(self.cluster, self.slot, self.descriptor);
+			}
+		};
+		time_advance::within(deadline, "a completed query", run)
+			.await
+			.and_then(|result| result)
+			.map_err(|error| {
+				let reports: Vec<_> = attempts.iter().map(|(_, c)| c.report()).collect();
+				format!(
+					"{error}; slot {}, pending {pending:?}; completed attempts: {}",
+					self.slot,
+					reports.join("\n")
+				)
+			})
+	}
+}
+
 /// The holder of a query's tails lives exactly as long as the query: it is gone when a
 /// query has answered, when one is cancelled while it waits on the store, and when one's
 /// future is dropped there.
@@ -141,19 +233,23 @@ async fn a_querys_held_tails_are_gone_when_the_query_ends() {
 	let (cluster, leader, descriptor, expected, uris, log, _root) =
 		one_object_per_row("lifetime", &rows).await;
 	let slab = cluster.node(leader).slab.clone();
-	let never = std::sync::Weak::new();
-
-	expect_at(
-		&cluster,
-		leader,
-		&descriptor,
-		&expected,
-		"a completed query",
-	)
-	.await;
+	let setup = CompletedQuery {
+		cluster: &cluster,
+		slot: leader,
+		descriptor: &descriptor,
+		expected: &expected,
+		uris: &uris,
+		log: &log,
+	};
+	setup
+		.run(
+			query_meta(&cluster, leader, &descriptor),
+			None,
+			&mut Vec::new(),
+		)
+		.await
+		.unwrap();
 	let completed = slab.last_query_tails_for_test();
-	assert!(!completed.ptr_eq(&never), "the query made a holder");
-	assert_eq!(completed.strong_count(), 0, "after a completed query");
 
 	let mut before = completed;
 	for ending in ["cancelled", "dropped"] {
@@ -207,4 +303,61 @@ async fn a_querys_held_tails_are_gone_when_the_query_ends() {
 		"a query afterwards",
 	)
 	.await;
+}
+
+/// K7 exercises the actual reader refusal and its terminal. A direct cut on
+/// the same node runs while the first invocation's capture is already armed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_completed_query_repeats_only_its_own_pre_acquisition_refusal() {
+	use crate::network::decision_proposals::CutResponse;
+	use crate::schema::ReadStatus;
+	let (cl, slot, descriptor, expected, uris, log, _root) =
+		one_object_per_row("completed-cut", &[(1, "x")]).await;
+	let setup = CompletedQuery {
+		cluster: &cl,
+		slot,
+		descriptor: &descriptor,
+		expected: &expected,
+		uris: &uris,
+		log: &log,
+	};
+	let server = &cl.node(slot).data_server;
+	let first = query_meta(&cl, slot, &descriptor);
+	let armed = server.watch_query_attempt(first.request_id, None);
+	armed.arm_leaderless_cut();
+	let proposals = server.decision_proposals_for_test();
+	let unrelated = time_advance::within(
+		tokio::time::Instant::now() + BOUND,
+		"unrelated real cut",
+		proposals.cut(),
+	)
+	.await
+	.unwrap();
+	assert!(
+		matches!(unrelated, CutResponse::Cut(_)),
+		"control not constructed: unrelated cut {unrelated:?}"
+	);
+	assert!(!armed.cut_was_overridden());
+	let mut attempts = Vec::new();
+	setup.run(first, Some(&armed), &mut attempts).await.unwrap();
+	assert_eq!(attempts.len(), 2, "exactly one repeat");
+	assert_eq!(attempts[0].0, first.request_id);
+	assert!(std::sync::Arc::ptr_eq(&attempts[0].1, &armed));
+	assert!(armed.refused_at_leaderless_cut(true));
+	assert_ne!(attempts[1].0, first.request_id);
+	assert!(!attempts[1].1.cut_was_overridden());
+	assert_eq!(attempts[1].1.client().unwrap().status, Some(ReadStatus::OK));
+
+	let mut stale = query_meta(&cl, slot, &descriptor);
+	assert!(stale.expected_epoch > 0);
+	stale.expected_epoch -= 1;
+	let mut rejected = Vec::new();
+	let error = setup.run(stale, None, &mut rejected).await.unwrap_err();
+	assert!(error.contains("unqualified query terminal"), "{error}");
+	assert_eq!(rejected.len(), 1);
+	assert_eq!(rejected[0].0, stale.request_id);
+	assert_eq!(
+		rejected[0].1.client().unwrap().status,
+		Some(ReadStatus::EPOCH_STALE)
+	);
 }

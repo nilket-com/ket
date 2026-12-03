@@ -9,6 +9,7 @@
 //! branch observations kept as observations.
 
 use crate::schema::{ReadStatus, TableQueryRequestId};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The bound on one invocation's observations.
@@ -38,6 +39,7 @@ pub(crate) enum Observation {
 		status: ReadStatus,
 		reason: String,
 	},
+	CutOverridden,
 	Cut(String),
 	ActivationLag {
 		k: u64,
@@ -137,6 +139,7 @@ impl crate::network::data_server::WendelonDataServer {
 
 /// One armed invocation's record.
 pub(crate) struct TableQueryCapture {
+	override_next_cut: AtomicBool,
 	hold: Mutex<Option<QueryHold>>,
 	node: u32,
 	request_id: TableQueryRequestId,
@@ -161,6 +164,7 @@ impl TableQueryCapture {
 		Self {
 			node,
 			request_id,
+			override_next_cut: AtomicBool::new(false),
 			hold: Mutex::new(None),
 			observations: Mutex::new(Vec::new()),
 			foreign: Mutex::new(0),
@@ -217,6 +221,38 @@ impl TableQueryCapture {
 		}
 	}
 
+	pub(crate) fn arm_leaderless_cut(&self) {
+		self.override_next_cut.store(true, Ordering::Relaxed);
+	}
+
+	pub(crate) fn cut_was_overridden(&self) -> bool {
+		self.observations()
+			.iter()
+			.any(|o| matches!(o, Observation::CutOverridden))
+	}
+
+	/// Only the complete pre-acquisition refusal witnessed in S1c qualifies.
+	/// The real control additionally requires the injection receipt on its first attempt.
+	pub(crate) fn refused_at_leaderless_cut(&self, require_override: bool) -> bool {
+		let observations = self.observations();
+		let sequence = match (require_override, observations.as_slice()) {
+			(true, [Observation::CutOverridden, rest @ ..]) => rest,
+			(false, sequence) => sequence,
+			_ => return false,
+		};
+		matches!(sequence, [
+			Observation::Cut(cut),
+			Observation::Refusal { refusal, .. },
+			Observation::Sent { path: ResponsePath::Planned, status: ReadStatus::BACKPRESSURED, plan_status: Some(ReadStatus::BACKPRESSURED), batches: 0 }
+		] if cut == r#"Indeterminate("has to forward request to: None, None")"# && refusal == r#"Transient("no cut")"#)
+			&& self.client()
+				== Some(ClientTerminal {
+					served: Ok(()),
+					status: Some(ReadStatus::BACKPRESSURED),
+					batches: 0,
+				}) && matches!(self.attribution(), Attribution::Cause { path: ResponsePath::Planned, by } if by.ends_with(r#" Transient("no cut")"#))
+	}
+
 	pub(crate) fn admission_refused_because(&self, reason: &str) -> bool {
 		self.attribution()
 			== Attribution::Cause {
@@ -240,6 +276,35 @@ impl TableQueryCapture {
 		out.push_str(&format!("\n  client: {:?}", self.client()));
 		out.push_str(&format!("\n  attribution: {:?}", self.attribution()));
 		out
+	}
+}
+
+/// K7 changes the cut only in the armed request's task and only after its ordinary
+/// read barrier succeeded. The reader still constructs and sends the real terminal.
+pub(crate) fn apply_cut_override(
+	node: u32,
+	id: TableQueryRequestId,
+	cut: crate::network::decision_proposals::CutResponse,
+) -> crate::network::decision_proposals::CutResponse {
+	use crate::network::decision_proposals::CutResponse;
+	if matches!(cut, CutResponse::Cut(_))
+		&& ARMED
+			.try_with(|watch| {
+				if watch.node == node
+					&& watch.request_id == id
+					&& watch.override_next_cut.swap(false, Ordering::Relaxed)
+				{
+					watch.push(Observation::CutOverridden);
+					true
+				} else {
+					false
+				}
+			})
+			.unwrap_or(false)
+	{
+		CutResponse::Indeterminate("has to forward request to: None, None".into())
+	} else {
+		cut
 	}
 }
 
@@ -305,12 +370,14 @@ pub(crate) fn admission_refused(
 
 /// Runs `invocation` for `(node, request_id)` with a recorder armed for it alone.
 pub(crate) async fn capture<T>(
-	node: u32,
+	server: &crate::network::data_server::WendelonDataServer,
 	request_id: TableQueryRequestId,
 	invocation: impl std::future::Future<Output = std::io::Result<T>>,
 	client: impl FnOnce(&T) -> (Option<ReadStatus>, usize),
 ) -> (std::io::Result<T>, Arc<TableQueryCapture>) {
-	let armed = Arc::new(TableQueryCapture::new(node, request_id));
+	let armed = server
+		.watched_attempt(request_id)
+		.unwrap_or_else(|| Arc::new(TableQueryCapture::new(server.local_node.id, request_id)));
 	let result = ARMED.scope(armed.clone(), invocation).await;
 	let terminal = match &result {
 		Ok(answer) => {
@@ -572,4 +639,142 @@ fn the_capture_attributes_only_a_consistent_terminal() {
 		&[refusal.clone(), refusal.clone(), planned.clone()],
 		Some(&client(Some(backpressured), 0))
 	)));
+}
+
+#[test]
+fn only_the_sealed_leaderless_cut_permits_a_fresh_completed_query() {
+	use Observation::*;
+	use ReadStatus as S;
+	let cut = Cut(r#"Indeterminate("has to forward request to: None, None")"#.into());
+	let refusal = Refusal {
+		line: 1218,
+		refusal: r#"Transient("no cut")"#.into(),
+	};
+	let sent = |path, status, batches| Sent {
+		path,
+		status,
+		plan_status: Some(status),
+		batches,
+	};
+	let planned = sent(ResponsePath::Planned, S::BACKPRESSURED, 0);
+	let client = ClientTerminal {
+		served: Ok(()),
+		status: Some(S::BACKPRESSURED),
+		batches: 0,
+	};
+	let record = |observations: Vec<Observation>, client: Option<ClientTerminal>| {
+		let c = TableQueryCapture::new(41, TableQueryRequestId::from_u128(1));
+		for o in observations {
+			c.push(o);
+		}
+		*c.client.lock().unwrap() = client;
+		c
+	};
+	let exact = vec![cut.clone(), refusal.clone(), planned.clone()];
+	let c = record(exact.clone(), Some(client.clone()));
+	assert!(c.refused_at_leaderless_cut(false));
+	assert!(!c.refused_at_leaderless_cut(true));
+	for flag in [&c.foreign, &c.overflow] {
+		*flag.lock().unwrap() = 1;
+		assert!(!c.refused_at_leaderless_cut(false));
+		*flag.lock().unwrap() = 0;
+	}
+	let marked = record(
+		[vec![CutOverridden], exact.clone()].concat(),
+		Some(client.clone()),
+	);
+	assert!(!marked.refused_at_leaderless_cut(false));
+	assert!(marked.refused_at_leaderless_cut(true));
+	for other in [
+		r#"Indeterminate("incorrect response frame")"#,
+		r#"Indeterminate("not enough for a quorum")"#,
+		"NotLeader { leader_hint: None }",
+		"Cut(12)",
+	] {
+		assert!(
+			!record(
+				vec![Cut(other.into()), refusal.clone(), planned.clone()],
+				Some(client.clone())
+			)
+			.refused_at_leaderless_cut(false),
+			"{other}"
+		);
+	}
+	for bad in [
+		vec![planned.clone()],
+		vec![
+			cut.clone(),
+			Refusal {
+				line: 1225,
+				refusal: r#"Transient("wait applied")"#.into(),
+			},
+			planned.clone(),
+		],
+		vec![
+			cut.clone(),
+			ActivationLag {
+				k: 2,
+				committed: 2,
+				active: 1,
+			},
+			refusal.clone(),
+			planned.clone(),
+		],
+		vec![
+			cut.clone(),
+			refusal.clone(),
+			planned.clone(),
+			planned.clone(),
+		],
+		vec![
+			cut.clone(),
+			PlanError {
+				kind: "plan".into(),
+				text: "error".into(),
+			},
+			sent(ResponsePath::PlanError, S::BACKPRESSURED, 0),
+		],
+		vec![
+			AdmissionRefused {
+				status: S::BACKPRESSURED,
+				reason: "limit".into(),
+			},
+			sent(ResponsePath::AdmissionRefused, S::BACKPRESSURED, 0),
+		],
+	] {
+		assert!(!record(bad, Some(client.clone())).refused_at_leaderless_cut(false));
+	}
+	for status in [S::EPOCH_STALE, S::OK] {
+		assert!(
+			!record(
+				vec![sent(ResponsePath::Planned, status, 0)],
+				Some(ClientTerminal {
+					status: Some(status),
+					..client.clone()
+				})
+			)
+			.refused_at_leaderless_cut(false)
+		);
+	}
+	let nonempty = record(
+		vec![
+			cut,
+			refusal,
+			sent(ResponsePath::Planned, S::BACKPRESSURED, 1),
+		],
+		Some(ClientTerminal {
+			batches: 1,
+			..client.clone()
+		}),
+	);
+	assert!(!nonempty.refused_at_leaderless_cut(false));
+	for terminal in [
+		None,
+		Some(ClientTerminal {
+			served: Err("transport".into()),
+			..client
+		}),
+	] {
+		assert!(!record(exact.clone(), terminal).refused_at_leaderless_cut(false));
+	}
 }

@@ -1209,6 +1209,8 @@ impl WendelonDataServer {
 			Err(refusal) => return refusal.plan(&range_meta, local),
 		};
 		#[cfg(test)]
+		let cut = super::tests::table_query_capture::apply_cut_override(local.id, meta.request_id, cut);
+		#[cfg(test)]
 		super::tests::table_query_capture::observe(|| {
 			super::tests::table_query_capture::Observation::Cut(format!("{cut:?}"))
 		});
@@ -1967,7 +1969,7 @@ impl WendelonDataServer {
 		std::sync::Arc<super::tests::table_query_capture::TableQueryCapture>,
 	) {
 		super::tests::table_query_capture::capture(
-			self.local_node.id,
+			self,
 			meta.request_id,
 			self.table_query_for_test(meta),
 			|answer| (answer.status, answer.batches.len()),
