@@ -5,6 +5,8 @@ pub(crate) use child::run_test_child;
 mod test_dir;
 pub(crate) use test_dir::TestDir;
 
+pub(crate) mod formation;
+
 // Synthetic measurement tooling; never compiled into the ordinary library.
 pub(crate) mod g2;
 

@@ -713,44 +713,13 @@ const PREFIX_SITES: &[&str] = &[
 /// produces, its root verified against it, and the default tenant's KEK
 /// installed under it.
 async fn formation_completes(node: &WendelonNode, site: &str, mode: FaultMode) {
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-	loop {
-		let state = node.state_machine.state_snapshot().await;
-		let seeded = state.tenants.contains_key(&crate::schema::TenantId::ZERO);
-		let status = node.crypto.root_binding_status();
-		if seeded && matches!(status, crate::crypto::RootBindingStatus::Verified(_)) {
-			let check = state
-				.root_check
-				.clone()
-				.unwrap_or_else(|| panic!("{site} {mode:?}: a tenant without a root check"));
-			assert_eq!(
-				check,
-				node.crypto.candidate_root_check().unwrap(),
-				"{site} {mode:?}: the root check is not this root's"
-			);
-			assert_eq!(
-				status,
-				crate::crypto::RootBindingStatus::Verified(check.id()),
-				"{site} {mode:?}"
-			);
-			let keyset = &state.tenant_keysets[&crate::schema::TenantId::ZERO];
-			assert!(keyset.active_tenant_kek_id.is_some(), "{site} {mode:?}");
-			assert_eq!(
-				node.crypto
-					.active_tenant_kek_id(crate::schema::TenantId::ZERO)
-					.unwrap(),
-				keyset.active_tenant_kek_id.unwrap(),
-				"{site} {mode:?}: the local binding lacks the committed keyset"
-			);
-			return;
-		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"{site} {mode:?}: formation did not complete: check={} seeded={seeded} status={status:?}",
-			state.root_check.is_some()
-		);
-		tokio::time::sleep(Duration::from_millis(25)).await;
-	}
+	crate::test_support::formation::formation_settles(
+		&node.state_machine,
+		&node.crypto,
+		&format!("{site} {mode:?}"),
+		Duration::from_secs(30),
+	)
+	.await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

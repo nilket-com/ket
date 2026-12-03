@@ -17483,6 +17483,297 @@ mod recovery_tests {
 		assert_eq!(decrypted.tenant_kek_id, first.tenant_kek_id);
 	}
 
+	/// DC-278 (Codex 01a239b7): forwards every delivery to the real local receiver, and holds
+	/// the one delivery of `index` until it is released.
+	struct HeldKeyAuthorityDelivery {
+		receiver: Arc<crate::crypto::CryptoManager>,
+		index: u64,
+		entered: Notify,
+		release: Notify,
+		returned: Mutex<Option<Result<(), String>>>,
+	}
+
+	#[async_trait::async_trait]
+	impl TenantKekObserver for HeldKeyAuthorityDelivery {
+		fn fence_before_publication(&self, next: Option<crate::crypto::RootCheckId>, index: u64) {
+			TenantKekObserver::fence_before_publication(self.receiver.as_ref(), next, index);
+		}
+
+		async fn sync_key_authority(
+			&self,
+			authority: &crate::crypto::KeyAuthority,
+		) -> std::io::Result<()> {
+			let held = authority.applied_index == self.index;
+			if held {
+				self.entered.notify_one();
+				self.release.notified().await;
+			}
+			let result =
+				TenantKekObserver::sync_key_authority(self.receiver.as_ref(), authority).await;
+			if held {
+				*self.returned.lock().unwrap() = Some(
+					result
+						.as_ref()
+						.map(|_| ())
+						.map_err(|error| format!("{error:?}")),
+				);
+			}
+			result
+		}
+	}
+
+	/// Releases a held delivery however the test ends.
+	struct ReleaseOnDrop(Arc<HeldKeyAuthorityDelivery>);
+
+	impl Drop for ReleaseOnDrop {
+		fn drop(&mut self) {
+			self.0.release.notify_one();
+		}
+	}
+
+	fn panic_text(error: tokio::task::JoinError) -> String {
+		let payload = error.into_panic();
+		payload
+			.downcast_ref::<String>()
+			.cloned()
+			.or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+			.unwrap_or_default()
+	}
+
+	/// DC-278 (Codex 01a239b7). The real apply commits the default tenant and its keyset, and
+	/// delivers them to the local crypto manager only afterwards (ADR 0726 D11). With the root
+	/// already verified by its own earlier delivery and that one CreateTenant delivery held, the
+	/// formation readout finds the replicated tenant, its active KEK id and a verified matching
+	/// root, while the local active-KEK lookup returns the NotFound the PD25 matrix reported.
+	/// The formation wait fails at its bound with its first absence while the delivery is
+	/// withheld. Released after the wait's first local observation and before that observation
+	/// is classified (Codex 01a239e5), the wait consumes the saved absence and completes on the
+	/// exact committed id. A wrong local id, a local keyset without an active KEK and a root
+	/// mismatch each fail at once.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_held_create_tenant_delivery_leaves_the_local_keyset_absent_until_it_returns() {
+		use crate::crypto::RootBindingStatus;
+		use crate::test_support::formation::{
+			FirstObservationGate, LocalKeyset, formation_settles, formation_settles_gated,
+		};
+		let bounded = Duration::from_secs(10);
+		let dir = tempdir("dc278-held-create-tenant");
+		let crypto =
+			Arc::new(crate::crypto::test_support::unverified_dev_crypto_manager().unwrap());
+		let held = Arc::new(HeldKeyAuthorityDelivery {
+			receiver: crypto.clone(),
+			index: 2,
+			entered: Notify::new(),
+			release: Notify::new(),
+			returned: Mutex::new(None),
+		});
+		let _release = ReleaseOnDrop(held.clone());
+		let mut store = open_store(&dir).await;
+		let mut sm = store
+			.recovered_state_machine()
+			.await
+			.unwrap()
+			.with_tenant_kek_observer(held.clone());
+		let reader = sm.clone();
+		let check = crypto.candidate_root_check().unwrap();
+		assert_eq!(crypto.root_binding_status(), RootBindingStatus::Pending);
+
+		// Index 1: the root check, verified by its own delivery.
+		append_and_apply(
+			&mut store,
+			&mut sm,
+			Entry {
+				log_id: log_id(1, 1),
+				payload: EntryPayload::Normal(WendelonRequest::EstablishRootCheck(check.clone())),
+			},
+		)
+		.await;
+		assert_eq!(
+			crypto.root_binding_status(),
+			RootBindingStatus::Verified(check.id())
+		);
+		let seed = crypto.prepare_rotation(TenantId::ZERO).unwrap();
+
+		// Index 2: the default tenant; its delivery is held.
+		let create = create_tenant_for_rotation(TenantId::ZERO, &seed);
+		let apply = tokio::spawn(async move {
+			append_and_apply(
+				&mut store,
+				&mut sm,
+				Entry {
+					log_id: log_id(1, 2),
+					payload: EntryPayload::Normal(WendelonRequest::CreateTenant(create)),
+				},
+			)
+			.await;
+			(store, sm)
+		});
+		tokio::time::timeout(bounded, held.entered.notified())
+			.await
+			.expect("the CreateTenant delivery reached the local receiver");
+
+		// While held: the formation readout's reads.
+		let state = reader.state_snapshot().await;
+		assert!(
+			state.tenants.contains_key(&TenantId::ZERO),
+			"replicated tenant"
+		);
+		assert_eq!(
+			state.root_check.as_ref(),
+			Some(&check),
+			"replicated root check"
+		);
+		assert_eq!(
+			crypto.root_binding_status(),
+			RootBindingStatus::Verified(check.id()),
+			"verified matching root"
+		);
+		let committed = state.tenant_keysets[&TenantId::ZERO]
+			.active_tenant_kek_id
+			.expect("the replicated active KEK id");
+		assert_eq!(committed, seed.tenant_kek_id);
+		let absent = crypto.active_tenant_kek_id(TenantId::ZERO).unwrap_err();
+		assert_eq!(absent.kind(), std::io::ErrorKind::NotFound);
+		assert_eq!(
+			absent.to_string(),
+			"no tenant KEK has been provisioned for tenant 0",
+			"the PD25 matrix's error"
+		);
+		assert!(
+			!apply.is_finished(),
+			"the apply returned before its delivery"
+		);
+		assert!(held.returned.lock().unwrap().is_none());
+
+		// Withheld past the bound: the formation wait fails, with the first absence.
+		let (r, c) = (reader.clone(), crypto.clone());
+		let failure = tokio::spawn(async move {
+			formation_settles(&r, &c, "dc278 withheld", Duration::from_millis(500)).await;
+		})
+		.await
+		.expect_err("the formation wait accepted a withheld delivery");
+		let text = panic_text(failure);
+		assert!(
+			text.contains("dc278 withheld: formation did not complete")
+				&& text.contains("no local keyset for tenant 0"),
+			"{text}"
+		);
+
+		// The delivery lands after the wait's first local observation and before that
+		// observation is classified: the saved absence is consumed, and the wait completes on
+		// the exact committed id. A classifier that re-read the binding would see the key here.
+		let proceed = Arc::new(Notify::new());
+		let (observed, mut first) = tokio::sync::mpsc::unbounded_channel();
+		let gate = FirstObservationGate {
+			observed,
+			proceed: proceed.clone(),
+		};
+		let (r, c) = (reader.clone(), crypto.clone());
+		let waiting = tokio::spawn(async move {
+			formation_settles_gated(
+				&r,
+				&c,
+				"dc278 released",
+				Duration::from_secs(30),
+				Some(gate),
+			)
+			.await;
+		});
+		assert_eq!(
+			tokio::time::timeout(bounded, first.recv())
+				.await
+				.expect("the wait made its first local observation"),
+			Some(LocalKeyset::Absent),
+			"the first observation precedes the delivery"
+		);
+		assert!(!apply.is_finished());
+		held.release.notify_one();
+		let (_store, _sm) = tokio::time::timeout(bounded, apply)
+			.await
+			.expect("the apply returned after its delivery")
+			.unwrap();
+		assert_eq!(*held.returned.lock().unwrap(), Some(Ok(())));
+		assert_eq!(
+			crypto.active_tenant_kek_id(TenantId::ZERO).unwrap(),
+			committed,
+			"delivered before the saved observation is classified"
+		);
+		proceed.notify_one();
+		tokio::time::timeout(Duration::from_secs(30), waiting)
+			.await
+			.expect("the formation wait completed within its own bound")
+			.unwrap();
+		assert_eq!(
+			crypto.active_tenant_kek_id(TenantId::ZERO).unwrap(),
+			committed
+		);
+		assert_eq!(
+			crypto.root_binding_status(),
+			RootBindingStatus::Verified(check.id())
+		);
+
+		let fails_at_once = |label: &'static str| {
+			let (r, c) = (reader.clone(), crypto.clone());
+			async move {
+				panic_text(
+					tokio::time::timeout(
+						bounded,
+						tokio::spawn(async move {
+							formation_settles(&r, &c, label, Duration::from_secs(30)).await;
+						}),
+					)
+					.await
+					.unwrap_or_else(|_| panic!("{label}: fails before the bound"))
+					.expect_err("the formation wait accepted it"),
+				)
+			}
+		};
+		// A wrong local id.
+		let other = crypto.prepare_rotation(TenantId::ZERO).unwrap();
+		crypto.apply_rotation(&other).unwrap();
+		let text = fails_at_once("dc278 wrong id").await;
+		assert!(
+			text.contains("dc278 wrong id: the local binding lacks the committed keyset"),
+			"{text}"
+		);
+		// A local keyset present without an active KEK.
+		let mut without_active = crypto.tenant_keysets_snapshot().unwrap();
+		without_active
+			.get_mut(&TenantId::ZERO)
+			.unwrap()
+			.active_tenant_kek_id = None;
+		crypto
+			.replace_keysets_from_authoritative_snapshot(&without_active)
+			.unwrap();
+		let text = fails_at_once("dc278 without active").await;
+		assert!(
+			text.contains("dc278 without active: the local keyset has no active KEK"),
+			"{text}"
+		);
+		// A root that mismatches the committed check.
+		let foreign = crate::crypto::CryptoManager::new_dev()
+			.candidate_root_check()
+			.unwrap();
+		crate::crypto::CryptoManager::sync_key_authority(
+			&crypto,
+			&crate::crypto::KeyAuthority {
+				applied_index: u64::MAX / 2,
+				root_check: Some(foreign.clone()),
+				keysets: std::collections::HashMap::new(),
+			},
+		)
+		.unwrap();
+		assert_eq!(
+			crypto.root_binding_status(),
+			RootBindingStatus::Mismatch(foreign.id())
+		);
+		let text = fails_at_once("dc278 mismatch").await;
+		assert!(
+			text.contains("dc278 mismatch: the root mismatches the committed check"),
+			"{text}"
+		);
+	}
+
 	#[derive(Default)]
 	struct RecordingKeyAuthorityObserver {
 		fences: Mutex<Vec<(Option<crate::crypto::RootCheckId>, u64)>>,

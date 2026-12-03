@@ -3216,6 +3216,15 @@ pub fn mlock_status_label() -> &'static str {
 pub mod test_support {
 	use super::*;
 
+	/// A dev root with no binding yet: it becomes verified only from a delivered check, as a
+	/// forming node's manager does.
+	#[cfg(test)]
+	pub(crate) fn unverified_dev_crypto_manager() -> std::io::Result<CryptoManager> {
+		Ok(CryptoManager::new(Arc::new(
+			DevRootKekProvider::new_ephemeral_for_tests()?,
+		)))
+	}
+
 	pub fn seeded_dev_crypto_manager(tenant_id: TenantId) -> std::io::Result<CryptoManager> {
 		let crypto = CryptoManager::new(Arc::new(DevRootKekProvider::new_ephemeral_for_tests()?));
 		crypto.bind_to_own_candidate_without_cluster()?;
