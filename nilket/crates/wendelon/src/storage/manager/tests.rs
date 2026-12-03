@@ -57160,25 +57160,34 @@ impl ReopenedGc {
                 let before = role();
                 let drive = driver.drive_once().await;
                 let reason = self.mgr.tier_authority_readiness_reason();
-                let sweep = self.mgr.sweep_lsm_delete_pending_once_via_control_ring(
-                    &new_gc(&self.mgr), self.plain.as_ref()).await;
+                let sweep = self.mgr
+                    .sweep_lsm_delete_pending_once_via_control_ring(&new_gc(&self.mgr), self.plain.as_ref()).await;
                 let after = role();
                 let remaining = self.rows().await;
-                passes.push(format!("{before:?} -> {after:?}, drive={drive:?}, sweep={sweep:?}, readiness={reason:?}, remaining={remaining:?}"));
+                passes.push(format!(
+                    "{before:?} -> {after:?}, drive={drive:?}, sweep={sweep:?}, readiness={reason:?}, remaining={remaining:?}"
+                ));
+                if before == after && before.0 == Follower {
+                    let sweep_fenced = match &sweep {
+                        Ok(_) => true,
+                        Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+                    };
+                    assert!(
+                        drive.is_ok() && reason.as_deref() == Some("AwaitingLeadership")
+                            && !original_rows.is_empty() && original_rows == remaining && sweep_fenced,
+                        "unexplained follower pass: {passes:?}"
+                    );
+                    self.cluster.elect(1).await;
+                    elections += 1;
+                    continue;
+                }
                 if before == after && before.0 == Leader {
                     owner_passes += 1;
                 }
                 if remaining.is_empty() && !self.original().exists() {
                     break;
                 }
-                if before == after && before.0 == Follower {
-                    assert!(drive.is_ok() && reason.as_deref() == Some("AwaitingLeadership")
-                        && original_rows == remaining
-                        && (sweep.is_ok() || sweep.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)),
-                        "unexplained follower pass: {passes:?}");
-                    self.cluster.elect(1).await;
-                    elections += 1;
-                } else if before != after || before.0 != Leader {
+                if before != after || before.0 != Leader {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }
@@ -57528,7 +57537,8 @@ async fn an_entry_gone_follower_keeps_its_ticket_for_twelve_original_passes() {
 		let after = gc.cluster.nodes[0].metrics().borrow().clone();
 		assert_eq!(
 			(after.state, after.current_term, after.current_leader),
-			(view.state, view.current_term, Some(2))
+			(view.state, view.current_term, Some(2)),
+			"follower control lost its role bracket"
 		);
 		assert_eq!(gc.rows().await, rows);
 		assert_eq!(

@@ -114,7 +114,7 @@ impl crate::network::data_server::WendelonDataServer {
 	) -> Arc<TableQueryCapture> {
 		let record = Arc::new(TableQueryCapture::new(self.local_node.id, id));
 		*record.hold.lock().unwrap() = hold;
-		let mut watches = self.watched_queries.lock().unwrap();
+		let mut watches = self.decisions.watched_queries.lock().unwrap();
 		watches.retain(|watch| watch.strong_count() != 0);
 		assert!(watches.len() < 64, "too many explicitly watched queries");
 		watches.push(Arc::downgrade(&record));
@@ -125,7 +125,8 @@ impl crate::network::data_server::WendelonDataServer {
 		&self,
 		id: TableQueryRequestId,
 	) -> Option<Arc<TableQueryCapture>> {
-		self.watched_queries
+		self.decisions
+			.watched_queries
 			.lock()
 			.unwrap()
 			.iter()

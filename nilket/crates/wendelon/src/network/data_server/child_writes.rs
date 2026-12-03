@@ -1756,6 +1756,10 @@ pub(crate) struct DecisionPeer {
 	#[cfg(test)]
 	pub(crate) ungrouped_span:
 		Arc<std::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>>,
+	/// Only real query attempts explicitly watched by a test are recorded.
+	#[cfg(test)]
+	pub(super) watched_queries:
+		Arc<std::sync::Mutex<Vec<std::sync::Weak<super::TableQueryCapture>>>>,
 	/// Test-only pause points in the coordinator, taken once each, in order.
 	#[cfg(test)]
 	pub(crate) pauses: Arc<
@@ -1916,6 +1920,8 @@ impl Default for DecisionPeer {
 			cleanup_cursor: Default::default(),
 			debt_free: Default::default(),
 			debt_cursor: Default::default(),
+			#[cfg(test)]
+			watched_queries: Default::default(),
 			#[cfg(test)]
 			pauses: Default::default(),
 			#[cfg(test)]
