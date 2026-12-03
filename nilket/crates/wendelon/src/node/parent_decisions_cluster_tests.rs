@@ -5396,26 +5396,28 @@ async fn phase_within<T: std::fmt::Debug, Fut: std::future::Future<Output = T>>(
 	done: impl Fn(&T) -> bool,
 ) -> Result<T, String> {
 	let mut last = None;
-	loop {
+	let expired = loop {
+		if tokio::time::Instant::now() >= deadline {
+			break format!("{what}: deadline reached before another sample");
+		}
 		match time_advance::within(deadline, what, sample()).await {
 			Ok(value) if done(&value) => return Ok(value),
 			Ok(value) => last = Some(value),
-			Err(expired) => {
-				return Err(match last {
-					None => format!("{expired}; no in-time sample"),
-					Some(last) => format!("{expired}; last in-time sample {last:?}"),
-				});
-			}
+			Err(expired) => break expired,
 		}
 		let next = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
 		tokio::time::sleep_until(next.min(deadline)).await;
-	}
+	};
+	Err(match last {
+		None => format!("{expired}; no in-time sample"),
+		Some(last) => format!("{expired}; last in-time sample {last:?}"),
+	})
 }
 
 /// The phase wait refuses a success it observes after its deadline, from awaited work that
 /// finishes late and from work that is ready at once after expiry, and says so; an in-time
 /// success passes, and an in-time sample that never succeeds is reported as the last one.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_phase_wait_takes_only_an_in_time_success() {
 	let short = std::time::Duration::from_millis(200);
 	let late = phase_within(
@@ -5447,13 +5449,20 @@ async fn a_phase_wait_takes_only_an_in_time_success() {
 	assert!(held.unwrap_err().contains("no in-time sample"));
 	let expired = tokio::time::Instant::now();
 	tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-	let ready = phase_within(expired, "a ready sample", || async { true }, |done| *done)
-		.await
-		.unwrap_err();
-	assert!(
-		ready.contains("after its deadline") || ready.contains("not done by its deadline"),
-		"{ready}"
-	);
+	let invoked = std::cell::Cell::new(false);
+	let ready = phase_within(
+		expired,
+		"a ready sample",
+		|| {
+			invoked.set(true);
+			std::future::ready(true)
+		},
+		|done| *done,
+	)
+	.await
+	.unwrap_err();
+	assert!(ready.contains("no in-time sample"), "{ready}");
+	assert!(!invoked.get(), "started a sample after expiry");
 	let never = phase_within(
 		tokio::time::Instant::now() + short,
 		"a pending removal",
@@ -5686,7 +5695,9 @@ async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_re
 	)
 	.await
 	.unwrap_or_else(|failure| {
-		panic!("the removal stayed pending under confirmed leadership {leading:?}: {failure}")
+		panic!(
+			"no in-time observation of an empty intent set after election {leading:?}: {failure}"
+		)
 	});
 	eprintln!("owner {owner}: the removal resolved while leading {resolved_under:?}");
 	drop(restarted);
