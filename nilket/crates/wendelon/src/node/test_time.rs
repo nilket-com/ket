@@ -105,6 +105,7 @@ impl AbortHandle for ClusterAbortLatch {
 /// before the owner wakes coalesce into one pass. Requested-but-unrun passes stay counted.
 #[derive(Default)]
 pub(crate) struct PassWake {
+	cleanup: std::sync::OnceLock<Mutex<Vec<(u64, Result<usize, String>)>>>,
 	requested: AtomicU64,
 	completed: AtomicU64,
 	wake: tokio::sync::Notify,
@@ -115,6 +116,20 @@ pub(crate) struct PassWake {
 }
 
 impl PassWake {
+	/// Record completed calls only on the maintenance owner armed by this fixture.
+	pub(crate) fn watch_cleanup(&self) -> &Mutex<Vec<(u64, Result<usize, String>)>> {
+		self.cleanup.get_or_init(Mutex::default)
+	}
+
+	pub(crate) fn record_cleanup(&self, begun: u64, result: &std::io::Result<usize>) {
+		if let Some(calls) = self.cleanup.get() {
+			let mut calls = calls.lock().unwrap();
+			if calls.len() <= 256 {
+				calls.push((begun, result.as_ref().copied().map_err(ToString::to_string)));
+			}
+		}
+	}
+
 	/// Asks for one more pass; the ticket the owner's completion must reach.
 	pub(crate) fn request(&self) -> u64 {
 		let ticket = self.requested.fetch_add(1, Ordering::AcqRel) + 1;

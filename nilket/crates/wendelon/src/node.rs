@@ -3405,7 +3405,11 @@ impl WendelonNode {
 						// ADR 0699 S5b: one bounded cleanup step and one debt
 						// sweep page, once the base is validated.
 						maintenance.select(Step::Cleanup);
-						let _ = data_server.certified_cleanup_step().await;
+						let _cleanup = data_server.certified_cleanup_step().await;
+						#[cfg(test)]
+						if let Some(wake) = &maintenance_wake {
+							wake.record_cleanup(begun, &_cleanup);
+						}
 						maintenance.select(Step::DebtSweep);
 						let _ = data_server.debt_sweep_step().await;
 						maintenance.select(Step::PassEnd);

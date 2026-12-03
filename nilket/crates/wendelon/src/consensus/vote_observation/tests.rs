@@ -58,13 +58,14 @@ pub(crate) struct Votes {
 	pub(crate) attempts: VecDeque<VoteCall>,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct VoteCall {
-	seq: u64,
+	pub(crate) seq: u64,
 	pub(crate) serving: u32,
 	pub(crate) target: u32,
 	start: Instant,
-	request: VoteRequest<u32>,
-	returned: Option<(Instant, String)>,
+	pub(crate) request: VoteRequest<u32>,
+	pub(crate) returned: Option<(Instant, Result<VoteResponse<u32>, String>)>,
 }
 
 pub(super) struct Attempt {
@@ -87,24 +88,25 @@ impl Attempt {
 			return;
 		};
 		let outcome = match result {
-			Ok(resp) if resp.vote_granted => format!("wire grant {resp:?}"),
-			Ok(resp) => {
-				let greater = resp.last_log_id > call.request.last_log_id;
-				format!(
-					"not granted {resp:?}; receiver log greater={greater}; reason not determined"
-				)
-			}
-			Err(RPCError::Unreachable(e)) => format!(
+			Ok(resp) => Ok(resp.clone()),
+			Err(RPCError::Unreachable(e)) => Err(format!(
 				"unreachable {e}; transport, decode or receiver admission failure: not separated"
-			),
-			Err(RPCError::RemoteError(e)) => format!("remote Raft error {e}"),
-			Err(e) => format!("RPC error {e}"),
+			)),
+			Err(RPCError::RemoteError(e)) => Err(format!("remote Raft error {e}")),
+			Err(e) => Err(format!("RPC error {e}")),
 		};
 		call.returned = Some((end, outcome));
 	}
 }
 
 impl Votes {
+	pub(crate) fn next_sequence(&self) -> u64 {
+		self.next
+	}
+	pub(crate) fn incomplete(&self) -> bool {
+		self.dropped != 0 || self.returns_after_eviction != 0
+	}
+
 	pub(crate) fn report(&self, start: Instant) -> String {
 		use std::fmt::Write;
 		let mut out = format!(
@@ -124,6 +126,14 @@ impl Votes {
 				call.request
 			);
 			if let Some((time, outcome)) = &call.returned {
+				let outcome = match outcome {
+					Ok(resp) if resp.vote_granted => format!("wire grant {resp:?}"),
+					Ok(resp) => format!(
+						"not granted {resp:?}; receiver log greater={}; reason not determined",
+						resp.last_log_id > call.request.last_log_id
+					),
+					Err(error) => error.clone(),
+				};
 				let _ = writeln!(
 					out,
 					"return #{} +{:?} {outcome}",

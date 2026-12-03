@@ -540,3 +540,7 @@ fn share(
 	descriptors.push(shared.clone());
 	shared
 }
+
+#[cfg(test)]
+#[path = "cleanup/tests.rs"]
+mod tests;

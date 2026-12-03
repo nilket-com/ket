@@ -26,11 +26,24 @@ async fn windowed_with(
 	time: &TestTime,
 	window: Duration,
 ) -> (Cluster, u32, TableSchemaDescriptor, TableSchemaDescriptor) {
+	configured_window(time, window, false, false).await
+}
+
+async fn configured_window(
+	time: &TestTime,
+	window: Duration,
+	hold_cleanup: bool,
+	pause_lsm: bool,
+) -> (Cluster, u32, TableSchemaDescriptor, TableSchemaDescriptor) {
 	let (cluster, leader, pk) = ready_with({
 		let time = time.clone();
 		Cluster::start_with(move |_, cfg| {
 			cfg.test_time = Some(time.clone());
 			cfg.parent_decisions_retention_window = window;
+			cfg.hold_cleanup_at_start_for_test = hold_cleanup;
+			if pause_lsm {
+				cfg.lsm_compaction_paused = true;
+			}
 			None
 		})
 	})
@@ -976,15 +989,17 @@ async fn a_reopened_member_refuses_a_staged_minimum_it_cannot_rebuild() {
 	reopened_with_its_staged_minimum(true).await;
 }
 
-/// Wendelon ADR 0122 baseline (test-only on `a9d411d4f`): under a certified floor an aged
-/// governed row is reclaimed. The floor generation omits it from the certified base, its
-/// activation records it as debt at every member, and one cleanup pass removes every local copy
-/// while the table still reads exactly as before. On main S1 keeps aged winners stored, so the
-/// first assertion (no base entry) fails.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn an_aged_row_leaves_the_certified_base_and_is_reclaimed() {
-	let time = TestTime::new();
-	let (cluster, leader, _, append) = windowed(&time).await;
+async fn one_aged_row(
+	time: &TestTime,
+	pause_lsm: bool,
+) -> (
+	Cluster,
+	TableSchemaDescriptor,
+	crate::schema::Identity,
+	HybridTimestamp,
+	u64,
+) {
+	let (cluster, leader, _, append) = configured_window(time, WINDOW, true, pause_lsm).await;
 	let export = retention_series(L1_DATA);
 	let r = write_one(
 		&cluster,
@@ -999,12 +1014,7 @@ async fn an_aged_row_leaves_the_certified_base_and_is_reclaimed() {
 	let row = identity_of(&r, 0);
 	let r_hlc = stored_and_owing_nothing(&cluster, append.table_object_id, row, "r in g1").await;
 	let step = crate::consensus::decisions::generations::retention_step_ms(WINDOW_MS);
-	advance(
-		&cluster,
-		&time,
-		r_hlc.physical_ms + WINDOW_MS + step + 1_000,
-	)
-	.await;
+	advance(&cluster, time, r_hlc.physical_ms + WINDOW_MS + step + 1_000).await;
 	until_active(&cluster, 2).await;
 	assert!(certified_cut(&cluster).await.floor_ms > r_hlc.physical_ms);
 	for node in NODES {
@@ -1030,6 +1040,15 @@ async fn an_aged_row_leaves_the_certified_base_and_is_reclaimed() {
 	}
 	// Wendelon ADR 0122 D3: that debt is labelled aged at every member.
 	omitted_as_aged(&cluster, append.table_object_id, row, "r").await;
+	(cluster, append, row, r_hlc, export)
+}
+
+/// Wendelon ADR 0122. A governed row leaves the certified base and becomes aged debt. With
+/// periodic cleanup held from startup the fixture's own call reclaims the single copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_aged_row_leaves_the_certified_base_and_is_reclaimed() {
+	let time = TestTime::new();
+	let (cluster, append, row, r_hlc, export) = one_aged_row(&time, false).await;
 	// S5b cleans sealed local slabs only: every member seals its active slab first, so the
 	// row's copies are eligible; then the cleanup step's own result is checked.
 	for node in NODES {
@@ -1038,7 +1057,14 @@ async fn an_aged_row_leaves_the_certified_base_and_is_reclaimed() {
 		let deadline = tokio::time::Instant::now() + BOUND;
 		let mut reclaimed = 0;
 		loop {
-			reclaimed += server.certified_cleanup_step().await.unwrap();
+			reclaimed += super::time_advance::within(
+				deadline,
+				"fixture cleanup",
+				server.certified_cleanup_step_unpaused(),
+			)
+			.await
+			.unwrap()
+			.unwrap();
 			let copies = cluster
 				.node(node)
 				.slab
@@ -1053,7 +1079,7 @@ async fn an_aged_row_leaves_the_certified_base_and_is_reclaimed() {
 			);
 			tokio::time::sleep(Duration::from_millis(100)).await;
 		}
-		assert!(reclaimed > 0, "the cleanup step reclaimed it at {node}");
+		assert_eq!(reclaimed, 1, "the cleanup step reclaimed it once at {node}");
 	}
 	// Wendelon ADR 0122 D4: each member's one local copy is one aged L1 removal, counted once
 	// on its installed rewrite (S5b, or the leader's certified LSM first); L2 counts nothing.
@@ -1075,6 +1101,14 @@ async fn an_aged_row_leaves_the_certified_base_and_is_reclaimed() {
 		"exported"
 	);
 	append_rows_everywhere(&cluster, &append, &[], "the table reads as before").await;
+	for node in NODES {
+		cluster
+			.node(node)
+			.data_server
+			.decision_peer_for_test()
+			.pause_cleanup
+			.store(false, std::sync::atomic::Ordering::Release);
+	}
 	shut_down(cluster, &time).await;
 }
 
@@ -4437,4 +4471,135 @@ async fn holder_fence_candidate_the_leaders_scan_waits_out_a_real_retirement_and
 	assert_eq!(answer.write.status, WriteStatus::OK, "{answer:?}");
 	let fx = Arc::try_unwrap(fx).unwrap_or_else(|_| panic!("the fixture is no longer shared"));
 	shut_down(fx.cluster, &fx.time).await;
+}
+
+/// Observe the periodic S5b caller on a single eligible row. The independent LSM service is
+/// paused before its first tick on both arms. The probe is armed only on the inspected node.
+async fn aged_cleanup_owner(background: bool) {
+	use std::sync::atomic::Ordering;
+	let time = TestTime::new();
+	let (cluster, append, row, hlc, _) = one_aged_row(&time, true).await;
+	let leader = cluster.leader().await;
+	let id = *NODES.iter().find(|id| **id != leader).unwrap();
+	let node = cluster.node(id);
+	let server = &node.data_server;
+	let pause = &server.decision_peer_for_test().pause_cleanup;
+	let wake = time.wakes(id);
+	let calls = wake.maintenance.watch_cleanup();
+	let deadline = tokio::time::Instant::now() + BOUND;
+	let copies = || {
+		node.slab
+			.version_locations(TenantId::ZERO, row, hlc)
+			.unwrap()
+	};
+	let check_lsm = || {
+		assert!(
+			node.lsm_compaction_control.is_paused(),
+			"control not constructed: LSM running"
+		);
+		assert_eq!(
+			node.lsm_compaction_control.admitted_ticks(),
+			0,
+			"control not constructed: LSM admitted a tick"
+		);
+	};
+	let before = raft_role(&cluster, id);
+	check_lsm();
+	let index = node.slab.persistent_index().unwrap();
+	let debt = index.debt_page(None, usize::MAX).await.unwrap();
+	assert_eq!(debt.len(), 1, "control needs exactly one aged debt");
+	assert_eq!(
+		(debt[0].0.table, debt[0].0.key_identity, debt[0].0.hlc),
+		(append.table_object_id, *row.as_bytes(), hlc)
+	);
+	assert!(debt[0].1.aged);
+	node.slab.force_seal_active_for_test().await;
+	let original = copies();
+	assert_eq!(original.len(), 1);
+	assert_eq!(aged_tally(&cluster, &[id], AgedLevel::L1), aged_data(0));
+	if background {
+		pause.store(false, Ordering::Release);
+		phase_within(
+			deadline,
+			"completed background cleanup",
+			|| async { calls.lock().unwrap().clone() },
+			|seen| seen.iter().any(|(_, r)| *r == Ok(1)),
+		)
+		.await
+		.unwrap();
+		let (entered, release) = wake.maintenance.hold_after_next_pass();
+		wake.maintenance.request();
+		super::time_advance::within(deadline, "maintenance parked", entered.acquire())
+			.await
+			.unwrap()
+			.unwrap()
+			.forget();
+		let result = super::time_advance::within(
+			deadline,
+			"original cleanup",
+			server.certified_cleanup_step(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		release.add_permits(1);
+		assert_eq!(result, 0);
+	} else {
+		let ticket = wake.maintenance.request();
+		wake.maintenance.completed(ticket, deadline).await.unwrap();
+		assert!(
+			calls
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|(t, r)| *t >= ticket && *r == Ok(0))
+		);
+		assert_eq!(copies(), original);
+		assert_eq!(aged_tally(&cluster, &[id], AgedLevel::L1), aged_data(0));
+		assert_eq!(
+			super::time_advance::within(
+				deadline,
+				"fixture cleanup",
+				server.certified_cleanup_step_unpaused()
+			)
+			.await
+			.unwrap()
+			.unwrap(),
+			1
+		);
+	}
+	{
+		let seen = calls.lock().unwrap();
+		assert!(
+			seen.len() <= 256 && seen.iter().all(|(_, r)| r.is_ok()),
+			"incomplete background record {seen:?}"
+		);
+		let positive: Vec<_> = seen
+			.iter()
+			.filter_map(|(_, r)| r.as_ref().ok().copied().filter(|n| *n > 0))
+			.collect();
+		assert_eq!(
+			positive,
+			if background { vec![1] } else { vec![] },
+			"background {seen:?}"
+		);
+	}
+	assert!(copies().is_empty());
+	assert_eq!(aged_tally(&cluster, &[id], AgedLevel::L1), aged_data(1));
+	check_lsm();
+	eprintln!(
+		"cleanup control at {id}: {before:?} -> {:?}, LSM paused, zero admitted ticks",
+		raft_role(&cluster, id)
+	);
+	shut_down(cluster, &time).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn periodic_cleanup_reclaims_the_only_aged_row_before_the_fixture() {
+	aged_cleanup_owner(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn startup_hold_preserves_the_aged_row_for_the_fixture() {
+	aged_cleanup_owner(false).await;
 }

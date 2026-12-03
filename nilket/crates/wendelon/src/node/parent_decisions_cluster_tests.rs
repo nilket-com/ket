@@ -5659,7 +5659,7 @@ fn raft_role(cluster: &Cluster, id: u32) -> (openraft::ServerState, u64, Option<
 async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_reopens_and_recovers()
 {
 	use crate::metrics::observability::ReadinessReporter;
-	use openraft::ServerState::{Follower, Leader};
+	use openraft::ServerState::Follower;
 	let HeldGcClose {
 		mut cluster,
 		owner,
@@ -5690,6 +5690,7 @@ async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_re
 	);
 	let cl = &cluster;
 	let owner_instance = cl.node(owner).raft.metrics().borrow().id;
+	let election = owner_election::Observation::new(cl, owner);
 	// The owner follows that member's instance.
 	let following = phase_within(
 		phase(),
@@ -5763,23 +5764,7 @@ async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_re
 	);
 
 	// Elected, it leads; its ordinary services resolve the removal under that leadership.
-	let deadline = phase();
-	time_advance::within(
-		deadline,
-		"the election",
-		cl.node(owner).raft.trigger().elect(),
-	)
-	.await
-	.unwrap_or_else(|failure| panic!("{failure}"))
-	.unwrap();
-	let (leading, _) = phase_within(
-		deadline,
-		"the owner leads",
-		move || async move { (raft_role(cl, owner), leader_slot_now(cl).await) },
-		|(role, slot)| role.0 == Leader && role.2 == Some(owner_instance) && *slot == Some(owner),
-	)
-	.await
-	.unwrap_or_else(|failure| panic!("the owner never led: {failure}"));
+	let leading = election.elect_owner(cl, owner, phase()).await;
 	eprintln!("owner {owner} leading {leading:?}");
 	let recorded = &intents;
 	let (resolved_under, _, _) = phase_within(
@@ -8627,3 +8612,6 @@ fn drain_timeout_captures_render_per_service_and_field() {
 		"a clear word is published as code 0, never omitted"
 	);
 }
+
+#[path = "parent_decisions_cluster_tests/owner_election/tests.rs"]
+mod owner_election;
