@@ -496,7 +496,18 @@ async fn passes(
 	what: &str,
 	deadline: Instant,
 ) -> Result<Vec<Ticket>, String> {
-	let tickets: Vec<_> = members
+	let tickets = request_passes(time, members, which);
+	await_passes(time, &tickets, which, what, deadline).await?;
+	Ok(tickets)
+}
+
+/// One fresh ticket from each named owner, each with the instant just before its request.
+fn request_passes(
+	time: &TestTime,
+	members: &BTreeSet<u32>,
+	which: fn(&crate::node::test_time::NodeWakes) -> &crate::node::test_time::PassWake,
+) -> Vec<Ticket> {
+	members
 		.iter()
 		.map(|id| {
 			let wakes = time.wakes(*id);
@@ -508,15 +519,25 @@ async fn passes(
 				requested_at,
 			}
 		})
-		.collect();
-	for t in &tickets {
+		.collect()
+}
+
+/// Waits for every ticket, bounded by `deadline`.
+async fn await_passes(
+	time: &TestTime,
+	tickets: &[Ticket],
+	which: fn(&crate::node::test_time::NodeWakes) -> &crate::node::test_time::PassWake,
+	what: &str,
+	deadline: Instant,
+) -> Result<(), String> {
+	for t in tickets {
 		let id = t.holder;
 		which(&time.wakes(id))
 			.completed(t.number, deadline)
 			.await
 			.map_err(|why| format!("node {id}'s {what} pass: {why}"))?;
 	}
-	Ok(tickets)
+	Ok(())
 }
 
 /// Advances the cluster's wall clock to `target_ms` in restored steps. `full` names the slots
@@ -1141,9 +1162,11 @@ async fn one_step(
 		for id in full {
 			time.wakes(*id).leases.watch_leases();
 		}
-		window.tickets = passes(
+		// The issued tickets are kept even when their wait fails, so the report names them.
+		window.tickets = request_passes(time, full, |wakes| &*wakes.leases);
+		await_passes(
 			time,
-			full,
+			&window.tickets,
 			|wakes| &*wakes.leases,
 			"lease",
 			restore_deadline,
@@ -1228,7 +1251,7 @@ async fn one_step(
 		format!(
 			"W {w}, step {step} ms: {}{}",
 			restoration.failure(&why),
-			window.report(time)
+			window.report(time, cluster)
 		)
 	});
 	if record.keep_lease_window {
