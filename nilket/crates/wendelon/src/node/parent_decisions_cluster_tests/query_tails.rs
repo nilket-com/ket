@@ -348,16 +348,25 @@ async fn the_completed_query_repeats_only_its_own_pre_acquisition_refusal() {
 	assert!(!attempts[1].1.cut_was_overridden());
 	assert_eq!(attempts[1].1.client().unwrap().status, Some(ReadStatus::OK));
 
-	let mut stale = query_meta(&cl, slot, &descriptor);
-	assert!(stale.expected_epoch > 0);
-	stale.expected_epoch -= 1;
+	let mut invalid = query_meta(&cl, slot, &descriptor);
+	invalid.row_identity_projection = u8::MAX;
+	assert!(
+		crate::client::RowIdentityProjection::from_u8(invalid.row_identity_projection).is_none()
+	);
+	let before = cl.node(slot).slab.last_query_tails_for_test();
 	let mut rejected = Vec::new();
-	let error = setup.run(stale, None, &mut rejected).await.unwrap_err();
+	let error = setup.run(invalid, None, &mut rejected).await.unwrap_err();
 	assert!(error.contains("unqualified query terminal"), "{error}");
-	assert_eq!(rejected.len(), 1);
-	assert_eq!(rejected[0].0, stale.request_id);
-	assert_eq!(
-		rejected[0].1.client().unwrap().status,
-		Some(ReadStatus::EPOCH_STALE)
+	assert_eq!(rejected.len(), 1, "{error}");
+	assert_eq!(rejected[0].0, invalid.request_id);
+	assert!(
+		rejected[0].1.rejected_invalid_program_before_cut(),
+		"{error}"
+	);
+	assert!(
+		cl.node(slot)
+			.slab
+			.last_query_tails_for_test()
+			.ptr_eq(&before)
 	);
 }

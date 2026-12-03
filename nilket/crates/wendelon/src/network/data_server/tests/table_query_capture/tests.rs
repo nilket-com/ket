@@ -253,6 +253,27 @@ impl TableQueryCapture {
 				}) && matches!(self.attribution(), Attribution::Cause { path: ResponsePath::Planned, by } if by.ends_with(r#" Transient("no cut")"#))
 	}
 
+	/// An invalid projection ends the plan before the read cut. This branch
+	/// sends a terminal without recording a ReadRefusal.
+	pub(crate) fn rejected_invalid_program_before_cut(&self) -> bool {
+		matches!(
+			self.observations().as_slice(),
+			[Observation::Sent {
+				path: ResponsePath::Planned,
+				status: ReadStatus::QUERY_INVALID_PROGRAM,
+				plan_status: Some(ReadStatus::QUERY_INVALID_PROGRAM),
+				batches: 0,
+			}]
+		) && *self.foreign.lock().unwrap() == 0
+			&& *self.overflow.lock().unwrap() == 0
+			&& self.client()
+				== Some(ClientTerminal {
+					served: Ok(()),
+					status: Some(ReadStatus::QUERY_INVALID_PROGRAM),
+					batches: 0,
+				})
+	}
+
 	pub(crate) fn admission_refused_because(&self, reason: &str) -> bool {
 		self.attribution()
 			== Attribution::Cause {
