@@ -36,6 +36,20 @@ fi
 # planner tests. This is the value nilket/scripts/cargo-cgroup uses.
 export RUST_MIN_STACK="${RUST_MIN_STACK:-67108864}"
 
+# The in-process tests share one descriptor table. A user unit can inherit a
+# soft limit of 1024 even when its hard limit allows the full workload.
+nofile_hard=$(ulimit -Hn)
+if ! ulimit -Sn "$nofile_hard"; then
+	echo "ci/nilket-check.sh: cannot raise the open-file soft limit to $nofile_hard" >&2
+	exit 2
+fi
+nofile_seen=$(bash -c 'ulimit -Sn')
+if [[ "$nofile_seen" != "$nofile_hard" ]]; then
+	echo "ci/nilket-check.sh: child open-file soft limit is $nofile_seen, expected $nofile_hard" >&2
+	exit 2
+fi
+printf '==> nilket: open files soft=%s hard=%s\n' "$nofile_seen" "$nofile_hard"
+
 # Temporary-repository tests must not see the operator's Git configuration:
 # signing, hooks, templates, and default-branch settings all change what a
 # `git commit` in a fixture does. Identity is fixed so commits are possible
