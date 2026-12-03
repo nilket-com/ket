@@ -82,6 +82,15 @@ pub(crate) fn stage(name: &'static str) {
 	note(|pass| pass.stage = Some((name, Instant::now())));
 }
 
+/// The pass read `leader` and is about to read its targets.
+pub(crate) fn targets_read(leader: Option<u32>) {
+	note(|pass| {
+		pass.leader = leader;
+		pass.stop = "targets read expired";
+		pass.stage = Some(("targets read", Instant::now()));
+	});
+}
+
 pub(crate) fn start_chunk(holder: u32, leader: u32, chunk: &[(u64, u64, Option<u64>)]) {
 	note(|pass| {
 		let start = Instant::now();
@@ -317,7 +326,11 @@ pub(crate) async fn observed(
 		return refresh.await;
 	};
 	let start = Instant::now();
-	let pass = Arc::new(Mutex::new(Pass::default()));
+	// A lease pass's first await is its control-leader read; only synchronous work precedes it.
+	let pass = Arc::new(Mutex::new(Pass {
+		stage: Some(("leader read", start)),
+		..Pass::default()
+	}));
 	let seq = {
 		let mut history = locked(history);
 		history.last_seq += 1;

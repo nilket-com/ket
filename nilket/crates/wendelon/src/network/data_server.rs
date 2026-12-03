@@ -3684,8 +3684,6 @@ impl WendelonDataServer {
 		}
 
 		// Expiry before any target is attempted leaves the continuation as it was.
-		#[cfg(test)]
-		crate::node::test_time::lease_passes::stage("leader read");
 		let Some(current_leader) = pass.bounded(self.leader_slot()).await else {
 			#[cfg(test)]
 			crate::node::test_time::lease_passes::note(|p| p.stop = "leader read expired");
@@ -3700,11 +3698,7 @@ impl WendelonDataServer {
 			// its generation, plus its primary ranges that have no lineage.
 			let held = ranges.len();
 			#[cfg(test)]
-			crate::node::test_time::lease_passes::note(|p| {
-				p.leader = current_leader;
-				p.stop = "targets read expired";
-				p.stage = Some(("targets read", tokio::time::Instant::now()));
-			});
+			crate::node::test_time::lease_passes::targets_read(current_leader);
 			let Some(targets) = pass.bounded(self.decision_lease_targets(ranges)).await else {
 				self.renewal_pass_expired(&pass, epoch, "reading the applied lineages", held);
 				return 0;
