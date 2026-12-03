@@ -154,16 +154,32 @@ async fn a_paused_holders_real_step_keeps_the_in_time_evidence_when_a_later_pass
 	};
 	let before = in_time(&history(&time, holder));
 	assert!(!before.is_empty() && before.iter().all(|(_, s)| *s == "paused"));
+	// The failed step has spent its slack. Request the context observation now;
+	// waiting for another one-second tick would race the next replica's takeover.
+	let by =
+		window.deadline + Duration::from_millis(crate::consensus::decisions::TAKEOVER_GRACE_MS / 2);
+	let wake = &time.wakes(holder).leases;
 	pause.store(false, Release);
-	let tick = cluster.configs[&holder].data_ring_lease_ttl / 3;
-	let granted = later_grant(
-		&time,
-		t,
-		before.last().unwrap().0,
-		Instant::now() + 3 * tick,
-	)
-	.await;
-	assert_eq!(group(&granted, t, window.deadline), Some(Group::Context));
+	let requested_at = Instant::now();
+	assert!(
+		requested_at < by,
+		"context request missed its own pre-takeover bound"
+	);
+	let followup = Ticket {
+		holder,
+		requested_at,
+		number: wake.request(),
+	};
+	wake.completed(followup.number, by)
+		.await
+		.expect("context ticket answered within its own bound");
+	let post = history(&time, holder);
+	let granted = answer(&post, followup, by);
+	assert!(
+		all_granted(granted) && granted.seq > before.last().unwrap().0,
+		"{granted:?}"
+	);
+	assert_eq!(group(granted, t, window.deadline), Some(Group::Context));
 	assert_eq!(in_time(&history(&time, holder)), before);
 	super::super::controls::shut_down(cluster).await;
 }
@@ -242,7 +258,7 @@ fn incomplete_identity_eviction_and_late_evidence_withhold_attribution() {
 	};
 	let mut missing = id;
 	missing.range = 8;
-	let w = Window {
+	let mut w = Window {
 		tickets: vec![t],
 		leader: 42,
 		pre_vote: None,
@@ -255,6 +271,7 @@ fn incomplete_identity_eviction_and_late_evidence_withhold_attribution() {
 	};
 	let mut h = History::default();
 	for (seq, prior, begun, end) in [
+		(0, 1, 1, at),
 		(1, 1, 2, at),
 		(2, 2, 2, deadline),
 		(3, 2, 2, deadline + Duration::from_millis(1)),
@@ -268,11 +285,15 @@ fn incomplete_identity_eviction_and_late_evidence_withhold_attribution() {
 			pass: Pass {
 				leader: Some(42),
 				targets: Some(1),
-				stop: "unanswered",
+				stop: if seq == 2 { "completed" } else { "unanswered" },
 				chunks: vec![Chunk {
 					leader: 42,
 					targets: vec![id],
-					outcome: Outcome::Unanswered,
+					outcome: if seq == 2 {
+						Outcome::Refused(crate::schema::LeaseStatus::DENIED_NOT_LEADER)
+					} else {
+						Outcome::Unanswered
+					},
 				}],
 			},
 		}));
@@ -280,7 +301,9 @@ fn incomplete_identity_eviction_and_late_evidence_withhold_attribution() {
 	let mut report = String::new();
 	w.holder_report(&mut report, t, &h);
 	for text in [
+		"BeforeTicket seq 0",
 		"Answering seq 1",
+		"whole-request refusal",
 		"LaterInTime seq 2",
 		"Context seq 3",
 		"2 retained in-time",
@@ -296,12 +319,28 @@ fn incomplete_identity_eviction_and_late_evidence_withhold_attribution() {
 			.count(),
 		2
 	);
-	h.records.pop_front();
-	h.evicted = 1;
+	let vote = Some(Vote::new_committed(3, 42));
+	w.pre_vote = vote;
+	w.last.as_mut().unwrap().vote = vote;
+	report.clear();
+	w.holder_report(&mut report, t, &h);
+	assert_eq!(
+		report
+			.matches("same committed leader, pass finished before judgment began")
+			.count(),
+		1,
+		"{report}"
+	);
+	assert!(
+		report.contains("pass did not finish before the last in-time judgment began"),
+		"{report}"
+	);
+	h.records.drain(..2);
+	h.evicted = 2;
 	report.clear();
 	w.holder_report(&mut report, t, &h);
 	assert!(
-		report.contains("1 evicted")
+		report.contains("2 evicted")
 			&& !report.contains("missing identities by this pass's outcome"),
 		"{report}"
 	);

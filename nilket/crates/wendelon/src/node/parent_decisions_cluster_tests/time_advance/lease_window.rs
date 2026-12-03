@@ -199,7 +199,9 @@ impl Window {
 			write!(
 				out,
 				"; missing identities by this pass's outcome {reasons:?}; {}",
-				if leading {
+				if self.last.as_ref().is_some_and(|j| r.end >= j.started) {
+					"pass did not finish before the last in-time judgment began"
+				} else if leading {
 					"same committed leader, pass finished before judgment began"
 				} else {
 					"leader history or ordering not established"
