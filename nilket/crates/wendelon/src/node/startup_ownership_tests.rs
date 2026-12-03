@@ -642,6 +642,15 @@ impl StartupFault {
 		self.entered.notified().await;
 	}
 
+	pub(super) fn take_parked_owner(&self) -> DataDirectoryOwner {
+		self.snapshot
+			.lock()
+			.unwrap()
+			.take()
+			.expect("startup reached the checkpoint")
+			.owner
+	}
+
 	pub(super) async fn reached(
 		&self,
 		site: &'static str,

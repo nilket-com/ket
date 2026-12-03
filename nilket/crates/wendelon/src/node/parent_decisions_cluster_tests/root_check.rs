@@ -35,12 +35,42 @@ async fn a_join_is_refused_until_the_root_check_exists() {
 
 	let (_joiner_dir, joiner_cfg) = member(NODES[1]);
 	crate::crypto::test_support::enroll_root_artifact(&forming_data, &joiner_cfg.data_dir).unwrap();
-	let error =
-		match WendelonNode::bootstrap_with_provider(joiner_cfg, provider(NODES[1], &network)).await
-		{
-			Err(error) => error,
-			Ok(_) => panic!("a member joined a cluster with no root check"),
-		};
+	let joiner =
+		WendelonNode::bootstrap_with_provider(joiner_cfg, provider(NODES[1], &network)).await;
+
+	// Cancelling the constructor starts cleanup on this test's runtime. Keep
+	// the runtime and the forming member's directory alive until that owner closes.
+	let owner = fault.take_parked_owner();
+	forming.abort();
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		assert!(matches!(forming.await, Err(error) if error.is_cancelled()));
+		let cleanup = owner
+			.latest_startup_cleanup()
+			.expect("forming member registered its cleanup");
+		let status = cleanup.wait().await;
+		assert!(
+			matches!(
+				status,
+				crate::storage::ownership::StartupCleanupStatus::Complete
+			),
+			"{status:?}"
+		);
+		assert!(
+			owner
+				.closed_signal()
+				.load(std::sync::atomic::Ordering::Acquire)
+		);
+	})
+	.await
+	.expect("the cancelled forming member completed its cleanup");
+
+	let error = match joiner {
+		Err(error) => error,
+		Ok(node) => {
+			node.shutdown().await.unwrap();
+			panic!("a member joined a cluster with no root check");
+		}
+	};
 	assert!(
 		error.to_string().contains(&format!(
 			"reason_code={}",
@@ -49,6 +79,4 @@ async fn a_join_is_refused_until_the_root_check_exists() {
 		"{error}"
 	);
 	assert_eq!(error.kind(), ErrorKind::NotConnected, "retryable: {error}");
-	forming.abort();
-	let _ = forming.await;
 }
