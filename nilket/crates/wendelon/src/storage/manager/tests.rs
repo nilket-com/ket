@@ -81487,14 +81487,36 @@ async fn dc283_helper_refuses_a_tier_at_open_before_waiting() {
 		.unwrap()
 		.try_acquire_ops(vec![tier.op_seq])
 		.unwrap();
+	let open = mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(open.fenced && open.contributors.len() == 1);
+	assert_eq!(open.contributors[0].key, tier);
 	let (task, waiting) = dc283_helper_task(mgr, Duration::from_millis(500));
 	let text = dc283_helper_failure(task).await;
 	assert!(
-		text.contains(&format!("unsupported open-time contributor {tier:?}")),
+		text.lines().next()
+			== Some(
+				"the startup GC obligations []: an obstruction outside the restart's GC obligations: readiness \"UnresolvedOpIntent\", pending false"
+			),
 		"{text}"
 	);
 	assert!(waiting.available_permits() == 0, "{text}");
 	drop(hold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_a_resolved_unsupported_open_contributor_allows_the_seed_only_step_to_finish() {
+	let gc = reopen_gc_at(GcStop::RunDroppedReserved).await;
+	let key = gc.rows().await.remove(0).key();
+	let open = gc.mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(open.fenced && open.contributors.len() == 1);
+	assert_eq!(open.contributors[0].key, key);
+	assert!(open.contributors[0].gc_remove_run_dropped.is_none());
+
+	gc.finish("reserved removal before the helper starts").await;
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(3));
+	assert!(task.await.unwrap().is_empty());
+	assert_eq!(waiting.available_permits(), 0);
+	gc.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

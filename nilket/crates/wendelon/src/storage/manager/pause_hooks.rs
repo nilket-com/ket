@@ -856,6 +856,7 @@ pub(crate) struct StartupLsmSeed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StartupOpState {
 	pub(crate) key: crate::consensus::slab_ops::OpKey,
+	/// Slab owner of a submittable GcRemove at RunDropped with a recorded file, as read at open.
 	pub(crate) gc_remove_run_dropped: Option<crate::consensus::OwnerRef>,
 	/// The command's variant, with its job and slab where it has them.
 	pub(crate) command: String,

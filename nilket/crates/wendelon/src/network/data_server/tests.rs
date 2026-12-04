@@ -19086,17 +19086,20 @@ pub(crate) async fn wait_for_startup_gc_obligations(
 		.expect("missing open-time operation fence witness");
 	let own = slab.owner_ref().expect("reopened store identity");
 	let mut admitted = Vec::new();
-	let mut refused = None;
+	let mut unsupported = None;
 	for row in &open.contributors {
 		let linked = open.seed_linked_ops.iter().any(|seed| seed.op == row.key);
-		if !open.fenced
-			|| !op_fence::admitted_removal(own, row.key, row.gc_remove_run_dropped, linked)
+		if open.fenced
+			&& op_fence::admitted_removal(own, row.key, row.gc_remove_run_dropped, linked)
 		{
-			refused = Some(row.key);
-			break;
+			admitted.push(row.key);
+		} else {
+			unsupported.get_or_insert(row.key);
 		}
-		admitted.push(row.key);
 	}
+	// Only the wider wait depends on the open witness. With no admitted
+	// removal, the seed-only step judges the current obstruction.
+	let mixed = unsupported.filter(|_| !admitted.is_empty());
 	let mut first_failure = None;
 	let mut last_rows = None;
 	loop {
@@ -19125,7 +19128,7 @@ pub(crate) async fn wait_for_startup_gc_obligations(
 			first_failure
 				.get_or_insert_with(|| format!("the startup GC obligations {named:?}: {why}"));
 		}
-		let verdict = if let Some(other) = refused {
+		let verdict = if let Some(other) = mixed {
 			StartupObligation::Fail(format!("unsupported open-time contributor {other:?}"))
 		} else if snapshot.is_err() {
 			StartupObligation::Fail("no durable snapshot by the deadline".into())
@@ -19178,16 +19181,13 @@ pub(crate) async fn wait_for_startup_gc_obligations(
 			StartupObligation::Fail(why) => why,
 		};
 		let mut message = format!("the startup GC obligations {named:?}: {why}");
-		if !admitted.is_empty() || refused.is_some() {
+		if !admitted.is_empty() {
 			let first = first_failure.unwrap_or_else(|| message.clone());
 			message = format!(
 				"{first}\n{why}; admitted {admitted:?}; last loaded receipt rows {last_rows:?}"
 			);
 		}
-		if readiness.as_deref() == Some("UnresolvedOpIntent")
-			|| !admitted.is_empty()
-			|| refused.is_some()
-		{
+		if readiness.as_deref() == Some("UnresolvedOpIntent") || !admitted.is_empty() {
 			let started = tokio::time::Instant::now();
 			let slab = slab.clone();
 			op_fence::fail_with_observation(
