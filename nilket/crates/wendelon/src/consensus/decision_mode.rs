@@ -414,29 +414,18 @@ impl DecisionMode {
 		Error::new(ErrorKind::Unsupported, "ParentDecisionsIncomplete")
 	}
 
-	/// Run before the control log opens, under the directory owner. An existing
-	/// store never changes authority. A new-mode store starts with a format-10
-	/// control-log record, written by the log store, before the marker exists, so
-	/// an older binary has a record to refuse at every point after the first write.
-	/// The part of admission a daemon start runs while it takes ownership, before the
-	/// clean-shutdown record is consumed: a marker that is malformed, of another
-	/// version, or the other authority's under Today refuses here, so that refusal
-	/// changes no byte. An absent marker is judged later by [`Self::admit_store`]: a
-	/// store made by init can hold its clean-shutdown record before its first marker.
-	pub(crate) fn refuse_foreign_marker(self, data_dir: &Path) -> std::io::Result<()> {
-		if read_marker(data_dir)? && self == Self::Today {
-			return Err(Error::new(
-				ErrorKind::InvalidData,
-				format!(
-					"store {} belongs to the ParentDecisions authority",
-					data_dir.display()
-				),
-			));
-		}
-		Ok(())
+	/// Check the authority before taking ownership consumes the clean record.
+	/// Init may have cleanly closed a provisioned store before its first PD start.
+	pub(crate) fn admit_before_ownership(self, data_dir: &Path) -> std::io::Result<()> {
+		self.check_store(data_dir, true)
 	}
 
+	/// Recheck after taking ownership, before opening the control log.
 	pub(crate) fn admit_store(self, data_dir: &Path) -> std::io::Result<()> {
+		self.check_store(data_dir, false)
+	}
+
+	fn check_store(self, data_dir: &Path, before_ownership: bool) -> std::io::Result<()> {
 		let marked = read_marker(data_dir)?;
 		match (self, marked) {
 			(Self::Today, false) | (Self::ParentDecisions, true) => Ok(()),
@@ -452,7 +441,14 @@ impl DecisionMode {
 			// refused by the log store before it writes anything.
 			(Self::ParentDecisions, false) => {
 				for entry in fs::read_dir(data_dir)? {
-					let name = entry?.file_name();
+					let entry = entry?;
+					let name = entry.file_name();
+					if before_ownership
+						&& name == crate::storage::ownership::CLEAN_SHUTDOWN_RECORD
+						&& entry.file_type()?.is_file()
+					{
+						continue;
+					}
 					let name = name.to_string_lossy();
 					// ADR 0104 (wendelon): a formation intent or a replacement token
 					// is provisioning beside a fresh store, not data.

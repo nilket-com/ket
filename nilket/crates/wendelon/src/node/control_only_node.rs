@@ -78,7 +78,7 @@ impl ControlOnlyNode {
 			));
 		}
 		let owner = DataDirectoryOwner::acquire_or_create_admitted(&cfg.data_dir, |dir| {
-			cfg.decision_mode.refuse_foreign_marker(dir)
+			cfg.decision_mode.admit_before_ownership(dir)
 		})?;
 		let wal_io = spawn_io_thread_named_for_class(
 			cfg.wal_io_depth,

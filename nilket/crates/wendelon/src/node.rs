@@ -2033,7 +2033,7 @@ impl WendelonNode {
 	pub async fn bootstrap(cfg: NodeBootstrapConfig) -> std::io::Result<Self> {
 		cfg.validate()?;
 		let owner = DataDirectoryOwner::acquire_existing_admitted(&cfg.data_dir, |dir| {
-			cfg.decision_mode.refuse_foreign_marker(dir)
+			cfg.decision_mode.admit_before_ownership(dir)
 		})?;
 		Self::bootstrap_scoped(
 			cfg,
@@ -2145,7 +2145,7 @@ impl WendelonNode {
 	) -> std::io::Result<Self> {
 		cfg.validate()?;
 		let owner = DataDirectoryOwner::acquire_or_create_admitted(&cfg.data_dir, |dir| {
-			cfg.decision_mode.refuse_foreign_marker(dir)
+			cfg.decision_mode.admit_before_ownership(dir)
 		})?;
 		Self::bootstrap_scoped(
 			cfg,
@@ -2163,7 +2163,7 @@ impl WendelonNode {
 	) -> std::io::Result<Self> {
 		cfg.validate()?;
 		let owner = DataDirectoryOwner::acquire_or_create_admitted(&cfg.data_dir, |dir| {
-			cfg.decision_mode.refuse_foreign_marker(dir)
+			cfg.decision_mode.admit_before_ownership(dir)
 		})?;
 		Self::bootstrap_scoped(
 			cfg,
@@ -2182,7 +2182,7 @@ impl WendelonNode {
 		cfg.validate()?;
 		Self::validate_replacement_target(source_node_id, &cfg)?;
 		let owner = DataDirectoryOwner::acquire_or_create_admitted(&cfg.data_dir, |dir| {
-			cfg.decision_mode.refuse_foreign_marker(dir)
+			cfg.decision_mode.admit_before_ownership(dir)
 		})?;
 		Self::bootstrap_scoped(
 			cfg,
@@ -2202,7 +2202,7 @@ impl WendelonNode {
 		cfg.validate()?;
 		Self::validate_replacement_target(source_node_id, &cfg)?;
 		let owner = DataDirectoryOwner::acquire_or_create_admitted(&cfg.data_dir, |dir| {
-			cfg.decision_mode.refuse_foreign_marker(dir)
+			cfg.decision_mode.admit_before_ownership(dir)
 		})?;
 		Self::bootstrap_scoped(
 			cfg,
@@ -2541,7 +2541,7 @@ impl WendelonNode {
 	) -> std::io::Result<Self> {
 		cfg.validate()?;
 		let owner = DataDirectoryOwner::acquire_existing_admitted(&cfg.data_dir, |dir| {
-			cfg.decision_mode.refuse_foreign_marker(dir)
+			cfg.decision_mode.admit_before_ownership(dir)
 		})?;
 		Self::bootstrap_scoped(
 			cfg,
@@ -5533,6 +5533,8 @@ impl TransportProvider for NoDialTransportProvider {
 
 #[cfg(test)]
 mod tests {
+	mod store_admission;
+
 	use super::*;
 
 	/// The configuration the node hands to its Raft instance carries the declared timing

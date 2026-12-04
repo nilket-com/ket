@@ -1165,7 +1165,7 @@ fn acquire_lock(
 	})
 }
 
-const CLEAN_SHUTDOWN_RECORD: &str = "CLEAN_SHUTDOWN";
+pub(crate) const CLEAN_SHUTDOWN_RECORD: &str = "CLEAN_SHUTDOWN";
 
 fn write_clean_shutdown_record(dir: &Path) -> std::io::Result<()> {
 	let tmp = dir.join(".CLEAN_SHUTDOWN.tmp");
