@@ -11,6 +11,7 @@ use wendelon::consensus::monitor::{
 	AbortHandle, EVICTION_THRESHOLD, EvictionDecision, LeaderStatus, MAX_OFFSET_MS, NodeTracker,
 	PhysicalClock, check_drift_once, sweep_evictions_once,
 };
+use wendelon::consensus::{EpochConfig, EpochPeer};
 use wendelon::network::control_server::WendelonControlServer;
 use wendelon::network::router::MsgRouterBuilder;
 use wendelon::network::server::HrftService;
@@ -46,6 +47,29 @@ fn membership(epoch: u64, peers: &[(u32, &str)]) -> MembershipEpoch {
 		map.insert(nid(*id), caps(address));
 	}
 	MembershipEpoch { epoch, peers: map }
+}
+
+/// Compare the full visible membership with the state machine's committed record.
+fn epoch_config(view: &MembershipEpoch) -> EpochConfig {
+	EpochConfig {
+		epoch: view.epoch,
+		peers: view
+			.peers
+			.iter()
+			.map(|(node, peer)| {
+				(
+					node.id,
+					EpochPeer {
+						node_id: *node,
+						address: peer.address.clone(),
+						tier_bits: peer.tiers.as_u8(),
+						role_bits: peer.roles.as_u8(),
+						capability_bits: peer.capabilities.as_u8(),
+					},
+				)
+			})
+			.collect(),
+	}
 }
 
 fn decode_status(resp: &wendelon::network::core::HrftFrame) -> ClusterStatusWire {
@@ -155,8 +179,30 @@ async fn stale_peer_eviction_commits_through_control_ring() {
 	.unwrap();
 	support::wait_for_local_leader(&node).await;
 
-	let current = membership(1, &[(1, "127.0.0.1:0"), (2, "127.0.0.1:1")]);
-	let (control, epoch_tx) = build_control_server(&node, node.local_node, current.clone(), 1);
+	let singleton = node.epoch_tx.borrow().clone();
+	assert_eq!(singleton.epoch, 1);
+	assert_eq!(singleton.peers.len(), 1);
+	assert!(singleton.peers.contains_key(&node.local_node));
+	let initial = epoch_config(&singleton);
+	let (control, epoch_tx) = build_control_server(&node, node.local_node, (*singleton).clone(), 1);
+	control.reconcile_pending_epoch().await.unwrap();
+	let history = node.state_machine.state_snapshot().await.epoch_history;
+	assert_eq!(history.last_key_value(), Some((&initial.epoch, &initial)));
+
+	let mut joined = (*singleton).clone();
+	joined.epoch = initial.epoch.checked_add(1).unwrap();
+	joined.peers.insert(nid(2), caps("127.0.0.1:1"));
+	let two_peers = epoch_config(&joined);
+	control.advance_membership_epoch(joined).await.unwrap();
+	let current = epoch_tx.borrow().clone();
+	assert_eq!(epoch_config(&current), two_peers);
+	let history = node.state_machine.state_snapshot().await.epoch_history;
+	assert_eq!(history.get(&initial.epoch), Some(&initial));
+	assert_eq!(
+		history.last_key_value(),
+		Some((&two_peers.epoch, &two_peers))
+	);
+	let eviction_epoch = two_peers.epoch.checked_add(1).unwrap();
 	let advancer = ControlRingMembershipAdvancer::new(control.clone());
 	let leader = RaftLeaderStatus::new(node.raft.clone(), node.local_node);
 	let clock = Arc::new(FakeClock::new(10_000));
@@ -177,23 +223,23 @@ async fn stale_peer_eviction_commits_through_control_ring() {
 	match decision {
 		EvictionDecision::Evicted { dropped, epoch } => {
 			assert_eq!(dropped, vec![nid(2)]);
-			assert_eq!(epoch, 2);
+			assert_eq!(epoch, eviction_epoch);
 		}
 		other => panic!("expected committed eviction, got {other:?}"),
 	}
 
 	let visible = epoch_tx.borrow().clone();
-	assert_eq!(visible.epoch, 2);
-	assert_eq!(visible.peers.len(), 1);
-	assert!(visible.peers.contains_key(&node.local_node));
-
-	let snapshot = node.state_machine.state_snapshot().await;
-	let committed = snapshot
-		.epoch_history
-		.get(&2)
-		.expect("epoch 2 should be committed through Raft");
-	assert_eq!(committed.peers.len(), 1);
-	assert!(committed.peers.contains_key(&node.local_node.id));
+	let remaining = EpochConfig {
+		epoch: eviction_epoch,
+		peers: initial.peers.clone(),
+	};
+	assert_eq!(epoch_config(&visible), remaining);
+	let history = node.state_machine.state_snapshot().await.epoch_history;
+	assert_eq!(history.get(&two_peers.epoch), Some(&two_peers));
+	assert_eq!(
+		history.last_key_value(),
+		Some((&eviction_epoch, &remaining))
+	);
 
 	let (factory, pool) = build_status_client(node.local_node, control);
 	let status_resp = support::call_frame(
@@ -208,7 +254,7 @@ async fn stale_peer_eviction_commits_through_control_ring() {
 	.await
 	.unwrap();
 	let status = decode_status(&status_resp);
-	assert_eq!(status.epoch, 2);
+	assert_eq!(status.epoch, eviction_epoch);
 	assert_eq!(status.leader, Some(node.local_node.id));
 	assert_eq!(status.peers.len(), 1);
 	assert_eq!(status.peers[0].node_id, node.local_node.id);

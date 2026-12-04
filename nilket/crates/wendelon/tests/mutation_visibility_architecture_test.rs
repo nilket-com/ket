@@ -5872,10 +5872,11 @@ fn root2_carrier_is_bounded_private_held_and_response_mappings_are_explicit() {
 	// stay pinned; each list's last variant is the newest append (ADR 0699 S2;
 	// ADR 0725 appended the owner-signed slab operation to the requests, ADR
 	// 0726 the root check, Wendelon ADR 0105 the replacement's incarnation
-	// promotion; Wendelon ADR 0118 the response's drop hold refusal).
+	// promotion; Wendelon ADRs 0118 and 0134 appended the drop hold and epoch
+	// conflict refusals, respectively).
 	for (name, last) in [
 		("WendelonRequest", "PromoteIncarnation"),
-		("WendelonResponse", "BackupHoldBlocksDrop"),
+		("WendelonResponse", "EpochConflict"),
 	] {
 		let e = core
 			.items
@@ -5896,6 +5897,12 @@ fn root2_carrier_is_bounded_private_held_and_response_mappings_are_explicit() {
 				.position(|variant| variant.ident == "Root2Command")
 				.unwrap();
 			assert_eq!(root2, 26, "Root2Command keeps its wire position");
+		} else {
+			assert_eq!(
+				e.variants.iter().rev().nth(1).unwrap().ident,
+				"BackupHoldBlocksDrop",
+				"EpochConflict follows the previous response tail"
+			);
 		}
 	}
 	// ADR 0697: no frozen legacy decoder remains; every pre-v7 body is refused

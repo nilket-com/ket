@@ -954,10 +954,12 @@ fn a_previous_version_lookup_answer_is_refused_before_its_body() {
 		"this build cannot read the previous record as one of its own"
 	);
 	let envelope = DecisionMode::ParentDecisions.raft_frame_version();
-	assert_eq!(envelope, 30);
+	// The pre-0739 build 8b3607913 sent this exact record under frame 29.
+	const PRE_0739_FRAME: u8 = 29;
+	assert_ne!(envelope, PRE_0739_FRAME);
 	let header = FrameHeader {
 		magic: HRFT_MAGIC,
-		version: envelope - 1,
+		version: PRE_0739_FRAME,
 		msg_type: MsgType::DECISION_LOOKUP_RESP.0,
 		flags: 0,
 		stream_id: 0,
@@ -972,7 +974,7 @@ fn a_previous_version_lookup_answer_is_refused_before_its_body() {
 	// A Raft or forwarded-proposal frame of the previous version is refused the same way.
 	assert!(
 		DecisionMode::ParentDecisions
-			.check_raft_frame(envelope - 1)
+			.check_raft_frame(PRE_0739_FRAME)
 			.is_err()
 	);
 }

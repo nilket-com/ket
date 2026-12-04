@@ -8381,33 +8381,29 @@ async fn adr0095_rf1_sweeper_reclaims_attests_and_settles_the_exact_debt() {
 		.await
 		.unwrap();
 	assert_eq!(installed.data, WendelonResponse::Success);
-	let epoch = crate::consensus::EpochConfig {
-		epoch: 1,
-		peers: std::collections::BTreeMap::from([(
-			node.local_node.id,
-			crate::consensus::EpochPeer {
-				node_id: node.local_node,
-				address: "127.0.0.1:0".to_string(),
-				tier_bits: 0,
-				role_bits: 1,
-				capability_bits: 0,
-			},
-		)]),
+	let visible = node.epoch_tx.borrow().clone();
+	let epoch = crate::network::control_server::epoch_config_from_membership(&visible);
+	assert_eq!(epoch.epoch, 1);
+	assert_eq!(epoch.peers.len(), 1);
+	assert_eq!(epoch.peers[&node.local_node.id].node_id, node.local_node);
+	let genesis = crate::consensus::EpochConfig {
+		epoch: 0,
+		peers: Default::default(),
 	};
 	let epoch_write = node
 		.raft
 		.client_write(WendelonRequest::AdvanceEpoch(
 			crate::consensus::AdvanceEpochRecord {
-				from: crate::consensus::EpochConfig {
-					epoch: 0,
-					peers: std::collections::BTreeMap::new(),
-				},
-				to: epoch,
+				from: genesis.clone(),
+				to: epoch.clone(),
 			},
 		))
 		.await
 		.unwrap();
 	assert_eq!(epoch_write.data, WendelonResponse::Success);
+	let history = node.state_machine.state_snapshot().await.epoch_history;
+	assert_eq!(history.get(&0), Some(&genesis));
+	assert_eq!(history.last_key_value(), Some((&epoch.epoch, &epoch)));
 	let mut keys = append_append_only_rows_for_query(
 		&node.slab,
 		&descriptor,
@@ -8446,6 +8442,7 @@ async fn adr0095_rf1_sweeper_reclaims_attests_and_settles_the_exact_debt() {
 		.get(tenant(), descriptor.table_object_id)
 		.cloned()
 		.expect("logical finalize durably records reclaim debt");
+	assert_eq!(debt.ownership_epoch, epoch.epoch);
 	assert_eq!(
 		debt.participants.iter().collect::<Vec<_>>(),
 		vec![node.local_node]

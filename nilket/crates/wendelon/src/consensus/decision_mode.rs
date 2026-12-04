@@ -516,6 +516,25 @@ pub(crate) fn store_is_marked(data_dir: &Path) -> std::io::Result<bool> {
 	read_marker(data_dir)
 }
 
+/// Write a syntactically valid marker for a version newer than this build's.
+#[cfg(test)]
+pub(crate) fn write_future_mode_marker_for_test(data_dir: &Path) {
+	let version: u32 = std::str::from_utf8(MODE_MARKER_BYTES)
+		.unwrap()
+		.strip_prefix("parent-decisions-v")
+		.and_then(|v| v.strip_suffix('\n'))
+		.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+		.expect("current PD marker grammar")
+		.parse()
+		.expect("decimal PD marker version");
+	let future = version.checked_add(1).expect("a future PD marker version");
+	fs::write(
+		data_dir.join(MODE_MARKER),
+		format!("parent-decisions-v{future}\n"),
+	)
+	.unwrap();
+}
+
 /// Test-only: marks `data_dir` as a ParentDecisions store.
 #[cfg(test)]
 pub(crate) fn write_mode_marker_for_test(data_dir: &Path) {

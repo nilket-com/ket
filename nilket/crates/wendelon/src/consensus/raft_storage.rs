@@ -15687,10 +15687,14 @@ mod recovery_tests {
 	async fn adr0085_wal_record_from_a_newer_build_is_refused_by_name() {
 		let dir = tempdir("wal-newer-format");
 		let (wal, vote, snapshot) = artifact_paths(&dir);
+		let future = DecisionMode::Today
+			.wal_format()
+			.max(DecisionMode::ParentDecisions.wal_format())
+			.checked_add(1)
+			.expect("a representable future WAL version");
 		let page = wal_page_with_format_version(
 			serialize_entry_page(&lease_entry(1, 0, 9, 1)).unwrap(),
-			// No build has written 23: Today writes 21, ParentDecisions 22.
-			23,
+			future,
 		);
 		write_wal_pages(&wal, &[page]);
 
@@ -15700,7 +15704,7 @@ mod recovery_tests {
 			Err(error) => error.to_string(),
 		};
 		assert!(
-			error.contains("23"),
+			error.contains(&format!("format version {future}")) && error.contains("newer than"),
 			"the refusal names the version: {error}"
 		);
 		assert!(
@@ -23958,11 +23962,16 @@ mod tenant_kek_tests {
 
 	#[test]
 	fn adr0085_snapshot_from_a_newer_build_is_refused_by_name() {
-		let bytes = snapshot_bytes_with_format_version(&SmState::default(), 23);
+		let future = DecisionMode::Today
+			.snapshot_format()
+			.max(DecisionMode::ParentDecisions.snapshot_format())
+			.checked_add(1)
+			.expect("a representable future snapshot version");
+		let bytes = snapshot_bytes_with_format_version(&SmState::default(), future);
 		let error = decode_snapshot_reader(bytes.as_slice())
 			.expect_err("a version this build does not know must be refused");
 		assert!(
-			error.contains("23"),
+			error.contains(&format!("format version {future}")) && error.contains("newer than"),
 			"the refusal names the version: {error}"
 		);
 		assert!(
