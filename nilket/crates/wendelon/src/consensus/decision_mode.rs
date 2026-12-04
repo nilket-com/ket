@@ -416,6 +416,8 @@ impl DecisionMode {
 
 	/// Check the authority before taking ownership consumes the clean record.
 	/// Init may have cleanly closed a provisioned store before its first PD start.
+	/// On first open the log store writes a PD-format record before binding the
+	/// marker, so an older binary can refuse that WAL even after an interrupted start.
 	pub(crate) fn admit_before_ownership(self, data_dir: &Path) -> std::io::Result<()> {
 		self.check_store(data_dir, true)
 	}
@@ -840,6 +842,37 @@ mod tests {
 		assert_eq!(fs::read(dir.join(MODE_MARKER)).unwrap(), MODE_MARKER_BYTES);
 		DecisionMode::ParentDecisions.admit_store(&dir).unwrap();
 		DecisionMode::ParentDecisions.bind_store(&dir).unwrap();
+	}
+
+	#[test]
+	fn only_a_regular_clean_record_is_allowed_before_ownership() {
+		let dir = fresh_dir("admission-clean-record");
+		let clean = dir.join(crate::storage::ownership::CLEAN_SHUTDOWN_RECORD);
+		let pd = DecisionMode::ParentDecisions;
+
+		fs::write(&clean, b"clean").unwrap();
+		pd.admit_before_ownership(&dir).unwrap();
+		assert_eq!(
+			pd.admit_store(&dir).unwrap_err().kind(),
+			ErrorKind::InvalidData
+		);
+		fs::remove_file(&clean).unwrap();
+
+		fs::create_dir(&clean).unwrap();
+		assert_eq!(
+			pd.admit_before_ownership(&dir).unwrap_err().kind(),
+			ErrorKind::InvalidData
+		);
+		fs::remove_dir(&clean).unwrap();
+
+		// An allowed setup file is also a regular symlink target. Admission
+		// must inspect the clean entry itself.
+		fs::write(dir.join("LOCK"), b"").unwrap();
+		std::os::unix::fs::symlink("LOCK", &clean).unwrap();
+		assert_eq!(
+			pd.admit_before_ownership(&dir).unwrap_err().kind(),
+			ErrorKind::InvalidData
+		);
 	}
 
 	#[test]
