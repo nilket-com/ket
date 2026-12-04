@@ -3842,6 +3842,44 @@ async fn exact_tier_row(cluster: &Cluster, node: u32, descriptor: &TableSchemaDe
 	.await;
 }
 
+/// DC-311, the witnessed caller (Codex 01a2423f): the precondition its asserted read
+/// depends on. `node` asks for a linearizable cut through the reader's own path. Only the
+/// witnessed setup answer (no known leader, no hint) is asked again; every other answer
+/// fails with its value. A returned cut must be applied here before `end`, the caller's
+/// own deadline: no new time budget. `phase` names the step reached, so a deadline that
+/// cancels this wait still says where it stopped.
+async fn cut_established_at(
+	cluster: &Cluster,
+	node: u32,
+	end: tokio::time::Instant,
+	phase: &std::sync::Mutex<String>,
+) {
+	use crate::network::decision_proposals::CutResponse;
+	let proposals = cluster.node(node).data_server.decision_proposals_for_test();
+	let mut no_leader = 0u32;
+	loop {
+		*phase.lock().unwrap() =
+			format!("the cut at {node}: asking ({no_leader} no-leader answers so far)");
+		match proposals.cut().await {
+			CutResponse::Cut(k) => {
+				*phase.lock().unwrap() = format!("the cut at {node}: applying {k}");
+				let remaining = end.saturating_duration_since(tokio::time::Instant::now());
+				proposals
+					.wait_applied(k, remaining)
+					.await
+					.unwrap_or_else(|error| {
+						panic!("the cut {k} at {node} was not applied by the deadline: {error}")
+					});
+				*phase.lock().unwrap() = format!("the cut at {node}: {k} applied; the read");
+				return;
+			}
+			CutResponse::NotLeader { leader_hint: None } => no_leader += 1,
+			other => panic!("the cut at {node}: {other:?}"),
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	}
+}
+
 /// ADR 0700 (s6-inst2: "stale location in slab 0: fenced" closed a table
 /// query stream bare at a reopened member): a query refused at admission
 /// because the tier authority is not ready is answered with a typed,
@@ -3877,6 +3915,7 @@ async fn a_held_replacement_replay_fences_the_query_after_awaiting_is_cleared() 
 	let slab = &cluster.node(node).slab;
 	let replay = slab.replay_control_for_test();
 	let end = tokio::time::Instant::now() + BOUND;
+	let phase = std::sync::Mutex::new(String::from("the held replay"));
 	tokio::time::timeout_at(end, async {
 		let (reached, release) = replay.pause_after_fence();
 		slab.set_awaiting_cluster_for_test(true);
@@ -3898,10 +3937,16 @@ async fn a_held_replacement_replay_fences_the_query_after_awaiting_is_cleared() 
 			tokio::task::yield_now().await;
 		}
 		assert!(slab.snapshot_fence_epochs_for_test().is_empty());
+		cut_established_at(&cluster, node, end, &phase).await;
 		exact_tier_row(&cluster, node, &descriptor).await;
 	})
 	.await
-	.expect("held replay control was not completed");
+	.unwrap_or_else(|_| {
+		panic!(
+			"held replay control was not completed; last phase: {}",
+			phase.lock().unwrap()
+		)
+	});
 	assert!(tokio::time::Instant::now() < end);
 	for node in cluster.nodes {
 		let _ = tokio::time::timeout(BOUND, node.shutdown()).await;
