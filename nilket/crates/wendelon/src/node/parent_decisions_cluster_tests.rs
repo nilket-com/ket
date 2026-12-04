@@ -7312,30 +7312,43 @@ async fn rows_with_a_remote_holder(
 	panic!("no row's primary differs from the coordinator's");
 }
 
+type CapturedRead = (
+	u32,
+	crate::network::data_server::reader::TestQueryAnswer,
+	std::sync::Arc<crate::network::data_server::TableQueryCapture>,
+);
+
 /// Every node's answer to a full table query.
 async fn reads_everywhere(
 	cluster: &Cluster,
 	descriptor: &TableSchemaDescriptor,
-) -> Vec<(u32, crate::network::data_server::reader::TestQueryAnswer)> {
+) -> Vec<CapturedRead> {
 	let mut reads = Vec::new();
 	for node in NODES {
-		reads.push((node, read_at(cluster, node, descriptor).await));
+		let (answer, capture) = cluster
+			.node(node)
+			.data_server
+			.table_query_captured_for_test(query_meta(cluster, node, descriptor))
+			.await;
+		reads.push((node, answer.unwrap(), capture));
 	}
 	reads
 }
 
-fn assert_reads(
-	what: &str,
-	reads: Vec<(u32, crate::network::data_server::reader::TestQueryAnswer)>,
-	expected: &Expected,
-) {
-	for (node, answer) in reads {
+fn assert_reads(what: &str, reads: Vec<CapturedRead>, expected: &Expected) {
+	for (node, answer, capture) in reads {
 		assert_eq!(
 			answer.status,
 			Some(crate::schema::ReadStatus::OK),
-			"{what}: at {node}: {answer:?}"
+			"{what}: at {node}: {answer:?}{}",
+			capture.report()
 		);
-		assert_eq!(&answered(&answer), expected, "{what}: at {node}");
+		assert_eq!(
+			&answered(&answer),
+			expected,
+			"{what}: at {node}{}",
+			capture.report()
+		);
 	}
 }
 
