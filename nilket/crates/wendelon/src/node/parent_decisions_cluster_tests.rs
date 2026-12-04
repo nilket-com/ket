@@ -6848,7 +6848,12 @@ async fn a_held_forward_answers_unknown_and_its_retry_reaches_the_one_record(sta
 	let records = records_of(&cluster, key).await;
 	let mut reads = Vec::new();
 	for node in NODES {
-		reads.push((node, read_at(&cluster, node, &descriptor).await));
+		let (answer, capture) = cluster
+			.node(node)
+			.data_server
+			.table_query_captured_for_test(query_meta(&cluster, node, &descriptor))
+			.await;
+		reads.push((node, answer.unwrap(), capture));
 	}
 	for node in cluster.nodes {
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
@@ -6892,11 +6897,12 @@ async fn a_held_forward_answers_unknown_and_its_retry_reaches_the_one_record(sta
 		"{stage:?}: the retry answered the one recorded decision"
 	);
 	let expected: Expected = [(id, "a".to_string())].into();
-	for (node, answer) in reads {
+	for (node, answer, capture) in reads {
 		assert_eq!(
 			answer.status,
 			Some(crate::schema::ReadStatus::OK),
-			"{stage:?}: at {node}: {answer:?}"
+			"{stage:?}: at {node}: {answer:?}{}",
+			capture.report()
 		);
 		assert_eq!(answered(&answer), expected, "{stage:?}: at {node}");
 	}
