@@ -2601,7 +2601,8 @@ pub const PRE_VERSIONING_FORMAT: u8 = 0;
 /// `ParentDecisions` versions). ADR 0728 version 21: a recorded slab outcome may
 /// be one of two new rejections, and a tier publication naming an absent tenant
 /// KEK is no longer accepted (19 was ADR 0726's; 20 was `ParentDecisions`').
-pub const SNAPSHOT_FORMAT_VERSION: u8 = 21;
+/// Wendelon ADR 0134 U3: version 38 fences the new epoch replay rule.
+pub const SNAPSHOT_FORMAT_VERSION: u8 = 38;
 /// Snapshot format of a `ParentDecisions` store; see `consensus::decision_mode`.
 /// ADR 0725: 18, the state of a log whose slab operations are owner-signed; it
 /// travels with the control-log format (17 was ADR 0720 to ADR 0724's, whose
@@ -2652,7 +2653,8 @@ pub const SNAPSHOT_FORMAT_VERSION: u8 = 21;
 ///
 /// Wendelon ADR 0739: 37, whose parent records carry their reservation clock and admission
 /// (36 was wendelon ADR 0123 to ADR 0738's).
-pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 37;
+/// Wendelon ADR 0134 U3: version 39 fences the new epoch replay rule.
+pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 39;
 
 /// Shape of the Control Ring WAL record bodies this build writes, including the
 /// `postcard(Entry<..>)` payload of a log record. ADR 0697 version 6 carries
@@ -2666,7 +2668,8 @@ pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 37;
 /// tenant KEK absent at its decision is now rejected, so a version-19 log,
 /// which may hold one that applied, is refused whole, never replayed under the
 /// new rule (20 was `ParentDecisions`').
-pub const WAL_FORMAT_VERSION: u8 = 21;
+/// Wendelon ADR 0134 U3: version 38 fences the new epoch replay rule.
+pub const WAL_FORMAT_VERSION: u8 = 38;
 /// Control-log format of a `ParentDecisions` store; see `consensus::decision_mode`.
 /// ADR 0725: 18, whose slab operations are owner-signed (`OwnerOp`) and whose
 /// bare slab operations are refused at apply. A format-17 log may hold bare
@@ -2731,7 +2734,8 @@ pub const WAL_FORMAT_VERSION: u8 = 21;
 /// Wendelon ADR 0739: 37. A Reserve records its admission clock and branch, and a
 /// coordinator's settlement of a Reserved parent is a decision; an earlier log is refused
 /// whole (36 was wendelon ADR 0123 to ADR 0738's).
-pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 37;
+/// Wendelon ADR 0134 U3: version 39 fences the new epoch replay rule.
+pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 39;
 
 // Static assertions to ensure all our size calculations remain exactly correct
 const _: () = assert!(std::mem::size_of::<HybridTimestamp>() == 16);

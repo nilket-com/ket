@@ -138,7 +138,7 @@ fn carrier_wal_versions_zero_through_five_are_refused() {
 #[test]
 fn carrier_current_v21_corpus_matches_independent_manifest_and_writer_kind() {
 	let stored = manifest(include_str!(
-		"../../../tests/fixtures/consensus_body/wal_v21_entries.txt"
+		"../../../tests/fixtures/consensus_body/wal_v38_entries.txt"
 	));
 	let requests = body_format_corpus::canonical_requests();
 	assert_eq!(stored.len(), requests.len() + 2);

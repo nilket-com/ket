@@ -296,6 +296,9 @@ impl WendelonDataServer {
 						ErrorKind::Other,
 						format!("lease manager: state machine rejected AcquireLease: {message}"),
 					)),
+					WendelonResponse::EpochConflict => Err(Error::other(
+						"unexpected epoch conflict for a non-epoch command",
+					)),
 					WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 						"unexpected slab refusal for a non-slab command: {refusal:?}"
 					))),

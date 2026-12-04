@@ -115,7 +115,10 @@ fn a_new_mode_snapshot_is_refused_by_today_before_its_body_is_trusted() {
 	let error = decode_snapshot_reader_as(DecisionMode::Today, bytes.as_slice())
 		.err()
 		.unwrap();
-	assert!(error.contains("newer than this build accepts"), "{error}");
+	assert!(
+		error.to_string().contains("newer than this build accepts"),
+		"{error}"
+	);
 }
 
 /// Wendelon ADR 0119 D6, then ADR 0120 D9, ADR 0121 D1, ADR 0122 D2 and ADR 0123 D6: a ParentDecisions build
@@ -126,7 +129,7 @@ fn a_new_mode_snapshot_is_refused_by_today_before_its_body_is_trusted() {
 #[test]
 fn a_parent_decisions_snapshot_of_another_format_is_refused_before_its_body_is_trusted() {
 	let new = DecisionMode::ParentDecisions;
-	assert_eq!(new.snapshot_format(), 37);
+	assert_eq!(new.snapshot_format(), 39);
 	let state = SmState {
 		decisions: Some(Default::default()),
 		..SmState::default()
@@ -247,8 +250,8 @@ async fn a_new_mode_store_writes_its_own_format_and_reopens() {
 
 use crate::consensus::decisions::tests as fixture;
 
-const PARENT_DECISIONS_V37_MANIFEST: &str =
-	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v37.txt");
+const PARENT_DECISIONS_V39_MANIFEST: &str =
+	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v39.txt");
 /// Wendelon ADR 0123 to ADR 0738's format-36 bodies, retained. Wendelon ADR 0739 moved only the
 /// decision state (each parent record gained its reservation clock and admission, appended)
 /// and added the settlement command and a parent refused by an elapsed grace.
@@ -353,7 +356,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn manifest() -> BTreeMap<String, String> {
-	parse(PARENT_DECISIONS_V37_MANIFEST)
+	parse(PARENT_DECISIONS_V39_MANIFEST)
 }
 
 /// ADR 0725: the three owner-signed operation kinds pinned in the format-18
@@ -792,7 +795,7 @@ fn the_format_37_bodies_match_their_goldens_and_round_trip() {
 		.collect();
 	assert!(
 		moved.is_empty(),
-		"format-37 bodies moved or are missing; expected lines:\n{}",
+		"format-39 bodies moved or are missing; expected lines:\n{}",
 		moved.join("\n")
 	);
 	assert_eq!(stored.len(), actual.len());
@@ -3321,9 +3324,9 @@ fn a_snapshot_restores_the_admission_facts_and_rebuilds_the_settleable_index() {
 #[tokio::test]
 async fn a_previous_format_parent_decisions_log_refuses_to_open_without_mutation() {
 	let new = DecisionMode::ParentDecisions;
-	assert_eq!(new.wal_format(), 37);
+	assert_eq!(new.wal_format(), 39);
 	let dir = crate::test_support::TestDir::new("adr0739-previous-format-log");
-	let page = serialize_entry_page_as(&blank(1), new.wal_format() - 1).unwrap();
+	let page = serialize_entry_page_as(&blank(1), 36).unwrap();
 	write_segment(&dir, &[page]);
 	let before = file_bytes(&dir);
 	let error = open_store(&dir, new).await.err().unwrap();
@@ -3437,4 +3440,260 @@ fn one_reservation_tells_a_settlement_from_an_abort_after_a_format_round_trip() 
 	);
 	unchanged(&mut state, fixture::abort_command(&claim, rsv), aborted);
 	state.decisions.as_ref().unwrap().validate().unwrap();
+}
+
+/// One historical entry claims a different predecessor at the same epoch.
+/// Changing just the address leaves membership and the PD placement seal alone.
+fn u3_conflicting_predecessor() -> WendelonRequest {
+	let mut from = fixture::epoch_config(fixture::EPOCH);
+	from.peers.get_mut(&1).unwrap().address = "127.0.0.1:9999".into();
+	WendelonRequest::AdvanceEpoch(AdvanceEpochRecord {
+		from,
+		to: fixture::epoch_config(fixture::EPOCH + 1),
+	})
+}
+
+#[test]
+fn u3_a_conflicting_predecessor_is_refused_without_advancing_or_pruning() {
+	let mut state = fixture::base(3);
+	fixture::grant_all(&mut state);
+	let before = state.clone();
+	assert!(!before.decisions.as_ref().unwrap().lineages().is_empty());
+	let response = fixture::apply_next(&mut state, u3_conflicting_predecessor());
+	assert!(
+		response == WendelonResponse::EpochConflict
+			&& state.epoch_history == before.epoch_history
+			&& state.decisions == before.decisions,
+		"response={response:?}, epochs={:?} -> {:?}, lineages={} -> {}",
+		before.epoch_history.keys(),
+		state.epoch_history.keys(),
+		before.decisions.as_ref().unwrap().lineages().len(),
+		state.decisions.as_ref().unwrap().lineages().len()
+	);
+}
+
+fn u3_edge(from: EpochConfig, to: EpochConfig) -> WendelonRequest {
+	WendelonRequest::AdvanceEpoch(AdvanceEpochRecord { from, to })
+}
+
+#[test]
+fn u3_epoch_edges_are_consecutive_and_retries_bind_both_configurations() {
+	for mode in [DecisionMode::Today, DecisionMode::ParentDecisions] {
+		let mut state = SmState {
+			decisions: (mode == DecisionMode::ParentDecisions).then(Default::default),
+			..Default::default()
+		};
+		let from = EpochConfig {
+			epoch: 0,
+			peers: Default::default(),
+		};
+		let one = fixture::epoch_config(1);
+		let two = fixture::epoch_config(2);
+		let genesis = u3_edge(from.clone(), one.clone());
+		assert_eq!(
+			fixture::apply_next(&mut state, u3_edge(one.clone(), two.clone())),
+			WendelonResponse::EpochConflict
+		);
+		assert!(state.epoch_history.is_empty());
+		for req in [genesis.clone(), u3_edge(one.clone(), two.clone()), genesis] {
+			assert_eq!(
+				fixture::apply_next(&mut state, req),
+				WendelonResponse::Success
+			);
+		}
+		let mut changed = two.clone();
+		changed.peers.clear();
+		let history = state.epoch_history.clone();
+		for req in [
+			u3_edge(from, two.clone()),
+			u3_edge(one, changed),
+			u3_edge(two, fixture::epoch_config(4)),
+			u3_conflicting_predecessor(),
+			u3_edge(fixture::epoch_config(u64::MAX), fixture::epoch_config(0)),
+		] {
+			assert_eq!(
+				fixture::apply_next(&mut state, req),
+				WendelonResponse::EpochConflict
+			);
+			assert_eq!(state.epoch_history, history);
+		}
+	}
+}
+
+fn u3_snapshot(state: &SmState, mode: DecisionMode, version: u8) -> Vec<u8> {
+	let body = encode_state_body(mode, state).unwrap();
+	let header = SnapshotHeader {
+		state_sha256: control_artifact_digest_32(&body),
+		..snapshot_header_template_as(state, version)
+	};
+	let mut bytes = bytemuck::bytes_of(&header).to_vec();
+	bytes.extend(body);
+	bytes
+}
+
+#[tokio::test]
+async fn u3_previous_wal_and_compacted_snapshot_refuse_before_altering_artifacts() {
+	for (mode, previous) in [
+		(DecisionMode::Today, 21),
+		(DecisionMode::ParentDecisions, 37),
+	] {
+		for artifact in ["WAL", "snapshot"] {
+			let dir = TempDir::new("u3-retired");
+			let mut entry = blank(2);
+			entry.payload = EntryPayload::Normal(u3_conflicting_predecessor());
+			if artifact == "WAL" {
+				write_segment(&dir, &[serialize_entry_page_as(&entry, previous).unwrap()]);
+			} else {
+				let state = SmState {
+					decisions: (mode == DecisionMode::ParentDecisions).then(Default::default),
+					last_applied_log_id: Some(blank(1).log_id),
+					..Default::default()
+				};
+				std::fs::write(
+					dir.join("snapshot.wnd"),
+					u3_snapshot(&state, mode, previous),
+				)
+				.unwrap();
+				write_segment(&dir, &[serialize_checkpoint_page_as(1, 1, 1, 1, previous)]);
+			}
+			let before = file_bytes(&dir);
+			let error = open_store(&dir, mode)
+				.await
+				.err()
+				.expect("old format refused");
+			let refusal = error
+				.get_ref()
+				.and_then(|cause| cause.downcast_ref::<UnsupportedControlFormat>())
+				.expect("typed format refusal");
+			assert_eq!(
+				(refusal.found, refusal.required),
+				(previous, mode.wal_format())
+			);
+			assert!(refusal.artifact.eq_ignore_ascii_case(artifact));
+			assert_eq!(file_bytes(&dir), before);
+		}
+	}
+}
+
+#[tokio::test]
+async fn u3_reopen_from_genesis_and_from_snapshot_agree_after_a_refused_edge() {
+	for mode in [DecisionMode::Today, DecisionMode::ParentDecisions] {
+		let mut genesis = blank(1);
+		genesis.payload = EntryPayload::Normal(u3_edge(
+			EpochConfig {
+				epoch: 0,
+				peers: Default::default(),
+			},
+			fixture::epoch_config(1),
+		));
+		let mut conflict = blank(2);
+		conflict.payload = EntryPayload::Normal(u3_conflicting_predecessor());
+		let mut next = blank(3);
+		next.payload =
+			EntryPayload::Normal(u3_edge(fixture::epoch_config(1), fixture::epoch_config(2)));
+		let mut prefix = SmState {
+			decisions: (mode == DecisionMode::ParentDecisions).then(Default::default),
+			..Default::default()
+		};
+		for entry in [&genesis, &conflict] {
+			let result = apply_entry_to_state(&mut prefix, entry).unwrap().0;
+			assert_eq!(
+				result,
+				if entry.log_id.index == 1 {
+					WendelonResponse::Success
+				} else {
+					WendelonResponse::EpochConflict
+				}
+			);
+			prefix.last_applied_log_id = Some(entry.log_id);
+		}
+		let mut results = Vec::new();
+		for compacted in [false, true] {
+			let dir = TempDir::new("u3-replay");
+			let mut writer = open_store(&dir, mode).await.unwrap();
+			if mode == DecisionMode::ParentDecisions {
+				writer.write_identity(IDENTITY).await.unwrap();
+			}
+			writer
+				.blocking_append(vec![
+					blank(0),
+					genesis.clone(),
+					conflict.clone(),
+					next.clone(),
+				])
+				.await
+				.unwrap();
+			writer.save_committed(Some(next.log_id)).await.unwrap();
+			drop(writer);
+			if compacted {
+				std::fs::write(
+					dir.join("snapshot.wnd"),
+					u3_snapshot(&prefix, mode, mode.snapshot_format()),
+				)
+				.unwrap();
+			}
+			let mut store = open_store(&dir, mode).await.unwrap();
+			assert_eq!(
+				store.get_log_state().await.unwrap().last_purged_log_id,
+				compacted.then_some(conflict.log_id)
+			);
+
+			let state = store
+				.recovered_state_machine()
+				.await
+				.unwrap()
+				.state_snapshot()
+				.await;
+			assert_eq!(state.last_applied_log_id, Some(next.log_id));
+			assert_eq!(state.epoch_history.get(&2), Some(&fixture::epoch_config(2)));
+			results.push((state.epoch_history, state.decisions));
+		}
+		assert_eq!(results[0], results[1]);
+	}
+}
+
+#[test]
+fn u3_snapshot_with_live_lineages_keeps_them_across_conflict_and_prunes_on_success() {
+	let mode = DecisionMode::ParentDecisions;
+	let mut state = fixture::base(3);
+	fixture::grant_all(&mut state);
+	let lineages = state.decisions.as_ref().unwrap().lineages().clone();
+	assert!(!lineages.is_empty());
+	let mut restored = decode_state_body(mode, &encode_state_body(mode, &state).unwrap()).unwrap();
+	for candidate in [&mut state, &mut restored] {
+		let at = fixture::peek_index();
+		assert_eq!(
+			apply_request_at_index_for_test(candidate, u3_conflicting_predecessor(), at),
+			WendelonResponse::EpochConflict
+		);
+		assert_eq!(candidate.decisions.as_ref().unwrap().lineages(), &lineages);
+		let edge = u3_edge(fixture::epoch_config(1), fixture::epoch_config(2));
+		assert_eq!(
+			apply_request_at_index_for_test(candidate, edge, at + 1),
+			WendelonResponse::Success
+		);
+		assert!(candidate.decisions.as_ref().unwrap().lineages().is_empty());
+	}
+	assert_eq!(state.decisions, restored.decisions);
+	assert_eq!(state.epoch_history, restored.epoch_history);
+}
+
+#[test]
+fn u3_epoch_callers_distinguish_conflict_seal_and_unexpected_reply() {
+	use crate::network::control_server::epoch_advance_result;
+	assert!(epoch_advance_result(WendelonResponse::Success).is_ok());
+	for (response, kind) in [
+		(WendelonResponse::EpochConflict, ErrorKind::InvalidInput),
+		(
+			WendelonResponse::Error("MembershipSealed: placement".into()),
+			ErrorKind::PermissionDenied,
+		),
+		(
+			WendelonResponse::Error("another error".into()),
+			ErrorKind::Other,
+		),
+		(WendelonResponse::LeaseDenied, ErrorKind::InvalidData),
+	] {
+		assert_eq!(epoch_advance_result(response).unwrap_err().kind(), kind);
+	}
 }

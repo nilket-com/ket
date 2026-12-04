@@ -1077,6 +1077,8 @@ pub enum WendelonResponse {
 	BackupHoldBlocksDrop {
 		progress: crate::integration::compute::HeldDropProgress,
 	},
+	/// The proposed edge conflicts with the ring history already committed.
+	EpochConflict,
 }
 
 // The Wendelon implementation of the `openraft::RaftTypeConfig` trait.

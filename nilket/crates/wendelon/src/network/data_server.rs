@@ -3148,7 +3148,8 @@ impl WendelonDataServer {
 			WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 				"unexpected slab refusal for a non-slab command: {refusal:?}"
 			))),
-			unexpected @ (WendelonResponse::Op(_)
+			unexpected @ (WendelonResponse::EpochConflict
+			| WendelonResponse::Op(_)
 			| WendelonResponse::Decision(_)
 			| WendelonResponse::LeaseResults(_)) => Err(Error::other(format!(
 				"unexpected response to this command: {unexpected:?}"

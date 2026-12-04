@@ -187,6 +187,25 @@ fn membership_sealed(detail: impl Into<String>) -> Error {
 	Error::new(ErrorKind::PermissionDenied, MembershipSealed(detail.into()))
 }
 
+/// Both callers must inspect the applied answer even when Raft committed the entry.
+pub(crate) fn epoch_advance_result(response: WendelonResponse) -> std::io::Result<()> {
+	match response {
+		WendelonResponse::Success => Ok(()),
+		WendelonResponse::EpochConflict => Err(Error::new(
+			ErrorKind::InvalidInput,
+			"epoch transition conflicts with recorded history",
+		)),
+		WendelonResponse::Error(detail) => match detail.strip_prefix("MembershipSealed: ") {
+			Some(reason) => Err(membership_sealed(reason)),
+			None => Err(Error::other(detail)),
+		},
+		other => Err(Error::new(
+			ErrorKind::InvalidData,
+			format!("unexpected epoch advance response: {other:?}"),
+		)),
+	}
+}
+
 fn is_membership_sealed(error: &Error) -> bool {
 	error
 		.get_ref()
@@ -1099,6 +1118,9 @@ impl WendelonControlServer {
 			return match response.data {
 				WendelonResponse::Success => Ok(()),
 				WendelonResponse::Error(message) => Err(Error::new(ErrorKind::Other, message)),
+				WendelonResponse::EpochConflict => Err(Error::other(
+					"unexpected epoch conflict for a non-epoch command",
+				)),
 				WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 					"unexpected slab refusal for a non-slab command: {refusal:?}"
 				))),
@@ -1463,7 +1485,7 @@ impl WendelonControlServer {
 							CtasSagaResponse::Rejected(CtasSagaReject::InvalidTransition),
 							CtasSagaResponse::Rejected,
 						),
-					WendelonResponse::Refused(_) => {
+					WendelonResponse::EpochConflict | WendelonResponse::Refused(_) => {
 						CtasSagaResponse::Rejected(CtasSagaReject::InvalidTransition)
 					}
 					WendelonResponse::Op(_) => {
@@ -2236,6 +2258,9 @@ impl WendelonControlServer {
 					message,
 					None,
 				),
+				WendelonResponse::EpochConflict => Err(Error::other(
+					"unexpected epoch conflict for a non-epoch command",
+				)),
 				WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 					"unexpected slab refusal for a non-slab command: {refusal:?}"
 				))),
@@ -2507,6 +2532,9 @@ impl WendelonControlServer {
 					message,
 					None,
 				),
+				WendelonResponse::EpochConflict => Err(Error::other(
+					"unexpected epoch conflict for a non-epoch command",
+				)),
 				WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 					"unexpected slab refusal for a non-slab command: {refusal:?}"
 				))),
@@ -3532,6 +3560,9 @@ impl WendelonControlServer {
 			Ok(resp) => match resp.data {
 				WendelonResponse::Success => Ok(resp.log_id.index),
 				WendelonResponse::Error(message) => Err(WendelonAdminError::Transport { message }),
+				WendelonResponse::EpochConflict => Err(WendelonAdminError::Transport {
+					message: "unexpected epoch conflict for a non-epoch command".into(),
+				}),
 				WendelonResponse::Refused(refusal) => Err(WendelonAdminError::Transport {
 					message: format!("unexpected slab refusal for a non-slab command: {refusal:?}"),
 				}),
@@ -3777,6 +3808,9 @@ impl WendelonControlServer {
 					message,
 					None,
 				),
+				WendelonResponse::EpochConflict => Err(Error::other(
+					"unexpected epoch conflict for a non-epoch command",
+				)),
 				WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 					"unexpected slab refusal for a non-slab command: {refusal:?}"
 				))),
@@ -3852,6 +3886,9 @@ impl WendelonControlServer {
 					message,
 					None,
 				),
+				WendelonResponse::EpochConflict => Err(Error::other(
+					"unexpected epoch conflict for a non-epoch command",
+				)),
 				WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 					"unexpected slab refusal for a non-slab command: {refusal:?}"
 				))),
@@ -3967,6 +4004,9 @@ impl WendelonControlServer {
 					message,
 					None,
 				),
+				WendelonResponse::EpochConflict => Err(Error::other(
+					"unexpected epoch conflict for a non-epoch command",
+				)),
 				WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 					"unexpected slab refusal for a non-slab command: {refusal:?}"
 				))),
@@ -4090,6 +4130,9 @@ impl WendelonControlServer {
 					message,
 					None,
 				),
+				WendelonResponse::EpochConflict => Err(Error::other(
+					"unexpected epoch conflict for a non-epoch command",
+				)),
 				WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 					"unexpected slab refusal for a non-slab command: {refusal:?}"
 				))),
@@ -4657,7 +4700,7 @@ impl WendelonControlServer {
 		if next.epoch == visible.epoch && membership_eq(&visible, &next) {
 			return Ok(());
 		}
-		if next.epoch != visible.epoch + 1 {
+		if visible.epoch.checked_add(1) != Some(next.epoch) {
 			return Err(Error::new(
 				ErrorKind::InvalidInput,
 				format!(
@@ -4801,7 +4844,9 @@ impl WendelonControlServer {
 				WendelonResponse::LeaseDenied => LeaseStatus::DENIED_OVERLAP,
 				WendelonResponse::Error(_) => LeaseStatus::INTERNAL_ERROR,
 				WendelonResponse::BackupHoldBlocksDrop { .. } => LeaseStatus::INTERNAL_ERROR,
-				WendelonResponse::Refused(_) => LeaseStatus::INTERNAL_ERROR,
+				WendelonResponse::EpochConflict | WendelonResponse::Refused(_) => {
+					LeaseStatus::INTERNAL_ERROR
+				}
 				WendelonResponse::Op(_) => LeaseStatus::INTERNAL_ERROR,
 				WendelonResponse::Decision(_) | WendelonResponse::LeaseResults(_) => {
 					LeaseStatus::INTERNAL_ERROR
@@ -5022,7 +5067,9 @@ impl WendelonControlServer {
 				WendelonResponse::LeaseDenied => LeaseStatus::DENIED_INVALID_TARGET,
 				WendelonResponse::Error(_) => LeaseStatus::INTERNAL_ERROR,
 				WendelonResponse::BackupHoldBlocksDrop { .. } => LeaseStatus::INTERNAL_ERROR,
-				WendelonResponse::Refused(_) => LeaseStatus::INTERNAL_ERROR,
+				WendelonResponse::EpochConflict | WendelonResponse::Refused(_) => {
+					LeaseStatus::INTERNAL_ERROR
+				}
 				WendelonResponse::Op(_) => LeaseStatus::INTERNAL_ERROR,
 				WendelonResponse::Decision(_) | WendelonResponse::LeaseResults(_) => {
 					LeaseStatus::INTERNAL_ERROR
@@ -5423,11 +5470,11 @@ impl WendelonControlServer {
 		let to_cfg = epoch_config_from_membership(to);
 		let snapshot = self.state_machine.state_snapshot().await;
 		if let Some(existing) = snapshot.epoch_history.get(&to.epoch) {
-			if existing != &to_cfg {
-				return Err(Error::new(
-					ErrorKind::InvalidData,
-					format!("epoch {} already committed with different config", to.epoch),
-				));
+			if existing != &to_cfg
+				|| snapshot.epoch_history.get(&from.epoch) != Some(&from_cfg)
+				|| from.epoch.checked_add(1) != Some(to.epoch)
+			{
+				return epoch_advance_result(WendelonResponse::EpochConflict);
 			}
 			return Ok(());
 		}
@@ -5440,15 +5487,7 @@ impl WendelonControlServer {
 			}))
 			.await
 		{
-			// ADR 0720: an advance the state machine refused did not happen.
-			Ok(response) => {
-				if let WendelonResponse::Error(refusal) = response.data {
-					// The reducer's only refusal of an advance is the seal.
-					return Err(membership_sealed(
-						refusal.trim_start_matches("MembershipSealed: "),
-					));
-				}
-			}
+			Ok(response) => epoch_advance_result(response.data)?,
 			Err(openraft::error::RaftError::APIError(
 				openraft::error::ClientWriteError::ForwardToLeader(forward),
 			)) => {

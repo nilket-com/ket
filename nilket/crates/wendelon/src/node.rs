@@ -2480,7 +2480,8 @@ impl WendelonNode {
 
 		if removed_from_epoch {
 			next_membership.epoch = current_epoch_cfg.epoch.saturating_add(1);
-			self.raft
+			let response = self
+				.raft
 				.client_write(WendelonRequest::AdvanceEpoch(AdvanceEpochRecord {
 					from: current_epoch_cfg,
 					to: epoch_config_from_membership(&next_membership),
@@ -2491,6 +2492,7 @@ impl WendelonNode {
 						"remove_member_for_replacement advance_epoch failed: {err}"
 					))
 				})?;
+			crate::network::control_server::epoch_advance_result(response.data)?;
 		}
 
 		Ok(())
@@ -4642,6 +4644,9 @@ fn install_tenant_kek_response(response: WendelonResponse, context: &str) -> std
 			ErrorKind::AlreadyExists,
 			format!("{context}: {message}"),
 		)),
+		crate::consensus::WendelonResponse::EpochConflict => Err(Error::other(
+			"unexpected epoch conflict for a non-epoch command",
+		)),
 		crate::consensus::WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 			"unexpected slab refusal for a non-slab command: {refusal:?}"
 		))),
@@ -4688,6 +4693,9 @@ fn tenant_request_response(response: WendelonResponse, context: &str) -> std::io
 		WendelonResponse::Error(message) => Err(Error::new(
 			ErrorKind::InvalidInput,
 			format!("{context}: {message}"),
+		)),
+		WendelonResponse::EpochConflict => Err(Error::other(
+			"unexpected epoch conflict for a non-epoch command",
 		)),
 		WendelonResponse::Refused(refusal) => Err(Error::other(format!(
 			"unexpected slab refusal for a non-slab command: {refusal:?}"

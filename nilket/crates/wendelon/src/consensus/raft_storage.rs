@@ -6281,7 +6281,7 @@ impl std::fmt::Display for UnsupportedControlFormat {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		write!(
 			f,
-			"UnsupportedControlFormat: {} format version {} predates owner-qualified slab identity (this build reads only {}); the artifact is refused, not migrated",
+			"UnsupportedControlFormat: {} format version {} is unsupported by this build (required {})",
 			self.artifact, self.found, self.required
 		)
 	}
@@ -6680,7 +6680,10 @@ fn raft_audit_event_with_context(
 	let EntryPayload::Normal(req) = &entry.payload else {
 		return None;
 	};
-	let is_err = matches!(resp, WendelonResponse::Error(_));
+	let is_err = matches!(
+		resp,
+		WendelonResponse::Error(_) | WendelonResponse::EpochConflict
+	);
 	let outcome = audit_outcome(resp);
 	match req {
 		// Non-tenant-admin mutations emit on success only; the apply-layer
@@ -7384,7 +7387,9 @@ fn raft_audit_event_with_context(
 
 fn audit_outcome(resp: &WendelonResponse) -> AuditOutcome {
 	match resp {
-		WendelonResponse::Error(_) | WendelonResponse::Root2Dormant => AuditOutcome::Error,
+		WendelonResponse::Error(_)
+		| WendelonResponse::EpochConflict
+		| WendelonResponse::Root2Dormant => AuditOutcome::Error,
 		_ => AuditOutcome::Allowed,
 	}
 }
@@ -7639,17 +7644,7 @@ fn apply_request_at_log_index(
 			Some(_) => (WendelonResponse::LeaseDenied, None),
 			None => (WendelonResponse::Success, None),
 		},
-		WendelonRequest::AdvanceEpoch(record) => {
-			// ADR 0720: refused whole, before any epoch is recorded or lineage pruned.
-			match crate::consensus::decisions::admit_epoch_advance(state, &record) {
-				Ok(()) => {
-					apply_advance_epoch(state, record);
-					crate::consensus::decisions::prune_lineages(state);
-					(WendelonResponse::Success, None)
-				}
-				Err(refusal) => (WendelonResponse::Error(refusal.to_string()), None),
-			}
-		}
+		WendelonRequest::AdvanceEpoch(record) => (apply_advance_epoch(state, record), None),
 		// ADR 0736: while a backup hold is held, the logical mutations this mode
 		// admits are refused at apply, so one proposed before the hold cannot
 		// publish after it. An index's backfill or drop completion still applies:
@@ -9510,15 +9505,32 @@ fn apply_delete_tenant(
 	WendelonResponse::Success
 }
 
-fn apply_advance_epoch(state: &mut SmState, record: AdvanceEpochRecord) {
-	state
-		.epoch_history
-		.entry(record.from.epoch)
-		.or_insert(record.from);
-	state
-		.epoch_history
-		.entry(record.to.epoch)
-		.or_insert(record.to);
+fn apply_advance_epoch(state: &mut SmState, record: AdvanceEpochRecord) -> WendelonResponse {
+	if let Err(sealed) = crate::consensus::decisions::admit_epoch_advance(state, &record) {
+		return WendelonResponse::Error(sealed.to_string());
+	}
+	if record.from.epoch.checked_add(1) != Some(record.to.epoch) {
+		return WendelonResponse::EpochConflict;
+	}
+	let history = &mut state.epoch_history;
+	if let Some(existing) = history.get(&record.to.epoch) {
+		return if existing == &record.to && history.get(&record.from.epoch) == Some(&record.from) {
+			WendelonResponse::Success
+		} else {
+			WendelonResponse::EpochConflict
+		};
+	}
+	match history.last_key_value() {
+		Some((_, latest)) if latest != &record.from => return WendelonResponse::EpochConflict,
+		None if !record.from.peers.is_empty() => return WendelonResponse::EpochConflict,
+		None => {
+			history.insert(record.from.epoch, record.from);
+		}
+		Some(_) => {}
+	}
+	history.insert(record.to.epoch, record.to);
+	crate::consensus::decisions::prune_lineages(state);
+	WendelonResponse::Success
 }
 
 fn apply_retire_tenant_kek_version(
@@ -10533,6 +10545,12 @@ async fn load_snapshot_artifact(
 		decode_snapshot_file_with_identity(file_ops, snapshot_path, decision_mode)
 			.await
 			.map_err(|err| {
+				if err
+					.get_ref()
+					.is_some_and(|cause| cause.is::<UnsupportedControlFormat>())
+				{
+					return err;
+				}
 				Error::new(
 					ErrorKind::InvalidData,
 					format!(
@@ -11841,7 +11859,6 @@ async fn decode_snapshot_file_with_identity(
 	spawn_blocking_snapshot_io(move || {
 		let file = handle.try_clone()?;
 		decode_snapshot_reader_as(decision_mode, file)
-			.map_err(|err| Error::new(ErrorKind::InvalidData, err))
 	})
 	.await
 }
@@ -11984,63 +12001,66 @@ fn decode_snapshot_reader<R: Read>(reader: R) -> Result<(SnapshotHeader, SmState
 fn decode_snapshot_reader_with_identity<R: Read>(
 	reader: R,
 ) -> Result<(SnapshotHeader, SmState, [u8; 32], u64), String> {
-	decode_snapshot_reader_as(DecisionMode::Today, reader)
+	decode_snapshot_reader_as(DecisionMode::Today, reader).map_err(|err| err.to_string())
 }
 
 fn decode_snapshot_reader_as<R: Read>(
 	decision_mode: DecisionMode,
 	mut reader: R,
-) -> Result<(SnapshotHeader, SmState, [u8; 32], u64), String> {
+) -> std::io::Result<(SnapshotHeader, SmState, [u8; 32], u64)> {
+	let invalid = |message: String| Error::new(ErrorKind::InvalidData, message);
 	let mut header_bytes = [0u8; std::mem::size_of::<SnapshotHeader>()];
 	reader
 		.read_exact(&mut header_bytes)
-		.map_err(|err| format!("snapshot header read: {err}"))?;
+		.map_err(|err| invalid(format!("snapshot header read: {err}")))?;
 	let header: SnapshotHeader = *bytemuck::from_bytes(&header_bytes);
 	// Ahead of the digest check on purpose. A version this build does not know
 	// describes a body whose shape it cannot reason about, and a digest computed
 	// over bytes it cannot interpret would only dress up the confusion.
 	let required = decision_mode.snapshot_format();
 	if header.format_version > required {
-		return Err(format!(
+		return Err(invalid(format!(
 			"snapshot format version {} is newer than this build accepts (supported: {}..={}); \
 			 the artifact is intact but written by a different build, not corrupt",
 			header.format_version, PRE_VERSIONING_FORMAT, required
-		));
+		)));
 	}
 	// ADR 0697: a snapshot written before owner-qualified slab identity is
 	// refused before its body is decoded; no older shape is upconverted.
 	if header.format_version != required {
-		return Err(UnsupportedControlFormat {
-			artifact: "snapshot",
-			found: header.format_version,
-			required,
-		}
-		.to_string());
+		return Err(Error::new(
+			ErrorKind::InvalidData,
+			UnsupportedControlFormat {
+				artifact: "snapshot",
+				found: header.format_version,
+				required,
+			},
+		));
 	}
 	if header.cache_checkpoint_len != 0 {
-		return Err(format!(
+		return Err(invalid(format!(
 			"snapshot cache checkpoint len {} is not supported yet",
 			header.cache_checkpoint_len
-		));
+		)));
 	}
 	let mut body = Vec::new();
 	reader
 		.read_to_end(&mut body)
-		.map_err(|err| format!("snapshot body read: {err}"))?;
+		.map_err(|err| invalid(format!("snapshot body read: {err}")))?;
 	let blake3_hash = crate::hash::blake3::digest(&body);
 	let sha256_hash = crate::hash::sha256::digest(&body);
 	if header.state_sha256 != blake3_hash && header.state_sha256 != sha256_hash {
-		return Err(format!(
+		return Err(invalid(format!(
 			"snapshot body hash mismatch: expected {:02x?}, got blake3 {:02x?} or sha256 {:02x?}",
 			header.state_sha256, blake3_hash, sha256_hash
-		));
+		)));
 	}
 	// The digest matched, so the body is exactly what its writer produced, at
 	// the one version this build reads: a decode failure is a shape mismatch.
-	let state = decode_state_body(decision_mode, &body)?;
-	validate_slab_identity_state(&state)?;
-	slab_op_apply::validate_op_tables(&state)?;
-	slab_op_apply::validate_slab_terminal(&state)?;
+	let state = decode_state_body(decision_mode, &body).map_err(invalid)?;
+	validate_slab_identity_state(&state).map_err(invalid)?;
+	slab_op_apply::validate_op_tables(&state).map_err(invalid)?;
+	slab_op_apply::validate_slab_terminal(&state).map_err(invalid)?;
 	let mut artifact = control_artifact_hash::Context::new();
 	artifact.update(&header_bytes);
 	artifact.update(&body);
@@ -24747,25 +24767,25 @@ pub(crate) mod body_format_corpus {
 		include_str!("../../tests/fixtures/consensus_body/wal_v8_entries.txt");
 	const SNAPSHOT_V8_OUTGOING_MANIFEST: &str =
 		include_str!("../../tests/fixtures/consensus_body/snapshot_v8.txt");
-	const WAL_V21_MANIFEST: &str =
-		include_str!("../../tests/fixtures/consensus_body/wal_v21_entries.txt");
-	const SNAPSHOT_V21_MANIFEST: &str =
-		include_str!("../../tests/fixtures/consensus_body/snapshot_v21.txt");
+	const WAL_V38_MANIFEST: &str =
+		include_str!("../../tests/fixtures/consensus_body/wal_v38_entries.txt");
+	const SNAPSHOT_V38_MANIFEST: &str =
+		include_str!("../../tests/fixtures/consensus_body/snapshot_v38.txt");
 
 	#[test]
-	fn current_wal_v21_and_snapshot_v21_match_stored_goldens() {
-		let stored_wal = parse_manifest(WAL_V21_MANIFEST);
+	fn current_wal_v38_and_snapshot_v38_match_stored_goldens() {
+		let stored_wal = parse_manifest(WAL_V38_MANIFEST);
 		let corpus = wal_corpus();
 		assert_eq!(stored_wal.len(), corpus.len());
 		for (name, bytes) in corpus {
 			assert_eq!(
 				hex(&bytes),
 				hex(&stored_wal[name]),
-				"WAL v21 body moved for {name}; bump the format and add a refusal fixture"
+				"WAL v38 body moved for {name}; bump the format and add a refusal fixture"
 			);
 		}
 
-		let stored_snapshot = parse_manifest(SNAPSHOT_V21_MANIFEST);
+		let stored_snapshot = parse_manifest(SNAPSHOT_V38_MANIFEST);
 		let state = canonical_current_sm_state();
 		assert_eq!(
 			hex(&postcard::to_stdvec(&state).unwrap()),
@@ -24914,7 +24934,7 @@ pub(crate) mod body_format_corpus {
 		for (name, bytes) in wal_corpus() {
 			wal.push_str(&format!("{name}={}\n", hex(&bytes)));
 		}
-		std::fs::write(dir.join("wal_v21_entries.txt"), wal).unwrap();
+		std::fs::write(dir.join("wal_v38_entries.txt"), wal).unwrap();
 		let mut mutations = String::new();
 		for (name, mutation) in canonical_mutations() {
 			mutations.push_str(&format!(
@@ -24934,7 +24954,7 @@ pub(crate) mod body_format_corpus {
 			hex(&postcard::to_stdvec(&state).unwrap()),
 			hex(&postcard::to_stdvec(&entry).unwrap())
 		);
-		std::fs::write(dir.join("snapshot_v21.txt"), snapshot).unwrap();
+		std::fs::write(dir.join("snapshot_v38.txt"), snapshot).unwrap();
 		println!("manifests written to {}", dir.display());
 	}
 }
