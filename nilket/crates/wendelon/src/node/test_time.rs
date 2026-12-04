@@ -115,7 +115,15 @@ pub(crate) struct PassWake {
 	done: tokio::sync::Notify,
 	/// A one-shot hold the owner reaches right after finishing a pass (`after_pass`), so a
 	/// control can make a stop and a wake ready together before the owner's next `select!`.
-	hold: Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
+	hold: Mutex<Option<PassHold>>,
+}
+
+/// An armed hold. `ticket`, when set, is the request whose answering pass takes it (DC-315,
+/// Codex 01a2428f): a pass begun before that request leaves it armed.
+struct PassHold {
+	ticket: Option<u64>,
+	entered: Arc<tokio::sync::Semaphore>,
+	release: Arc<tokio::sync::Semaphore>,
 }
 
 impl PassWake {
@@ -203,14 +211,55 @@ impl PassWake {
 	) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
 		let entered = Arc::new(tokio::sync::Semaphore::new(0));
 		let release = Arc::new(tokio::sync::Semaphore::new(0));
-		*self.hold.lock().unwrap() = Some((entered.clone(), release.clone()));
+		*self.hold.lock().unwrap() = Some(PassHold {
+			ticket: None,
+			entered: entered.clone(),
+			release: release.clone(),
+		});
 		(entered, release)
 	}
 
-	/// The owner, after `finish`: waits at an armed hold, once.
+	/// Asks for one more pass and arms a one-shot hold that only a pass answering THIS request
+	/// takes. The ticket is issued and the hold installed under one acquisition of the lock
+	/// `after_pass` checks, so the answering pass, which begins after the ticket, cannot finish
+	/// before the hold is there; an older pass finishing later leaves it armed.
+	pub(crate) fn request_with_hold(
+		&self,
+	) -> (
+		u64,
+		Arc<tokio::sync::Semaphore>,
+		Arc<tokio::sync::Semaphore>,
+	) {
+		let entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		let ticket = {
+			let mut hold = self.hold.lock().unwrap();
+			let ticket = self.requested.fetch_add(1, Ordering::AcqRel) + 1;
+			*hold = Some(PassHold {
+				ticket: Some(ticket),
+				entered: entered.clone(),
+				release: release.clone(),
+			});
+			ticket
+		};
+		self.wake.notify_one();
+		(ticket, entered, release)
+	}
+
+	/// The owner, after `finish`: waits at an armed hold, once. A hold bound to a ticket is
+	/// taken only once that ticket is answered.
 	pub(crate) async fn after_pass(&self) {
-		let hold = self.hold.lock().unwrap().take();
-		if let Some((entered, release)) = hold {
+		let hold = {
+			let mut slot = self.hold.lock().unwrap();
+			match &*slot {
+				Some(hold) if hold.ticket.is_none_or(|ticket| self.answered(ticket)) => slot.take(),
+				_ => None,
+			}
+		};
+		if let Some(PassHold {
+			entered, release, ..
+		}) = hold
+		{
 			entered.add_permits(1);
 			let _ = release.acquire().await;
 		}
@@ -485,5 +534,121 @@ mod tests {
 		let again = time.clone().wakes(3);
 		assert!(Arc::ptr_eq(&first, &again));
 		assert!(!Arc::ptr_eq(&first, &time.wakes(2)));
+	}
+
+	/// The bound every control waits within, so a hold taken or missed in error fails promptly.
+	const HOLD_BOUND: Duration = Duration::from_secs(5);
+
+	/// The owner after a finished pass, as its own task: held there until released.
+	fn after_pass_task(wake: &Arc<PassWake>) -> tokio::task::JoinHandle<()> {
+		let wake = wake.clone();
+		tokio::spawn(async move { wake.after_pass().await })
+	}
+
+	/// The owner reached the hold within the bound; then released and joined.
+	async fn held_then_released(
+		owner: tokio::task::JoinHandle<()>,
+		entered: &tokio::sync::Semaphore,
+		release: &tokio::sync::Semaphore,
+	) {
+		tokio::time::timeout(HOLD_BOUND, entered.acquire())
+			.await
+			.expect("the owner reached the hold")
+			.unwrap()
+			.forget();
+		release.add_permits(1);
+		tokio::time::timeout(HOLD_BOUND, owner)
+			.await
+			.expect("the released owner continued")
+			.unwrap();
+	}
+
+	/// DC-315 C1, the witness of the gate's setup interleaving: an UNBOUND hold armed before
+	/// the first request is taken by a pass begun before that request, while the request is
+	/// still unanswered.
+	#[tokio::test]
+	async fn an_unbound_hold_is_taken_by_a_pass_begun_before_the_request() {
+		let wake = Arc::new(PassWake::default());
+		let older = wake.begin();
+		let (entered, release) = wake.hold_after_next_pass();
+		let first = wake.request();
+		wake.finish(older);
+		let owner = after_pass_task(&wake);
+		tokio::time::timeout(HOLD_BOUND, entered.acquire())
+			.await
+			.expect("the older pass took the unbound hold")
+			.unwrap()
+			.forget();
+		assert!(!wake.answered(first), "the held pass answered {first}");
+		release.add_permits(1);
+		tokio::time::timeout(HOLD_BOUND, owner)
+			.await
+			.expect("the released owner continued")
+			.unwrap();
+	}
+
+	/// DC-315 C2: a hold bound to a ticket is passed by a pass begun before the ticket, and
+	/// stays armed.
+	#[tokio::test]
+	async fn a_bound_hold_is_passed_by_a_pass_begun_before_its_ticket() {
+		let wake = Arc::new(PassWake::default());
+		let older = wake.begin();
+		let (first, entered, _release) = wake.request_with_hold();
+		wake.finish(older);
+		tokio::time::timeout(HOLD_BOUND, wake.after_pass())
+			.await
+			.expect("a pass begun before the ticket was held at the bound hold");
+		assert_eq!(entered.available_permits(), 0);
+		assert!(!wake.answered(first));
+		assert!(
+			wake.hold.lock().unwrap().is_some(),
+			"the bound hold stays armed"
+		);
+	}
+
+	/// DC-315 C3: after the older pass passes it by, the pass answering the ticket takes the
+	/// bound hold.
+	#[tokio::test]
+	async fn a_bound_hold_is_taken_by_the_pass_answering_its_ticket() {
+		let wake = Arc::new(PassWake::default());
+		let older = wake.begin();
+		let (first, entered, release) = wake.request_with_hold();
+		wake.finish(older);
+		tokio::time::timeout(HOLD_BOUND, wake.after_pass())
+			.await
+			.expect("the older pass was held");
+		let begun = wake.begin();
+		assert_eq!(begun, first);
+		wake.finish(begun);
+		let owner = after_pass_task(&wake);
+		held_then_released(owner, &entered, &release).await;
+		assert!(wake.answered(first));
+		assert!(wake.hold.lock().unwrap().is_none());
+	}
+
+	/// DC-315 C4 (Codex 01a2428f): a request made after the answering pass began does not move
+	/// the bound. The pass begins at the bound ticket, a plain request follows, and the pass
+	/// takes the hold with the ticket answered and the later request not.
+	#[tokio::test]
+	async fn a_later_request_does_not_move_a_bound_hold() {
+		let wake = Arc::new(PassWake::default());
+		let (first, entered, release) = wake.request_with_hold();
+		let begun = wake.begin();
+		assert_eq!(begun, first);
+		let later = wake.request();
+		wake.finish(begun);
+		let owner = after_pass_task(&wake);
+		tokio::time::timeout(HOLD_BOUND, entered.acquire())
+			.await
+			.expect("the answering pass took the bound hold")
+			.unwrap()
+			.forget();
+		assert!(wake.answered(first));
+		assert!(!wake.answered(later));
+		release.add_permits(1);
+		tokio::time::timeout(HOLD_BOUND, owner)
+			.await
+			.expect("the released owner continued")
+			.unwrap();
 	}
 }

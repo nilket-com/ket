@@ -7912,8 +7912,9 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 	let _ = cluster.leader().await;
 	let id = NODES[2];
 	let wakes = time.wakes(id);
-	let (entered, release) = wakes.maintenance.hold_after_next_pass();
-	let first = wakes.maintenance.request();
+	// DC-315 (Codex 01a2428f): the hold is bound to the first ticket, so a tick pass begun
+	// before it cannot take the hold.
+	let (first, entered, release) = wakes.maintenance.request_with_hold();
 	tokio::time::timeout(std::time::Duration::from_secs(30), entered.acquire())
 		.await
 		.expect("the owner reached the hold after a pass")
