@@ -82,7 +82,17 @@ impl SlabManager {
 		self.op_fence_trace_for_test().last_driver_error =
 			Some((Instant::now(), error.to_string()));
 	}
-	fn raw_op_fence(&self) -> bool {
+	pub(crate) async fn startup_receipt_rows_for_test(
+		&self,
+	) -> std::io::Result<Vec<(OpKey, bool)>> {
+		let loaded = self.require_op_index()?.load_op_intents().await?;
+		Ok(loaded
+			.iter()
+			.map(|op| (op.key(), op_needs_receipt(op)))
+			.collect())
+	}
+
+	pub(crate) fn raw_op_fence(&self) -> bool {
 		self.tier_authority
 			.unresolved_op_fence
 			.load(Ordering::Acquire)
@@ -349,4 +359,53 @@ pub(crate) async fn observe(
 		rows: history,
 		trace,
 	}
+}
+
+#[test]
+fn dc283_only_a_submittable_removal_with_a_recorded_file_supplies_its_owner() {
+	use crate::consensus::{
+		OwnerRef,
+		slab_ops::{GcRemove, RunIdentity, SlabCommand},
+	};
+	use crate::schema::{
+		ByteCount, CompactionJobId, CompactionLevelIndex, HybridTimestamp, RowCount, SlabId,
+	};
+	use crate::storage::index::{GcFileIdentity, OpProgress};
+	let owner = OwnerRef::for_test(38, 1);
+	let command = SlabCommand::GcRemove(GcRemove {
+		job_id: CompactionJobId::new(1),
+		slab: owner.slab(SlabId::new(17)),
+		expected_run: RunIdentity {
+			compaction_level: CompactionLevelIndex::L0,
+			size_bytes: ByteCount::new(8192),
+			row_count: RowCount::new(2),
+			min_row_hlc: HybridTimestamp {
+				physical_ms: 1,
+				logical: 0,
+				node_id: 38,
+			},
+			max_row_hlc: HybridTimestamp {
+				physical_ms: 1,
+				logical: 0,
+				node_id: 38,
+			},
+		},
+	});
+	let file = GcFileIdentity {
+		length: 8192,
+		digest: [0; 32],
+		revision: 2,
+		dev: 1,
+		ino: 3,
+	};
+	let phase = OpProgress::RunDropped(Some(file.clone()));
+	let classify =
+		|submitted, progress| StartupOpState::dropped_gc_owner(submitted, &command, progress);
+	assert_eq!(classify(true, Some(&phase)), Some(owner));
+	assert_eq!(classify(false, Some(&phase)), None);
+	assert_eq!(classify(true, Some(&OpProgress::RunDropped(None))), None);
+	assert_eq!(
+		classify(true, Some(&OpProgress::PurgeAuthorized(file))),
+		None
+	);
 }

@@ -81378,3 +81378,189 @@ async fn dc283_an_artificial_fence_without_a_receipt_row_is_inconclusive() {
 		Outcome::Incomplete("no row explains the bit".into())
 	);
 }
+
+// DC-283: use the same receipt-pending removal as the open-time witness, with
+// the driver under the control of the test. No background pass can settle it
+// before the helper first observes the obligation.
+async fn dc283_allocate_tier(
+	mgr: &SlabManager,
+) -> (
+	crate::consensus::slab_ops::OpKey,
+	crate::storage::index::OpOwnership,
+) {
+	use crate::consensus::slab_ops::{SlabCommand, TierOp};
+	let tier = owner_test_tier(mgr.owner_ref().unwrap(), SlabId::new(796));
+	let allocation = mgr
+		.require_op_index()
+		.unwrap()
+		.allocate_ops(
+			vec![SlabCommand::Tier(TierOp {
+				tier,
+				replaces: None,
+			})],
+			None,
+		)
+		.await
+		.unwrap();
+	(allocation.first.key(), allocation.ownership)
+}
+
+fn dc283_helper_task(
+	mgr: Arc<SlabManager>,
+	bound: Duration,
+) -> (
+	tokio::task::JoinHandle<Vec<CompactionJobId>>,
+	Arc<tokio::sync::Semaphore>,
+) {
+	let waiting = Arc::new(tokio::sync::Semaphore::new(0));
+	let notify = waiting.clone();
+	let task = tokio::spawn(async move {
+		crate::network::data_server::wait_for_startup_gc_obligations(
+			&mgr,
+			tokio::time::Instant::now() + bound,
+			|| notify.add_permits(1),
+		)
+		.await
+	});
+	(task, waiting)
+}
+
+async fn dc283_helper_failure(task: tokio::task::JoinHandle<Vec<CompactionJobId>>) -> String {
+	let error = task.await.expect_err("the helper must refuse this restart");
+	*error
+		.into_panic()
+		.downcast::<String>()
+		.expect("the helper's own diagnostic")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_waits_for_the_recorded_removal_to_clear() {
+	let gc = reopen_gc_at(GcStop::CompleteAppliedAnswerLost).await;
+	let row = gc.rows().await.remove(0);
+	let index = gc.mgr.require_op_index().unwrap();
+	let hold = index.try_acquire_ops(vec![row.key().op_seq]).unwrap();
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
+	tokio::time::timeout(Duration::from_secs(5), waiting.acquire())
+		.await
+		.expect("the actual helper entered Wait")
+		.unwrap()
+		.forget();
+	drop(hold);
+	gc.finish("DC-283 removal").await;
+	task.await.expect("helper observed clearance");
+	assert!(!gc.mgr.raw_op_fence() && gc.rows().await.is_empty());
+	gc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_names_the_held_removal_at_its_deadline() {
+	let gc = reopen_gc_at(GcStop::CompleteAppliedAnswerLost).await;
+	let row = gc.rows().await.remove(0);
+	let hold = gc
+		.mgr
+		.require_op_index()
+		.unwrap()
+		.try_acquire_ops(vec![row.key().op_seq])
+		.unwrap();
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_millis(500));
+	let text = dc283_helper_failure(task).await;
+	assert!(
+		waiting.available_permits() > 0,
+		"the helper must have waited: {text}"
+	);
+	assert!(text.starts_with("the startup GC obligations []: an obstruction outside the restart's GC obligations: readiness \"UnresolvedOpIntent\", pending false\n"), "{text}");
+	assert!(
+		text.contains(&format!("{:?}", row.key())) && text.contains("deadline"),
+		"{text}"
+	);
+	drop(hold);
+	gc.close().await;
+}
+
+#[tokio::test]
+async fn dc283_helper_refuses_a_tier_at_open_before_waiting() {
+	let (dirs, mgr, l2, _, _, _) = unpublished_drop_fixture_serving(1).await;
+	let tier = dc283_allocate_tier(&mgr).await.0;
+	let mgr = try_restart_tier_manager(mgr, &dirs, &l2).await.unwrap();
+	let hold = mgr
+		.require_op_index()
+		.unwrap()
+		.try_acquire_ops(vec![tier.op_seq])
+		.unwrap();
+	let (task, waiting) = dc283_helper_task(mgr, Duration::from_millis(500));
+	let text = dc283_helper_failure(task).await;
+	assert!(
+		text.contains(&format!("unsupported open-time contributor {tier:?}")),
+		"{text}"
+	);
+	assert!(waiting.available_permits() == 0, "{text}");
+	drop(hold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_refuses_a_mixed_open_witness_before_waiting() {
+	let gc = reopen_gc_at(GcStop::CompleteAppliedAnswerLost).await;
+	let removal = gc.rows().await.remove(0).key();
+	let tier = dc283_allocate_tier(&gc.mgr).await.0;
+	let gc = gc.reopen().await;
+	let open = gc.mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(
+		open.contributors
+			.iter()
+			.any(|r| r.key == removal && r.gc_remove_run_dropped == Some(removal.owner))
+	);
+	assert!(
+		open.contributors
+			.iter()
+			.any(|r| r.key == tier && r.gc_remove_run_dropped.is_none())
+	);
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_millis(500));
+	let text = dc283_helper_failure(task).await;
+	assert!(
+		text.contains(&format!("unsupported open-time contributor {tier:?}")),
+		"{text}"
+	);
+	assert!(waiting.available_permits() == 0, "{text}");
+	gc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_refuses_a_new_qualifying_key_after_open() {
+	let gc = reopen_gc_at(GcStop::CompleteAppliedAnswerLost).await;
+	let row = gc.rows().await.remove(0);
+	let hold = gc
+		.mgr
+		.require_op_index()
+		.unwrap()
+		.try_acquire_ops(vec![row.key().op_seq])
+		.unwrap();
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(3));
+	tokio::time::timeout(Duration::from_secs(2), waiting.acquire())
+		.await
+		.expect("first Wait precedes the stranger")
+		.unwrap()
+		.forget();
+	let tier = dc283_allocate_tier(&gc.mgr).await;
+	let text = dc283_helper_failure(task).await;
+	assert!(
+		text.contains(&format!("new receipt obligation {:?}", tier.0)),
+		"{text}"
+	);
+	drop(tier);
+	drop(hold);
+	gc.close().await;
+}
+
+#[tokio::test]
+async fn dc283_without_an_open_receipt_obligation_the_seed_only_rule_still_decides() {
+	let (dirs, mgr, l2, _, _, _) = unpublished_drop_fixture_serving(1).await;
+	let mgr = try_restart_tier_manager(mgr, &dirs, &l2).await.unwrap();
+	let open = mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(!open.fenced && open.contributors.is_empty());
+	// A subsequent operation is outside the empty open-time obligation set.
+	let tier = dc283_allocate_tier(&mgr).await;
+	let (task, waiting) = dc283_helper_task(mgr, Duration::from_secs(3));
+	assert!(task.await.unwrap().is_empty());
+	assert_eq!(waiting.available_permits(), 0);
+	drop(tier);
+}

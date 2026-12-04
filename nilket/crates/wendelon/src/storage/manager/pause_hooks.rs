@@ -856,6 +856,7 @@ pub(crate) struct StartupLsmSeed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StartupOpState {
 	pub(crate) key: crate::consensus::slab_ops::OpKey,
+	pub(crate) gc_remove_run_dropped: Option<crate::consensus::OwnerRef>,
 	/// The command's variant, with its job and slab where it has them.
 	pub(crate) command: String,
 	/// `Reserved` or `Submittable`.
@@ -865,6 +866,21 @@ pub(crate) struct StartupOpState {
 }
 
 impl StartupOpState {
+	fn dropped_gc_owner(
+		submittable: bool,
+		command: &crate::consensus::slab_ops::SlabCommand,
+		progress: Option<&crate::storage::index::OpProgress>,
+	) -> Option<crate::consensus::OwnerRef> {
+		use crate::consensus::slab_ops::SlabCommand;
+		use crate::storage::index::OpProgress;
+		match (submittable, command, progress) {
+			(true, SlabCommand::GcRemove(r), Some(OpProgress::RunDropped(Some(_)))) => {
+				Some(r.slab.owner())
+			}
+			_ => None,
+		}
+	}
+
 	pub(super) fn of(op: &crate::storage::index::LoadedOp) -> Self {
 		use crate::consensus::slab_ops::SlabCommand;
 		use crate::storage::index::LoadedOp;
@@ -893,6 +909,11 @@ impl StartupOpState {
 		};
 		Self {
 			key: op.key(),
+			gc_remove_run_dropped: Self::dropped_gc_owner(
+				matches!(op, LoadedOp::Submittable(_)),
+				op.command(),
+				op.progress(),
+			),
 			command,
 			state,
 			progress: format!("{:?}", op.progress()),

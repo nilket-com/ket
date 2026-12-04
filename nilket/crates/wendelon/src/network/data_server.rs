@@ -16112,8 +16112,9 @@ fn format_bytes_hex(bytes: &[u8]) -> String {
 // ============================================================
 //  TESTS
 // ============================================================
-
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::table_query_capture::{QueryHold, QueryPoint, TableQueryCapture};
+#[cfg(test)]
+pub(crate) use tests::wait_for_startup_gc_obligations;

@@ -19060,11 +19060,12 @@ fn accepted_by_deadline(
 /// the GC-lifecycle steps the restart left (named from open's immutable seed record) to be
 /// resolved by the ordinary scheduled resolver. An unsupported seed, a new obstruction or the
 /// deadline fails, with what was seen.
-async fn wait_for_startup_gc_obligations(
-	node: &WendelonNode,
+pub(crate) async fn wait_for_startup_gc_obligations(
+	slab: &std::sync::Arc<SlabManager>,
 	deadline: tokio::time::Instant,
+	mut on_wait: impl FnMut(),
 ) -> Vec<crate::schema::CompactionJobId> {
-	let seeds = node.slab.startup_lsm_seed_for_test();
+	let seeds = slab.startup_lsm_seed_for_test();
 	if let Some(unsupported) = seeds.iter().find(|seed| {
 		!supported_startup_gc_shape(
 			seed.kind,
@@ -19080,59 +19081,133 @@ async fn wait_for_startup_gc_obligations(
 		panic!("an unsupported startup seed, not waited on: {unsupported:?}");
 	}
 	let named: Vec<_> = seeds.iter().map(|seed| seed.job).collect();
+	let open = slab
+		.startup_op_fence_witness_for_test()
+		.expect("missing open-time operation fence witness");
+	let own = slab.owner_ref().expect("reopened store identity");
+	let mut admitted = Vec::new();
+	let mut refused = None;
+	for row in &open.contributors {
+		let linked = open.seed_linked_ops.iter().any(|seed| seed.op == row.key);
+		if !open.fenced
+			|| !op_fence::admitted_removal(own, row.key, row.gc_remove_run_dropped, linked)
+		{
+			refused = Some(row.key);
+			break;
+		}
+		admitted.push(row.key);
+	}
+	let mut first_failure = None;
+	let mut last_rows = None;
 	loop {
-		let scopes = node.slab.lsm_install_unresolved_for_test();
-		let durable_named: Vec<_> =
-			tokio::time::timeout_at(deadline, node.slab.durable_index_snapshot_for_test())
+		// Keep the seed-only path's read order. The wider sample starts with
+		// readiness, which may still report the fence cleared by a later read.
+		let early = (!admitted.is_empty())
+			.then(|| (slab.tier_authority_readiness_reason(), slab.raw_op_fence()));
+		let scopes = slab.lsm_install_unresolved_for_test();
+		let snapshot =
+			tokio::time::timeout_at(deadline, slab.durable_index_snapshot_for_test()).await;
+		let durable_named: Vec<_> = snapshot
+			.as_ref()
+			.map(|s| {
+				s.lsm_install_intents
+					.iter()
+					.map(|intent| intent.commit.job_id)
+					.filter(|job| named.contains(job))
+					.collect()
+			})
+			.unwrap_or_default();
+		let (readiness, bit) =
+			early.unwrap_or_else(|| (slab.tier_authority_readiness_reason(), false));
+		let original =
+			startup_gc_obligation_step(&named, &scopes, &durable_named, readiness.as_deref());
+		if let StartupObligation::Fail(why) = &original {
+			first_failure
+				.get_or_insert_with(|| format!("the startup GC obligations {named:?}: {why}"));
+		}
+		let verdict = if let Some(other) = refused {
+			StartupObligation::Fail(format!("unsupported open-time contributor {other:?}"))
+		} else if snapshot.is_err() {
+			StartupObligation::Fail("no durable snapshot by the deadline".into())
+		} else if admitted.is_empty() {
+			original
+		} else {
+			let rows = match tokio::time::timeout_at(deadline, slab.startup_receipt_rows_for_test())
 				.await
-				.unwrap_or_else(|_| {
-					panic!("the startup GC obligations {named:?}: no snapshot by the deadline")
-				})
-				.lsm_install_intents
-				.iter()
-				.map(|intent| intent.commit.job_id)
-				.filter(|job| named.contains(job))
-				.collect();
-		let readiness = node.slab.tier_authority_readiness_reason();
-		match startup_gc_obligation_step(&named, &scopes, &durable_named, readiness.as_deref()) {
-			StartupObligation::Done => {
-				accepted_by_deadline(tokio::time::Instant::now(), deadline)
-					.unwrap_or_else(|why| panic!("{why}: {named:?}"));
-				return named;
+			{
+				Ok(Ok(rows)) if tokio::time::Instant::now() <= deadline => Ok(rows),
+				Ok(Err(error)) => Err(error.to_string()),
+				_ => Err("receipt rows not read by the deadline".into()),
+			};
+			let outcome = op_fence::removal_step(
+				&admitted,
+				&rows,
+				bit,
+				&named,
+				&scopes,
+				&durable_named,
+				readiness.as_deref(),
+			);
+			if let Ok(loaded) = rows {
+				last_rows = Some(loaded);
 			}
-			StartupObligation::Fail(why) => {
-				let message = format!("the startup GC obligations {named:?}: {why}");
-				if readiness.as_deref() == Some("UnresolvedOpIntent") {
-					let started = tokio::time::Instant::now();
-					let slab = node.slab.clone();
-					op_fence::fail_with_observation(
-						message,
-						started,
-						deadline,
-						move |checkpoint| async move {
-							crate::storage::manager::fence_tests::observe(
-								&slab,
-								started,
-								deadline,
-								Some(&checkpoint),
-							)
-							.await
-							.to_string()
-						},
-					)
-					.await;
+			outcome
+		};
+		let why = match verdict {
+			StartupObligation::Done => {
+				match accepted_by_deadline(tokio::time::Instant::now(), deadline) {
+					Ok(()) => return named,
+					Err(why) => why,
 				}
-				panic!("{message}")
 			}
 			StartupObligation::Wait => {
-				assert!(
-					tokio::time::Instant::now() < deadline,
-					"the startup GC obligations {named:?} were not resolved by the deadline: \
-					 scopes {scopes:?}, durable {durable_named:?}, readiness {readiness:?}"
-				);
-				tokio::time::sleep(Duration::from_millis(100)).await;
+				if tokio::time::Instant::now() < deadline {
+					on_wait();
+					tokio::time::sleep_until(
+						deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+					)
+					.await;
+					if tokio::time::Instant::now() < deadline {
+						continue;
+					}
+				}
+				format!(
+					"not resolved by the deadline: scopes {scopes:?}, durable {durable_named:?}, readiness {readiness:?}"
+				)
 			}
+			StartupObligation::Fail(why) => why,
+		};
+		let mut message = format!("the startup GC obligations {named:?}: {why}");
+		if !admitted.is_empty() || refused.is_some() {
+			let first = first_failure.unwrap_or_else(|| message.clone());
+			message = format!(
+				"{first}\n{why}; admitted {admitted:?}; last loaded receipt rows {last_rows:?}"
+			);
 		}
+		if readiness.as_deref() == Some("UnresolvedOpIntent")
+			|| !admitted.is_empty()
+			|| refused.is_some()
+		{
+			let started = tokio::time::Instant::now();
+			let slab = slab.clone();
+			op_fence::fail_with_observation(
+				message,
+				started,
+				deadline,
+				move |checkpoint| async move {
+					crate::storage::manager::fence_tests::observe(
+						&slab,
+						started,
+						deadline,
+						Some(&checkpoint),
+					)
+					.await
+					.to_string()
+				},
+			)
+			.await;
+		}
+		panic!("{message}");
 	}
 }
 
@@ -19902,7 +19977,7 @@ async fn compaction_workflow(stage: std::sync::Arc<std::sync::Mutex<String>>) {
 	// DC-259: the restart can leave a GC-lifecycle step for the ordinary resolver; the first
 	// query waits only for those named steps, read only, within the workflow's bound.
 	enter("startup GC obligations".to_owned());
-	wait_for_startup_gc_obligations(&reopened, polls_end).await;
+	wait_for_startup_gc_obligations(&reopened.slab, polls_end, || {}).await;
 	enter("query after the restart".to_owned());
 	assert_eq!(
 		all_rows_through_the_query_path(&reopened, &descriptor, as_of).await,
