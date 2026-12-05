@@ -548,32 +548,15 @@ fn attribute_status(
 			},
 			"terminal read check",
 		),
-		// Stall-site diagnostic: a clock's status is attributed to an expiry of that status
-		// observed in this invocation; with none, the account is as before.
+		// Stall-site diagnostic: a clock's status is attributed to the one expiry of that
+		// status observed in this invocation before its terminal, and only when no reader
+		// refusal competes with it; with no such expiry, the account is as before.
 		ResponsePath::Planned
 			if observations.iter().any(|observation| {
 				matches!(observation, Observation::ClockExpired { status: expired, .. } if *expired == status)
 			}) =>
 		{
-			only(
-				&|observation| match observation {
-					Observation::ClockExpired {
-						site,
-						check,
-						status: expired,
-						clock,
-						since_progress_ms,
-						progress_marks,
-						limit_ms,
-					} if *expired == status => Some(format!(
-						"{check:?} at {site}, {clock:?}, {since_progress_ms} ms elapsed since the \
-						 last progress mark, {progress_marks} progress marks{}",
-						limit_ms.map_or(String::new(), |limit| format!(", limit {limit} ms"))
-					)),
-					_ => None,
-				},
-				"clock expiry",
-			)
+			clock_expiry_cause(observations, status, path)
 		}
 		ResponsePath::Planned => only(
 			&|observation| match observation {
@@ -588,6 +571,67 @@ fn attribute_status(
 			path,
 			by: format!("{path:?}"),
 		},
+	}
+}
+
+/// Stall-site diagnostic: the cause of a planned terminal of a clock's `status`. An expiry
+/// observed after the terminal, a second expiry, or a reader refusal in the same invocation
+/// leaves the account Unknown.
+fn clock_expiry_cause(
+	observations: &[Observation],
+	status: ReadStatus,
+	path: ResponsePath,
+) -> Attribution {
+	use Attribution::{Cause, Unknown};
+	let sent_at = observations
+		.iter()
+		.position(|observation| matches!(observation, Observation::Sent { .. }));
+	let expiries: Vec<(usize, String)> = observations
+		.iter()
+		.enumerate()
+		.filter_map(|(at, observation)| match observation {
+			Observation::ClockExpired {
+				site,
+				check,
+				status: expired,
+				clock,
+				since_progress_ms,
+				progress_marks,
+				limit_ms,
+			} if *expired == status => Some((
+				at,
+				format!(
+					"{check:?} at {site}, {clock:?}, {since_progress_ms} ms elapsed since the last \
+					 progress mark, {progress_marks} progress marks{}",
+					limit_ms.map_or(String::new(), |limit| format!(", limit {limit} ms"))
+				),
+			)),
+			_ => None,
+		})
+		.collect();
+	let refusals = observations
+		.iter()
+		.filter(|observation| matches!(observation, Observation::Refusal { .. }))
+		.count();
+	if refusals > 0 {
+		return Unknown(format!(
+			"{path:?} wrote {status:?}; {} clock expiries and {refusals} refusals compete",
+			expiries.len()
+		));
+	}
+	match (expiries.as_slice(), sent_at) {
+		([(at, by)], Some(sent)) if *at < sent => Cause {
+			path,
+			by: by.clone(),
+		},
+		([(at, _)], _) => Unknown(format!(
+			"{path:?} wrote {status:?}, but its only clock expiry (observation {at}) was not \
+			 observed before the terminal"
+		)),
+		(many, _) => Unknown(format!(
+			"{path:?} wrote {status:?}; {} clock expiries observed",
+			many.len()
+		)),
 	}
 }
 
@@ -855,7 +899,8 @@ fn only_the_sealed_leaderless_cut_permits_a_fresh_completed_query() {
 }
 
 /// Stall-site diagnostic: a planned 17 or 18 is attributed to the one clock expiry of that
-/// status in the invocation; none, two, or one of the other status leave it unknown.
+/// status observed before the terminal; none, two, one of the other status, one observed
+/// only after the terminal, or one beside a reader refusal leave it unknown.
 #[test]
 fn a_clock_expiry_is_attributed_only_to_its_own_status() {
 	use Attribution::{Cause, Unknown};
@@ -919,6 +964,23 @@ fn a_clock_expiry_is_attributed_only_to_its_own_status() {
 	)));
 	assert!(unknown(attribute(
 		&[timed.clone(), timed.clone(), planned(stalled)],
+		Some(&client(stalled))
+	)));
+	// An expiry observed only after the terminal does not account for it.
+	assert!(unknown(attribute(
+		&[planned(stalled), timed.clone()],
+		Some(&client(stalled))
+	)));
+	// A reader refusal competing with the expiry withholds a unique clock cause.
+	assert!(unknown(attribute(
+		&[
+			timed.clone(),
+			Observation::Refusal {
+				line: 1220,
+				refusal: "Transient(\"no cut\")".into(),
+			},
+			planned(stalled),
+		],
 		Some(&client(stalled))
 	)));
 }

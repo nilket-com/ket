@@ -514,7 +514,7 @@ impl WendelonDataServer {
 								delete_capture::stalled(
 									self.local_node.id,
 									Some(key),
-									"lineage closed",
+									"recorded holder is not this signer, or its lineage is closed",
 									|| {
 										format!(
 											"holder {holder:?}, this signer {:?}, lineage open {open}",
@@ -610,6 +610,13 @@ impl WendelonDataServer {
 							}
 						}
 					};
+					// Stall-site diagnostic: the proposal's variant, for its stall report.
+					#[cfg(test)]
+					let proposal_kind = format!("{proposal:?}")
+						.split([' ', '{', '('])
+						.next()
+						.unwrap_or_default()
+						.to_owned();
 					match bounded(deadline, proposals.propose(proposal)).await {
 						// Whatever it answers, the record decides.
 						Some(ProposalResponse::Applied { .. }) => proposed = true,
@@ -618,8 +625,8 @@ impl WendelonDataServer {
 							delete_capture::stalled(
 								self.local_node.id,
 								Some(key),
-								"reserve not Applied",
-								|| format!("{_unapplied:?}"),
+								"proposal not applied",
+								|| format!("{proposal_kind} answered {_unapplied:?}"),
 							);
 							return stalled;
 						}
@@ -972,8 +979,13 @@ impl WendelonDataServer {
 				delete_capture::stalled(
 					self.local_node.id,
 					None,
-					"redirect: no lease holder",
-					|| format!("route for position {position}: {_unrouted:?}"),
+					"redirect: no route to another node",
+					|| {
+						format!(
+							"route for position {position}: {_unrouted:?} (this node {})",
+							self.local_node.id
+						)
+					},
 				);
 				DeleteSettled::Indeterminate(WriteStatus::WRITE_STALLED)
 			}

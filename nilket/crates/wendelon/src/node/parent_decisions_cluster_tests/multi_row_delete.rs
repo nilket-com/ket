@@ -817,6 +817,7 @@ async fn a_captured_delete_records_its_stall_site_branch_node_and_key() {
 		reason,
 		serving_node,
 		key: observed,
+		scoped_key,
 	} = first
 	else {
 		panic!("then the stall: {report}");
@@ -825,6 +826,7 @@ async fn a_captured_delete_records_its_stall_site_branch_node_and_key() {
 	assert!(reason.contains("collapsed to ()"), "{report}");
 	assert_eq!(*serving_node, entry, "{report}");
 	assert_eq!(*observed, Some(key), "{report}");
+	assert_eq!(*scoped_key, key, "{report}");
 	assert!(names_a_delete_stall_site(site), "{report}");
 	assert!(!recorded(&cluster, key).await, "nothing recorded");
 }

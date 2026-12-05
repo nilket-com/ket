@@ -26,8 +26,10 @@ pub(crate) enum DeleteObservation {
 		branch: &'static str,
 		reason: String,
 		serving_node: u32,
-		/// `None` only where the statement's key is not in hand (the redirect).
+		/// `None` only where the statement's key is not in hand at the site (the redirect).
 		key: Option<ParentKey>,
+		/// The key of the statement the scope was armed for, recorded at every site.
+		scoped_key: ParentKey,
 	},
 	/// An `evaluate_delete` step that failed; its caller collapses the cause to `()` and
 	/// then records its own stall.
@@ -117,6 +119,7 @@ pub(crate) fn stalled(
 			reason: reason(),
 			serving_node,
 			key,
+			scoped_key: capture.key,
 		})
 	});
 }
