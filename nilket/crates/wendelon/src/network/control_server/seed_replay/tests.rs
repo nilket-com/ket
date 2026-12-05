@@ -19,6 +19,7 @@ use crate::consensus::MigrationComplete;
 use crate::consensus::raft_storage::SmState;
 use crate::network::transport::{EpochCapabilityResolver, TransportProvider};
 use crate::node::{NoDialTransportProvider, NodeBootstrapConfig, WendelonNode};
+use openraft::storage::RaftLogReader;
 
 /// The restored-replacement fixture's replication factor.
 const REPLICATION_FACTOR: usize = 3;
@@ -797,6 +798,34 @@ fn ledger_delta(before: &SmState, after: &SmState) -> String {
 	format!("added {added:?}; removed {removed:?}; changed {changed:?}")
 }
 
+/// The pinned late collision: the last 1→2 seed in sorted-id order on the quiet
+/// node (rf 3, membership {1} → {1, 2}).
+const LATE_COLLISION_ID: u64 = 18_082_749_945_015_079_470;
+
+/// Each log entry by index and kind; an AdvanceEpoch with its edge.
+fn describe_entries(
+	entries: &[openraft::Entry<crate::consensus::core::WendelonTypeConfig>],
+) -> Vec<String> {
+	entries
+		.iter()
+		.map(|entry| {
+			let kind = match &entry.payload {
+				openraft::EntryPayload::Blank => "Blank".to_owned(),
+				openraft::EntryPayload::Membership(_) => "Membership".to_owned(),
+				openraft::EntryPayload::Normal(WendelonRequest::AdvanceEpoch(record)) => {
+					format!("AdvanceEpoch {}→{}", record.from.epoch, record.to.epoch)
+				}
+				openraft::EntryPayload::Normal(request) => format!("{request:?}")
+					.split(['(', ' ', '{'])
+					.next()
+					.unwrap_or_default()
+					.to_owned(),
+			};
+			format!("{}: {kind}", entry.log_id.index)
+		})
+		.collect()
+}
+
 /// An epoch edge whose derived seed batch collides with the ledger on its LAST
 /// candidate (sorted-id order, the order admission checks them) is refused as
 /// a whole. The collision is placed with the test hook: an entry under the id
@@ -804,15 +833,34 @@ fn ledger_delta(before: &SmState, after: &SmState) -> String {
 /// then applied through the real producer (`advance_membership_epoch`, which
 /// commits AdvanceEpoch through Raft).
 ///
-/// Intended behaviour: the producer returns the refusal; the whole domain state
-/// (every state machine field but `last_applied_log_id`: epoch history, ledger,
-/// recorded Raft membership and the rest) equals the state before the entry;
-/// the refused entry still advances `last_applied_log_id`; the visible epoch is
+/// Intended behaviour: the producer returns the refusal, naming the colliding
+/// id; the whole domain state (every state machine field but
+/// `last_applied_log_id`: epoch history, ledger, recorded Raft membership,
+/// E_safe watermarks and the rest) equals the state before the entry; the
+/// refused entry still advances `last_applied_log_id`; the visible epoch is
 /// unchanged.
+///
+/// The comparison is bound to the one AdvanceEpoch entry. The node's two
+/// runtime Finalize producers (the CDC locality heartbeat, which commits a
+/// heartbeat Finalize per quiet primary locality each interval, and the
+/// pending-finalization reconciler) are stopped and drained first, and the
+/// applied interval between the two snapshots is read back from the Raft log
+/// and must hold exactly that AdvanceEpoch.
 #[tokio::test]
 async fn an_epoch_edge_whose_last_derived_seed_collides_is_refused_with_the_domain_state_unchanged()
 {
 	let (_dir, node) = bootstrap_quiet_node("edge-late-collision").await;
+	node.handles.cdc_locality_heartbeat.abort();
+	node.handles.pending_finalization_reconciler.abort();
+	// Drain: a proposal either producer queued before it stopped is appended
+	// ahead of this barrier and applied before the wait below returns.
+	node.raft.ensure_linearizable().await.unwrap();
+	let appended = node.raft.metrics().borrow().last_log_index.unwrap_or(0);
+	node.raft
+		.wait(Some(std::time::Duration::from_secs(30)))
+		.applied_index_at_least(Some(appended), "drain the stopped producers")
+		.await
+		.unwrap();
 	let producer = control_view(&node, node.epoch_tx.clone(), node.epoch_tx.subscribe());
 	let node_one = node.epoch_tx.borrow().peers[&n(1)].clone();
 	let genesis = node.state_machine.state_snapshot().await;
@@ -841,6 +889,10 @@ async fn an_epoch_edge_whose_last_derived_seed_collides_is_refused_with_the_doma
 		ids.len()
 	);
 	let last_id = *ids.last().unwrap();
+	assert_eq!(
+		last_id, LATE_COLLISION_ID,
+		"premise: the last 1→2 seed in sorted-id order is the pinned id"
+	);
 	let derivation_position = batch
 		.iter()
 		.position(|seed| seed.entry.migration_id == last_id)
@@ -873,6 +925,14 @@ async fn an_epoch_edge_whose_last_derived_seed_collides_is_refused_with_the_doma
 	let after = node.state_machine.state_snapshot().await;
 	let changed = differing_domain_fields(&before, &after);
 	let visible_epoch = node.epoch_tx.borrow().epoch;
+	let before_index = before.last_applied_log_id.map_or(0, |id| id.index);
+	let after_index = after.last_applied_log_id.map_or(0, |id| id.index);
+	let mut reader = node.log_store.clone();
+	let interval = reader
+		.try_get_log_entries(before_index + 1..=after_index)
+		.await
+		.unwrap();
+	let whole_log = reader.try_get_log_entries(1..=after_index).await.unwrap();
 	let record = format!(
 		"advance_membership_epoch 1→2: {result:?}\n\
 		 derived batch: {} seeds; colliding id {last_id} is last in sorted-id order \
@@ -884,6 +944,8 @@ async fn an_epoch_edge_whose_last_derived_seed_collides_is_refused_with_the_doma
 		 epoch history after:  {:?}\n\
 		 ledger: {}\n\
 		 last_applied_log_id: {:?} -> {:?}\n\
+		 applied interval: {:?}\n\
+		 whole log: {:?}\n\
 		 visible epoch: {visible_epoch}",
 		batch.len(),
 		batch.len(),
@@ -892,10 +954,29 @@ async fn an_epoch_edge_whose_last_derived_seed_collides_is_refused_with_the_doma
 		ledger_delta(&before, &after),
 		before.last_applied_log_id,
 		after.last_applied_log_id,
+		describe_entries(&interval),
+		describe_entries(&whole_log),
 	);
 	assert!(
-		result.is_err(),
-		"the producer must return the refusal\n{record}"
+		matches!(
+			interval.as_slice(),
+			[entry] if matches!(
+				&entry.payload,
+				openraft::EntryPayload::Normal(WendelonRequest::AdvanceEpoch(edge))
+					if edge.from.epoch == 1 && edge.to.epoch == 2
+			)
+		),
+		"premise: the applied interval between the snapshots is exactly the 1→2 \
+		 AdvanceEpoch\n{record}"
+	);
+	// On this base the refusal is the producer's InvalidData, whose text names
+	// the id. Once the reducer refuses the edge, the typed
+	// `MigrationIdCollision { migration_id }` response is required instead.
+	assert!(
+		result
+			.as_ref()
+			.is_err_and(|error| error.to_string().contains(&LATE_COLLISION_ID.to_string())),
+		"the producer must return the refusal, naming colliding id {LATE_COLLISION_ID}\n{record}"
 	);
 	assert!(
 		changed.is_empty(),

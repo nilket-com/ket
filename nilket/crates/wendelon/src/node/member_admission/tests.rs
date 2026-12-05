@@ -238,11 +238,42 @@ fn digest_delta(
 	delta
 }
 
+/// The store's numbered control WAL segments (`control.wal.<index>.seg`) that
+/// are regular files, with their lengths.
+fn control_wal_segments(root: &Path) -> Vec<(String, u64)> {
+	let mut segments: Vec<(String, u64)> = std::fs::read_dir(root)
+		.unwrap()
+		.map(|entry| entry.unwrap())
+		.filter_map(|entry| {
+			let name = entry.file_name().into_string().ok()?;
+			let digits = name.strip_prefix("control.wal.")?.strip_suffix(".seg")?;
+			let metadata = std::fs::symlink_metadata(entry.path()).unwrap();
+			if !digits.is_empty()
+				&& digits.bytes().all(|b| b.is_ascii_digit())
+				&& metadata.file_type().is_file()
+			{
+				Some((name.clone(), metadata.len()))
+			} else {
+				None
+			}
+		})
+		.collect();
+	segments.sort();
+	segments
+}
+
 /// A member of an rf 3 ring is stopped cleanly and reopened on the same store
-/// configured with rf 2. Intended behaviour: the reopen is refused before any
-/// mutable recovery, and every store artifact (control WAL, vote, snapshot,
-/// storage index, slabs and the rest; all but [`OWNERSHIP_BOOKKEEPING`]) keeps
-/// its bytes. Positive control: the same store then reopens with rf 3.
+/// configured with rf 2. Intended behaviour: the reopen is refused with the
+/// ring replication factor mismatch specifically (not any startup error),
+/// before any mutable recovery; every store artifact (control WAL segments,
+/// vote, storage index, slabs and the rest; all but [`OWNERSHIP_BOOKKEEPING`])
+/// keeps its bytes; and the clean-shutdown record is kept, so the next start is
+/// still clean. Positive control: the same store then reopens with rf 3 and
+/// closes cleanly.
+///
+/// If the rf 2 reopen starts (as it may before the fix), its orderly close is
+/// inside the digest interval, so the digest delta then cannot separate what
+/// the start wrote from what the close wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_reopened_with_another_replication_factor_is_refused_with_its_store_unchanged() {
 	let dir = crate::test_support::TestDir::new("member-admission-reopen-rf");
@@ -258,67 +289,85 @@ async fn a_member_reopened_with_another_replication_factor_is_refused_with_its_s
 		"premise: the rf {CLUSTER_RF} ring recorded its genesis edge"
 	);
 	node.shutdown().await.unwrap();
+	let clean_record = |dir: &Path| std::fs::read(dir.join("CLEAN_SHUTDOWN")).ok();
+	let clean_before = clean_record(&dir);
 	assert!(
-		dir.join("CLEAN_SHUTDOWN").exists(),
+		clean_before.is_some(),
 		"premise: the member stopped cleanly"
 	);
-	let before = store_digest(&dir);
+	let segments = control_wal_segments(&dir);
 	assert!(
-		before.keys().any(|path| path.as_os_str() == "control.wal"),
-		"premise: the store holds its control WAL; digest {before:?}"
+		segments.iter().any(|(_, len)| *len > 0),
+		"premise: the store holds a populated, regular numbered control WAL segment; \
+		 segments {segments:?}"
 	);
+	let before = store_digest(&dir);
 
 	let mut other = cfg.clone();
 	other.rf = OTHER_RF;
-	let (mismatched_refused, mismatched) =
-		match tokio::time::timeout(BOUND, WendelonNode::bootstrap_single_node(other))
-			.await
-			.expect("the rf 2 reopen completes within its bound")
-		{
-			Ok(node) => (
-				false,
-				format!(
-					"started; its clean close then returned {:?}",
-					node.shutdown().await
-				),
+	let mismatched = tokio::time::timeout(BOUND, WendelonNode::bootstrap_single_node(other))
+		.await
+		.expect("the rf 2 reopen completes within its bound");
+	let (mismatched_refusal, mismatched) = match mismatched {
+		Ok(node) => (
+			None,
+			format!(
+				"started; its clean close then returned {:?}",
+				node.shutdown().await
 			),
-			Err(error) => (true, format!("refused: kind {:?}: {error}", error.kind())),
-		};
-	let clean_record_after_mismatch = dir.join("CLEAN_SHUTDOWN").exists();
+		),
+		Err(error) => {
+			let text = format!("refused: kind {:?}: {error}", error.kind());
+			(Some(error), text)
+		}
+	};
+	let clean_after = clean_record(&dir);
 	let after = store_digest(&dir);
 	let delta = digest_delta(&before, &after);
 
-	let (matching_started, matching) =
-		match tokio::time::timeout(BOUND, WendelonNode::bootstrap_single_node(cfg))
-			.await
-			.expect("the rf 3 reopen completes within its bound")
-		{
-			Ok(node) => (
-				true,
-				format!(
-					"started; its clean close returned {:?}",
-					node.shutdown().await
-				),
-			),
-			Err(error) => (false, format!("refused: kind {:?}: {error}", error.kind())),
-		};
+	let matching = tokio::time::timeout(BOUND, WendelonNode::bootstrap_single_node(cfg))
+		.await
+		.expect("the rf 3 reopen completes within its bound");
+	let (matching_closed, matching) = match matching {
+		Ok(node) => {
+			let close = node.shutdown().await;
+			(
+				close.is_ok(),
+				format!("started; its clean close returned {close:?}"),
+			)
+		}
+		Err(error) => (false, format!("refused: kind {:?}: {error}", error.kind())),
+	};
 	let record = format!(
-		"rf {OTHER_RF} reopen of an rf {CLUSTER_RF} store: {mismatched}\n\
-		 store entries changed by it (excluding {OWNERSHIP_BOOKKEEPING:?}): {delta:#?}\n\
-		 clean-shutdown record present after it: {clean_record_after_mismatch}\n\
+		"control WAL segments before: {segments:?}\n\
+		 rf {OTHER_RF} reopen of an rf {CLUSTER_RF} store: {mismatched}\n\
+		 store entries changed across it (excluding {OWNERSHIP_BOOKKEEPING:?}): {delta:#?}\n\
+		 clean-shutdown record: before {clean_before:?}, after {clean_after:?}\n\
 		 then rf {CLUSTER_RF} reopen: {matching}"
 	);
+	// The plan names the refusal `RingReplicationFactorMismatch { configured,
+	// recorded }`. Until that type exists the refusal is matched by its name in
+	// the error text; the implementation replaces this with a typed check of the
+	// error's cause.
 	assert!(
-		mismatched_refused,
-		"a reopen with another replication factor must be refused\n{record}"
+		mismatched_refusal
+			.as_ref()
+			.is_some_and(|error| error.to_string().contains("RingReplicationFactorMismatch")),
+		"a reopen with another replication factor must be refused as a ring \
+		 replication factor mismatch\n{record}"
 	);
 	assert!(
 		delta.is_empty(),
 		"the refused reopen leaves every store artifact's bytes unchanged\n{record}"
 	);
+	assert_eq!(
+		clean_after, clean_before,
+		"the refused reopen keeps the clean-shutdown record\n{record}"
+	);
 	assert!(
-		matching_started,
-		"positive control: the store reopens with its own replication factor\n{record}"
+		matching_closed,
+		"positive control: the store reopens with its own replication factor and closes \
+		 cleanly\n{record}"
 	);
 }
 
