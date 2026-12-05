@@ -8,6 +8,11 @@
 //! The bootstrap selector (`select_bootstrap_epoch`) runs the same comparison
 //! over the latest edge of a recovered state, and its controls share the
 //! fixture. Today mode only: ParentDecisions skips the live comparison.
+//!
+//! Two edge-admission controls share the quiet node: an edge whose derived
+//! batch collides with the ledger on its last candidate, refused as a whole;
+//! and the producer's duplicate fast path on a member configured with another
+//! ring replication factor.
 
 use super::*;
 use crate::consensus::MigrationComplete;
@@ -42,6 +47,17 @@ fn control_view(
 	epoch_tx: watch::Sender<Arc<MembershipEpoch>>,
 	epoch_rx: watch::Receiver<Arc<MembershipEpoch>>,
 ) -> WendelonControlServer {
+	control_view_with_replication_factor(node, epoch_tx, epoch_rx, REPLICATION_FACTOR as u32)
+}
+
+/// [`control_view`] whose control server is configured with
+/// `replication_factor`, as a member configured with that ring RF holds it.
+fn control_view_with_replication_factor(
+	node: &WendelonNode,
+	epoch_tx: watch::Sender<Arc<MembershipEpoch>>,
+	epoch_rx: watch::Receiver<Arc<MembershipEpoch>>,
+	replication_factor: u32,
+) -> WendelonControlServer {
 	let resolver = Arc::new(EpochCapabilityResolver::new(epoch_rx.clone()));
 	let mut providers: HashMap<TransportTier, Arc<dyn TransportProvider>> = HashMap::new();
 	providers.insert(
@@ -63,7 +79,7 @@ fn control_view(
 		epoch_rx,
 		factory,
 		node.pool.clone(),
-		REPLICATION_FACTOR as u32,
+		replication_factor,
 		crate::node::LEASE_TTL_MS,
 		node.audit_sink.clone(),
 	)
@@ -571,10 +587,14 @@ async fn bootstrap_selector_returns_the_latest_epoch_over_an_untouched_latest_ed
 	node.shutdown().await.unwrap();
 }
 
-/// The latest edge's entry is completed directly: its logical owner commits
-/// MigrationComplete through Raft for a 4→5 seed. The completed entry is the
-/// unchained 4→5 entry (no upstream link) with the lowest range start; its id
-/// is recorded in the message. Intended behaviour: the selector still returns
+/// The pinned directly completed latest-edge entry: the unchained 4→5 entry
+/// over [`DIRECTLY_COMPLETED_RANGE`], owned by replacement node 4.
+const DIRECTLY_COMPLETED_ID: u64 = 7_003_007_240_141_632_515;
+const DIRECTLY_COMPLETED_RANGE: (u64, u64) = (1_291_848_899_651_641_690, 1_454_563_632_565_281_735);
+
+/// The latest edge's entry is completed directly: its logical owner (node 4)
+/// commits MigrationComplete through Raft for the pinned unchained 4→5 seed
+/// [`DIRECTLY_COMPLETED_ID`]. Intended behaviour: the selector still returns
 /// epoch 5, since the edge's seeds are durable.
 ///
 /// A selector refusal here establishes a bootstrap-path defect at the selector
@@ -585,17 +605,39 @@ async fn bootstrap_selector_returns_the_latest_epoch_after_a_latest_edge_entry_c
 	let (_dir, node, producer) =
 		restored_replacement_ledger("bootstrap-selector-latest-completed").await;
 	let seeded = node.state_machine.state_snapshot().await;
+	let (range_start, range_end) = DIRECTLY_COMPLETED_RANGE;
+	assert_eq!(
+		DIRECTLY_COMPLETED_ID,
+		deterministic_migration_id(5, range_start, range_end),
+		"premise: the pinned id is the 4→5 derivation of the pinned range"
+	);
 	let completed = seeded
 		.migrations
-		.values()
-		.filter(|entry| entry.to_epoch == 5 && entry.upstream_migration_id.is_none())
-		.min_by_key(|entry| entry.range_start)
+		.get(&DIRECTLY_COMPLETED_ID)
 		.cloned()
-		.expect("premise: the latest edge seeds an unchained entry");
+		.unwrap_or_else(|| {
+			panic!("premise: the producer seeded the pinned 4→5 entry {DIRECTLY_COMPLETED_ID}")
+		});
 	assert_eq!(
-		(completed.from_epoch, completed.state),
-		(4, MigrationState::Pending),
-		"premise: the chosen entry is a pending 4→5 seed\n{completed:?}"
+		(
+			completed.from_epoch,
+			completed.to_epoch,
+			completed.range_start,
+			completed.range_end,
+			completed.logical_owner,
+			completed.upstream_migration_id,
+			completed.state,
+		),
+		(
+			4,
+			5,
+			range_start,
+			range_end,
+			n(4),
+			None,
+			MigrationState::Pending,
+		),
+		"premise: the pinned entry is a pending, unchained 4→5 seed owned by node 4\n{completed:?}"
 	);
 	drop(seeded);
 
@@ -649,6 +691,303 @@ async fn bootstrap_selector_returns_the_latest_epoch_after_a_completion_rewrites
 		),
 	);
 
+	drop(producer);
+	node.shutdown().await.unwrap();
+}
+
+/// Names of the state machine fields in which `after` differs from `before`,
+/// every field but the Raft bookkeeping position `last_applied_log_id`. Map
+/// fields compare by content (`HashMap` equality ignores iteration order). The
+/// destructuring is exhaustive, so a new field must be placed here.
+fn differing_domain_fields(before: &SmState, after: &SmState) -> Vec<&'static str> {
+	let SmState {
+		last_applied_log_id: _,
+		last_membership,
+		epoch_history,
+		leases,
+		e_safe_watermarks,
+		last_e_safe_index,
+		tiered_slabs,
+		incarnations,
+		op_tables,
+		slab_terminal,
+		migrations,
+		tombstones,
+		tenants,
+		tenant_keysets,
+		revoked_actor_keys,
+		table_schemas,
+		logical_types,
+		secondary_indexes,
+		table_lifecycle,
+		table_drop_fences,
+		table_drop_outcomes,
+		ctas_sagas,
+		materialization_certificates,
+		table_drop_tombstones,
+		table_drop_reclaim_debts,
+		decisions,
+		root_check,
+		pd_finalize_indices,
+	} = before;
+	let mut fields = Vec::new();
+	macro_rules! compare {
+		($($field:ident),* $(,)?) => {
+			$(
+				if *$field != after.$field {
+					fields.push(stringify!($field));
+				}
+			)*
+		};
+	}
+	compare!(
+		last_membership,
+		epoch_history,
+		leases,
+		e_safe_watermarks,
+		last_e_safe_index,
+		tiered_slabs,
+		incarnations,
+		op_tables,
+		slab_terminal,
+		migrations,
+		tombstones,
+		tenants,
+		tenant_keysets,
+		revoked_actor_keys,
+		table_schemas,
+		logical_types,
+		secondary_indexes,
+		table_lifecycle,
+		table_drop_fences,
+		table_drop_outcomes,
+		ctas_sagas,
+		materialization_certificates,
+		table_drop_tombstones,
+		table_drop_reclaim_debts,
+		decisions,
+		root_check,
+		pd_finalize_indices,
+	);
+	fields
+}
+
+/// The ledger ids added, removed and changed between two states, in sorted
+/// order.
+fn ledger_delta(before: &SmState, after: &SmState) -> String {
+	let before: BTreeMap<u64, &MigrationLedgerEntry> =
+		before.migrations.iter().map(|(id, e)| (*id, e)).collect();
+	let after: BTreeMap<u64, &MigrationLedgerEntry> =
+		after.migrations.iter().map(|(id, e)| (*id, e)).collect();
+	let added: Vec<u64> = after
+		.keys()
+		.filter(|id| !before.contains_key(id))
+		.copied()
+		.collect();
+	let removed: Vec<u64> = before
+		.keys()
+		.filter(|id| !after.contains_key(id))
+		.copied()
+		.collect();
+	let changed: Vec<u64> = before
+		.iter()
+		.filter(|(id, entry)| after.get(id).is_some_and(|now| now != *entry))
+		.map(|(id, _)| *id)
+		.collect();
+	format!("added {added:?}; removed {removed:?}; changed {changed:?}")
+}
+
+/// An epoch edge whose derived seed batch collides with the ledger on its LAST
+/// candidate (sorted-id order, the order admission checks them) is refused as
+/// a whole. The collision is placed with the test hook: an entry under the id
+/// the last derived seed takes, with a different logical owner. The edge is
+/// then applied through the real producer (`advance_membership_epoch`, which
+/// commits AdvanceEpoch through Raft).
+///
+/// Intended behaviour: the producer returns the refusal; the whole domain state
+/// (every state machine field but `last_applied_log_id`: epoch history, ledger,
+/// recorded Raft membership and the rest) equals the state before the entry;
+/// the refused entry still advances `last_applied_log_id`; the visible epoch is
+/// unchanged.
+#[tokio::test]
+async fn an_epoch_edge_whose_last_derived_seed_collides_is_refused_with_the_domain_state_unchanged()
+{
+	let (_dir, node) = bootstrap_quiet_node("edge-late-collision").await;
+	let producer = control_view(&node, node.epoch_tx.clone(), node.epoch_tx.subscribe());
+	let node_one = node.epoch_tx.borrow().peers[&n(1)].clone();
+	let genesis = node.state_machine.state_snapshot().await;
+	assert_eq!(
+		(
+			genesis.epoch_history.keys().next_back().copied(),
+			node.epoch_tx.borrow().epoch,
+			genesis.migrations.len(),
+		),
+		(Some(1), 1, 0),
+		"premise: epoch 1 is the latest recorded and visible epoch, and the ledger is empty"
+	);
+	let next = members(2, &node_one, &[2]);
+	let batch = build_seed_batch(
+		&membership_from_epoch_config(&genesis.epoch_history[&1]),
+		&next,
+		REPLICATION_FACTOR,
+		&genesis,
+	)
+	.unwrap();
+	let ids: BTreeSet<u64> = batch.iter().map(|seed| seed.entry.migration_id).collect();
+	assert!(
+		batch.len() >= 2 && ids.len() == batch.len(),
+		"premise: the 1→2 edge derives at least two seeds with distinct ids; {} seeds, {} ids",
+		batch.len(),
+		ids.len()
+	);
+	let last_id = *ids.last().unwrap();
+	let derivation_position = batch
+		.iter()
+		.position(|seed| seed.entry.migration_id == last_id)
+		.unwrap();
+	let derived = batch[derivation_position].entry.clone();
+	let mut colliding = derived.clone();
+	colliding.logical_owner = if derived.logical_owner == n(1) {
+		n(2)
+	} else {
+		n(1)
+	};
+	assert_eq!(
+		differing_fields(&colliding, &derived),
+		vec!["logical_owner"],
+		"premise: the colliding entry differs from the derived seed only in its logical owner"
+	);
+	drop(genesis);
+
+	node.state_machine
+		.seed_migration_for_test(colliding.clone())
+		.await;
+	let before = node.state_machine.state_snapshot().await;
+	assert_eq!(
+		before.migrations,
+		HashMap::from([(last_id, colliding.clone())]),
+		"premise: the ledger holds exactly the colliding entry"
+	);
+
+	let result = producer.advance_membership_epoch(next).await;
+	let after = node.state_machine.state_snapshot().await;
+	let changed = differing_domain_fields(&before, &after);
+	let visible_epoch = node.epoch_tx.borrow().epoch;
+	let record = format!(
+		"advance_membership_epoch 1→2: {result:?}\n\
+		 derived batch: {} seeds; colliding id {last_id} is last in sorted-id order \
+		 (position {derivation_position} of {} in derivation order)\n\
+		 colliding entry: {colliding:?}\n\
+		 derived seed:    {derived:?}\n\
+		 domain fields changed: {changed:?}\n\
+		 epoch history before: {:?}\n\
+		 epoch history after:  {:?}\n\
+		 ledger: {}\n\
+		 last_applied_log_id: {:?} -> {:?}\n\
+		 visible epoch: {visible_epoch}",
+		batch.len(),
+		batch.len(),
+		before.epoch_history.keys().collect::<Vec<_>>(),
+		after.epoch_history.keys().collect::<Vec<_>>(),
+		ledger_delta(&before, &after),
+		before.last_applied_log_id,
+		after.last_applied_log_id,
+	);
+	assert!(
+		result.is_err(),
+		"the producer must return the refusal\n{record}"
+	);
+	assert!(
+		changed.is_empty(),
+		"the refused edge must leave the whole domain state as it was\n{record}"
+	);
+	assert!(
+		after.last_applied_log_id > before.last_applied_log_id,
+		"the refused entry still advances last_applied_log_id\n{record}"
+	);
+	assert_eq!(
+		visible_epoch, 1,
+		"the refused edge publishes nothing\n{record}"
+	);
+
+	drop(producer);
+	node.shutdown().await.unwrap();
+}
+
+/// The producer's duplicate fast path (`commit_epoch_transition_locked` finds
+/// the edge already recorded and returns before any Raft write) on a member
+/// configured with a ring replication factor other than the cluster's. The
+/// cluster forms and records 1→2 with rf 3; a control server over the same Raft
+/// and state machine, configured with rf 2, then commits the same edge.
+///
+/// Intended behaviour: the rf 2 member is refused (a replication factor
+/// mismatch), not confirmed, and nothing is written to Raft. Positive control:
+/// the same call from an rf 3 control server returns `Ok` with no Raft write.
+#[tokio::test]
+async fn a_recorded_edge_is_not_confirmed_to_a_member_configured_with_another_replication_factor() {
+	let (_dir, node) = bootstrap_quiet_node("edge-duplicate-rf-mismatch").await;
+	let producer = control_view(&node, node.epoch_tx.clone(), node.epoch_tx.subscribe());
+	let node_one = node.epoch_tx.borrow().peers[&n(1)].clone();
+	let next = members(2, &node_one, &[2]);
+	producer
+		.advance_membership_epoch(next.clone())
+		.await
+		.unwrap();
+	let history = node.state_machine.state_snapshot().await.epoch_history;
+	assert_eq!(
+		(
+			history.get(&2),
+			history.keys().next_back().copied(),
+			node.epoch_tx.borrow().epoch
+		),
+		(Some(&epoch_config_from_membership(&next)), Some(2), 2),
+		"premise: the 1→2 edge is recorded, latest and visible"
+	);
+	let from = membership_from_epoch_config(&history[&1]);
+	let raft_position = || async {
+		let last_log_index = node.raft.metrics().borrow().last_log_index;
+		(
+			last_log_index,
+			node.state_machine.last_applied_log_index().await,
+		)
+	};
+	let view = |replication_factor: u32| {
+		let (epoch_tx, epoch_rx) = watch::channel(Arc::new(next.clone()));
+		control_view_with_replication_factor(&node, epoch_tx, epoch_rx, replication_factor)
+	};
+
+	let matching = view(REPLICATION_FACTOR as u32);
+	let position_before = raft_position().await;
+	let confirmed = matching.commit_epoch_transition_locked(&from, &next).await;
+	let position_after = raft_position().await;
+	assert!(
+		confirmed.is_ok() && position_after == position_before,
+		"positive control: the rf {REPLICATION_FACTOR} member is confirmed with no Raft write; \
+		 {confirmed:?}, (last log index, last applied) {position_before:?} -> {position_after:?}"
+	);
+
+	let mismatched_rf = REPLICATION_FACTOR as u32 - 1;
+	let mismatched = view(mismatched_rf);
+	let result = mismatched
+		.commit_epoch_transition_locked(&from, &next)
+		.await;
+	let position_after_mismatch = raft_position().await;
+	let record = format!(
+		"commit_epoch_transition_locked 1→2 on an rf {mismatched_rf} member of an rf \
+		 {REPLICATION_FACTOR} cluster: {result:?}\n\
+		 (last log index, last applied): {position_after:?} -> {position_after_mismatch:?}"
+	);
+	assert!(
+		result.is_err(),
+		"a member configured with another replication factor must be refused\n{record}"
+	);
+	assert_eq!(
+		position_after_mismatch, position_after,
+		"the refusal writes nothing to Raft\n{record}"
+	);
+
+	drop(mismatched);
+	drop(matching);
 	drop(producer);
 	node.shutdown().await.unwrap();
 }

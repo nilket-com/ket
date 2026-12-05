@@ -8394,3 +8394,7 @@ mod tenant_kek_publication_tests;
 #[cfg(test)]
 #[path = "node/parent_decisions_cluster_tests.rs"]
 mod parent_decisions_cluster_tests;
+
+#[cfg(test)]
+#[path = "node/member_admission/tests.rs"]
+mod member_admission_tests;
