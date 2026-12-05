@@ -5,10 +5,13 @@
 //! `build_seed_batch` committed as SeedMigration), the real reducer
 //! (MigrationComplete through Raft) and the real replay path
 //! (`reconcile_pending_epoch` on a control view whose visible epoch lags).
-//! Today mode only: ParentDecisions skips the comparison.
+//! The bootstrap selector (`select_bootstrap_epoch`) runs the same comparison
+//! over the latest edge of a recovered state, and its controls share the
+//! fixture. Today mode only: ParentDecisions skips the live comparison.
 
 use super::*;
 use crate::consensus::MigrationComplete;
+use crate::consensus::raft_storage::SmState;
 use crate::network::transport::{EpochCapabilityResolver, TransportProvider};
 use crate::node::{NoDialTransportProvider, NodeBootstrapConfig, WendelonNode};
 
@@ -183,21 +186,26 @@ fn seed_comparison_report(
 	report
 }
 
+/// The pinned descendant: the 4→5 entry over
+/// [`ADVANCED_DESCENDANT_RANGE`], owned by replacement node 4.
+const ADVANCED_DESCENDANT_ID: u64 = 13_126_950_735_716_632_712;
+const ADVANCED_DESCENDANT_RANGE: (u64, u64) = (40_975_770_837_942_145, 44_706_428_780_052_792);
+/// The pinned predecessor: the pending 3→4 entry, owned by node 1, from which
+/// [`ADVANCED_DESCENDANT_ID`] chains.
+const COMPLETED_PREDECESSOR_ID: u64 = 3_878_075_480_008_519_902;
+
 /// The restored-replacement shape, deterministically: membership {1} → {1,2} →
 /// {1,2,3} → {1,2} (node 3 removed) → {1,2,4} (replacement node 4), rf 3, each
-/// edge seeded by the real producer. A 4→5 entry is seeded while its 3→4
-/// predecessor is pending, so it chains from it. The predecessor's logical
-/// owner then commits MigrationComplete through Raft, and the reducer rewrites
-/// the descendant's sources and upstream. That ordering is deliberate here; on
-/// a live cluster nothing orders the leader's sweeper against a joiner's replay.
-///
-/// A member whose visible epoch is 4 then replays the historical 4→5 edge
-/// through `reconcile_pending_epoch`. Intended behaviour: the replay succeeds
-/// and the stored, advanced entry is preserved unchanged. The completion is of
-/// the PREDECESSOR (3→4) entry, not a direct completion of the 4→5 entry.
-#[tokio::test]
-async fn replay_of_a_historical_edge_preserves_an_entry_advanced_by_its_predecessors_completion() {
-	let (_dir, node) = bootstrap_quiet_node("seed-replay-advanced-entry").await;
+/// edge seeded by the real producer. The producer view is returned so that it
+/// lives as long as the test.
+async fn restored_replacement_ledger(
+	tag: &str,
+) -> (
+	crate::test_support::TestDir,
+	WendelonNode,
+	WendelonControlServer,
+) {
+	let (dir, node) = bootstrap_quiet_node(tag).await;
 	let producer = control_view(&node, node.epoch_tx.clone(), node.epoch_tx.subscribe());
 	let node_one = node.epoch_tx.borrow().peers[&n(1)].clone();
 	for (epoch, others) in [
@@ -211,46 +219,103 @@ async fn replay_of_a_historical_edge_preserves_an_entry_advanced_by_its_predeces
 			.await
 			.unwrap_or_else(|error| panic!("advance to epoch {epoch}: {error}"));
 	}
-	assert_eq!(node.epoch_tx.borrow().epoch, 5);
+	assert_eq!(
+		node.epoch_tx.borrow().epoch,
+		5,
+		"premise: epoch 5 is visible"
+	);
+	(dir, node, producer)
+}
 
-	// The target: a 4→5 entry chained to a pending 3→4 predecessor, preferring
-	// one owned by the leader (node 1), as only the leader's sweeper completes.
-	let seeded = node.state_machine.state_snapshot().await;
-	let mut chained: Vec<(MigrationLedgerEntry, MigrationLedgerEntry)> = seeded
+/// The pinned descendant and predecessor as the producer seeded them. Fails
+/// loudly if the fixture no longer produces that exact pair.
+fn pinned_chain(seeded: &SmState) -> (MigrationLedgerEntry, MigrationLedgerEntry) {
+	let (range_start, range_end) = ADVANCED_DESCENDANT_RANGE;
+	assert_eq!(
+		ADVANCED_DESCENDANT_ID,
+		deterministic_migration_id(5, range_start, range_end),
+		"premise: the pinned id is the 4→5 derivation of the pinned range"
+	);
+	let target = seeded
 		.migrations
-		.values()
-		.filter(|entry| entry.to_epoch == 5)
-		.filter_map(|entry| {
-			let upstream = seeded.migrations.get(&entry.upstream_migration_id?)?;
-			(upstream.to_epoch == 4 && upstream.state == MigrationState::Pending)
-				.then(|| (entry.clone(), upstream.clone()))
-		})
-		.collect();
-	chained.sort_by_key(|(entry, upstream)| (upstream.logical_owner.id != 1, entry.range_start));
-	let (target, predecessor) = chained
-		.first()
+		.get(&ADVANCED_DESCENDANT_ID)
 		.cloned()
-		.expect("premise: a 4→5 entry chains from a pending 3→4 predecessor");
-	drop(seeded);
+		.unwrap_or_else(|| {
+			panic!("premise: the producer seeded the pinned 4→5 entry {ADVANCED_DESCENDANT_ID}")
+		});
+	assert_eq!(
+		(
+			target.from_epoch,
+			target.to_epoch,
+			target.range_start,
+			target.range_end,
+			target.logical_owner,
+			target.upstream_migration_id,
+			target.state,
+		),
+		(
+			4,
+			5,
+			range_start,
+			range_end,
+			n(4),
+			Some(COMPLETED_PREDECESSOR_ID),
+			MigrationState::Pending,
+		),
+		"premise: the pinned 4→5 entry, owned by node 4, chains from the pinned predecessor\n{target:?}"
+	);
+	let predecessor = seeded
+		.migrations
+		.get(&COMPLETED_PREDECESSOR_ID)
+		.cloned()
+		.unwrap_or_else(|| {
+			panic!("premise: the producer seeded the pinned 3→4 entry {COMPLETED_PREDECESSOR_ID}")
+		});
+	assert_eq!(
+		(
+			predecessor.from_epoch,
+			predecessor.to_epoch,
+			predecessor.logical_owner,
+			predecessor.state,
+		),
+		(3, 4, n(1), MigrationState::Pending),
+		"premise: the pinned 3→4 predecessor is pending and owned by node 1\n{predecessor:?}"
+	);
+	assert!(
+		predecessor.range_start <= target.range_end && target.range_start <= predecessor.range_end,
+		"premise: the predecessor's range overlaps the descendant's\n\
+		 predecessor: {predecessor:?}\n  descendant: {target:?}"
+	);
+	(target, predecessor)
+}
 
-	let completed_by = predecessor.logical_owner;
+/// Commit the real MigrationComplete for `entry` through Raft, by its logical
+/// owner.
+async fn complete_through_raft(node: &WendelonNode, entry: &MigrationLedgerEntry) {
+	let completed_by = entry.logical_owner;
 	node.raft
 		.client_write(WendelonRequest::MigrationComplete(MigrationComplete {
-			migration_id: predecessor.migration_id,
-			range_start: predecessor.range_start,
-			range_end: predecessor.range_end,
-			to_epoch: predecessor.to_epoch,
+			migration_id: entry.migration_id,
+			range_start: entry.range_start,
+			range_end: entry.range_end,
+			to_epoch: entry.to_epoch,
 			completed_by,
 			completed_at_hlc: HybridTimestamp {
 				physical_ms: 1_000,
 				logical: 0,
 				node_id: completed_by.id,
 			},
-			migration_hlc_floor: predecessor.migration_hlc_floor,
+			migration_hlc_floor: entry.migration_hlc_floor,
 		}))
 		.await
 		.unwrap();
+}
 
+/// Complete the pinned predecessor and return the descendant as the reducer
+/// rewrote it: sources collapsed onto node 1, upstream cleared.
+async fn complete_pinned_predecessor(node: &WendelonNode) -> MigrationLedgerEntry {
+	let (target, predecessor) = pinned_chain(&node.state_machine.state_snapshot().await);
+	complete_through_raft(node, &predecessor).await;
 	let advanced = node.state_machine.state_snapshot().await;
 	assert_eq!(
 		advanced.migrations[&predecessor.migration_id].state,
@@ -264,12 +329,31 @@ async fn replay_of_a_historical_edge_preserves_an_entry_advanced_by_its_predeces
 			stored_target.upstream_migration_id,
 			stored_target.source_replicas.clone()
 		),
-		(MigrationState::Pending, None, vec![completed_by]),
+		(MigrationState::Pending, None, vec![n(1)]),
 		"premise: the reducer advanced the descendant onto the completed predecessor"
 	);
+	stored_target
+}
+
+/// A 4→5 entry is seeded while its 3→4 predecessor is pending, so it chains
+/// from it; both are pinned by id. The predecessor's logical owner (node 1)
+/// then commits MigrationComplete through Raft, and the reducer rewrites the
+/// descendant's sources and upstream. That ordering is deliberate here; on a
+/// live cluster nothing orders the leader's sweeper against a joiner's replay.
+///
+/// A member whose visible epoch is 4 then replays the historical 4→5 edge
+/// through `reconcile_pending_epoch`. Intended behaviour: the replay succeeds
+/// and the stored, advanced entry is preserved unchanged. The completion is of
+/// the PREDECESSOR (3→4) entry, not a direct completion of the 4→5 entry.
+#[tokio::test]
+async fn replay_of_a_historical_edge_preserves_an_entry_advanced_by_its_predecessors_completion() {
+	let (_dir, node, producer) = restored_replacement_ledger("seed-replay-advanced-entry").await;
+	let stored_target = complete_pinned_predecessor(&node).await;
+
+	let advanced = node.state_machine.state_snapshot().await;
 	let history = advanced.epoch_history.clone();
 	let stored_before = advanced.migrations.clone();
-	// The same derivation the replay performs, kept for the record.
+	// The same derivation the replay performs.
 	let rederived = build_seed_batch(
 		&membership_from_epoch_config(&history[&4]),
 		&membership_from_epoch_config(&history[&5]),
@@ -278,6 +362,38 @@ async fn replay_of_a_historical_edge_preserves_an_entry_advanced_by_its_predeces
 	)
 	.unwrap();
 	drop(advanced);
+	let target_seed = rederived
+		.iter()
+		.find(|seed| seed.entry.migration_id == ADVANCED_DESCENDANT_ID)
+		.map(|seed| &seed.entry);
+	let record = |replay: &str| {
+		format!(
+			"replay of the 4→5 edge from visible epoch 4: {replay}\n\
+			 completed predecessor (3→4, by node 1): id {COMPLETED_PREDECESSOR_ID}\n\
+			 target id {ADVANCED_DESCENDANT_ID}\n  stored:     {stored_target:?}\n  \
+			 re-derived: {target_seed:?}\n  differing fields: {:?}\n\
+			 every re-derived 4→5 seed against the advanced ledger:\n{}",
+			target_seed.map(|seed| differing_fields(&stored_target, seed)),
+			seed_comparison_report(&rederived, &stored_before),
+		)
+	};
+	let seed = target_seed.unwrap_or_else(|| {
+		panic!(
+			"premise: the re-derivation yields the pinned id\n{}",
+			record("not yet run")
+		)
+	});
+	assert_eq!(
+		(
+			differing_fields(&stored_target, seed),
+			stored_target.source_replicas.clone(),
+			seed.source_replicas.clone(),
+		),
+		(vec!["source_replicas"], vec![n(1)], vec![n(1), n(2)]),
+		"premise: the stored and re-derived entries differ only in source_replicas, \
+		 [1] stored against [1, 2] re-derived\n{}",
+		record("not yet run")
+	);
 
 	let (replaying, visible) = lagging_view(&node, &history, 4);
 	let replay = replaying.reconcile_pending_epoch().await;
@@ -286,25 +402,9 @@ async fn replay_of_a_historical_edge_preserves_an_entry_advanced_by_its_predeces
 		.state_snapshot()
 		.await
 		.migrations
-		.get(&target.migration_id)
+		.get(&ADVANCED_DESCENDANT_ID)
 		.cloned();
-
-	let target_seed = rederived
-		.iter()
-		.find(|seed| seed.entry.migration_id == target.migration_id)
-		.map(|seed| &seed.entry);
-	let record = format!(
-		"replay of the 4→5 edge from visible epoch 4: {replay:?}\n\
-		 completed predecessor (3→4, by node {}): id {}\n\
-		 target id {}\n  stored:     {stored_target:?}\n  re-derived: {target_seed:?}\n  \
-		 differing fields: {:?}\n\
-		 every re-derived 4→5 seed against the advanced ledger:\n{}",
-		completed_by.id,
-		predecessor.migration_id,
-		target.migration_id,
-		target_seed.map(|seed| differing_fields(&stored_target, seed)),
-		seed_comparison_report(&rederived, &stored_before),
-	);
+	let record = record(&format!("{replay:?}"));
 	assert!(replay.is_ok(), "the replay must succeed\n{record}");
 	assert_eq!(
 		stored_after.as_ref(),
@@ -390,5 +490,165 @@ async fn replay_of_a_historical_edge_refuses_a_stored_entry_with_another_owner()
 	);
 
 	drop(replaying);
+	node.shutdown().await.unwrap();
+}
+
+/// `select_bootstrap_epoch` as node bootstrap calls it: over the recovered
+/// state machine snapshot, with the node's replication factor. The history is
+/// non-empty, so the fallback (a fresh store's single-node genesis) is never
+/// consulted; genesis epoch 1 stands in for it.
+fn select_on_recovered_state(snapshot: &SmState) -> std::io::Result<MembershipEpoch> {
+	let fallback = membership_from_epoch_config(&snapshot.epoch_history[&1]);
+	select_bootstrap_epoch(snapshot, &fallback, REPLICATION_FACTOR)
+}
+
+/// Asserts the selector returned the latest epoch (5). The message records the
+/// selector's outcome and every re-derived 4→5 seed against the recovered
+/// ledger, with the fields in which each differs.
+fn assert_selects_latest(
+	snapshot: &SmState,
+	selected: std::io::Result<MembershipEpoch>,
+	context: &str,
+) {
+	let rederived = build_seed_batch(
+		&membership_from_epoch_config(&snapshot.epoch_history[&4]),
+		&membership_from_epoch_config(&snapshot.epoch_history[&5]),
+		REPLICATION_FACTOR,
+		snapshot,
+	);
+	let record = format!(
+		"{context}\n\
+		 select_bootstrap_epoch over the latest edge 4→5: {:?}\n\
+		 every re-derived 4→5 seed against the recovered ledger:\n{}",
+		selected.as_ref().map(|epoch| epoch.epoch),
+		match rederived {
+			Ok(batch) => seed_comparison_report(&batch, &snapshot.migrations),
+			Err(error) => format!("  the re-derivation failed: {error}\n"),
+		}
+	);
+	let selected =
+		selected.unwrap_or_else(|_| panic!("the selector must return the latest epoch\n{record}"));
+	let latest = membership_from_epoch_config(&snapshot.epoch_history[&5]);
+	assert!(
+		selected.epoch == 5 && membership_eq(&selected, &latest),
+		"the selector must return the latest epoch, got epoch {}\n{record}",
+		selected.epoch
+	);
+}
+
+/// Positive control for the bootstrap selector: every latest-edge (4→5) seed is
+/// stored exactly as the producer wrote it, so the selector returns epoch 5.
+///
+/// A selector refusal in this group establishes a bootstrap-path defect at the
+/// selector (node bootstrap propagates it through `?`). It is NOT an observed
+/// same-store restart: no node is reopened here.
+#[tokio::test]
+async fn bootstrap_selector_returns_the_latest_epoch_over_an_untouched_latest_edge() {
+	let (_dir, node, producer) = restored_replacement_ledger("bootstrap-selector-untouched").await;
+	let recovered = node.state_machine.state_snapshot().await;
+	assert!(
+		recovered
+			.migrations
+			.values()
+			.any(|entry| entry.to_epoch == 5),
+		"premise: the latest edge seeds entries"
+	);
+	assert!(
+		recovered
+			.migrations
+			.values()
+			.all(|entry| entry.state == MigrationState::Pending),
+		"premise: no entry is completed"
+	);
+	let selected = select_on_recovered_state(&recovered);
+	assert_selects_latest(
+		&recovered,
+		selected,
+		"positive control: every latest-edge seed as the producer wrote it",
+	);
+
+	drop(producer);
+	node.shutdown().await.unwrap();
+}
+
+/// The latest edge's entry is completed directly: its logical owner commits
+/// MigrationComplete through Raft for a 4→5 seed. The completed entry is the
+/// unchained 4→5 entry (no upstream link) with the lowest range start; its id
+/// is recorded in the message. Intended behaviour: the selector still returns
+/// epoch 5, since the edge's seeds are durable.
+///
+/// A selector refusal here establishes a bootstrap-path defect at the selector
+/// (node bootstrap propagates it through `?`). It is NOT an observed same-store
+/// restart: no node is reopened here.
+#[tokio::test]
+async fn bootstrap_selector_returns_the_latest_epoch_after_a_latest_edge_entry_completes() {
+	let (_dir, node, producer) =
+		restored_replacement_ledger("bootstrap-selector-latest-completed").await;
+	let seeded = node.state_machine.state_snapshot().await;
+	let completed = seeded
+		.migrations
+		.values()
+		.filter(|entry| entry.to_epoch == 5 && entry.upstream_migration_id.is_none())
+		.min_by_key(|entry| entry.range_start)
+		.cloned()
+		.expect("premise: the latest edge seeds an unchained entry");
+	assert_eq!(
+		(completed.from_epoch, completed.state),
+		(4, MigrationState::Pending),
+		"premise: the chosen entry is a pending 4→5 seed\n{completed:?}"
+	);
+	drop(seeded);
+
+	complete_through_raft(&node, &completed).await;
+	let recovered = node.state_machine.state_snapshot().await;
+	assert_eq!(
+		recovered.migrations[&completed.migration_id].state,
+		MigrationState::Completed,
+		"premise: the latest-edge entry is completed"
+	);
+	let selected = select_on_recovered_state(&recovered);
+	assert_selects_latest(
+		&recovered,
+		selected,
+		&format!(
+			"directly completed latest-edge entry: id {} (4→5, range {}..{}, by node {})",
+			completed.migration_id,
+			completed.range_start,
+			completed.range_end,
+			completed.logical_owner.id
+		),
+	);
+
+	drop(producer);
+	node.shutdown().await.unwrap();
+}
+
+/// A latest-edge entry is rewritten by its predecessor's completion: the pinned
+/// 3→4 predecessor completes (by node 1), and the reducer collapses the pinned
+/// 4→5 descendant's sources onto node 1 and clears its upstream. Intended
+/// behaviour: the selector still returns epoch 5, since the edge's seeds are
+/// durable.
+///
+/// A selector refusal here establishes a bootstrap-path defect at the selector
+/// (node bootstrap propagates it through `?`). It is NOT an observed same-store
+/// restart: no node is reopened here.
+#[tokio::test]
+async fn bootstrap_selector_returns_the_latest_epoch_after_a_completion_rewrites_a_latest_edge_entry()
+ {
+	let (_dir, node, producer) =
+		restored_replacement_ledger("bootstrap-selector-descendant-rewritten").await;
+	complete_pinned_predecessor(&node).await;
+	let recovered = node.state_machine.state_snapshot().await;
+	let selected = select_on_recovered_state(&recovered);
+	assert_selects_latest(
+		&recovered,
+		selected,
+		&format!(
+			"completed predecessor {COMPLETED_PREDECESSOR_ID} (3→4, by node 1) rewrote \
+			 latest-edge entry {ADVANCED_DESCENDANT_ID} (4→5)"
+		),
+	);
+
+	drop(producer);
 	node.shutdown().await.unwrap();
 }
