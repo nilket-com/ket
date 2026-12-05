@@ -61,6 +61,19 @@ pub(crate) enum Observation {
 	TerminalReadCheck {
 		error: String,
 	},
+	/// One of the query's two clocks expired (stall-site diagnostic). `site` is the
+	/// caller of `QueryClocks::expired` or `QueryClocks::bound`; `since_progress_ms` is
+	/// the time elapsed since the last progress mark; `limit_ms` is the timeout a timed
+	/// operation actually ran under. The slab and tier are not known to the clocks.
+	ClockExpired {
+		site: String,
+		check: ExpiryCheck,
+		status: ReadStatus,
+		clock: ExpiredClock,
+		since_progress_ms: u128,
+		progress_marks: u64,
+		limit_ms: Option<u128>,
+	},
 	/// The terminal the server is about to write: its path, its status, the plan's status
 	/// (planned path only) and the batches written before it.
 	Sent {
@@ -69,6 +82,20 @@ pub(crate) enum Observation {
 		plan_status: Option<ReadStatus>,
 		batches: usize,
 	},
+}
+
+/// How an expired clock was seen: the between-unit poll, or a timed operation's timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpiryCheck {
+	Polled,
+	TimedOperation,
+}
+
+/// Which of the two clocks expired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpiredClock {
+	CallerDeadline,
+	StallSinceProgress,
 }
 
 /// What the client side of the invocation received.
@@ -160,7 +187,7 @@ fn unix_ms() -> u64 {
 }
 
 impl TableQueryCapture {
-	fn new(node: u32, request_id: TableQueryRequestId) -> Self {
+	pub(crate) fn new(node: u32, request_id: TableQueryRequestId) -> Self {
 		Self {
 			node,
 			request_id,
@@ -521,6 +548,33 @@ fn attribute_status(
 			},
 			"terminal read check",
 		),
+		// Stall-site diagnostic: a clock's status is attributed to an expiry of that status
+		// observed in this invocation; with none, the account is as before.
+		ResponsePath::Planned
+			if observations.iter().any(|observation| {
+				matches!(observation, Observation::ClockExpired { status: expired, .. } if *expired == status)
+			}) =>
+		{
+			only(
+				&|observation| match observation {
+					Observation::ClockExpired {
+						site,
+						check,
+						status: expired,
+						clock,
+						since_progress_ms,
+						progress_marks,
+						limit_ms,
+					} if *expired == status => Some(format!(
+						"{check:?} at {site}, {clock:?}, {since_progress_ms} ms elapsed since the \
+						 last progress mark, {progress_marks} progress marks{}",
+						limit_ms.map_or(String::new(), |limit| format!(", limit {limit} ms"))
+					)),
+					_ => None,
+				},
+				"clock expiry",
+			)
+		}
 		ResponsePath::Planned => only(
 			&|observation| match observation {
 				Observation::Refusal { line, refusal } => {
@@ -798,4 +852,73 @@ fn only_the_sealed_leaderless_cut_permits_a_fresh_completed_query() {
 	] {
 		assert!(!record(exact.clone(), terminal).refused_at_leaderless_cut(false));
 	}
+}
+
+/// Stall-site diagnostic: a planned 17 or 18 is attributed to the one clock expiry of that
+/// status in the invocation; none, two, or one of the other status leave it unknown.
+#[test]
+fn a_clock_expiry_is_attributed_only_to_its_own_status() {
+	use Attribution::{Cause, Unknown};
+	let expiry = |status, check, limit_ms| Observation::ClockExpired {
+		site: "data_server.rs:7".into(),
+		check,
+		status,
+		clock: if status == ReadStatus::QUERY_DEADLINE_EXCEEDED {
+			ExpiredClock::CallerDeadline
+		} else {
+			ExpiredClock::StallSinceProgress
+		},
+		since_progress_ms: 3,
+		progress_marks: 2,
+		limit_ms,
+	};
+	let planned = |status| Observation::Sent {
+		path: ResponsePath::Planned,
+		status,
+		plan_status: Some(status),
+		batches: 0,
+	};
+	let client = |status| ClientTerminal {
+		served: Ok(()),
+		status: Some(status),
+		batches: 0,
+	};
+	let stalled = ReadStatus::QUERY_STALLED;
+	let deadline = ReadStatus::QUERY_DEADLINE_EXCEEDED;
+	let timed = expiry(stalled, ExpiryCheck::TimedOperation, Some(250));
+	let polled = expiry(deadline, ExpiryCheck::Polled, None);
+	assert_eq!(
+		attribute(&[timed.clone(), planned(stalled)], Some(&client(stalled))),
+		Cause {
+			path: ResponsePath::Planned,
+			by: "TimedOperation at data_server.rs:7, StallSinceProgress, 3 ms elapsed since the \
+			     last progress mark, 2 progress marks, limit 250 ms"
+				.into()
+		}
+	);
+	assert_eq!(
+		attribute(
+			&[polled.clone(), planned(deadline)],
+			Some(&client(deadline))
+		),
+		Cause {
+			path: ResponsePath::Planned,
+			by: "Polled at data_server.rs:7, CallerDeadline, 3 ms elapsed since the last \
+			     progress mark, 2 progress marks"
+				.into()
+		}
+	);
+	let unknown = |attribution: Attribution| matches!(attribution, Unknown(_));
+	assert!(unknown(attribute(
+		&[planned(stalled)],
+		Some(&client(stalled))
+	)));
+	assert!(unknown(attribute(
+		&[polled.clone(), planned(stalled)],
+		Some(&client(stalled))
+	)));
+	assert!(unknown(attribute(
+		&[timed.clone(), timed.clone(), planned(stalled)],
+		Some(&client(stalled))
+	)));
 }

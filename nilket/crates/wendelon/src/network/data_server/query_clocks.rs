@@ -89,13 +89,26 @@ impl QueryClocks {
 		self.progress_marks = self.progress_marks.saturating_add(1);
 	}
 
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn expired(&self) -> Option<ReadStatus> {
 		if let Some(deadline) = self.caller_deadline {
 			if Instant::now() > deadline {
+				#[cfg(test)]
+				self.observe_expiry(
+					std::panic::Location::caller(),
+					ReadStatus::QUERY_DEADLINE_EXCEEDED,
+					None,
+				);
 				return Some(ReadStatus::QUERY_DEADLINE_EXCEEDED);
 			}
 		}
 		if self.last_progress.elapsed() > self.stall_bound {
+			#[cfg(test)]
+			self.observe_expiry(
+				std::panic::Location::caller(),
+				ReadStatus::QUERY_STALLED,
+				None,
+			);
 			return Some(ReadStatus::QUERY_STALLED);
 		}
 		None
@@ -107,30 +120,79 @@ impl QueryClocks {
 	/// the overrun. Here the operation itself is raced against both clocks
 	/// concurrently: whichever bound is nearer supplies the timeout, and an expiry is
 	/// attributed to the clock that actually fired. Completion marks progress.
-	pub(crate) async fn bound<T>(
+	///
+	/// A sync fn returning the `async fn`'s own future, so that a test build can take
+	/// its caller's site before the future exists; nothing runs before the first poll.
+	#[cfg_attr(test, track_caller)]
+	#[allow(
+		clippy::manual_async_fn,
+		reason = "the test build takes the caller's site before the future"
+	)]
+	pub(crate) fn bound<T>(
 		&mut self,
 		operation: impl std::future::Future<Output = T>,
-	) -> Result<T, ReadStatus> {
-		let mut limit = self.stall_bound;
-		let mut deadline_is_nearer = false;
-		if let Some(deadline) = self.caller_deadline {
-			let remaining = deadline.saturating_duration_since(Instant::now());
-			if remaining < limit {
-				limit = remaining;
-				deadline_is_nearer = true;
+	) -> impl std::future::Future<Output = Result<T, ReadStatus>> {
+		#[cfg(test)]
+		let site = std::panic::Location::caller();
+		async move {
+			let mut limit = self.stall_bound;
+			let mut deadline_is_nearer = false;
+			if let Some(deadline) = self.caller_deadline {
+				let remaining = deadline.saturating_duration_since(Instant::now());
+				if remaining < limit {
+					limit = remaining;
+					deadline_is_nearer = true;
+				}
+			}
+			match tokio::time::timeout(limit, operation).await {
+				Ok(value) => {
+					self.progressed();
+					Ok(value)
+				}
+				Err(_) => {
+					let status = if deadline_is_nearer {
+						ReadStatus::QUERY_DEADLINE_EXCEEDED
+					} else {
+						ReadStatus::QUERY_STALLED
+					};
+					#[cfg(test)]
+					self.observe_expiry(site, status, Some(limit));
+					Err(status)
+				}
 			}
 		}
-		match tokio::time::timeout(limit, operation).await {
-			Ok(value) => {
-				self.progressed();
-				Ok(value)
-			}
-			Err(_) => Err(if deadline_is_nearer {
-				ReadStatus::QUERY_DEADLINE_EXCEEDED
+	}
+}
+
+/// Test-only (stall-site diagnostic): an expiry, recorded in the TABLE_QUERY capture of
+/// the invocation this task serves, if any. The clock is the one the status names.
+#[cfg(test)]
+impl QueryClocks {
+	fn observe_expiry(
+		&self,
+		site: &'static std::panic::Location<'static>,
+		status: ReadStatus,
+		timed_operation_limit: Option<std::time::Duration>,
+	) {
+		use crate::network::data_server::reader::table_query_capture::{
+			ExpiredClock, ExpiryCheck, Observation, observe,
+		};
+		observe(|| Observation::ClockExpired {
+			site: format!("{}:{}", site.file(), site.line()),
+			check: match timed_operation_limit {
+				Some(_) => ExpiryCheck::TimedOperation,
+				None => ExpiryCheck::Polled,
+			},
+			status,
+			clock: if status == ReadStatus::QUERY_DEADLINE_EXCEEDED {
+				ExpiredClock::CallerDeadline
 			} else {
-				ReadStatus::QUERY_STALLED
-			}),
-		}
+				ExpiredClock::StallSinceProgress
+			},
+			since_progress_ms: self.last_progress.elapsed().as_millis(),
+			progress_marks: self.progress_marks,
+			limit_ms: timed_operation_limit.map(|limit| limit.as_millis()),
+		});
 	}
 }
 

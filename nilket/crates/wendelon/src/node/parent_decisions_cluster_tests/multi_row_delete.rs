@@ -252,9 +252,9 @@ async fn a_delete_statements_rows_appear_gone_together_and_an_abort_changes_none
 	let meta = delete_meta_of(&descriptor, rows.len());
 	let mut pending = {
 		let rows = rows.clone();
-		tokio::spawn(async move { server.table_delete_for_test(meta, rows).await })
+		tokio::spawn(async move { server.table_delete_captured_for_test(meta, rows).await })
 	};
-	until_paused(&reached, &mut pending).await;
+	until_paused(&reached, &mut pending, "statement 1/2").await;
 	expect_everywhere(
 		&cluster,
 		&descriptor,
@@ -263,8 +263,12 @@ async fn a_delete_statements_rows_appear_gone_together_and_an_abort_changes_none
 	)
 	.await;
 	release.notify_one();
-	let finished = pending.await.unwrap();
-	assert_delete_committed(&finished, "the paused statement");
+	let captured = pending.await.unwrap();
+	let finished = captured.0;
+	assert_delete_committed(
+		&finished,
+		&with_stall_report("statement 1/2: the paused statement", &captured),
+	);
 	assert_eq!(counts(&finished), [3, 0, 0]);
 	for id in [1, 2, 3] {
 		expected.remove(&id);
@@ -286,18 +290,21 @@ async fn a_delete_statements_rows_appear_gone_together_and_an_abort_changes_none
 		.pause_coordinator_for_test(PauseStage::BeforeFinalize);
 	let server = cluster.node(coordinator).data_server.clone();
 	let meta = delete_meta_of(&descriptor, rows.len());
-	let mut pending = tokio::spawn(async move { server.table_delete_for_test(meta, rows).await });
-	until_paused(&reached, &mut pending).await;
+	let mut pending =
+		tokio::spawn(async move { server.table_delete_captured_for_test(meta, rows).await });
+	until_paused(&reached, &mut pending, "statement 2/2").await;
 	let record = record_of(&cluster, delete_key(&descriptor, &meta))
 		.await
 		.expect("a reserved parent");
 	abort(&cluster, &record).await;
 	release.notify_one();
-	let refused = pending.await.unwrap();
+	let captured = pending.await.unwrap();
+	let refused = captured.0;
 	assert_eq!(
 		refused.write.mutation_commit_knowledge(),
 		MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
-		"{refused:?}"
+		"{}",
+		with_stall_report(&format!("statement 2/2: {refused:?}"), &captured)
 	);
 	expect_everywhere(&cluster, &descriptor, &expected, "an abort changes no row").await;
 }
@@ -413,26 +420,38 @@ async fn a_lost_answer_while_reserved_is_answered_from_the_record() {
 	let meta = delete_meta_of(&descriptor, rows.len());
 	let mut pending = {
 		let rows = rows.clone();
-		tokio::spawn(async move { server.table_delete_for_test(meta, rows).await })
+		tokio::spawn(async move { server.table_delete_captured_for_test(meta, rows).await })
 	};
-	until_paused(&reached, &mut pending).await;
+	until_paused(&reached, &mut pending, "statement 1/2").await;
 	let before = record_of(&cluster, delete_key(&descriptor, &meta))
 		.await
 		.expect("reserved");
 	let elsewhere = NODES.into_iter().find(|node| *node != coordinator).unwrap();
-	let retry = cluster
+	let retried = cluster
 		.node(elsewhere)
 		.data_server
-		.table_delete_for_test(meta, rows.clone())
+		.table_delete_captured_for_test(meta, rows.clone())
 		.await;
-	assert_eq!(retry.write.status, WriteStatus::NOT_LEADER, "{retry:?}");
+	let retry = retried.0;
 	assert_eq!(
-		retry.write.leader_hint.id, coordinator,
-		"only the recorded coordinator"
+		retry.write.status,
+		WriteStatus::NOT_LEADER,
+		"{}",
+		with_stall_report(&format!("statement 2/2: {retry:?}"), &retried)
+	);
+	assert_eq!(
+		retry.write.leader_hint.id,
+		coordinator,
+		"{}",
+		with_stall_report("statement 2/2: only the recorded coordinator", &retried)
 	);
 	release.notify_one();
-	let finished = pending.await.unwrap();
-	assert_delete_committed(&finished, "the first attempt");
+	let captured = pending.await.unwrap();
+	let finished = captured.0;
+	assert_delete_committed(
+		&finished,
+		&with_stall_report("statement 1/2: the first attempt", &captured),
+	);
 	let again = delete_through(&cluster, coordinator, meta, rows).await;
 	assert_eq!(counts(&again), counts(&finished));
 	assert_eq!(again.write.commit_hlc, finished.write.commit_hlc);
@@ -569,15 +588,38 @@ async fn the_bounds_are_whole_statement_refusals_and_the_limit_is_the_child_coun
 
 /// Waits until the coordinator pauses before Finalize; fails at once if the
 /// statement ends first (for example, refused before it was ever reserved),
-/// and within the test bound if neither happens.
+/// and within the test bound if neither happens. The failure names the statement
+/// and, for a stalled answer, carries its capture's report.
 async fn until_paused(
 	reached: &tokio::sync::Notify,
-	pending: &mut tokio::task::JoinHandle<crate::schema::TableDeleteRowsResponseMeta>,
+	pending: &mut tokio::task::JoinHandle<Captured>,
+	statement: &str,
 ) {
 	tokio::select! {
 		() = reached.notified() => {}
-		done = pending => panic!("the statement ended before Finalize: {done:?}"),
+		done = pending => panic!(
+			"the statement ended before Finalize: {}",
+			match &done {
+				Ok(captured) => with_stall_report(&format!("{statement}: {:?}", captured.0), captured),
+				Err(error) => format!("{statement}: {error:?}"),
+			}
+		),
 		() = tokio::time::sleep(BOUND) => panic!("never reached Finalize"),
+	}
+}
+
+/// Stall-site diagnostic: a statement's answer with the delete capture armed for it.
+type Captured = (
+	crate::schema::TableDeleteRowsResponseMeta,
+	std::sync::Arc<crate::network::data_server::deletes::delete_capture::DeleteCapture>,
+);
+
+/// `what`, followed by the statement's capture report when it answered WRITE_STALLED.
+fn with_stall_report(what: &str, (response, capture): &Captured) -> String {
+	if response.write.status == WriteStatus::WRITE_STALLED {
+		format!("{what}{}", capture.report())
+	} else {
+		what.to_owned()
 	}
 }
 
@@ -672,6 +714,150 @@ async fn one_unprovable_row_stalls_the_whole_statement() {
 		"both rows stay",
 	)
 	.await;
+}
+
+/// Stall-site diagnostic: the set-up of `one_unprovable_row_stalls_the_whole_statement`.
+/// The entry node has lost its copy of one of two rows and no peer serves a repair, so a
+/// statement over both, entered there, stalls at its evaluation. Returns the entry node and
+/// the two rows in canonical order.
+async fn unprovable_at_the_entry() -> (
+	Cluster,
+	u32,
+	TableSchemaDescriptor,
+	Vec<crate::schema::Identity>,
+) {
+	let (cluster, leader, descriptor) = ready().await;
+	let mut expected = Expected::new();
+	for id in [1, 99] {
+		insert(&cluster, leader, &descriptor, id, &mut expected).await;
+	}
+	let (live, lost) = (
+		identity_of(&cluster, leader, &descriptor, 1),
+		identity_of(&cluster, leader, &descriptor, 99),
+	);
+	let entry = leader;
+	let lost_hlc = stored_hlc(&cluster, entry, lost).await;
+	cluster
+		.node(entry)
+		.slab
+		.forget_version_for_test(TenantId::ZERO, lost, lost_hlc);
+	for node in NODES.into_iter().filter(|node| *node != entry) {
+		cluster
+			.node(node)
+			.data_server
+			.decision_peer_for_test()
+			.refuse_fetches
+			.store(true, std::sync::atomic::Ordering::Release);
+	}
+	let mut rows = vec![live, lost];
+	rows.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+	(cluster, entry, descriptor, rows)
+}
+
+/// Whether `site` names a recording call in `deletes.rs`.
+fn names_a_delete_stall_site(site: &str) -> bool {
+	const DELETES: &str = include_str!("../../network/data_server/deletes.rs");
+	site.rsplit_once(':').is_some_and(|(file, line)| {
+		file.ends_with("network/data_server/deletes.rs")
+			&& line.parse::<usize>().is_ok_and(|line| {
+				line > 0
+					&& DELETES
+						.lines()
+						.nth(line - 1)
+						.is_some_and(|text| text.contains("delete_capture::stalled("))
+			})
+	})
+}
+
+/// D-own: a captured statement whose evaluation cannot prove a row records that branch's
+/// site, label, the serving node and the statement's key as its first stall, and nothing
+/// else; the statement still answers WRITE_STALLED with nothing recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_captured_delete_records_its_stall_site_branch_node_and_key() {
+	use crate::network::data_server::deletes::delete_capture::DeleteObservation;
+	let (cluster, entry, descriptor, rows) = unprovable_at_the_entry().await;
+	let meta = delete_meta_of(&descriptor, 2);
+	let key = delete_key(&descriptor, &meta);
+	let (stalled, capture) = cluster
+		.node(entry)
+		.data_server
+		.table_delete_captured_for_test(meta, rows)
+		.await;
+	let report = capture.report();
+	eprintln!("{report}");
+	assert_eq!(
+		stalled.write.status,
+		WriteStatus::WRITE_STALLED,
+		"the outcome is kept: {stalled:?}{report}"
+	);
+	assert_eq!(
+		stalled.write.mutation_commit_knowledge(),
+		MutationCommitKnowledge::INDETERMINATE
+	);
+	assert_eq!(capture.key(), key);
+	let observations = capture.observations();
+	let [first] = observations.as_slice() else {
+		panic!("exactly one observation: {report}");
+	};
+	assert_eq!(capture.first_stall().as_ref(), Some(first), "{report}");
+	let DeleteObservation::Stalled {
+		site,
+		branch,
+		reason,
+		serving_node,
+		key: observed,
+	} = first;
+	assert_eq!(*branch, "evaluate_delete failed", "{report}");
+	assert!(reason.contains("collapsed to ()"), "{report}");
+	assert_eq!(*serving_node, entry, "{report}");
+	assert_eq!(*observed, Some(key), "{report}");
+	assert!(names_a_delete_stall_site(site), "{report}");
+	assert!(!recorded(&cluster, key).await, "nothing recorded");
+}
+
+/// D-neighbour: in one task, beside a captured statement, an uncaptured statement and a
+/// differently captured one stall at the same node. Each capture holds exactly its own
+/// statement's stall; the uncaptured statement's is in neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_neighbouring_deletes_stall_is_not_in_this_capture() {
+	use crate::network::data_server::deletes::delete_capture::DeleteObservation;
+	let (cluster, entry, descriptor, rows) = unprovable_at_the_entry().await;
+	let server = &cluster.node(entry).data_server;
+	let metas = [(); 3].map(|()| delete_meta_of(&descriptor, 2));
+	let keys = metas.map(|meta| delete_key(&descriptor, &meta));
+	assert!(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2]);
+	let (own, uncaptured, other) = tokio::join!(
+		server.table_delete_captured_for_test(metas[0], rows.clone()),
+		server.table_delete_for_test(metas[1], rows.clone()),
+		server.table_delete_captured_for_test(metas[2], rows.clone()),
+	);
+	for (answer, what) in [
+		(own.0, "own"),
+		(uncaptured, "uncaptured"),
+		(other.0, "other"),
+	] {
+		assert_eq!(
+			answer.write.status,
+			WriteStatus::WRITE_STALLED,
+			"{what}: the outcome is kept: {answer:?}"
+		);
+	}
+	for ((_, capture), key) in [(&own, keys[0]), (&other, keys[2])] {
+		let report = capture.report();
+		assert_eq!(capture.key(), key, "{report}");
+		assert!(
+			matches!(
+				capture.observations().as_slice(),
+				[DeleteObservation::Stalled {
+					branch: "evaluate_delete failed",
+					serving_node,
+					key: Some(observed),
+					..
+				}] if *serving_node == entry && *observed == key
+			),
+			"exactly its own statement's stall: {report}"
+		);
+	}
 }
 
 /// Rows whose winners are in the certified base (their parents erased by a

@@ -18479,6 +18479,10 @@ async fn adr629_p2b_raw_and_table_followers_keep_the_actual_pending_commit_after
 #[path = "tests/table_query_capture/tests.rs"]
 pub(crate) mod table_query_capture;
 
+// Stall-site diagnostic: the per-invocation delete capture, test source.
+#[path = "tests/delete_capture/tests.rs"]
+pub(crate) mod delete_capture;
+
 #[path = "tests/tenant_cache/tests.rs"]
 mod tenant_cache;
 
@@ -24292,6 +24296,10 @@ mod query_stall_bound {
 		);
 		node.shutdown().await.unwrap();
 	}
+
+	// Stall-site diagnostic: the executor's expiry sites in a query's capture, test source.
+	#[path = "stall_site/tests.rs"]
+	mod stall_site;
 }
 
 impl WendelonDataServer {

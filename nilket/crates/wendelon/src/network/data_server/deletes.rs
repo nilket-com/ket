@@ -28,6 +28,9 @@ use crate::network::decision_proposals::{
 	ProposalResponse,
 };
 use crate::storage::index::parent_intents::OwnedVersion;
+// Stall-site diagnostic: the delete capture lives in test source; this is its crate path.
+#[cfg(test)]
+pub(crate) use super::tests::delete_capture;
 
 /// The column a delete child's payload carries: the row id.
 const ROW_ID: &str = "row_id";
@@ -445,7 +448,16 @@ impl WendelonDataServer {
 							};
 						}
 						ParentStatus::Refused { .. } => return DeleteSettled::KnownNotCommitted,
-						ParentStatus::Noop { .. } => return stalled,
+						ParentStatus::Noop { .. } => {
+							#[cfg(test)]
+							delete_capture::stalled(
+								self.local_node.id,
+								Some(key),
+								"recorded noop status",
+								|| format!("{:?}", record.status),
+							);
+							return stalled;
+						}
 						ParentStatus::Reserved => {
 							// Only the recorded coordinator drives it (S3c rule).
 							let Some(coordinating) = record
@@ -453,6 +465,19 @@ impl WendelonDataServer {
 								.children
 								.get(usize::from(record.claim.coordinator))
 							else {
+								#[cfg(test)]
+								delete_capture::stalled(
+									self.local_node.id,
+									Some(key),
+									"recorded coordinator child missing",
+									|| {
+										format!(
+											"coordinator {} of {} children",
+											record.claim.coordinator,
+											record.claim.children.len()
+										)
+									},
+								);
 								return stalled;
 							};
 							let (lineage, holder) = (coordinating.lineage, coordinating.holder);
@@ -464,7 +489,16 @@ impl WendelonDataServer {
 									.await
 								{
 									Some(route) => DeleteSettled::Redirect(route),
-									None => stalled,
+									None => {
+										#[cfg(test)]
+										delete_capture::stalled(
+											self.local_node.id,
+											Some(key),
+											"recorded coordinator unroutable",
+											|| format!("lineage {lineage:?}, holder {holder:?}"),
+										);
+										stalled
+									}
 								};
 							}
 							let open = self
@@ -476,6 +510,18 @@ impl WendelonDataServer {
 								})
 								.await;
 							if holder != signer.signer || !open {
+								#[cfg(test)]
+								delete_capture::stalled(
+									self.local_node.id,
+									Some(key),
+									"lineage closed",
+									|| {
+										format!(
+											"holder {holder:?}, this signer {:?}, lineage open {open}",
+											signer.signer
+										)
+									},
+								);
 								return stalled;
 							}
 							break (record.claim, record.rsv);
@@ -541,6 +587,13 @@ impl WendelonDataServer {
 							// Each child's rows and content, from the claim as recorded.
 							let Some(contents) = claim_child_contents(tenant, &descriptor, &claim)
 							else {
+								#[cfg(test)]
+								delete_capture::stalled(
+									self.local_node.id,
+									Some(key),
+									"claim child contents unavailable",
+									|| "None".to_owned(),
+								);
 								return stalled;
 							};
 							for (child, (rows, content)) in claim.children.iter_mut().zip(contents)
@@ -560,7 +613,16 @@ impl WendelonDataServer {
 					match bounded(deadline, proposals.propose(proposal)).await {
 						// Whatever it answers, the record decides.
 						Some(ProposalResponse::Applied { .. }) => proposed = true,
-						Some(_) => return stalled,
+						Some(_unapplied) => {
+							#[cfg(test)]
+							delete_capture::stalled(
+								self.local_node.id,
+								Some(key),
+								"reserve not Applied",
+								|| format!("{_unapplied:?}"),
+							);
+							return stalled;
+						}
 						None => return DeleteSettled::Deadline,
 					}
 				}
@@ -579,7 +641,16 @@ impl WendelonDataServer {
 						PbcRejectCode::NONE,
 					);
 				}
-				_ => return stalled,
+				_unsettled => {
+					#[cfg(test)]
+					delete_capture::stalled(
+						self.local_node.id,
+						Some(key),
+						"lookup not Found, or Absent after a proposal",
+						|| format!("{_unsettled:?}"),
+					);
+					return stalled;
+				}
 			}
 		};
 		// Publish the tombstone children, re-derived from the recorded claim and
@@ -589,12 +660,26 @@ impl WendelonDataServer {
 			selection,
 		} = &claim.operation
 		else {
+			#[cfg(test)]
+			delete_capture::stalled(
+				self.local_node.id,
+				Some(key),
+				"recorded operation not a delete",
+				|| format!("{:?}", claim.operation),
+			);
 			return stalled;
 		};
 		let mut batch_rows = Vec::new();
 		let mut indices = Vec::with_capacity(claim.children.len());
 		for child in &claim.children {
 			let Some(rows) = child_rows(tenant, &descriptor, recorded, selection, child) else {
+				#[cfg(test)]
+				delete_capture::stalled(
+					self.local_node.id,
+					Some(key),
+					"child rows unavailable",
+					|| format!("child {}..={}", child.range_start, child.range_end),
+				);
 				return stalled;
 			};
 			indices.push(
@@ -604,6 +689,10 @@ impl WendelonDataServer {
 			batch_rows.extend(rows);
 		}
 		let Ok(batch) = row_id_batch(&batch_rows) else {
+			#[cfg(test)]
+			delete_capture::stalled(self.local_node.id, Some(key), "row id batch failed", || {
+				"unknown (the error is not bound at the site)".to_owned()
+			});
 			return stalled;
 		};
 		let counts = selection.counts();
@@ -660,7 +749,16 @@ impl WendelonDataServer {
 					}),
 				..
 			} => DeleteSettled::KnownNotCommitted,
-			_ => stalled,
+			_unsettled => {
+				#[cfg(test)]
+				delete_capture::stalled(
+					self.local_node.id,
+					Some(key),
+					"finalize not a terminal decision",
+					|| format!("{_unsettled:?}"),
+				);
+				stalled
+			}
 		}
 	}
 
@@ -695,6 +793,13 @@ impl WendelonDataServer {
 				.await
 		};
 		let Some(view) = view else {
+			#[cfg(test)]
+			delete_capture::stalled(
+				self.local_node.id,
+				Some(delete_capture::statement_key(meta)),
+				"no placement view",
+				|| "None".to_owned(),
+			);
 			return stalled;
 		};
 		let fallback = view.lowest(0..positions.len());
@@ -716,7 +821,16 @@ impl WendelonDataServer {
 		.await
 		{
 			Some(Ok(selection)) => selection,
-			Some(Err(())) => return stalled,
+			Some(Err(())) => {
+				#[cfg(test)]
+				delete_capture::stalled(
+					self.local_node.id,
+					Some(delete_capture::statement_key(meta)),
+					"evaluate_delete failed",
+					|| "Err(()): the inner cause is unknown (collapsed to ())".to_owned(),
+				);
+				return stalled;
+			}
 			None => return Routed::Settled(DeleteSettled::Deadline),
 		};
 		// One coherent view: the placement the evaluation ran under.
@@ -727,6 +841,13 @@ impl WendelonDataServer {
 				.await
 		};
 		if again.as_ref() != Some(&view) {
+			#[cfg(test)]
+			delete_capture::stalled(
+				self.local_node.id,
+				Some(delete_capture::statement_key(meta)),
+				"placement view changed",
+				|| format!("evaluated under {view:?}, now {again:?}"),
+			);
 			return stalled;
 		}
 		let matched: Vec<usize> = (0..positions.len())
@@ -743,6 +864,13 @@ impl WendelonDataServer {
 				return self.redirect_to(positions[signing]).await;
 			}
 			return if holder.node == local.node {
+				#[cfg(test)]
+				delete_capture::stalled(
+					self.local_node.id,
+					Some(delete_capture::statement_key(meta)),
+					"signer is another incarnation of this node",
+					|| format!("signer {holder:?}, this node {local:?}"),
+				);
 				stalled
 			} else {
 				unsupported
@@ -781,6 +909,13 @@ impl WendelonDataServer {
 			.max()
 			.unwrap_or(0);
 		let Some(winner) = selection.max_deleted_winner() else {
+			#[cfg(test)]
+			delete_capture::stalled(
+				self.local_node.id,
+				Some(delete_capture::statement_key(meta)),
+				"no deleted winner",
+				|| "None".to_owned(),
+			);
 			return stalled;
 		};
 		let Some(commit_hlc) = tombstone_hlc(
@@ -788,6 +923,18 @@ impl WendelonDataServer {
 			winner,
 			super::coordinator::above_floor(meta.client_hlc, floor_ms),
 		) else {
+			#[cfg(test)]
+			delete_capture::stalled(
+				self.local_node.id,
+				Some(delete_capture::statement_key(meta)),
+				"tombstone hlc not above the winner",
+				|| {
+					format!(
+						"winner {winner:?}, client {:?}, floor {floor_ms} ms",
+						meta.client_hlc
+					)
+				},
+			);
 			return stalled;
 		};
 		let children = children
@@ -816,7 +963,16 @@ impl WendelonDataServer {
 	async fn redirect_to(&self, position: u64) -> Routed {
 		Routed::Settled(match self.route_for_position(position).await {
 			Some(route) if route.id != self.local_node.id => DeleteSettled::Redirect(route),
-			_ => DeleteSettled::Indeterminate(WriteStatus::WRITE_STALLED),
+			_unrouted => {
+				#[cfg(test)]
+				delete_capture::stalled(
+					self.local_node.id,
+					None,
+					"redirect: no lease holder",
+					|| format!("route for position {position}: {_unrouted:?}"),
+				);
+				DeleteSettled::Indeterminate(WriteStatus::WRITE_STALLED)
+			}
 		})
 	}
 
