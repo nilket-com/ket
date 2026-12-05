@@ -1460,6 +1460,7 @@ async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
 
 /// The fixed bound on node 2's range readiness after its admission: its
 /// visible epoch contains it and its ring is installed at that epoch.
+#[cfg(feature = "test-support")]
 const READINESS: Duration = Duration::from_secs(10);
 
 /// The tenant-bearing fixture for a node that holds tenant records but is in
