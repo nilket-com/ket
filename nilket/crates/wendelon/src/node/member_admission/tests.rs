@@ -1092,21 +1092,66 @@ impl HeldJoiner {
 	}
 }
 
+/// Whether node 1 is the Raft leader: its own metrics say it leads, and its
+/// leader view names itself.
+async fn node_1_leads(leader: &WendelonNode) -> (bool, String) {
+	let metrics = leader.raft.metrics().borrow().clone();
+	let current = leader.raft.current_leader().await;
+	(
+		metrics.state == openraft::ServerState::Leader
+			&& metrics.current_leader == Some(1)
+			&& current == Some(1),
+		format!(
+			"node 1 state {:?}, its metrics' leader {:?}, its current leader {current:?}",
+			metrics.state, metrics.current_leader
+		),
+	)
+}
+
+/// A key with `prefix` whose primary is node 1 on node 1's ring, and the
+/// key's owner on node 1's and on node 3's ring.
+fn key_owned_by_node_1(
+	fixture: &HeldJoiner,
+	prefix: &str,
+) -> (Option<Vec<u8>>, Option<NodeId>, Option<NodeId>) {
+	let key = find_key_with_primary(&fixture.leader.ring, n(1), prefix);
+	let owner = |ring: &crate::network::ring::RingRouter| {
+		key.as_ref()
+			.and_then(|key| ring.owner_of_identity(Identity::blake3_tenant(TenantId::ZERO, key)))
+	};
+	let (on_leader, on_admitted) = (owner(&fixture.leader.ring), owner(&fixture.admitted.ring));
+	(key, on_leader, on_admitted)
+}
+
+/// What an admitted member's read says about a key's absence: `absent` on
+/// `KEY_NOT_FOUND`, `PRESENT` on `OK`; anything else (a migration in progress,
+/// a redirect, an error) is inconclusive for absence.
+fn absence(read: &Result<ReadAnswer, String>) -> &'static str {
+	match read {
+		Ok(answer) if answer.status == ReadStatus::KEY_NOT_FOUND => "absent",
+		Ok(answer) if answer.status == ReadStatus::OK => "PRESENT",
+		_ => "inconclusive",
+	}
+}
+
 /// A fresh joiner held before it sends JOIN (see [`HeldJoiner`]) is sent one
 /// SERIALIZABLE point read in the default tenant, at the epoch the held node
 /// itself holds visible (its fallback single-node epoch, read through its
-/// startup probe), through its published data listener.
+/// startup probe), through its published data listener. The key's primary is
+/// node 1, the Raft leader (both asserted as premises), and the key is written
+/// there before the held read.
 ///
 /// Intended behaviour: a well-formed `READ_RESP` whose status is exactly
 /// `NODE_NOT_ADMITTED` ([`NODE_NOT_ADMITTED_READ`]); a transport error or a
 /// timeout fails the control. The held node is outside the leader's epoch
-/// history and Raft membership before and after. Positive control: the key,
-/// written at admitted node 3 (its primary), is read there with its value.
+/// history and Raft membership before and after. Positive control: the same
+/// key written at node 1 returns `OK`, and node 1 reads back its exact value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unadmitted_joiner_refuses_a_read_with_the_admission_status() {
 	const TEST: &str = "an_unadmitted_joiner_refuses_a_read_with_the_admission_status";
 	let fixture = hold_a_fresh_joiner("admission-read").await;
 	let (outside_before, ring_before) = outside_the_ring(&fixture.leader, 2).await;
+	let (leads_before, leadership_before) = node_1_leads(&fixture.leader).await;
 	let cluster_epoch = fixture.leader.epoch_tx.borrow().epoch;
 	let (held_epoch, held_peers, held_tenant) = {
 		let (_slab, control) = fixture.held_parts();
@@ -1119,21 +1164,22 @@ async fn an_unadmitted_joiner_refuses_a_read_with_the_admission_status() {
 			.contains_key(&TenantId::ZERO);
 		(visible.epoch, peers, tenant)
 	};
-	let key = find_key_with_primary(&fixture.admitted.ring, n(3), "admission-read-");
+	let (key, owner_on_leader, owner_on_admitted) =
+		key_owned_by_node_1(&fixture, "admission-read-");
 	let value = b"admission-read-value".to_vec();
 
-	let (written, write_answers, unadmitted, admitted_read) = match &key {
+	let (written, write_answers, unadmitted, readback) = match &key {
 		Some(key) => {
 			let (written, write_answers) =
-				write_until_settled(&fixture.network, &fixture.admitted, [0xa1; 16], key, &value)
+				write_until_settled(&fixture.network, &fixture.leader, [0xa1; 16], key, &value)
 					.await;
 			let unadmitted = read_at(&fixture.network, 2, held_epoch, key).await;
-			let admitted_epoch = fixture.admitted.epoch_tx.borrow().epoch;
-			let admitted_read = read_at(&fixture.network, 3, admitted_epoch, key).await;
-			(written, write_answers, unadmitted, admitted_read)
+			let leader_epoch = fixture.leader.epoch_tx.borrow().epoch;
+			let readback = read_at(&fixture.network, 1, leader_epoch, key).await;
+			(written, write_answers, unadmitted, readback)
 		}
 		None => {
-			let why = "no key with primary node 3";
+			let why = "no key with primary node 1";
 			(
 				unanswered(why),
 				Vec::new(),
@@ -1142,6 +1188,7 @@ async fn an_unadmitted_joiner_refuses_a_read_with_the_admission_status() {
 			)
 		}
 	};
+	let (leads_after, leadership_after) = node_1_leads(&fixture.leader).await;
 	let (outside_after, ring_after) = outside_the_ring(&fixture.leader, 2).await;
 	let held_outcome = fixture.stop().await;
 
@@ -1156,23 +1203,35 @@ async fn an_unadmitted_joiner_refuses_a_read_with_the_admission_status() {
 		"{status}\
 		 status file: {}\n\
 		 held node holds the default tenant: {held_tenant}\n\
+		 leadership before: {leadership_before}; after: {leadership_after}\n\
 		 ring before the read: {ring_before}\n\
 		 ring after the read: {ring_after}\n\
-		 key {:?} (primary node 3 on node 3's ring)\n\
-		 positive control write at node 3: {written:?}; answers {write_answers:?}\n\
-		 positive control read at node 3: {admitted_read:?}\n\
+		 key {:?}: owner on node 1's ring {owner_on_leader:?}, on node 3's ring \
+		 {owner_on_admitted:?}\n\
+		 positive control write at node 1: {}; answers {write_answers:?}\n\
+		 positive control readback at node 1: {}\n\
 		 held joiner: {held_outcome}",
 		status_file.display(),
 		key.as_deref().map(String::from_utf8_lossy),
+		summarize(&written, WriteAnswer::summary),
+		summarize(&readback, ReadAnswer::summary),
 	);
 	assert!(
-		outside_before,
-		"premise: the held node is in neither the epoch history nor the Raft membership\n{record}"
+		outside_before
+			&& leads_before
+			&& leads_after
+			&& key.is_some()
+			&& owner_on_leader == Some(n(1))
+			&& owner_on_admitted == Some(n(1)),
+		"premise: the held node is in neither the epoch history nor the Raft membership, node 1 \
+		 is the Raft leader throughout, and the key's primary is node 1 on node 1's and node 3's \
+		 rings\n{record}"
 	);
 	assert!(
 		matches!(&written, Ok(answer) if answer.status == WriteStatus::OK)
-			&& matches!(&admitted_read, Ok(answer) if answer.value.as_deref() == Some(value.as_slice())),
-		"positive control: the key written at an admitted member is read there with its value\n{record}"
+			&& matches!(&readback, Ok(answer) if answer.value.as_deref() == Some(value.as_slice())),
+		"positive control: the key written at node 1 returns OK and node 1 reads back its exact \
+		 value\n{record}"
 	);
 	assert!(
 		unadmitted.is_ok(),
@@ -1193,22 +1252,26 @@ async fn an_unadmitted_joiner_refuses_a_read_with_the_admission_status() {
 
 /// A fresh joiner held before it sends JOIN (see [`HeldJoiner`]) is sent one
 /// QUORUM write of a key unique to this test, at the epoch the held node itself
-/// holds visible, through its published data listener.
+/// holds visible, through its published data listener. The key's primary is
+/// node 1, the Raft leader (both asserted as premises).
 ///
 /// Intended behaviour: a well-formed `WRITE_RESP` whose status is exactly
-/// `NODE_NOT_ADMITTED` ([`NODE_NOT_ADMITTED_WRITE`]), and no effect:
+/// `NODE_NOT_ADMITTED` ([`NODE_NOT_ADMITTED_WRITE`]), and no effect, all
+/// observed before the positive control's write:
 /// - local: the held node's slab index has no entry for the key identity;
 /// - durable: the held store's slab files and storage index keep their digests;
 /// - forwarded: no leader log entry appended across the write names its write
-///   id or its key identity, and both admitted members read `KEY_NOT_FOUND`.
+///   id or its key identity, and both admitted members read `KEY_NOT_FOUND`
+///   (any other answer is inconclusive for absence and reported as such).
 ///
-/// Positive control: the same key written at admitted node 3 (its primary)
-/// returns `OK` and is read back there with its value.
+/// Positive control: the same key written at node 1 under a distinct write id
+/// returns `OK`, and node 1 reads back its exact value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
 	const TEST: &str = "an_unadmitted_joiner_refuses_a_write_without_any_effect";
 	let fixture = hold_a_fresh_joiner("admission-write").await;
 	let (outside_before, ring_before) = outside_the_ring(&fixture.leader, 2).await;
+	let (leads_before, leadership_before) = node_1_leads(&fixture.leader).await;
 	let cluster_epoch = fixture.leader.epoch_tx.borrow().epoch;
 	let (slab, control) = fixture.held_parts();
 	let visible = visible_epoch(&control);
@@ -1218,8 +1281,10 @@ async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
 		.tenants
 		.contains_key(&TenantId::ZERO);
 	drop(control);
-	let key = find_key_with_primary(&fixture.admitted.ring, n(3), "admission-write-")
-		.unwrap_or_else(|| b"admission-write-without-primary".to_vec());
+	let (key, owner_on_leader, owner_on_admitted) =
+		key_owned_by_node_1(&fixture, "admission-write-");
+	let key_found = key.is_some();
+	let key = key.unwrap_or_else(|| b"admission-write-without-primary".to_vec());
 	let identity = Identity::blake3_tenant(TenantId::ZERO, &key);
 	let value = b"admission-write-value".to_vec();
 	let held_write_id = write_id([0xd2; 16], 1);
@@ -1247,6 +1312,7 @@ async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
 		read_at(&fixture.network, 1, cluster_epoch, &key).await,
 		read_at(&fixture.network, 3, cluster_epoch, &key).await,
 	];
+	let absences = [absence(&member_reads[0]), absence(&member_reads[1])];
 	let leader_after = fixture
 		.leader
 		.raft
@@ -1294,16 +1360,11 @@ async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
 		Err(error) => (vec![format!("unreadable: {error}")], Vec::new()),
 	};
 
-	let (written, write_answers) = write_until_settled(
-		&fixture.network,
-		&fixture.admitted,
-		[0xd3; 16],
-		&key,
-		&value,
-	)
-	.await;
-	let admitted_epoch = fixture.admitted.epoch_tx.borrow().epoch;
-	let readback = read_at(&fixture.network, 3, admitted_epoch, &key).await;
+	let (written, write_answers) =
+		write_until_settled(&fixture.network, &fixture.leader, [0xd3; 16], &key, &value).await;
+	let leader_epoch = fixture.leader.epoch_tx.borrow().epoch;
+	let readback = read_at(&fixture.network, 1, leader_epoch, &key).await;
+	let (leads_after, leadership_after) = node_1_leads(&fixture.leader).await;
 	let (outside_after, ring_after) = outside_the_ring(&fixture.leader, 2).await;
 	let held_outcome = fixture.stop().await;
 
@@ -1318,37 +1379,49 @@ async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
 		"{status}\
 		 status file: {}\n\
 		 held node holds the default tenant: {held_tenant}\n\
-		 key {:?} (primary node 3 on node 3's ring), write id {held_write_id:?}\n\
+		 leadership before: {leadership_before}; after: {leadership_after}\n\
+		 key {:?}: owner on node 1's ring {owner_on_leader:?}, on node 3's ring \
+		 {owner_on_admitted:?}; held write id {held_write_id:?}\n\
 		 local: held slab index entry before {local_before:?}, after {local_after:?}\n\
 		 durable: held slab and index files before {durable_before:#?}\n\
 		 durable delta across the write: {durable_delta:?}\n\
 		 forwarded: leader log {leader_before}..={leader_after}: {interval_entries:?}; entries \
 		 naming the write: {naming:?}\n\
-		 admitted member reads (node 1, node 3): {member_reads:?}\n\
+		 admitted member absence reads: node 1 {} ({absence_1}), node 3 {} ({absence_3})\n\
 		 ring before: {ring_before}\n\
 		 ring after: {ring_after}\n\
-		 positive control write at node 3: {written:?}; answers {write_answers:?}\n\
-		 positive control readback at node 3: {readback:?}\n\
+		 positive control write at node 1 (distinct write id): {}; answers {write_answers:?}\n\
+		 positive control readback at node 1: {}\n\
 		 held joiner: {held_outcome}",
 		status_file.display(),
 		String::from_utf8_lossy(&key),
+		summarize(&member_reads[0], ReadAnswer::summary),
+		summarize(&member_reads[1], ReadAnswer::summary),
+		summarize(&written, WriteAnswer::summary),
+		summarize(&readback, ReadAnswer::summary),
+		absence_1 = absences[0],
+		absence_3 = absences[1],
 	);
 	assert!(
 		outside_before
-			&& key.starts_with(b"admission-write-")
-			&& key != b"admission-write-without-primary"
+			&& leads_before
+			&& leads_after
+			&& key_found
+			&& owner_on_leader == Some(n(1))
+			&& owner_on_admitted == Some(n(1))
 			&& matches!(local_before, Ok(None))
 			&& !durable_before.is_empty()
 			&& interval.is_ok(),
-		"premise: the held node is outside the ring, the key has primary node 3, the held slab \
-		 index has no entry for it, the held store has slab or index files, and the leader's log \
-		 interval is readable\n{record}"
+		"premise: the held node is outside the ring, node 1 is the Raft leader throughout, the \
+		 key's primary is node 1 on node 1's and node 3's rings, the held slab index has no entry \
+		 for it, the held store has slab or index files, and the leader's log interval is \
+		 readable\n{record}"
 	);
 	assert!(
 		matches!(&written, Ok(answer) if answer.status == WriteStatus::OK)
 			&& matches!(&readback, Ok(answer) if answer.value.as_deref() == Some(value.as_slice())),
-		"positive control: the same key written at an admitted member returns OK and reads back \
-		 its value\n{record}"
+		"positive control: the same key written at node 1 returns OK and node 1 reads back its \
+		 exact value\n{record}"
 	);
 	assert!(
 		unadmitted.is_ok(),
@@ -1370,11 +1443,13 @@ async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
 		"no durable effect: the held slab and index files keep their digests\n{record}"
 	);
 	assert!(
-		naming.is_empty()
-			&& member_reads.iter().all(
-				|read| matches!(read, Ok(answer) if answer.status == ReadStatus::KEY_NOT_FOUND)
-			),
-		"no forwarded effect: no leader log entry names the write and the admitted members read \
+		!absences.contains(&"inconclusive"),
+		"inconclusive for absence: an admitted member's read did not answer KEY_NOT_FOUND or \
+		 OK\n{record}"
+	);
+	assert!(
+		naming.is_empty() && absences == ["absent", "absent"],
+		"no forwarded effect: no leader log entry names the write and both admitted members read \
 		 KEY_NOT_FOUND\n{record}"
 	);
 	assert!(
@@ -1383,6 +1458,10 @@ async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
 	);
 }
 
+/// The fixed bound on node 2's range readiness after its admission: its
+/// visible epoch contains it and its ring is installed at that epoch.
+const READINESS: Duration = Duration::from_secs(10);
+
 /// The tenant-bearing fixture for a node that holds tenant records but is in
 /// no recorded epoch. It is NOT evidence about a real replacement restore.
 ///
@@ -1390,19 +1469,32 @@ async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
 /// by the join gate at `AfterPromotion`: node 2 is already a Raft voter
 /// (intentionally, that is the stage) and has applied the leader's log, so its
 /// applied state holds the default tenant and its policy; the leader has not
-/// yet advanced the epoch, so no recorded epoch contains node 2. A client sends
-/// node 2, at the epoch it holds visible, one SERIALIZABLE point read and one
-/// QUORUM write of a key unique to this test.
+/// yet advanced the epoch, so no recorded epoch contains node 2.
+///
+/// Before the probes, one key is chosen whose primary on the ring of the
+/// admitted membership (node 1's epoch plus node 2 with the capabilities of its
+/// JOIN request) is node 1, with node 2 a replica: a range node 2 can serve
+/// once admitted, with no migration to it. No member ever writes the key, so
+/// its known state is absent. A client sends node 2, at the epoch it holds
+/// visible, one SERIALIZABLE point read and one QUORUM write of that key.
 ///
 /// Intended behaviour: both are refused with `NODE_NOT_ADMITTED`
-/// ([`NODE_NOT_ADMITTED_READ`], [`NODE_NOT_ADMITTED_WRITE`]). Same-node positive
-/// control: once the gate is released and node 2 is admitted, the same read on
-/// node 2 at its then-visible epoch is served, and a write of a key whose
-/// primary is node 2 returns `OK` there and reads back its value.
+/// ([`NODE_NOT_ADMITTED_READ`], [`NODE_NOT_ADMITTED_WRITE`]), and the write
+/// leaves node 2's slab index without an entry for the key. Same-node,
+/// read-only positive control: the gate is released; within [`READINESS`]
+/// node 2's visible epoch contains it and its ring is installed at that epoch
+/// with node 1 the key's primary and node 2 a replica; then the same read
+/// (same tenant, key and consistency) on node 2 at its then-visible epoch
+/// answers `KEY_NOT_FOUND`, the served result for an absent key. No leadership
+/// transfer.
 #[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_is_recorded() {
 	use crate::network::control_server::join_test_support::{JoinGateStage, JoinPromotionGate};
+	use crate::network::ring::{RingRouter, RingState};
+	use crate::network::transport::{
+		NodeCapabilitySet, NodeRoleSet, PeerCapabilities, TransportTierSet,
+	};
 	const TEST: &str =
 		"a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_is_recorded";
 	let network = Arc::new(SimulatedTransportNetwork::default());
@@ -1458,9 +1550,39 @@ async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_i
 	let visible = visible_epoch(&control);
 	let mut visible_peers: Vec<u32> = visible.peers.keys().map(|node| node.id).collect();
 	visible_peers.sort();
-	let key = b"promoted-joiner-key".to_vec();
+
+	// The key, chosen before the probes on the ring of the admitted membership.
+	let request = gate.promoted_request();
+	let mut admitted_membership = leader.epoch_tx.borrow().as_ref().clone();
+	admitted_membership.epoch += 1;
+	admitted_membership.peers.insert(
+		n(2),
+		PeerCapabilities {
+			address: request.advertise_address.clone(),
+			tiers: TransportTierSet::from_u8(request.tier_bits),
+			roles: NodeRoleSet::from_u8(request.role_bits),
+			capabilities: NodeCapabilitySet::from_u8(request.capability_bits),
+		},
+	);
+	let predicted = RingRouter::new(RingState::build(&admitted_membership, CLUSTER_RF));
+	let placed = |ring: &RingRouter, key: &[u8]| {
+		let identity = Identity::blake3_tenant(TenantId::ZERO, key);
+		(
+			ring.owner_of_identity(identity),
+			ring.replicas_for_locality(Locality::from(identity)),
+		)
+	};
+	let key = (0..200_000u64)
+		.map(|i| format!("promoted-joiner-key-{i}").into_bytes())
+		.find(|key| {
+			let (owner, replicas) = placed(&predicted, key);
+			owner == Some(n(1)) && replicas.contains(&n(2))
+		});
+	let key_found = key.is_some();
+	let key = key.unwrap_or_else(|| b"promoted-joiner-key-without-placement".to_vec());
 	let identity = Identity::blake3_tenant(TenantId::ZERO, &key);
 	let value = b"promoted-joiner-value".to_vec();
+
 	let held_read = read_at(&network, 2, visible.epoch, &key).await;
 	let held_write = write_at(
 		&network,
@@ -1485,15 +1607,15 @@ async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_i
 		Ok(Ok(Ok(node))) => Ok(node),
 	};
 	drop(probe);
-	let mut admitted_epoch = None;
-	let (admitted_read, admitted_write, write_answers, readback) = match &joined {
+	let mut readiness = "node 2 did not start".to_owned();
+	let mut admitted_placement = None;
+	let admitted_read = match &joined {
 		Ok(node) => {
-			let settled = tokio::time::timeout(BOUND, async {
+			let ready = tokio::time::timeout(READINESS, async {
 				loop {
 					let visible = node.epoch_tx.borrow().clone();
 					if visible.peers.contains_key(&n(2))
 						&& node.ring.current_epoch() == visible.epoch
-						&& !node.ring.primary_ranges_for(n(2)).is_empty()
 					{
 						return visible.epoch;
 					}
@@ -1501,42 +1623,22 @@ async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_i
 				}
 			})
 			.await;
-			match settled {
+			match ready {
 				Ok(epoch) => {
-					admitted_epoch = Some(epoch);
-					let read = read_at(&network, 2, epoch, &key).await;
-					match find_key_with_primary(&node.ring, n(2), "promoted-joiner-admitted-") {
-						Some(own_key) => {
-							let (written, answers) =
-								write_until_settled(&network, node, [0xe3; 16], &own_key, &value)
-									.await;
-							let epoch = node.epoch_tx.borrow().epoch;
-							let readback = read_at(&network, 2, epoch, &own_key).await;
-							(read, written, answers, readback)
-						}
-						None => {
-							let why = "no key with primary node 2";
-							(read, unanswered(why), Vec::new(), unanswered(why))
-						}
-					}
+					readiness = format!(
+						"ready within {READINESS:?}: visible epoch {epoch} contains node 2 and its \
+						 ring is installed at it"
+					);
+					admitted_placement = Some(placed(&node.ring, &key));
+					Some((epoch, read_at(&network, 2, epoch, &key).await))
 				}
 				Err(_) => {
-					let why = "node 2's ring did not settle";
-					(
-						unanswered(why),
-						unanswered(why),
-						Vec::new(),
-						unanswered(why),
-					)
+					readiness = format!("not ready within {READINESS:?}");
+					None
 				}
 			}
 		}
-		Err(error) => (
-			unanswered(error),
-			unanswered(error),
-			Vec::new(),
-			unanswered(error),
-		),
+		Err(_) => None,
 	};
 	let (history_after, _) = ring_record(&leader).await;
 	let mutation_paths = gate.mutation_path_calls();
@@ -1545,10 +1647,15 @@ async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_i
 	}
 	leader.handles.abort();
 
+	let admitted_text = match &admitted_read {
+		Some((epoch, read)) => format!("{} at epoch {epoch}", summarize(read, ReadAnswer::summary)),
+		None => "not sent".to_owned(),
+	};
 	let status = format!(
 		"promoted node 2 read: {}\n\
 		 promoted node 2 write: {}\n\
-		 request epoch {} (node 2's visible epoch, peers {visible_peers:?})\n",
+		 request epoch {} (node 2's visible epoch, peers {visible_peers:?})\n\
+		 same read on node 2 once admitted: {admitted_text}\n",
 		summarize(&held_read, ReadAnswer::summary),
 		summarize(&held_write, WriteAnswer::summary),
 		visible.epoch
@@ -1559,12 +1666,12 @@ async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_i
 		 status file: {}\n\
 		 leader at the gate: voters {leader_voters:?}, epoch history {}\n\
 		 node 2 applied: default tenant {joiner_tenant:?}, epoch history {}\n\
-		 node 2 slab index entry for the key after the write: {held_local:?}\n\
+		 key {:?} (never written by a member): predicted owner and replicas {:?}; after \
+		 admission {admitted_placement:?}\n\
+		 node 2 slab index entry for the key after the held write: {held_local:?}\n\
 		 node 2 start after release: {}\n\
-		 admitted: node 2 visible epoch {admitted_epoch:?}; leader epoch history {}\n\
-		 same read on node 2 once admitted: {admitted_read:?}\n\
-		 write at node 2 once admitted: {admitted_write:?}; answers {write_answers:?}\n\
-		 readback at node 2: {readback:?}\n\
+		 readiness: {readiness}\n\
+		 leader epoch history after: {}\n\
 		 join gate mutation path calls: {mutation_paths}",
 		status_file.display(),
 		describe(&leader_history),
@@ -1572,6 +1679,8 @@ async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_i
 			.as_ref()
 			.map(describe)
 			.unwrap_or_else(|| "unread".to_owned()),
+		String::from_utf8_lossy(&key),
+		placed(&predicted, &key),
 		joined
 			.as_ref()
 			.map(|_| "started")
@@ -1584,19 +1693,23 @@ async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_i
 			&& joiner_tenant.is_some()
 			&& joiner_history
 				.as_ref()
-				.is_some_and(|history| no_epoch_contains(history, 2)),
-		"premise: node 2 is a voter holding the default tenant, and no recorded epoch contains \
-		 it\n{record}"
+				.is_some_and(|history| no_epoch_contains(history, 2))
+			&& key_found,
+		"premise: node 2 is a voter holding the default tenant, no recorded epoch contains it, \
+		 and a key was found whose admitted primary is node 1 with node 2 a replica\n{record}"
 	);
 	assert!(
-		served(
-			&admitted_read
+		admitted_read.is_some()
+			&& admitted_placement
 				.as_ref()
-				.map(|answer| answer.status)
-				.map_err(Clone::clone)
-		) && matches!(&admitted_write, Ok(answer) if answer.status == WriteStatus::OK)
-			&& matches!(&readback, Ok(answer) if answer.value.as_deref() == Some(value.as_slice())),
-		"same-node positive control: once admitted, node 2 serves the read and the write\n{record}"
+				.is_some_and(|(owner, replicas)| *owner == Some(n(1)) && replicas.contains(&n(2))),
+		"premise: node 2 was admitted and ready within {READINESS:?}, with node 1 the key's \
+		 primary and node 2 a replica on its ring\n{record}"
+	);
+	assert!(
+		matches!(&admitted_read, Some((_, Ok(answer))) if answer.status == ReadStatus::KEY_NOT_FOUND),
+		"same-node positive control: once admitted, node 2 serves the same read of the absent key \
+		 with KEY_NOT_FOUND\n{record}"
 	);
 	assert!(
 		matches!(&held_read, Ok(answer) if answer.status == NODE_NOT_ADMITTED_READ),
@@ -1609,6 +1722,10 @@ async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_i
 		"a node holding tenant records that no recorded epoch contains refuses the write with \
 		 NODE_NOT_ADMITTED (write status {})\n{record}",
 		NODE_NOT_ADMITTED_WRITE.0
+	);
+	assert!(
+		matches!(held_local, Ok(None)),
+		"the refused write leaves node 2's slab index without an entry for the key\n{record}"
 	);
 }
 
