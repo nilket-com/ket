@@ -66,6 +66,21 @@ impl StartupProbe {
 		self.3
 	}
 
+	/// The Raft, slab manager and control server the probe last recorded, while
+	/// startup still holds them; `None` before the first record or once they
+	/// have been dropped.
+	pub(crate) fn recorded(
+		&self,
+	) -> Option<(WendelonRaft, Arc<SlabManager>, Arc<WendelonControlServer>)> {
+		let guard = self.0.lock().unwrap();
+		let observation = guard.as_ref()?;
+		Some((
+			observation.raft.clone(),
+			observation.slab.upgrade()?,
+			observation.control.upgrade()?,
+		))
+	}
+
 	pub(super) fn after_handoff(&self) -> std::io::Result<()> {
 		if self.2 {
 			Err(Error::new(

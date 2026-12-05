@@ -1,18 +1,22 @@
 //! A member's admission to the ring, on real nodes over the simulated
 //! transport: a joiner or a reopened member configured with a ring replication
-//! factor other than the cluster's, and a fresh joiner's data listener before
-//! the leader has admitted it. Today mode.
+//! factor other than the cluster's, and a node's data listener before the
+//! leader has admitted it. Today mode, except the ParentDecisions reopen.
 
 use super::*;
+use crate::network::control_server::admission_probe_tests::{applied_state, visible_epoch};
 use crate::network::core::{HRFT_MAGIC, read_frame, write_frame};
 use crate::network::pool::BufPool;
 use crate::network::transport::{TransportProvider, TransportTier};
-use crate::node::startup_ownership_tests::StartupFault;
+use crate::node::startup_ownership_tests::{StartupFault, StartupProbe};
 use crate::schema::{
-	Consistency, FrameHeader, HybridTimestamp, Identity, Locality, MsgType, NodeId,
-	ReadRequestMeta, ReadResponseMeta, ReadStatus, TenantId, read_key_schema,
+	ClientWriteId, Consistency, DurabilityLevel, FrameHeader, HybridTimestamp, Identity, Locality,
+	MsgType, NodeId, ReadRequestMeta, ReadResponseMeta, ReadStatus, TenantId, WALRecordHeader,
+	WriteRequestMeta, WriteResponseMeta, WriteStatus, read_key_schema, write_payload_schema,
 };
 use crate::simulator::network::{SimulatedTransportNetwork, SimulatedTransportProvider};
+use crate::storage::StorageEngine;
+use openraft::storage::RaftLogReader;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -183,15 +187,17 @@ const OWNERSHIP_BOOKKEEPING: [&str; 3] = ["LOCK", "CLEAN_SHUTDOWN", ".CLEAN_SHUT
 /// Every entry under `root` but [`OWNERSHIP_BOOKKEEPING`] at the top level, by
 /// relative path: a file's BLAKE3 digest, a directory, or a symlink's target.
 fn store_digest(root: &Path) -> BTreeMap<PathBuf, String> {
-	fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>) {
+	store_digest_excluding(root, &OWNERSHIP_BOOKKEEPING)
+}
+
+/// Every entry under `root` but the top-level names in `excluded`, by relative
+/// path: a file's BLAKE3 digest, a directory, or a symlink's target.
+fn store_digest_excluding(root: &Path, excluded: &[&str]) -> BTreeMap<PathBuf, String> {
+	fn walk(root: &Path, dir: &Path, excluded: &[&str], out: &mut BTreeMap<PathBuf, String>) {
 		for entry in std::fs::read_dir(dir).unwrap() {
 			let path = entry.unwrap().path();
 			let relative = path.strip_prefix(root).unwrap().to_path_buf();
-			if dir == root
-				&& OWNERSHIP_BOOKKEEPING
-					.iter()
-					.any(|name| relative.as_os_str() == *name)
-			{
+			if dir == root && excluded.iter().any(|name| relative.as_os_str() == *name) {
 				continue;
 			}
 			let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
@@ -200,7 +206,7 @@ fn store_digest(root: &Path) -> BTreeMap<PathBuf, String> {
 				out.insert(relative, format!("symlink -> {}", target.display()));
 			} else if kind.is_dir() {
 				out.insert(relative, "directory".to_owned());
-				walk(root, &path, out);
+				walk(root, &path, excluded, out);
 			} else {
 				let mut hasher = blake3::Hasher::new();
 				let mut file = std::fs::File::open(&path).unwrap();
@@ -213,7 +219,7 @@ fn store_digest(root: &Path) -> BTreeMap<PathBuf, String> {
 		}
 	}
 	let mut out = BTreeMap::new();
-	walk(root, root, &mut out);
+	walk(root, root, excluded, &mut out);
 	out
 }
 
@@ -605,5 +611,1326 @@ async fn a_joiner_does_not_serve_a_data_read_before_it_is_admitted() {
 	assert!(
 		served(&admitted_read),
 		"positive control: the admitted joiner serves the same read\n{record}"
+	);
+}
+
+/// The read status a node that is not a member of a recorded ring epoch answers
+/// a client read with: `ReadStatus::NODE_NOT_ADMITTED`, provisional value 20 in
+/// the plan. Test-local until the implementation names it; the named status
+/// must keep this value or this constant changes with it.
+const NODE_NOT_ADMITTED_READ: ReadStatus = ReadStatus(20);
+/// The write status for the same refusal: `WriteStatus::NODE_NOT_ADMITTED`,
+/// provisional value 27 in the plan. Test-local in the same way.
+const NODE_NOT_ADMITTED_WRITE: WriteStatus = WriteStatus(27);
+
+/// An answer that was never asked for, and why.
+fn unanswered<T>(why: &str) -> Result<T, String> {
+	Err(why.to_owned())
+}
+
+/// Writes `text` to `$TMPDIR/dc319-<test>.status`, kept whatever the test's
+/// outcome, and returns the path.
+fn persist_status(test: &str, text: &str) -> PathBuf {
+	let path = std::env::temp_dir().join(format!("dc319-{test}.status"));
+	std::fs::write(&path, text).unwrap();
+	path
+}
+
+/// The first key with `prefix` whose primary on `ring` is `primary`, if it has
+/// primary ranges and one is found.
+fn find_key_with_primary(
+	ring: &crate::network::ring::RingRouter,
+	primary: NodeId,
+	prefix: &str,
+) -> Option<Vec<u8>> {
+	let ranges = ring.primary_ranges_for(primary);
+	(0..200_000u64)
+		.map(|i| format!("{prefix}{i}").into_bytes())
+		.find(|key| {
+			let locality = Locality::from(Identity::blake3_tenant(TenantId::ZERO, key)).get();
+			ranges
+				.iter()
+				.any(|(start, end)| *start <= locality && locality <= *end)
+		})
+}
+
+/// Whether no epoch of `history` contains `id`.
+fn no_epoch_contains(history: &BTreeMap<u64, crate::consensus::EpochConfig>, id: u32) -> bool {
+	history
+		.values()
+		.all(|config| !config.peers.contains_key(&id))
+}
+
+/// Whether the leader's epoch history (every epoch) and its recorded Raft
+/// membership (voters and learners) both leave `id` out, and what they hold.
+async fn outside_the_ring(leader: &WendelonNode, id: u32) -> (bool, String) {
+	let (history, membership) = ring_record(leader).await;
+	let members: Vec<u32> = membership.membership().nodes().map(|(id, _)| *id).collect();
+	let voters: Vec<u32> = membership.voter_ids().collect();
+	(
+		no_epoch_contains(&history, id) && !members.contains(&id),
+		format!(
+			"epoch history {}; Raft members {members:?}, voters {voters:?}",
+			describe(&history)
+		),
+	)
+}
+
+/// One request frame from a client to `target`'s published data listener, and
+/// the one response frame it gets back within [`BOUND`]: the response's message
+/// type, meta and Arrow payload, or why there was none.
+async fn exchange(
+	network: &Arc<SimulatedTransportNetwork>,
+	target: u32,
+	msg_type: MsgType,
+	meta: &[u8],
+	arrow_payload: &[u8],
+) -> Result<(u8, Vec<u8>, Option<Vec<u8>>), String> {
+	tokio::time::timeout(BOUND, async {
+		let pool = BufPool::new(8, 4 * 1024 * 1024);
+		let client = provider(0, network);
+		let conn = client
+			.connect(n(target), &address(target))
+			.await
+			.map_err(|error| format!("connect: {error}"))?;
+		let mut stream = conn
+			.open_bi()
+			.await
+			.map_err(|error| format!("open: {error}"))?;
+		let header = FrameHeader {
+			magic: HRFT_MAGIC,
+			version: 1,
+			msg_type: msg_type.0,
+			flags: 0,
+			stream_id: 0,
+			meta_len: meta.len() as u32,
+			arrow_len: arrow_payload.len() as u32,
+			trailing_len: 0,
+		};
+		write_frame(&mut *stream, &header, meta, Some(arrow_payload), None)
+			.await
+			.map_err(|error| format!("send: {error}"))?;
+		stream
+			.finish()
+			.await
+			.map_err(|error| format!("finish: {error}"))?;
+		let response = read_frame(&mut *stream, &pool)
+			.await
+			.map_err(|error| format!("no answer: {error}"))?;
+		Ok((
+			response.header.msg_type,
+			response.meta.to_vec(),
+			response
+				.arrow_payload
+				.as_ref()
+				.map(|payload| payload.to_vec()),
+		))
+	})
+	.await
+	.unwrap_or_else(|_| Err(format!("no answer within {BOUND:?}")))
+}
+
+/// A well-formed `READ_RESP`: its status and, when the status is `OK`, the value.
+#[derive(Debug)]
+struct ReadAnswer {
+	status: ReadStatus,
+	status_name: &'static str,
+	value: Option<Vec<u8>>,
+}
+
+impl ReadAnswer {
+	fn summary(&self) -> String {
+		format!(
+			"READ_RESP status {} {}, value {:?}",
+			self.status.0,
+			self.status_name,
+			self.value.as_deref().map(String::from_utf8_lossy)
+		)
+	}
+}
+
+/// An answer's summary, or why there was none.
+fn summarize<T>(answer: &Result<T, String>, summary: impl Fn(&T) -> String) -> String {
+	match answer {
+		Ok(answer) => summary(answer),
+		Err(why) => format!("no well-formed answer: {why}"),
+	}
+}
+
+/// One SERIALIZABLE point read of `key` in the default tenant at
+/// `expected_epoch`, sent to `target`'s published data listener: a well-formed
+/// `READ_RESP`, or why there was none.
+async fn read_at(
+	network: &Arc<SimulatedTransportNetwork>,
+	target: u32,
+	expected_epoch: u64,
+	key: &[u8],
+) -> Result<ReadAnswer, String> {
+	let zero = HybridTimestamp {
+		physical_ms: 0,
+		logical: 0,
+		node_id: 0,
+	};
+	let meta = ReadRequestMeta {
+		min_hlc: zero,
+		expected_epoch,
+		tenant_id: TenantId::ZERO,
+		consistency: Consistency::SERIALIZABLE,
+		_pad: [0; 3],
+		key_identity: Identity::blake3_tenant(TenantId::ZERO, key),
+		key_len: key.len() as u32,
+		_pad2: [0; 8],
+		as_of_hlc: zero,
+	};
+	let mut keys = arrow::array::LargeBinaryBuilder::new();
+	keys.append_value(key);
+	let batch = arrow::record_batch::RecordBatch::try_new(
+		Arc::new(read_key_schema()),
+		vec![Arc::new(keys.finish())],
+	)
+	.unwrap();
+	let payload = crate::network::ipc::wire_encode_batch(&batch).unwrap();
+	let (msg_type, meta_bytes, arrow_payload) = exchange(
+		network,
+		target,
+		MsgType::READ_REQ,
+		bytemuck::bytes_of(&meta),
+		&payload,
+	)
+	.await?;
+	if msg_type != MsgType::READ_RESP.0 {
+		return Err(format!("answered with message type 0x{msg_type:02x}"));
+	}
+	let size = std::mem::size_of::<ReadResponseMeta>();
+	if meta_bytes.len() < size {
+		return Err(format!("READ_RESP meta of {} bytes", meta_bytes.len()));
+	}
+	let response: ReadResponseMeta = bytemuck::pod_read_unaligned(&meta_bytes[..size]);
+	let value = if response.status == ReadStatus::OK {
+		use arrow::array::Array;
+		let bytes = arrow_payload.ok_or("an OK READ_RESP without a value payload")?;
+		let batch = crate::network::ipc::wire_decode_batch(&bytes)
+			.map_err(|error| format!("READ_RESP value payload: {error}"))?;
+		let values = batch
+			.column(0)
+			.as_any()
+			.downcast_ref::<arrow::array::LargeBinaryArray>()
+			.ok_or("READ_RESP value column is not LargeBinary")?;
+		(values.len() == 1 && !values.is_null(0)).then(|| values.value(0).to_vec())
+	} else {
+		None
+	};
+	Ok(ReadAnswer {
+		status: response.status,
+		status_name: response.status.as_str(),
+		value,
+	})
+}
+
+/// A well-formed `WRITE_RESP`: its status, and whether it echoes the write id.
+#[derive(Debug)]
+struct WriteAnswer {
+	status: WriteStatus,
+	status_name: &'static str,
+	echoes_write_id: bool,
+}
+
+impl WriteAnswer {
+	fn summary(&self) -> String {
+		format!(
+			"WRITE_RESP status {} {}, echoes the write id: {}",
+			self.status.0, self.status_name, self.echoes_write_id
+		)
+	}
+}
+
+fn write_id(client_uuid: [u8; 16], sequence_no: u64) -> ClientWriteId {
+	ClientWriteId {
+		client_uuid,
+		sequence_no,
+		idempotency_ttl_ms: 60_000,
+		_pad: 0,
+	}
+}
+
+/// One QUORUM write of `key` = `value` in the default tenant at
+/// `expected_epoch` under `write_id`, sent to `target`'s published data
+/// listener: a well-formed `WRITE_RESP`, or why there was none.
+async fn write_at(
+	network: &Arc<SimulatedTransportNetwork>,
+	target: u32,
+	expected_epoch: u64,
+	write_id: ClientWriteId,
+	key: &[u8],
+	value: &[u8],
+) -> Result<WriteAnswer, String> {
+	let meta = WriteRequestMeta {
+		write_id,
+		client_hlc: HybridTimestamp {
+			physical_ms: 100 + write_id.sequence_no,
+			logical: 0,
+			node_id: 99,
+		},
+		expected_epoch,
+		tenant_id: TenantId::ZERO,
+		proxy_hop: 0,
+		durability: DurabilityLevel::QUORUM,
+		await_finalization: 0,
+		_pad1: [0; 5],
+		proxy_source: n(0),
+		key_identity: Identity::blake3_tenant(TenantId::ZERO, key),
+		key_len: key.len() as u32,
+		value_len: value.len() as u32,
+	};
+	let mut keys = arrow::array::LargeBinaryBuilder::new();
+	keys.append_value(key);
+	let mut values = arrow::array::LargeBinaryBuilder::new();
+	values.append_value(value);
+	let batch = arrow::record_batch::RecordBatch::try_new(
+		Arc::new(write_payload_schema()),
+		vec![Arc::new(keys.finish()), Arc::new(values.finish())],
+	)
+	.unwrap();
+	let payload = crate::network::ipc::wire_encode_batch(&batch).unwrap();
+	let (msg_type, meta_bytes, _) = exchange(
+		network,
+		target,
+		MsgType::WRITE_REQ,
+		bytemuck::bytes_of(&meta),
+		&payload,
+	)
+	.await?;
+	if msg_type != MsgType::WRITE_RESP.0 {
+		return Err(format!("answered with message type 0x{msg_type:02x}"));
+	}
+	let size = std::mem::size_of::<WriteResponseMeta>();
+	if meta_bytes.len() < size {
+		return Err(format!("WRITE_RESP meta of {} bytes", meta_bytes.len()));
+	}
+	let response: WriteResponseMeta = bytemuck::pod_read_unaligned(&meta_bytes[..size]);
+	Ok(WriteAnswer {
+		status: response.status,
+		status_name: response.status.as_str(),
+		echoes_write_id: response.echoed_write_id == write_id,
+	})
+}
+
+/// The positive controls' write: `key` = `value` written at `node`, its
+/// primary, retried under a new write id at the node's then-current epoch while
+/// the answer is one a member gives before its ring and leases settle
+/// (`LEASE_EXPIRED`, `NOT_LEADER`, `EPOCH_STALE`, `BACKPRESSURED`), within
+/// [`BOUND`]. The last answer, and every answer in order with repeats counted.
+async fn write_until_settled(
+	network: &Arc<SimulatedTransportNetwork>,
+	node: &WendelonNode,
+	client_uuid: [u8; 16],
+	key: &[u8],
+	value: &[u8],
+) -> (Result<WriteAnswer, String>, Vec<String>) {
+	let settling = [
+		WriteStatus::LEASE_EXPIRED,
+		WriteStatus::NOT_LEADER,
+		WriteStatus::EPOCH_STALE,
+		WriteStatus::BACKPRESSURED,
+	];
+	let deadline = tokio::time::Instant::now() + BOUND;
+	let mut answers: Vec<(String, usize)> = Vec::new();
+	let mut sequence_no = 0;
+	loop {
+		sequence_no += 1;
+		let epoch = node.epoch_tx.borrow().epoch;
+		let answer = write_at(
+			network,
+			node.local_node.id,
+			epoch,
+			write_id(client_uuid, sequence_no),
+			key,
+			value,
+		)
+		.await;
+		let seen = match &answer {
+			Ok(answer) => format!(
+				"{} {} at epoch {epoch}",
+				answer.status.0, answer.status_name
+			),
+			Err(error) => format!("{error} at epoch {epoch}"),
+		};
+		match answers.last_mut() {
+			Some((last, count)) if *last == seen => *count += 1,
+			_ => answers.push((seen, 1)),
+		}
+		let settles = matches!(&answer, Ok(answer) if settling.contains(&answer.status));
+		if !settles || tokio::time::Instant::now() >= deadline {
+			let answers = answers
+				.into_iter()
+				.map(|(seen, count)| format!("{seen} x{count}"))
+				.collect();
+			return (answer, answers);
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+}
+
+/// The slab files (`slab_<id>.wnd`) and the storage index
+/// (`storage_index.redb`) of a store digest, wherever they sit in the store.
+fn slab_and_index(digest: &BTreeMap<PathBuf, String>) -> BTreeMap<PathBuf, String> {
+	digest
+		.iter()
+		.filter(|(path, _)| {
+			path.file_name()
+				.and_then(|name| name.to_str())
+				.is_some_and(|name| {
+					name == "storage_index.redb"
+						|| (name.starts_with("slab_") && name.ends_with(".wnd"))
+				})
+		})
+		.map(|(path, digest)| (path.clone(), digest.clone()))
+		.collect()
+}
+
+/// The unadmitted-joiner controls' cluster: node 1 forms it at rf 3, node 3
+/// joins and is admitted, and node 2, a fresh joiner of the same rf, is held at
+/// the `before_cluster` startup checkpoint: its transport listeners are adopted
+/// and its service is published, and it has not sent JOIN. The held node's
+/// slab manager and control server come from its startup probe.
+struct HeldJoiner {
+	network: Arc<SimulatedTransportNetwork>,
+	dirs: [crate::test_support::TestDir; 3],
+	leader: WendelonNode,
+	admitted: WendelonNode,
+	held: tokio::task::JoinHandle<std::io::Result<WendelonNode>>,
+	fault: StartupFault,
+	probe: StartupProbe,
+}
+
+async fn hold_a_fresh_joiner(tag: &str) -> HeldJoiner {
+	let network = Arc::new(SimulatedTransportNetwork::default());
+	let cluster = [1, 2, 3];
+	let (leader_dir, leader_cfg) = member(tag, 1, CLUSTER_RF, None, &cluster);
+	let leader = start(leader_cfg.clone(), &network).await.unwrap();
+	let (admitted_dir, admitted_cfg) = member(tag, 3, CLUSTER_RF, Some(1), &cluster);
+	enroll(&leader_cfg, &admitted_cfg);
+	let admitted = start(admitted_cfg, &network).await.unwrap();
+	wait_for_default_tenant(&leader).await;
+	wait_for_default_tenant(&admitted).await;
+
+	let (held_dir, mut held_cfg) = member(tag, 2, CLUSTER_RF, Some(1), &cluster);
+	enroll(&leader_cfg, &held_cfg);
+	let fault = StartupFault::parked_at("before_cluster");
+	let probe = StartupProbe::default();
+	held_cfg.startup_fault = Some(fault.clone());
+	held_cfg.startup_probe = Some(probe.clone());
+	let held = tokio::spawn(WendelonNode::bootstrap_with_provider(
+		held_cfg,
+		provider(2, &network),
+	));
+	tokio::time::timeout(BOUND, fault.entered())
+		.await
+		.expect("premise: the joiner reached the step before it sends JOIN");
+	HeldJoiner {
+		network,
+		dirs: [leader_dir, held_dir, admitted_dir],
+		leader,
+		admitted,
+		held,
+		fault,
+		probe,
+	}
+}
+
+impl HeldJoiner {
+	fn held_dir(&self) -> PathBuf {
+		self.dirs[1].to_path_buf()
+	}
+
+	/// The held node's slab manager and control server, from its probe.
+	fn held_parts(&self) -> (Arc<SlabManager>, Arc<WendelonControlServer>) {
+		let (_raft, slab, control) = self
+			.probe
+			.recorded()
+			.expect("premise: the held joiner's probe holds its slab manager and control server");
+		(slab, control)
+	}
+
+	/// Cancels the held start and waits for its cleanup, then stops the members.
+	/// What the held start did and its cleanup's outcome.
+	async fn stop(self) -> String {
+		let HeldJoiner {
+			leader,
+			admitted,
+			held,
+			fault,
+			probe,
+			dirs,
+			network: _,
+		} = self;
+		let owner = fault.take_parked_owner();
+		held.abort();
+		drop(probe);
+		let outcome = tokio::time::timeout(BOUND, async {
+			let outcome = match held.await {
+				Err(error) if error.is_cancelled() => "cancelled at the checkpoint".to_owned(),
+				Err(error) => format!("join error: {error}"),
+				Ok(Err(error)) => format!("returned an error: {error}"),
+				Ok(Ok(node)) => {
+					node.handles.abort();
+					"started past the held checkpoint".to_owned()
+				}
+			};
+			let cleanup = match owner.latest_startup_cleanup() {
+				Some(cleanup) => format!("{:?}", cleanup.wait().await),
+				None => "no cleanup registered".to_owned(),
+			};
+			format!("{outcome}; cleanup {cleanup}")
+		})
+		.await
+		.unwrap_or_else(|_| format!("cleanup did not complete within {BOUND:?}"));
+		admitted.handles.abort();
+		leader.handles.abort();
+		drop(dirs);
+		outcome
+	}
+}
+
+/// A fresh joiner held before it sends JOIN (see [`HeldJoiner`]) is sent one
+/// SERIALIZABLE point read in the default tenant, at the epoch the held node
+/// itself holds visible (its fallback single-node epoch, read through its
+/// startup probe), through its published data listener.
+///
+/// Intended behaviour: a well-formed `READ_RESP` whose status is exactly
+/// `NODE_NOT_ADMITTED` ([`NODE_NOT_ADMITTED_READ`]); a transport error or a
+/// timeout fails the control. The held node is outside the leader's epoch
+/// history and Raft membership before and after. Positive control: the key,
+/// written at admitted node 3 (its primary), is read there with its value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unadmitted_joiner_refuses_a_read_with_the_admission_status() {
+	const TEST: &str = "an_unadmitted_joiner_refuses_a_read_with_the_admission_status";
+	let fixture = hold_a_fresh_joiner("admission-read").await;
+	let (outside_before, ring_before) = outside_the_ring(&fixture.leader, 2).await;
+	let cluster_epoch = fixture.leader.epoch_tx.borrow().epoch;
+	let (held_epoch, held_peers, held_tenant) = {
+		let (_slab, control) = fixture.held_parts();
+		let visible = visible_epoch(&control);
+		let mut peers: Vec<u32> = visible.peers.keys().map(|node| node.id).collect();
+		peers.sort();
+		let tenant = applied_state(&control)
+			.await
+			.tenants
+			.contains_key(&TenantId::ZERO);
+		(visible.epoch, peers, tenant)
+	};
+	let key = find_key_with_primary(&fixture.admitted.ring, n(3), "admission-read-");
+	let value = b"admission-read-value".to_vec();
+
+	let (written, write_answers, unadmitted, admitted_read) = match &key {
+		Some(key) => {
+			let (written, write_answers) =
+				write_until_settled(&fixture.network, &fixture.admitted, [0xa1; 16], key, &value)
+					.await;
+			let unadmitted = read_at(&fixture.network, 2, held_epoch, key).await;
+			let admitted_epoch = fixture.admitted.epoch_tx.borrow().epoch;
+			let admitted_read = read_at(&fixture.network, 3, admitted_epoch, key).await;
+			(written, write_answers, unadmitted, admitted_read)
+		}
+		None => {
+			let why = "no key with primary node 3";
+			(
+				unanswered(why),
+				Vec::new(),
+				unanswered(why),
+				unanswered(why),
+			)
+		}
+	};
+	let (outside_after, ring_after) = outside_the_ring(&fixture.leader, 2).await;
+	let held_outcome = fixture.stop().await;
+
+	let status = format!(
+		"held node 2 read: {}\n\
+		 request epoch {held_epoch} (the held node's visible epoch, peers {held_peers:?}); \
+		 cluster epoch {cluster_epoch}\n",
+		summarize(&unadmitted, ReadAnswer::summary)
+	);
+	let status_file = persist_status(TEST, &status);
+	let record = format!(
+		"{status}\
+		 status file: {}\n\
+		 held node holds the default tenant: {held_tenant}\n\
+		 ring before the read: {ring_before}\n\
+		 ring after the read: {ring_after}\n\
+		 key {:?} (primary node 3 on node 3's ring)\n\
+		 positive control write at node 3: {written:?}; answers {write_answers:?}\n\
+		 positive control read at node 3: {admitted_read:?}\n\
+		 held joiner: {held_outcome}",
+		status_file.display(),
+		key.as_deref().map(String::from_utf8_lossy),
+	);
+	assert!(
+		outside_before,
+		"premise: the held node is in neither the epoch history nor the Raft membership\n{record}"
+	);
+	assert!(
+		matches!(&written, Ok(answer) if answer.status == WriteStatus::OK)
+			&& matches!(&admitted_read, Ok(answer) if answer.value.as_deref() == Some(value.as_slice())),
+		"positive control: the key written at an admitted member is read there with its value\n{record}"
+	);
+	assert!(
+		unadmitted.is_ok(),
+		"the held node must answer the read with a well-formed READ_RESP (a transport error or a \
+		 timeout fails the control)\n{record}"
+	);
+	assert!(
+		matches!(&unadmitted, Ok(answer) if answer.status == NODE_NOT_ADMITTED_READ),
+		"a node no recorded epoch contains refuses the read with NODE_NOT_ADMITTED (read status \
+		 {})\n{record}",
+		NODE_NOT_ADMITTED_READ.0
+	);
+	assert!(
+		outside_after,
+		"the held node stays outside the epoch history and the Raft membership\n{record}"
+	);
+}
+
+/// A fresh joiner held before it sends JOIN (see [`HeldJoiner`]) is sent one
+/// QUORUM write of a key unique to this test, at the epoch the held node itself
+/// holds visible, through its published data listener.
+///
+/// Intended behaviour: a well-formed `WRITE_RESP` whose status is exactly
+/// `NODE_NOT_ADMITTED` ([`NODE_NOT_ADMITTED_WRITE`]), and no effect:
+/// - local: the held node's slab index has no entry for the key identity;
+/// - durable: the held store's slab files and storage index keep their digests;
+/// - forwarded: no leader log entry appended across the write names its write
+///   id or its key identity, and both admitted members read `KEY_NOT_FOUND`.
+///
+/// Positive control: the same key written at admitted node 3 (its primary)
+/// returns `OK` and is read back there with its value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unadmitted_joiner_refuses_a_write_without_any_effect() {
+	const TEST: &str = "an_unadmitted_joiner_refuses_a_write_without_any_effect";
+	let fixture = hold_a_fresh_joiner("admission-write").await;
+	let (outside_before, ring_before) = outside_the_ring(&fixture.leader, 2).await;
+	let cluster_epoch = fixture.leader.epoch_tx.borrow().epoch;
+	let (slab, control) = fixture.held_parts();
+	let visible = visible_epoch(&control);
+	let held_epoch = visible.epoch;
+	let held_tenant = applied_state(&control)
+		.await
+		.tenants
+		.contains_key(&TenantId::ZERO);
+	drop(control);
+	let key = find_key_with_primary(&fixture.admitted.ring, n(3), "admission-write-")
+		.unwrap_or_else(|| b"admission-write-without-primary".to_vec());
+	let identity = Identity::blake3_tenant(TenantId::ZERO, &key);
+	let value = b"admission-write-value".to_vec();
+	let held_write_id = write_id([0xd2; 16], 1);
+	let held_dir = fixture.held_dir();
+
+	let local_before = slab
+		.lookup(TenantId::ZERO, identity)
+		.map_err(|e| e.to_string());
+	let durable_before = slab_and_index(&store_digest_excluding(&held_dir, &["LOCK"]));
+	let leader_before = fixture
+		.leader
+		.raft
+		.metrics()
+		.borrow()
+		.last_log_index
+		.unwrap_or(0);
+	let unadmitted = write_at(&fixture.network, 2, held_epoch, held_write_id, &key, &value).await;
+	let local_after = slab
+		.lookup(TenantId::ZERO, identity)
+		.map_err(|e| e.to_string());
+	drop(slab);
+	let durable_after = slab_and_index(&store_digest_excluding(&held_dir, &["LOCK"]));
+	let durable_delta = digest_delta(&durable_before, &durable_after);
+	let member_reads = [
+		read_at(&fixture.network, 1, cluster_epoch, &key).await,
+		read_at(&fixture.network, 3, cluster_epoch, &key).await,
+	];
+	let leader_after = fixture
+		.leader
+		.raft
+		.metrics()
+		.borrow()
+		.last_log_index
+		.unwrap_or(0);
+	let interval = if leader_after > leader_before {
+		let mut reader = fixture.leader.log_store.clone();
+		reader
+			.try_get_log_entries(leader_before + 1..=leader_after)
+			.await
+			.map_err(|error| error.to_string())
+	} else {
+		Ok(Vec::new())
+	};
+	let uuid = format!("{:?}", held_write_id.client_uuid);
+	let (interval_entries, naming): (Vec<String>, Vec<String>) = match &interval {
+		Ok(entries) => {
+			let naming = entries
+				.iter()
+				.filter(|entry| {
+					matches!(
+						&entry.payload,
+						openraft::EntryPayload::Normal(
+							crate::consensus::core::WendelonRequest::Finalize(finalization)
+						) if finalization.key_identity == identity
+					) || format!("{:?}", entry.payload).contains(&uuid)
+				})
+				.map(|entry| format!("{}: {:?}", entry.log_id.index, entry.payload))
+				.collect();
+			let described = entries
+				.iter()
+				.map(|entry| {
+					let text = format!("{:?}", entry.payload);
+					format!(
+						"{}: {}",
+						entry.log_id.index,
+						text.split(['(', ' ', '{']).next().unwrap_or_default()
+					)
+				})
+				.collect();
+			(described, naming)
+		}
+		Err(error) => (vec![format!("unreadable: {error}")], Vec::new()),
+	};
+
+	let (written, write_answers) = write_until_settled(
+		&fixture.network,
+		&fixture.admitted,
+		[0xd3; 16],
+		&key,
+		&value,
+	)
+	.await;
+	let admitted_epoch = fixture.admitted.epoch_tx.borrow().epoch;
+	let readback = read_at(&fixture.network, 3, admitted_epoch, &key).await;
+	let (outside_after, ring_after) = outside_the_ring(&fixture.leader, 2).await;
+	let held_outcome = fixture.stop().await;
+
+	let status = format!(
+		"held node 2 write: {}\n\
+		 request epoch {held_epoch} (the held node's visible epoch); cluster epoch \
+		 {cluster_epoch}\n",
+		summarize(&unadmitted, WriteAnswer::summary)
+	);
+	let status_file = persist_status(TEST, &status);
+	let record = format!(
+		"{status}\
+		 status file: {}\n\
+		 held node holds the default tenant: {held_tenant}\n\
+		 key {:?} (primary node 3 on node 3's ring), write id {held_write_id:?}\n\
+		 local: held slab index entry before {local_before:?}, after {local_after:?}\n\
+		 durable: held slab and index files before {durable_before:#?}\n\
+		 durable delta across the write: {durable_delta:?}\n\
+		 forwarded: leader log {leader_before}..={leader_after}: {interval_entries:?}; entries \
+		 naming the write: {naming:?}\n\
+		 admitted member reads (node 1, node 3): {member_reads:?}\n\
+		 ring before: {ring_before}\n\
+		 ring after: {ring_after}\n\
+		 positive control write at node 3: {written:?}; answers {write_answers:?}\n\
+		 positive control readback at node 3: {readback:?}\n\
+		 held joiner: {held_outcome}",
+		status_file.display(),
+		String::from_utf8_lossy(&key),
+	);
+	assert!(
+		outside_before
+			&& key.starts_with(b"admission-write-")
+			&& key != b"admission-write-without-primary"
+			&& matches!(local_before, Ok(None))
+			&& !durable_before.is_empty()
+			&& interval.is_ok(),
+		"premise: the held node is outside the ring, the key has primary node 3, the held slab \
+		 index has no entry for it, the held store has slab or index files, and the leader's log \
+		 interval is readable\n{record}"
+	);
+	assert!(
+		matches!(&written, Ok(answer) if answer.status == WriteStatus::OK)
+			&& matches!(&readback, Ok(answer) if answer.value.as_deref() == Some(value.as_slice())),
+		"positive control: the same key written at an admitted member returns OK and reads back \
+		 its value\n{record}"
+	);
+	assert!(
+		unadmitted.is_ok(),
+		"the held node must answer the write with a well-formed WRITE_RESP (a transport error or \
+		 a timeout fails the control)\n{record}"
+	);
+	assert!(
+		matches!(&unadmitted, Ok(answer) if answer.status == NODE_NOT_ADMITTED_WRITE),
+		"a node no recorded epoch contains refuses the write with NODE_NOT_ADMITTED (write status \
+		 {})\n{record}",
+		NODE_NOT_ADMITTED_WRITE.0
+	);
+	assert!(
+		matches!(local_after, Ok(None)),
+		"no local effect: the held slab index has no entry for the key\n{record}"
+	);
+	assert!(
+		durable_delta.is_empty(),
+		"no durable effect: the held slab and index files keep their digests\n{record}"
+	);
+	assert!(
+		naming.is_empty()
+			&& member_reads.iter().all(
+				|read| matches!(read, Ok(answer) if answer.status == ReadStatus::KEY_NOT_FOUND)
+			),
+		"no forwarded effect: no leader log entry names the write and the admitted members read \
+		 KEY_NOT_FOUND\n{record}"
+	);
+	assert!(
+		outside_after,
+		"the held node stays outside the epoch history and the Raft membership\n{record}"
+	);
+}
+
+/// The tenant-bearing fixture for a node that holds tenant records but is in
+/// no recorded epoch. It is NOT evidence about a real replacement restore.
+///
+/// Node 2 joins an rf 3 cluster formed by node 1, whose JOIN handling is parked
+/// by the join gate at `AfterPromotion`: node 2 is already a Raft voter
+/// (intentionally, that is the stage) and has applied the leader's log, so its
+/// applied state holds the default tenant and its policy; the leader has not
+/// yet advanced the epoch, so no recorded epoch contains node 2. A client sends
+/// node 2, at the epoch it holds visible, one SERIALIZABLE point read and one
+/// QUORUM write of a key unique to this test.
+///
+/// Intended behaviour: both are refused with `NODE_NOT_ADMITTED`
+/// ([`NODE_NOT_ADMITTED_READ`], [`NODE_NOT_ADMITTED_WRITE`]). Same-node positive
+/// control: once the gate is released and node 2 is admitted, the same read on
+/// node 2 at its then-visible epoch is served, and a write of a key whose
+/// primary is node 2 returns `OK` there and reads back its value.
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_is_recorded() {
+	use crate::network::control_server::join_test_support::{JoinGateStage, JoinPromotionGate};
+	const TEST: &str =
+		"a_promoted_joiner_holding_tenant_records_refuses_data_until_its_epoch_is_recorded";
+	let network = Arc::new(SimulatedTransportNetwork::default());
+	let cluster = [1, 2];
+	let gate = JoinPromotionGate::new(2, JoinGateStage::AfterPromotion);
+	let release_on_drop = gate.release_on_drop();
+	let (_leader_dir, mut leader_cfg) = member("promoted", 1, CLUSTER_RF, None, &cluster);
+	leader_cfg.join_promotion_gate = Some(gate.clone());
+	let leader = start(leader_cfg.clone(), &network).await.unwrap();
+	wait_for_default_tenant(&leader).await;
+	let (_joiner_dir, mut joiner_cfg) = member("promoted", 2, CLUSTER_RF, Some(1), &cluster);
+	enroll(&leader_cfg, &joiner_cfg);
+	let probe = StartupProbe::default();
+	joiner_cfg.startup_probe = Some(probe.clone());
+	let joiner = tokio::spawn(WendelonNode::bootstrap_with_provider(
+		joiner_cfg,
+		provider(2, &network),
+	));
+	tokio::time::timeout(BOUND, gate.wait_promoted())
+		.await
+		.expect("premise: the leader promoted node 2 and parked before advancing the epoch");
+
+	let (leader_history, leader_membership) = ring_record(&leader).await;
+	let leader_voters: Vec<u32> = leader_membership.voter_ids().collect();
+	let (slab, control) = {
+		let (_raft, slab, control) = probe
+			.recorded()
+			.expect("premise: node 2's probe holds its slab manager and control server");
+		(slab, control)
+	};
+	// Node 2 caught up as a learner before its promotion; this only waits for
+	// the apply to be visible, bounded well inside the gate's own 30 s hold.
+	let applied = tokio::time::timeout(Duration::from_secs(10), async {
+		loop {
+			let state = applied_state(&control).await;
+			if state.tenants.contains_key(&TenantId::ZERO) {
+				return state;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await;
+	let (joiner_tenant, joiner_history) = match &applied {
+		Ok(state) => (
+			state
+				.tenants
+				.get(&TenantId::ZERO)
+				.map(|tenant| format!("{tenant:?}")),
+			Some(state.epoch_history.clone()),
+		),
+		Err(_) => (None, None),
+	};
+	let visible = visible_epoch(&control);
+	let mut visible_peers: Vec<u32> = visible.peers.keys().map(|node| node.id).collect();
+	visible_peers.sort();
+	let key = b"promoted-joiner-key".to_vec();
+	let identity = Identity::blake3_tenant(TenantId::ZERO, &key);
+	let value = b"promoted-joiner-value".to_vec();
+	let held_read = read_at(&network, 2, visible.epoch, &key).await;
+	let held_write = write_at(
+		&network,
+		2,
+		visible.epoch,
+		write_id([0xe2; 16], 1),
+		&key,
+		&value,
+	)
+	.await;
+	let held_local = slab
+		.lookup(TenantId::ZERO, identity)
+		.map_err(|e| e.to_string());
+	drop((slab, control));
+
+	gate.release();
+	drop(release_on_drop);
+	let joined = match tokio::time::timeout(BOUND, joiner).await {
+		Err(_) => Err(format!("node 2's start did not finish within {BOUND:?}")),
+		Ok(Err(error)) => Err(format!("join error: {error}")),
+		Ok(Ok(Err(error))) => Err(format!("node 2's start returned an error: {error}")),
+		Ok(Ok(Ok(node))) => Ok(node),
+	};
+	drop(probe);
+	let mut admitted_epoch = None;
+	let (admitted_read, admitted_write, write_answers, readback) = match &joined {
+		Ok(node) => {
+			let settled = tokio::time::timeout(BOUND, async {
+				loop {
+					let visible = node.epoch_tx.borrow().clone();
+					if visible.peers.contains_key(&n(2))
+						&& node.ring.current_epoch() == visible.epoch
+						&& !node.ring.primary_ranges_for(n(2)).is_empty()
+					{
+						return visible.epoch;
+					}
+					tokio::time::sleep(Duration::from_millis(20)).await;
+				}
+			})
+			.await;
+			match settled {
+				Ok(epoch) => {
+					admitted_epoch = Some(epoch);
+					let read = read_at(&network, 2, epoch, &key).await;
+					match find_key_with_primary(&node.ring, n(2), "promoted-joiner-admitted-") {
+						Some(own_key) => {
+							let (written, answers) =
+								write_until_settled(&network, node, [0xe3; 16], &own_key, &value)
+									.await;
+							let epoch = node.epoch_tx.borrow().epoch;
+							let readback = read_at(&network, 2, epoch, &own_key).await;
+							(read, written, answers, readback)
+						}
+						None => {
+							let why = "no key with primary node 2";
+							(read, unanswered(why), Vec::new(), unanswered(why))
+						}
+					}
+				}
+				Err(_) => {
+					let why = "node 2's ring did not settle";
+					(
+						unanswered(why),
+						unanswered(why),
+						Vec::new(),
+						unanswered(why),
+					)
+				}
+			}
+		}
+		Err(error) => (
+			unanswered(error),
+			unanswered(error),
+			Vec::new(),
+			unanswered(error),
+		),
+	};
+	let (history_after, _) = ring_record(&leader).await;
+	let mutation_paths = gate.mutation_path_calls();
+	if let Ok(node) = &joined {
+		node.handles.abort();
+	}
+	leader.handles.abort();
+
+	let status = format!(
+		"promoted node 2 read: {}\n\
+		 promoted node 2 write: {}\n\
+		 request epoch {} (node 2's visible epoch, peers {visible_peers:?})\n",
+		summarize(&held_read, ReadAnswer::summary),
+		summarize(&held_write, WriteAnswer::summary),
+		visible.epoch
+	);
+	let status_file = persist_status(TEST, &status);
+	let record = format!(
+		"{status}\
+		 status file: {}\n\
+		 leader at the gate: voters {leader_voters:?}, epoch history {}\n\
+		 node 2 applied: default tenant {joiner_tenant:?}, epoch history {}\n\
+		 node 2 slab index entry for the key after the write: {held_local:?}\n\
+		 node 2 start after release: {}\n\
+		 admitted: node 2 visible epoch {admitted_epoch:?}; leader epoch history {}\n\
+		 same read on node 2 once admitted: {admitted_read:?}\n\
+		 write at node 2 once admitted: {admitted_write:?}; answers {write_answers:?}\n\
+		 readback at node 2: {readback:?}\n\
+		 join gate mutation path calls: {mutation_paths}",
+		status_file.display(),
+		describe(&leader_history),
+		joiner_history
+			.as_ref()
+			.map(describe)
+			.unwrap_or_else(|| "unread".to_owned()),
+		joined
+			.as_ref()
+			.map(|_| "started")
+			.unwrap_or_else(|error| error.as_str()),
+		describe(&history_after),
+	);
+	assert!(
+		leader_voters.contains(&2)
+			&& no_epoch_contains(&leader_history, 2)
+			&& joiner_tenant.is_some()
+			&& joiner_history
+				.as_ref()
+				.is_some_and(|history| no_epoch_contains(history, 2)),
+		"premise: node 2 is a voter holding the default tenant, and no recorded epoch contains \
+		 it\n{record}"
+	);
+	assert!(
+		served(
+			&admitted_read
+				.as_ref()
+				.map(|answer| answer.status)
+				.map_err(Clone::clone)
+		) && matches!(&admitted_write, Ok(answer) if answer.status == WriteStatus::OK)
+			&& matches!(&readback, Ok(answer) if answer.value.as_deref() == Some(value.as_slice())),
+		"same-node positive control: once admitted, node 2 serves the read and the write\n{record}"
+	);
+	assert!(
+		matches!(&held_read, Ok(answer) if answer.status == NODE_NOT_ADMITTED_READ),
+		"a node holding tenant records that no recorded epoch contains refuses the read with \
+		 NODE_NOT_ADMITTED (read status {})\n{record}",
+		NODE_NOT_ADMITTED_READ.0
+	);
+	assert!(
+		matches!(&held_write, Ok(answer) if answer.status == NODE_NOT_ADMITTED_WRITE),
+		"a node holding tenant records that no recorded epoch contains refuses the write with \
+		 NODE_NOT_ADMITTED (write status {})\n{record}",
+		NODE_NOT_ADMITTED_WRITE.0
+	);
+}
+
+/// One start of a stopped single-node store under `cfg`: refused with its
+/// error, or started (whether in recovery after an unclean stop, and its
+/// restore validation status at start) and then closed.
+struct StartAttempt {
+	refusal: Option<std::io::Error>,
+	recovering: Option<bool>,
+	validation: Option<RestoreValidationStatus>,
+	closed: Option<Result<(), String>>,
+	text: String,
+}
+
+async fn start_stopped_store(cfg: NodeBootstrapConfig) -> StartAttempt {
+	match tokio::time::timeout(BOUND, WendelonNode::bootstrap_single_node(cfg)).await {
+		Err(_) => StartAttempt {
+			refusal: None,
+			recovering: None,
+			validation: None,
+			closed: None,
+			text: format!("no outcome within {BOUND:?}"),
+		},
+		Ok(Err(error)) => StartAttempt {
+			text: format!("refused: kind {:?}: {error}", error.kind()),
+			refusal: Some(error),
+			recovering: None,
+			validation: None,
+			closed: None,
+		},
+		Ok(Ok(node)) => {
+			let recovering = node.recovered_after_unclean_shutdown();
+			let validation = node.restore_validation.borrow().clone();
+			let closed = node.shutdown().await.map_err(|error| error.to_string());
+			StartAttempt {
+				text: format!(
+					"started (recovering after an unclean stop: {recovering}; restore validation \
+					 {validation:?}); its close returned {closed:?}"
+				),
+				refusal: None,
+				recovering: Some(recovering),
+				validation: Some(validation),
+				closed: Some(closed),
+			}
+		}
+	}
+}
+
+/// Whether `attempt` was refused as the ring replication factor mismatch: the
+/// plan's `RingReplicationFactorMismatch`, of kind `InvalidInput`. Until that
+/// type exists it is matched by its name in the error text; the implementation
+/// replaces this with a typed downcast of the error's cause.
+fn refused_as_rf_mismatch(attempt: &StartAttempt) -> bool {
+	attempt.refusal.as_ref().is_some_and(|error| {
+		error.kind() == std::io::ErrorKind::InvalidInput
+			&& error.to_string().contains("RingReplicationFactorMismatch")
+	})
+}
+
+/// The A5 oracle for a cleanly stopped member of an rf 3 ring reopened on the
+/// same store with rf 2, in `mode`. Intended behaviour: refused with the ring
+/// replication factor mismatch; every entry of the store but `LOCK` keeps its
+/// bytes and no entry is added or removed; `CLEAN_SHUTDOWN` is present before
+/// and after and byte-equal (asserted on its own, not excluded). Positive
+/// control: the rf 3 reopen of the same store then starts clean (not in
+/// recovery; restore validation `Complete`) and closes `Ok`.
+async fn a_clean_reopen_with_another_rf(
+	test: &str,
+	tag: &str,
+	mode: crate::consensus::decision_mode::DecisionMode,
+) {
+	let dir = crate::test_support::TestDir::new(&format!("member-admission-{tag}"));
+	let mut cfg = NodeBootstrapConfig::dev(1, dir.to_path_buf(), "127.0.0.1:0".into());
+	cfg.rf = CLUSTER_RF;
+	cfg.decision_mode = mode;
+	if mode == crate::consensus::decision_mode::DecisionMode::ParentDecisions {
+		crate::node::provision_formation_intent(&cfg.data_dir).unwrap();
+	}
+	let node = WendelonNode::bootstrap_single_node(cfg.clone())
+		.await
+		.unwrap();
+	let history = node.state_machine.state_snapshot().await.epoch_history;
+	node.shutdown().await.unwrap();
+	let clean_record = |dir: &Path| std::fs::read(dir.join("CLEAN_SHUTDOWN")).ok();
+	let clean_before = clean_record(&dir);
+	let segments = control_wal_segments(&dir);
+	let before = store_digest_excluding(&dir, &["LOCK"]);
+	assert!(
+		history.keys().next_back().copied() == Some(1)
+			&& clean_before.is_some()
+			&& segments.iter().any(|(_, len)| *len > 0),
+		"premise: the rf {CLUSTER_RF} {mode:?} member recorded its genesis edge, stopped cleanly \
+		 and holds a populated numbered control WAL segment; epoch history {}, clean record \
+		 {clean_before:?}, segments {segments:?}",
+		describe(&history)
+	);
+
+	let mut other = cfg.clone();
+	other.rf = OTHER_RF;
+	let mismatched = start_stopped_store(other).await;
+	let clean_after = clean_record(&dir);
+	let after = store_digest_excluding(&dir, &["LOCK"]);
+	let delta = digest_delta(&before, &after);
+	let matching = start_stopped_store(cfg).await;
+
+	let status = format!(
+		"rf {OTHER_RF} reopen of a cleanly stopped rf {CLUSTER_RF} {mode:?} store: {}\n",
+		mismatched.text
+	);
+	let status_file = persist_status(test, &status);
+	let record = format!(
+		"{status}\
+		 status file: {}\n\
+		 control WAL segments before: {segments:?}\n\
+		 store entries changed across it (all but LOCK): {delta:#?}\n\
+		 CLEAN_SHUTDOWN before {clean_before:?}, after {clean_after:?}\n\
+		 then rf {CLUSTER_RF} reopen: {}",
+		status_file.display(),
+		matching.text
+	);
+	assert!(
+		matching.recovering == Some(false)
+			&& matching.validation == Some(RestoreValidationStatus::Complete)
+			&& matches!(matching.closed, Some(Ok(()))),
+		"positive control: the rf {CLUSTER_RF} reopen starts clean (not in recovery, restore \
+		 validation Complete) and closes Ok\n{record}"
+	);
+	assert!(
+		refused_as_rf_mismatch(&mismatched),
+		"the rf {OTHER_RF} reopen is refused as RingReplicationFactorMismatch, kind \
+		 InvalidInput\n{record}"
+	);
+	assert!(
+		delta.is_empty(),
+		"the refused reopen changes no entry of the store but LOCK\n{record}"
+	);
+	assert!(
+		clean_after.is_some(),
+		"the clean-shutdown record is present after the refused reopen\n{record}"
+	);
+	assert_eq!(
+		clean_after, clean_before,
+		"the clean-shutdown record is byte-equal across the refused reopen\n{record}"
+	);
+}
+
+/// A cleanly stopped Today member of an rf 3 ring reopened with rf 2; the
+/// oracle is [`a_clean_reopen_with_another_rf`]'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleanly_stopped_member_reopened_with_another_replication_factor_is_refused_with_every_byte_kept()
+ {
+	a_clean_reopen_with_another_rf(
+		"a_cleanly_stopped_member_reopened_with_another_replication_factor_is_refused_with_every_byte_kept",
+		"clean-reopen-rf",
+		crate::consensus::decision_mode::DecisionMode::Today,
+	)
+	.await;
+}
+
+/// The same reopen on a ParentDecisions store: a cleanly stopped
+/// ParentDecisions member of an rf 3 ring reopened with rf 2; the oracle is
+/// [`a_clean_reopen_with_another_rf`]'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_decisions_member_reopened_with_another_replication_factor_is_refused_with_every_byte_kept()
+ {
+	a_clean_reopen_with_another_rf(
+		"a_parent_decisions_member_reopened_with_another_replication_factor_is_refused_with_every_byte_kept",
+		"parent-decisions-reopen-rf",
+		crate::consensus::decision_mode::DecisionMode::ParentDecisions,
+	)
+	.await;
+}
+
+/// The page-aligned records of a control WAL segment walked by their headers:
+/// each record's offset and length (header, body and checksum), and the offset
+/// the walk stopped at (the segment's length when every record is whole).
+fn wal_records(bytes: &[u8]) -> (Vec<(usize, usize)>, usize) {
+	let header_size = std::mem::size_of::<WALRecordHeader>();
+	let align = crate::storage::io_uring::DIRECT_IO_ALIGN;
+	let mut records = Vec::new();
+	let mut offset = 0;
+	while offset + header_size <= bytes.len() {
+		let header: WALRecordHeader =
+			bytemuck::pod_read_unaligned(&bytes[offset..offset + header_size]);
+		let total = header_size
+			.saturating_add(header.body_len as usize)
+			.saturating_add(4);
+		let padded = total.div_ceil(align).saturating_mul(align);
+		if offset.saturating_add(padded) > bytes.len() {
+			break;
+		}
+		records.push((offset, total));
+		offset += padded;
+	}
+	(records, offset)
+}
+
+/// A member of an rf 3 ring stopped uncleanly with a torn control WAL tail,
+/// reopened on the same store with rf 2. Today mode.
+///
+/// Method: the member is closed in order, then its clean-shutdown record is
+/// removed (the stop is unclean to the next owner, as a crash leaves it), and a
+/// torn record is appended to its last numbered control WAL segment: a copy of
+/// the segment's last record's header and the first half of its body, short of
+/// the record's checksum and page (the shape a write cut off mid-record leaves,
+/// which open treats as a torn tail and truncates). No committed entry is lost.
+///
+/// Intended behaviour: refused with the ring replication factor mismatch, with
+/// no recovery repair: every entry of the store but `LOCK` keeps its bytes, the
+/// torn tail included (not truncated), and `CLEAN_SHUTDOWN` stays absent.
+/// Positive control: the rf 3 reopen then starts in recovery (the unclean stop
+/// was kept), its open leaves no partial record in the segment, and it closes
+/// `Ok`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncleanly_stopped_member_reopened_with_another_replication_factor_keeps_its_torn_tail()
+{
+	const TEST: &str =
+		"an_uncleanly_stopped_member_reopened_with_another_replication_factor_keeps_its_torn_tail";
+	let dir = crate::test_support::TestDir::new("member-admission-torn-reopen-rf");
+	let mut cfg = NodeBootstrapConfig::dev(1, dir.to_path_buf(), "127.0.0.1:0".into());
+	cfg.rf = CLUSTER_RF;
+	let node = WendelonNode::bootstrap_single_node(cfg.clone())
+		.await
+		.unwrap();
+	let history = node.state_machine.state_snapshot().await.epoch_history;
+	node.shutdown().await.unwrap();
+	std::fs::remove_file(dir.join("CLEAN_SHUTDOWN")).unwrap();
+	let segments = control_wal_segments(&dir);
+	let (last_segment, whole_len) = segments.last().cloned().unwrap_or_default();
+	let segment_path = dir.join(&last_segment);
+	let whole = std::fs::read(&segment_path).unwrap_or_default();
+	let (records, walked_to) = wal_records(&whole);
+	let header_size = std::mem::size_of::<WALRecordHeader>();
+	let torn = records.last().map(|(offset, total)| {
+		let body_len = total - header_size - 4;
+		whole[*offset..*offset + header_size + body_len / 2].to_vec()
+	});
+	if let Some(torn) = &torn {
+		use std::io::Write;
+		let mut file = std::fs::OpenOptions::new()
+			.append(true)
+			.open(&segment_path)
+			.unwrap();
+		file.write_all(torn).unwrap();
+		file.sync_all().unwrap();
+	}
+	let torn_len = std::fs::metadata(&segment_path).map(|meta| meta.len()).ok();
+	assert!(
+		history.keys().next_back().copied() == Some(1)
+			&& !dir.join("CLEAN_SHUTDOWN").exists()
+			&& whole_len > 0
+			&& !records.is_empty()
+			&& walked_to == whole.len()
+			&& torn.is_some()
+			&& torn_len == Some(whole_len + torn.as_ref().map_or(0, |t| t.len() as u64)),
+		"premise: the rf {CLUSTER_RF} member recorded its genesis edge, has no clean-shutdown \
+		 record, and its last segment {last_segment} ({whole_len} bytes, {} whole records, walk \
+		 stopped at {walked_to}) now ends with a {}-byte torn record ({torn_len:?} bytes)",
+		records.len(),
+		torn.as_ref().map_or(0, Vec::len)
+	);
+	let before = store_digest_excluding(&dir, &["LOCK"]);
+
+	let mut other = cfg.clone();
+	other.rf = OTHER_RF;
+	let mismatched = start_stopped_store(other).await;
+	let clean_after = dir.join("CLEAN_SHUTDOWN").exists();
+	let after = store_digest_excluding(&dir, &["LOCK"]);
+	let delta = digest_delta(&before, &after);
+	let segment_after_mismatched = std::fs::metadata(&segment_path).map(|meta| meta.len()).ok();
+	let matching = start_stopped_store(cfg).await;
+	let reopened = std::fs::read(&segment_path).unwrap_or_default();
+	let (reopened_records, reopened_walk) = wal_records(&reopened);
+
+	let status = format!(
+		"rf {OTHER_RF} reopen of an uncleanly stopped rf {CLUSTER_RF} store with a torn tail: {}\n",
+		mismatched.text
+	);
+	let status_file = persist_status(TEST, &status);
+	let record = format!(
+		"{status}\
+		 status file: {}\n\
+		 last segment {last_segment}: {whole_len} bytes whole, {} records; {torn_len:?} bytes \
+		 with the {}-byte torn record; {segment_after_mismatched:?} bytes after the rf \
+		 {OTHER_RF} reopen\n\
+		 store entries changed across it (all but LOCK): {delta:#?}\n\
+		 CLEAN_SHUTDOWN present after it: {clean_after}\n\
+		 then rf {CLUSTER_RF} reopen: {}\n\
+		 segment after that reopen: {} bytes, {} whole records, walk stopped at \
+		 {reopened_walk}",
+		status_file.display(),
+		records.len(),
+		torn.as_ref().map_or(0, Vec::len),
+		matching.text,
+		reopened.len(),
+		reopened_records.len(),
+	);
+	assert!(
+		matching.refusal.is_none()
+			&& matches!(matching.closed, Some(Ok(())))
+			&& reopened_walk == reopened.len(),
+		"positive control: the rf {CLUSTER_RF} reopen starts, leaves no partial record in the \
+		 segment, and closes Ok\n{record}"
+	);
+	assert!(
+		refused_as_rf_mismatch(&mismatched),
+		"the rf {OTHER_RF} reopen is refused as RingReplicationFactorMismatch, kind \
+		 InvalidInput\n{record}"
+	);
+	assert!(
+		delta.is_empty(),
+		"the refused reopen changes no entry of the store but LOCK, the torn tail \
+		 included\n{record}"
+	);
+	assert!(
+		!clean_after,
+		"the refused reopen leaves the clean-shutdown record absent\n{record}"
+	);
+	assert_eq!(
+		matching.recovering,
+		Some(true),
+		"the rf {CLUSTER_RF} reopen after the refusal still finds the unclean stop and starts in \
+		 recovery\n{record}"
 	);
 }

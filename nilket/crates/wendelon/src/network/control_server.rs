@@ -8581,6 +8581,10 @@ mod completed_join_tests;
 #[path = "control_server/seed_replay/tests.rs"]
 mod seed_replay_tests;
 
+#[cfg(test)]
+#[path = "control_server/admission_probe/tests.rs"]
+pub(crate) mod admission_probe_tests;
+
 /// Wendelon ADR 0118 (r2): what the replicated state holds for one drop
 /// operation's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
