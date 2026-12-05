@@ -610,13 +610,14 @@ impl WendelonDataServer {
 							}
 						}
 					};
-					// Stall-site diagnostic: the proposal's variant, for its stall report.
+					// Stall-site diagnostic: the proposal's variant, for its stall report. A static
+					// name, so nothing is formatted unless a stall is recorded.
 					#[cfg(test)]
-					let proposal_kind = format!("{proposal:?}")
-						.split([' ', '{', '('])
-						.next()
-						.unwrap_or_default()
-						.to_owned();
+					let proposal_kind = if matches!(proposal, ForwardedDecision::RecordNoop { .. }) {
+						"RecordNoop"
+					} else {
+						"Reserve"
+					};
 					match bounded(deadline, proposals.propose(proposal)).await {
 						// Whatever it answers, the record decides.
 						Some(ProposalResponse::Applied { .. }) => proposed = true,
