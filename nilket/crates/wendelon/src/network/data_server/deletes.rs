@@ -827,7 +827,11 @@ impl WendelonDataServer {
 					self.local_node.id,
 					Some(delete_capture::statement_key(meta)),
 					"evaluate_delete failed",
-					|| "Err(()): the inner cause is unknown (collapsed to ())".to_owned(),
+					|| {
+						"Err(()) (collapsed to ()): the cause is the preceding EvaluationFailed, \
+						 unknown if none was recorded"
+							.to_owned()
+					},
 				);
 				return stalled;
 			}
@@ -987,14 +991,31 @@ impl WendelonDataServer {
 		rows: &[Identity],
 		positions: &[u64],
 	) -> Result<DeleteSelection, ()> {
-		let proposals = self.decisions.proposals.clone().ok_or(())?;
-		let CutResponse::Cut(k) = proposals.cut().await else {
+		let proposals = self.decisions.proposals.clone().ok_or_else(|| {
+			#[cfg(test)]
+			delete_capture::evaluation_failed(self.local_node.id, "no proposal interface", || {
+				"None".to_owned()
+			});
+		})?;
+		let cut = proposals.cut().await;
+		let CutResponse::Cut(k) = cut else {
+			#[cfg(test)]
+			delete_capture::evaluation_failed(self.local_node.id, "cut not established", || {
+				format!("{cut:?}")
+			});
 			return Err(());
 		};
 		proposals
 			.wait_applied(k, std::time::Duration::from_secs(5))
 			.await
-			.map_err(|_| ())?;
+			.map_err(|_error| {
+				#[cfg(test)]
+				delete_capture::evaluation_failed(
+					self.local_node.id,
+					"wait_applied failed",
+					|| format!("cut {k}: {_error:?}"),
+				);
+			})?;
 		#[cfg(test)]
 		self.decisions
 			.pause_at(super::child_writes::PauseStage::DeleteEvaluation)
@@ -1004,7 +1025,14 @@ impl WendelonDataServer {
 			outcomes.push(
 				self.proved_point(tenant, descriptor, *row, *position, k)
 					.await
-					.map_err(|_| ())?,
+					.map_err(|_error| {
+						#[cfg(test)]
+						delete_capture::evaluation_failed(
+							self.local_node.id,
+							"proved_point failed",
+							|| format!("position {position}, cut {k}: {_error:?}"),
+						);
+					})?,
 			);
 		}
 		Ok(DeleteSelection { cut: k, outcomes })

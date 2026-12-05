@@ -769,9 +769,10 @@ fn names_a_delete_stall_site(site: &str) -> bool {
 	})
 }
 
-/// D-own: a captured statement whose evaluation cannot prove a row records that branch's
-/// site, label, the serving node and the statement's key as its first stall, and nothing
-/// else; the statement still answers WRITE_STALLED with nothing recorded.
+/// D-own: a captured statement whose evaluation cannot prove a row records the failed
+/// evaluation step, then that branch's site, label, the serving node and the statement's key
+/// as its first stall, and nothing else; the statement still answers WRITE_STALLED with
+/// nothing recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_captured_delete_records_its_stall_site_branch_node_and_key() {
 	use crate::network::data_server::deletes::delete_capture::DeleteObservation;
@@ -796,9 +797,19 @@ async fn a_captured_delete_records_its_stall_site_branch_node_and_key() {
 	);
 	assert_eq!(capture.key(), key);
 	let observations = capture.observations();
-	let [first] = observations.as_slice() else {
-		panic!("exactly one observation: {report}");
+	let [cause, first] = observations.as_slice() else {
+		panic!("exactly the failed step and its stall: {report}");
 	};
+	let DeleteObservation::EvaluationFailed {
+		step,
+		serving_node: evaluated_at,
+		..
+	} = cause
+	else {
+		panic!("the failed evaluation step comes first: {report}");
+	};
+	assert_eq!(*step, "proved_point failed", "{report}");
+	assert_eq!(*evaluated_at, entry, "{report}");
 	assert_eq!(capture.first_stall().as_ref(), Some(first), "{report}");
 	let DeleteObservation::Stalled {
 		site,
@@ -806,7 +817,10 @@ async fn a_captured_delete_records_its_stall_site_branch_node_and_key() {
 		reason,
 		serving_node,
 		key: observed,
-	} = first;
+	} = first
+	else {
+		panic!("then the stall: {report}");
+	};
 	assert_eq!(*branch, "evaluate_delete failed", "{report}");
 	assert!(reason.contains("collapsed to ()"), "{report}");
 	assert_eq!(*serving_node, entry, "{report}");
@@ -848,12 +862,19 @@ async fn a_neighbouring_deletes_stall_is_not_in_this_capture() {
 		assert!(
 			matches!(
 				capture.observations().as_slice(),
-				[DeleteObservation::Stalled {
-					branch: "evaluate_delete failed",
-					serving_node,
-					key: Some(observed),
-					..
-				}] if *serving_node == entry && *observed == key
+				[
+					DeleteObservation::EvaluationFailed {
+						step: "proved_point failed",
+						serving_node: evaluated_at,
+						..
+					},
+					DeleteObservation::Stalled {
+						branch: "evaluate_delete failed",
+						serving_node,
+						key: Some(observed),
+						..
+					},
+				] if *evaluated_at == entry && *serving_node == entry && *observed == key
 			),
 			"exactly its own statement's stall: {report}"
 		);

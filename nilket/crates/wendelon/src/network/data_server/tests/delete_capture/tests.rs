@@ -29,6 +29,14 @@ pub(crate) enum DeleteObservation {
 		/// `None` only where the statement's key is not in hand (the redirect).
 		key: Option<ParentKey>,
 	},
+	/// An `evaluate_delete` step that failed; its caller collapses the cause to `()` and
+	/// then records its own stall.
+	EvaluationFailed {
+		site: String,
+		step: &'static str,
+		cause: String,
+		serving_node: u32,
+	},
 }
 
 /// One armed statement's record.
@@ -109,6 +117,25 @@ pub(crate) fn stalled(
 			reason: reason(),
 			serving_node,
 			key,
+		})
+	});
+}
+
+/// Records the failed `evaluate_delete` step of the armed statement, if any; `cause` is
+/// formatted only then.
+#[track_caller]
+pub(crate) fn evaluation_failed(
+	serving_node: u32,
+	step: &'static str,
+	cause: impl FnOnce() -> String,
+) {
+	let site = std::panic::Location::caller();
+	let _ = CAPTURING.try_with(|capture| {
+		capture.push(DeleteObservation::EvaluationFailed {
+			site: format!("{}:{}", site.file(), site.line()),
+			step,
+			cause: cause(),
+			serving_node,
 		})
 	});
 }
