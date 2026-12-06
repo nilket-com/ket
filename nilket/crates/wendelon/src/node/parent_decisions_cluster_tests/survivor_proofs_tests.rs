@@ -24,13 +24,14 @@
 use super::one_voter::{one_voter, open, until_settled as until_one_settled};
 use super::verifier_frames::{lineitem_like, lineitem_rows};
 use super::*;
+use crate::network::data_server::certification::reference_progress::Snapshot;
 use crate::network::data_server::certification::survivor_proofs::{
 	PROOF_SCRATCH_BYTES, ProofReadStats,
 };
 use crate::network::data_server::child_writes::PauseStage;
 use crate::schema::Identity;
 use crate::storage::index::certified_base::BaseEntry;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Version = (TenantId, [u8; 32], crate::schema::HybridTimestamp, [u8; 32]);
 
@@ -41,29 +42,27 @@ struct Store {
 	rows: u64,
 }
 
-/// The test-only ordinary-path comparison's own ceiling (Wendelon ADR 0130, DC-303). It proves
-/// every survivor without the frame grouping the first build uses, so it is far the longer of
-/// the two computations, and it is not a production phase.
-const COMPARISON_CEILING: Duration = Duration::from_secs(120);
+#[derive(Clone, Copy)]
+struct ComparisonLimits {
+	no_progress: Duration,
+	hard: Duration,
+}
 
-/// Where a wait around the test-only comparison stands. Every argument is a moment on one
-/// monotonic clock, given as the time since an epoch no later than any of them: when the wait
-/// began, now, and when the comparison began and when its result was published (each `None`
-/// until it happens). The comparison may begin, and even finish, before the wait does.
-/// - The comparison has `COMPARISON_CEILING` for its real duration, from its own beginning to
-///   its publication (or to now while it runs), wherever the wait began.
-/// - The production budget, `BOUND`, is charged the wait less its overlap with the comparison:
-///   the lead-up to the comparison and the time after its publication, together.
-/// Returns the lead-up, the comparison's real duration so far, and the time after its
-/// publication; or the phase that ran out, in words.
+const REFERENCE_LIMITS: ComparisonLimits = ComparisonLimits {
+	no_progress: Duration::from_secs(30),
+	hard: Duration::from_secs(600),
+};
+
+/// The reference leg has its own liveness limits. The production bound excludes only
+/// overlap with that invocation, and still charges the lead-up and staging together.
 fn comparison_phase(
-	wait_began: Duration,
-	now: Duration,
-	began: Option<Duration>,
-	published: Option<Duration>,
+	wait_began: Instant,
+	now: Instant,
+	progress: Option<Snapshot>,
+	limits: ComparisonLimits,
 ) -> Result<[Duration; 3], String> {
-	let waited = now.saturating_sub(wait_began);
-	let Some(began) = began else {
+	let waited = now - wait_began;
+	let Some(progress) = progress else {
 		return if waited < BOUND {
 			Ok([waited, Duration::ZERO, Duration::ZERO])
 		} else {
@@ -72,26 +71,31 @@ fn comparison_phase(
 			))
 		};
 	};
-	let ended = published.unwrap_or(now);
-	let took = ended.saturating_sub(began);
-	if took >= COMPARISON_CEILING {
-		return Err(match published {
-			Some(_) => format!(
-				"comparison budget: the ordinary comparison took {took:?}; its ceiling is {COMPARISON_CEILING:?}"
-			),
-			None => format!(
-				"comparison budget: the ordinary comparison has run {took:?} without a result; its ceiling is {COMPARISON_CEILING:?}"
-			),
-		});
+	let began = progress.began;
+	let published = progress.published.map(|result| result.at);
+	let took = progress.duration(now);
+	if took >= limits.hard {
+		return Err(format!(
+			"comparison budget: invocation {} hit the hard cap {:?} at {} proved, elapsed {took:?}",
+			progress.invocation, limits.hard, progress.proved
+		));
 	}
-	// Only the part of the comparison that lies inside the wait is taken off the wait.
-	let lead_up = began.saturating_sub(wait_began);
-	let after = match published {
-		Some(published) => now.saturating_sub(published.max(wait_began)),
-		None => Duration::ZERO,
-	};
-	let overlap = ended.min(now).saturating_sub(began.max(wait_began));
-	let production = waited.saturating_sub(overlap);
+	let gap = progress
+		.max_gap
+		.max(published.unwrap_or(now) - progress.last_progress);
+	if gap >= limits.no_progress {
+		return Err(format!(
+			"comparison budget: invocation {} stalled at {} proved, gap {gap:?}, elapsed {took:?}, no-progress bound {:?}",
+			progress.invocation, progress.proved, limits.no_progress
+		));
+	}
+	let lead_up = began.saturating_duration_since(wait_began);
+	let after = published.map_or(Duration::ZERO, |at| now - at.max(wait_began));
+	let overlap = published
+		.unwrap_or(now)
+		.min(now)
+		.saturating_duration_since(began.max(wait_began));
+	let production = waited - overlap;
 	debug_assert_eq!(production, lead_up + after);
 	if production < BOUND {
 		return Ok([lead_up, took, after]);
@@ -209,54 +213,63 @@ impl Store {
 		}
 	}
 
-	/// The comparison test's wait. That test alone arms a second, test-only computation of the
-	/// candidate with every survivor proved on the ordinary path, and the product runs it
-	/// between its first build and its staging. So the wait has two budgets, kept apart by
-	/// the two instants the comparison arm records: the comparison's own ceiling, for its
-	/// real duration from its own beginning (it may have begun before this wait did); and
-	/// the production budget, the existing bound, for the wait less its overlap with the
-	/// comparison. A comparison that begins late, one that runs over its ceiling, a published
-	/// result that is not equality, a refusal, and a candidate that does not follow, each
-	/// fail here at that phase.
-	///
-	/// Returns the candidate with three times: the lead-up inside the wait, the comparison's
-	/// real duration, and the staging after its publication.
+	/// The watch stays live while the candidate read is pending. Both arms judge the same
+	/// invocation, and the ready read rechecks the producer timestamps before accepting.
 	async fn outcome_around_the_comparison(
 		&self,
-	) -> Result<(Vec<BaseEntry>, [Duration; 3]), String> {
+		invocation: u64,
+		limits: ComparisonLimits,
+	) -> Result<(Vec<BaseEntry>, [Duration; 3], Snapshot), String> {
 		let index = self.node.slab.persistent_index().unwrap();
 		let refusals = self.node.data_server.build_refusals_for_test();
-		let wait_began = std::time::Instant::now();
-		loop {
-			if let Some(refusal) = refusals.lock().unwrap().first() {
-				return Err(refusal.clone());
+		let reference = self.node.data_server.reference_progress_for_test();
+		let wait_began = Instant::now();
+		let observed = || {
+			let snapshot = reference.snapshot();
+			if snapshot.is_some_and(|snapshot| snapshot.invocation > invocation) {
+				return Err(format!(
+					"reference invocation {invocation} was replaced: {snapshot:?}"
+				));
 			}
-			// The candidate is read before the instants: staging follows the publication, so
-			// a candidate seen here has its comparison's two instants already written.
-			let meta = index.base_meta().await.unwrap();
-			let entries = index.base_entries(meta.staged.is_some()).await.unwrap();
-			let (began, published) = self.node.data_server.ungrouped_span_for_test();
-			let now = std::time::Instant::now();
-			if published.is_some() {
-				assert_eq!(
-					self.node.data_server.ungrouped_equal_for_test(),
-					Some(true),
-					"the same inputs proved on the ordinary path give the same entries and aged omission"
-				);
+			Ok(snapshot.filter(|snapshot| snapshot.invocation == invocation))
+		};
+		let read = async {
+			loop {
+				if let Some(refusal) = refusals.lock().unwrap().first() {
+					return Err(refusal.clone());
+				}
+				// Staging follows publication. Read the candidate before its snapshot.
+				let meta = index.base_meta().await.unwrap();
+				let entries = index.base_entries(meta.staged.is_some()).await.unwrap();
+				let snapshot = observed()?;
+				let times = comparison_phase(wait_began, Instant::now(), snapshot, limits)?;
+				if let Some(published) = snapshot.and_then(|progress| progress.published) {
+					assert!(
+						published.equal,
+						"the same inputs proved on the ordinary path give the same entries and aged omission"
+					);
+				}
+				if !entries.is_empty() {
+					let progress = snapshot
+						.filter(|progress| progress.published.is_some())
+						.expect("a staged candidate must have a published reference");
+					return Ok((entries, times, progress));
+				}
+				tokio::time::sleep(Duration::from_millis(20)).await;
 			}
-			// One epoch for every moment, no later than any of them.
-			let epoch = began.map_or(wait_began, |began| began.min(wait_began));
-			let at = |moment: std::time::Instant| moment.saturating_duration_since(epoch);
-			let times = comparison_phase(at(wait_began), at(now), began.map(at), published.map(at))
-				.unwrap_or_else(|phase| panic!("{phase}"));
-			if !entries.is_empty() {
-				assert!(
-					began.is_some() && published.is_some(),
-					"a candidate appeared with no ordinary comparison on record: began {began:?}, published {published:?}"
-				);
-				return Ok((entries, times));
+		};
+		let watch = async {
+			loop {
+				let snapshot = observed()?;
+				comparison_phase(wait_began, Instant::now(), snapshot, limits)?;
+				tokio::time::sleep(Duration::from_millis(20)).await;
 			}
-			tokio::time::sleep(Duration::from_millis(20)).await;
+		};
+		tokio::pin!(read, watch);
+		tokio::select! {
+			biased;
+			failure = &mut watch => failure,
+			outcome = &mut read => outcome,
 		}
 	}
 
@@ -354,14 +367,16 @@ async fn early_proofs_stage_the_ordinary_candidate_with_about_one_read_a_frame()
 			(location.slab_id, location.offset)
 		})
 		.collect();
-	store.node.data_server.compare_ungrouped_for_test();
+	let invocation = store.node.data_server.compare_ungrouped_for_test();
 	store.due().await;
-	let (entries, [lead_up, comparison, staging]) = store
-		.outcome_around_the_comparison()
+	let (entries, [lead_up, comparison, staging], progress) = store
+		.outcome_around_the_comparison(invocation, REFERENCE_LIMITS)
 		.await
 		.expect("a candidate");
+	let published = progress.published.unwrap();
 	eprintln!(
-		"ADR0130 early proofs timings: lead-up {lead_up:?} and staging {staging:?} (production, inside the wait; together within {BOUND:?}); the test-only ordinary comparison {comparison:?} from its own beginning to its publication (ceiling {COMPARISON_CEILING:?})"
+		"ADR0130 early proofs timings: lead-up {lead_up:?} and staging {staging:?} (together within {BOUND:?}); ordinary comparison {comparison:?}, proved {}, max_gap {:?}, first_after {:?}, publish_after {:?}",
+		progress.proved, progress.max_gap, progress.first_after, published.after_last_proof
 	);
 	assert_candidate(&entries, &versions);
 	assert_eq!(
@@ -793,138 +808,8 @@ async fn a_repair_drops_the_early_proofs_made_before_it() {
 	}
 }
 
-/// The two budgets at their edges, on the decision itself: no stall is staged. The comparison's
-/// ceiling is for its real duration, wherever the wait began; the production budget is the
-/// wait less its overlap with the comparison; and a comparison that fell wholly between two
-/// polls, or began or even finished before the wait, is judged by its recorded instants.
-#[test]
-fn the_comparison_has_its_own_ceiling_and_production_keeps_its_bound() {
-	let s = Duration::from_secs;
-	let ms = Duration::from_millis;
-	let just_under = |bound: Duration| bound - ms(1);
-	let zero = Duration::ZERO;
-	// The wait begins `w` after the epoch in every case below.
-	let w = s(1_000);
-	let phase = |now: Duration, began: Option<Duration>, published: Option<Duration>| {
-		comparison_phase(w, now, began, published)
-	};
-
-	// Before the comparison begins: the lead-up alone is charged to production.
-	assert_eq!(
-		phase(w + just_under(BOUND), None, None),
-		Ok([just_under(BOUND), zero, zero])
-	);
-	let late = phase(w + BOUND, None, None).unwrap_err();
-	assert!(
-		late.starts_with("production budget: the ordinary comparison had not begun"),
-		"{late}"
-	);
-	// A beginning seen only afterwards, later than the production budget allows.
-	let late = phase(w + BOUND + s(5), Some(w + BOUND), None).unwrap_err();
-	assert!(
-		late.starts_with("production budget: the ordinary comparison began"),
-		"{late}"
-	);
-	// While it runs: its own ceiling, and production is charged the lead-up only.
-	let began = w + s(10);
-	assert_eq!(
-		phase(began + just_under(COMPARISON_CEILING), Some(began), None),
-		Ok([s(10), just_under(COMPARISON_CEILING), zero])
-	);
-	let over = phase(began + COMPARISON_CEILING, Some(began), None).unwrap_err();
-	assert!(
-		over.starts_with("comparison budget: the ordinary comparison has run"),
-		"{over}"
-	);
-	// The wait is far past the old single bound there, and still within both budgets.
-	assert!(s(10) + just_under(COMPARISON_CEILING) > BOUND);
-	// Published: the comparison's own time is not charged to production.
-	let published = began + s(100);
-	assert_eq!(
-		phase(published + s(1), Some(began), Some(published)),
-		Ok([s(10), s(100), s(1)])
-	);
-	// No candidate after it: the lead-up and the time since the publication, together.
-	let staging_left = BOUND - s(10);
-	assert_eq!(
-		phase(
-			published + just_under(staging_left),
-			Some(began),
-			Some(published)
-		),
-		Ok([s(10), s(100), just_under(staging_left)])
-	);
-	let missing = phase(published + staging_left, Some(began), Some(published)).unwrap_err();
-	assert!(
-		missing.starts_with("production budget: no candidate"),
-		"{missing}"
-	);
-	// A comparison wholly between two polls, over its ceiling: judged by its instants.
-	let over = phase(
-		began + COMPARISON_CEILING + s(1),
-		Some(began),
-		Some(began + COMPARISON_CEILING),
-	)
-	.unwrap_err();
-	assert!(
-		over.starts_with("comparison budget: the ordinary comparison took"),
-		"{over}"
-	);
-	// And one wholly between two polls and within it: nothing but production is charged.
-	assert_eq!(
-		phase(w + s(3) + s(90) + ms(40), Some(w + s(3)), Some(w + s(93))),
-		Ok([s(3), s(90), ms(40)])
-	);
-
-	// A comparison that crosses the wait's origin. It began 2 s before the wait and was
-	// published 119 s into it: 121 s in all, over its ceiling, although only 119 s of it lie
-	// inside the wait.
-	let crossing = phase(w + s(119), Some(w - s(2)), Some(w + s(119))).unwrap_err();
-	assert!(
-		crossing.starts_with("comparison budget: the ordinary comparison took 121s"),
-		"{crossing}"
-	);
-	// The same while it still runs.
-	let crossing = phase(w + s(118), Some(w - s(2)), None).unwrap_err();
-	assert!(
-		crossing.starts_with("comparison budget: the ordinary comparison has run 120s"),
-		"{crossing}"
-	);
-	// One that crosses the origin within its ceiling: its real duration is reported, no
-	// lead-up is charged, and production is charged only the time after its publication.
-	let published = w + s(50);
-	assert_eq!(
-		phase(
-			published + just_under(BOUND),
-			Some(w - s(2)),
-			Some(published)
-		),
-		Ok([zero, s(52), just_under(BOUND)])
-	);
-	let missing = phase(published + BOUND, Some(w - s(2)), Some(published)).unwrap_err();
-	assert!(
-		missing.starts_with("production budget: no candidate"),
-		"{missing}"
-	);
-
-	// A comparison already completed before the wait began: all of the wait is production,
-	// and the comparison is still held to its own ceiling.
-	let (began, published) = (w - s(70), w - s(20));
-	assert_eq!(
-		phase(w + just_under(BOUND), Some(began), Some(published)),
-		Ok([zero, s(50), just_under(BOUND)])
-	);
-	let missing = phase(w + BOUND, Some(began), Some(published)).unwrap_err();
-	assert!(
-		missing.starts_with("production budget: no candidate"),
-		"{missing}"
-	);
-	let over = phase(w + s(1), Some(w - s(200)), Some(w - s(79))).unwrap_err();
-	assert!(
-		over.starts_with("comparison budget: the ordinary comparison took 121s"),
-		"{over}"
-	);
-}
+#[path = "survivor_comparison_liveness_tests.rs"]
+mod comparison_liveness;
 
 /// DC-276: the eventual-cleanup poll's read, under a real tier fence this test owns. While the
 /// retirement fence stands the read answers with the typed Fenced refusal, every time, and the

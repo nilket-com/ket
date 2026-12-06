@@ -1748,14 +1748,7 @@ pub(crate) struct DecisionPeer {
 	#[cfg(test)]
 	pub(crate) compare_ungrouped: Arc<std::sync::atomic::AtomicBool>,
 	#[cfg(test)]
-	pub(crate) ungrouped_equal: Arc<std::sync::Mutex<Option<bool>>>,
-	/// Test-only (Wendelon ADR 0130): when that second computation began (after the first
-	/// build succeeded, immediately before it) and when its result was published. Monotonic
-	/// instants written at those two points, so a test can budget the comparison apart from
-	/// the production phases around it, even when all of it falls between two of its polls.
-	#[cfg(test)]
-	pub(crate) ungrouped_span:
-		Arc<std::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>>,
+	pub(crate) reference_progress: Arc<super::certification::reference_progress::ReferenceProgress>,
 	/// Only real query attempts explicitly watched by a test are recorded.
 	#[cfg(test)]
 	pub(super) watched_queries:
@@ -1939,9 +1932,7 @@ impl Default for DecisionPeer {
 			#[cfg(test)]
 			compare_ungrouped: Default::default(),
 			#[cfg(test)]
-			ungrouped_equal: Default::default(),
-			#[cfg(test)]
-			ungrouped_span: Default::default(),
+			reference_progress: Default::default(),
 			#[cfg(test)]
 			held_outcomes: Default::default(),
 			#[cfg(test)]
@@ -2242,24 +2233,27 @@ impl WendelonDataServer {
 	/// Wendelon ADR 0130: the next new candidate is computed again on the ordinary path from
 	/// the same inputs; [`Self::ungrouped_equal_for_test`] then says whether the two agree.
 	#[cfg(test)]
-	pub(crate) fn compare_ungrouped_for_test(&self) {
+	pub(crate) fn compare_ungrouped_for_test(&self) -> u64 {
+		let invocation = self.decisions.reference_progress.next_invocation();
 		self.decisions
 			.compare_ungrouped
 			.store(true, std::sync::atomic::Ordering::Release);
+		invocation
 	}
 
 	#[cfg(test)]
 	pub(crate) fn ungrouped_equal_for_test(&self) -> Option<bool> {
-		*self.decisions.ungrouped_equal.lock().unwrap()
+		self.decisions
+			.reference_progress
+			.snapshot()
+			.and_then(|snapshot| snapshot.published.map(|result| result.equal))
 	}
 
-	/// Wendelon ADR 0130: when the ordinary-path comparison began and when its result was
-	/// published, each `None` until it happens.
 	#[cfg(test)]
-	pub(crate) fn ungrouped_span_for_test(
+	pub(crate) fn reference_progress_for_test(
 		&self,
-	) -> (Option<std::time::Instant>, Option<std::time::Instant>) {
-		*self.decisions.ungrouped_span.lock().unwrap()
+	) -> &super::certification::reference_progress::ReferenceProgress {
+		&self.decisions.reference_progress
 	}
 
 	/// Test-only: removes the queued coordinator pause armed with `reached`, if no write has

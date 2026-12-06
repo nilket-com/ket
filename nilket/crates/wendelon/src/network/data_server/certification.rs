@@ -20,6 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Wendelon ADR 0130: the build's early survivor proofs.
 pub(crate) mod survivor_proofs;
 
+#[cfg(test)]
+#[path = "certification/reference_progress/tests.rs"]
+pub(crate) mod reference_progress;
+
 /// The pending target and the closed set's Accepted children, as recorded.
 struct Work {
 	pending: Pending,
@@ -795,18 +799,16 @@ impl StoreCertification<'_> {
 						.swap(false, std::sync::atomic::Ordering::AcqRel)
 				{
 					use std::sync::atomic::Ordering::Release;
-					// The first build has succeeded; the comparison begins here.
-					peer.ungrouped_span.lock().unwrap().0 = Some(std::time::Instant::now());
+					peer.reference_progress.begin();
 					peer.ungrouped_proofs.store(true, Release);
+					peer.reference_progress.before_first().await;
 					let ungrouped = self
 						.build_candidate(build, &index, &children, exclusion, aged_floor)
 						.await;
 					peer.ungrouped_proofs.store(false, Release);
-					*peer.ungrouped_equal.lock().unwrap() = Some(
+					peer.reference_progress.publish(
 						matches!(&ungrouped, Ok((other, other_aged)) if *other == entries && *other_aged == aged),
 					);
-					// Its result is published; staging follows.
-					peer.ungrouped_span.lock().unwrap().1 = Some(std::time::Instant::now());
 				}
 				let oldest_visible = self
 					.oldest_visible(&pending.target.retention, &entries)
@@ -1220,6 +1222,14 @@ impl StoreCertification<'_> {
 				} else {
 					super::coordinator::row_position(descriptor, locality).map_err(storage)?
 				};
+				#[cfg(test)]
+				if let Some(peer) = build.peer
+					&& peer
+						.ungrouped_proofs
+						.load(std::sync::atomic::Ordering::Acquire)
+				{
+					peer.reference_progress.after_proof().await;
+				}
 			}
 			if visited < window_rows {
 				break;
