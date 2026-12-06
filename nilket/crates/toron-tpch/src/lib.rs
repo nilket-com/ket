@@ -3069,6 +3069,10 @@ fn manifest_unique_key_proofs_json(table: &TpchPersistedTable) -> Vec<serde_json
 		.collect()
 }
 
+mod preparation;
+#[cfg(test)]
+mod preparation_tests;
+
 pub fn load_persisted_tpch_dataset(
 	mode: &str,
 	scale_factor: f64,
@@ -3088,12 +3092,27 @@ fn load_persisted_tpch_dataset_with_verification(
 	root: &Path,
 	verification: DatasetVerification,
 ) -> Result<TpchPersistedDataset, String> {
+	let path = persisted_dataset_dir(root, mode, scale_factor);
+	let dir = preparation::open_directory(&path)?;
+	dir.lock_shared()
+		.map_err(|e| format!("lock {}: {e}", path.display()))?;
+	load_locked(mode, scale_factor, root, verification)
+}
+
+fn load_locked(
+	mode: &str,
+	scale_factor: f64,
+	root: &Path,
+	verification: DatasetVerification,
+) -> Result<TpchPersistedDataset, String> {
 	// Resolved once for the whole load so every table in this dataset is reconciled the same way and
 	// the returned dataset can state, as a fact, what was proved about it.
 	let root_dir = persisted_dataset_dir(root, mode, scale_factor);
 	let manifest_path = root_dir.join("manifest.json");
 	let body = std::fs::read_to_string(&manifest_path)
 		.map_err(|error| format!("read {}: {error}", manifest_path.display()))?;
+	#[cfg(test)]
+	preparation_tests::event("manifest-read")?;
 	let value: serde_json::Value = serde_json::from_str(&body)
 		.map_err(|error| format!("parse {}: {error}", manifest_path.display()))?;
 	if value.get("suite").and_then(serde_json::Value::as_str) != Some("tpch_persisted_dataset") {
@@ -3260,26 +3279,47 @@ pub fn prepare_persisted_tpch_dataset(
 		"strict" | "dev" => {}
 		other => return Err(format!("persisted data mode {other:?} is not supported")),
 	}
-	if let Ok(dataset) = load_persisted_tpch_dataset(mode, scale_factor, root) {
-		return Ok(dataset);
-	}
 	let strict = mode == "strict";
 	let root_dir = persisted_dataset_dir(root, mode, scale_factor);
 	std::fs::create_dir_all(&root_dir)
 		.map_err(|error| format!("create {}: {error}", root_dir.display()))?;
 
+	let dir = preparation::open_directory(&root_dir)?;
+	preparation::lock_writer(&dir, &root_dir)?;
+	if let Ok(dataset) = load_locked(mode, scale_factor, root, dataset_verification_mode()) {
+		return Ok(dataset);
+	}
+	let manifest_path = root_dir.join("manifest.json");
+	match std::fs::remove_file(&manifest_path) {
+		Ok(()) => {}
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+		Err(e) => {
+			return Err(format!(
+				"remove invalid manifest {}: {e}",
+				manifest_path.display()
+			));
+		}
+	}
+	let mut staged_tables = Vec::new();
 	let table_names = [
 		"lineitem", "part", "customer", "orders", "nation", "supplier", "partsupp", "region",
 	];
 	let mut tables = BTreeMap::new();
 	for name in table_names {
-		let path = root_dir.join(format!("{name}.parquet"));
+		let filename = format!("{name}.parquet");
+		let staged = preparation::StagedFile::new(&root_dir, &filename)?;
+		let path = staged.path();
 		let schema = table_schema_for_name(name, strict)?;
-		let stats = write_persisted_table(name, strict, scale_factor, schema.clone(), &path)?;
+		let stats = write_persisted_table(name, strict, scale_factor, schema.clone(), path)?;
+		staged.sync()?;
+		#[cfg(test)]
+		if name == "customer" {
+			preparation_tests::event("customer-written")?;
+		}
 		let signature = schema_signature(schema.as_ref());
 		let unique_key_evidence = verify_snapshot_unique_keys_for_table(
 			name,
-			&path,
+			path,
 			schema.as_ref(),
 			stats.row_count,
 			TPCH_SNAPSHOT_UNIQUE_KEY_CANDIDATES,
@@ -3288,19 +3328,20 @@ pub fn prepare_persisted_tpch_dataset(
 			name.to_string(),
 			TpchPersistedTable {
 				name: name.to_string(),
-				path: path.clone(),
+				path: root_dir.join(filename),
 				row_count: stats.row_count,
 				logical_bytes: stats.logical_bytes,
 				schema_fingerprint: stable_fingerprint(&signature),
 				schema_signature: signature,
-				file_hash: stable_file_hash(&path)?,
+				file_hash: stable_file_hash(path)?,
 				unique_key_evidence,
 			},
 		);
+		staged_tables.push(staged);
 	}
 
 	let manifest_fingerprint = manifest_fingerprint_for_tables(mode, scale_factor, &tables);
-	let manifest_path = root_dir.join("manifest.json");
+
 	let manifest_tables = tables
 		.values()
 		.map(|table| {
@@ -3328,8 +3369,20 @@ pub fn prepare_persisted_tpch_dataset(
 	});
 	let body = serde_json::to_string_pretty(&manifest)
 		.map_err(|error| format!("encode {}: {error}", manifest_path.display()))?;
-	std::fs::write(&manifest_path, format!("{body}\n"))
-		.map_err(|error| format!("write {}: {error}", manifest_path.display()))?;
+	for (index, table) in staged_tables.into_iter().enumerate() {
+		#[cfg(test)]
+		if index == 2 {
+			preparation_tests::event("before-third-rename")?;
+		}
+		let _ = index;
+		table.publish()?;
+	}
+	let manifest = preparation::StagedFile::new(&root_dir, "manifest.json")?;
+	std::fs::write(manifest.path(), format!("{body}\n"))
+		.map_err(|e| format!("write {}: {e}", manifest.path().display()))?;
+	manifest.sync()?;
+	manifest.publish()?;
+	preparation::sync_publication(&dir).map_err(|e| e.to_string())?;
 	Ok(TpchPersistedDataset {
 		// Written here, this pass: every table's manifest hash is the one `stable_file_hash` just
 		// computed over the bytes on disk, so a freshly-generated dataset is full-hash by
