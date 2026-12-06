@@ -852,10 +852,19 @@ pub(crate) struct StartupLsmSeed {
 	pub(crate) remove: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemovalReceiptStep {
+	RunDropped,
+	PurgeAuthorized,
+	Purged,
+}
+
 /// DC-283 (test-only): one loaded operation, as open's unresolved-op fence read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StartupOpState {
 	pub(crate) key: crate::consensus::slab_ops::OpKey,
+	/// Slab owner and durable step of a submittable GcRemove awaiting its receipt.
+	pub(crate) gc_remove_receipt_pending: Option<(crate::consensus::OwnerRef, RemovalReceiptStep)>,
 	/// The command's variant, with its job and slab where it has them.
 	pub(crate) command: String,
 	/// `Reserved` or `Submittable`.
@@ -865,6 +874,25 @@ pub(crate) struct StartupOpState {
 }
 
 impl StartupOpState {
+	fn receipt_pending_removal(
+		submittable: bool,
+		command: &crate::consensus::slab_ops::SlabCommand,
+		progress: Option<&crate::storage::index::OpProgress>,
+	) -> Option<(crate::consensus::OwnerRef, RemovalReceiptStep)> {
+		use crate::consensus::slab_ops::SlabCommand;
+		use crate::storage::index::OpProgress;
+		let (true, SlabCommand::GcRemove(remove)) = (submittable, command) else {
+			return None;
+		};
+		let step = match progress? {
+			OpProgress::RunDropped(Some(_)) => RemovalReceiptStep::RunDropped,
+			OpProgress::PurgeAuthorized(_) => RemovalReceiptStep::PurgeAuthorized,
+			OpProgress::Purged(_) => RemovalReceiptStep::Purged,
+			_ => return None,
+		};
+		Some((remove.slab.owner(), step))
+	}
+
 	pub(super) fn of(op: &crate::storage::index::LoadedOp) -> Self {
 		use crate::consensus::slab_ops::SlabCommand;
 		use crate::storage::index::LoadedOp;
@@ -893,6 +921,11 @@ impl StartupOpState {
 		};
 		Self {
 			key: op.key(),
+			gc_remove_receipt_pending: Self::receipt_pending_removal(
+				matches!(op, LoadedOp::Submittable(_)),
+				op.command(),
+				op.progress(),
+			),
 			command,
 			state,
 			progress: format!("{:?}", op.progress()),

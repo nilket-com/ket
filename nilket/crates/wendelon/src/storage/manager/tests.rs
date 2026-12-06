@@ -57233,6 +57233,8 @@ enum GcStop {
 	PurgeAuthorizedEntryGone,
 	/// P4: `Purged`, not handed off.
 	Purged,
+	/// P4 reached by the live driver, with the handoff cut before commit.
+	PurgedBeforeHandoff,
 }
 
 struct ReopenedGc {
@@ -57491,6 +57493,10 @@ async fn reopen_on_ring(
 
 /// Interrupt a real GC at `stop`, close the store, and reopen it against the same ring.
 async fn reopen_gc_at(stop: GcStop) -> ReopenedGc {
+	reopen_gc_at_with_key(stop).await.0
+}
+
+async fn reopen_gc_at_with_key(stop: GcStop) -> (ReopenedGc, crate::consensus::slab_ops::OpKey) {
 	use crate::consensus::slab_ops::SlabCommand;
 	use crate::storage::index::OpProgress;
 	let dir = fresh_dir("s5-gc-phase");
@@ -57530,6 +57536,7 @@ async fn reopen_gc_at(stop: GcStop) -> ReopenedGc {
 		.await
 		.unwrap();
 	let rows = index.load_op_intents().await.unwrap();
+	let key = rows[0].key();
 	let SlabCommand::GcRemove(remove) = rows[0].command() else {
 		panic!("the mark's removal: {rows:?}");
 	};
@@ -57554,6 +57561,13 @@ async fn reopen_gc_at(stop: GcStop) -> ReopenedGc {
 					.unwrap() = hold;
 				true
 			}
+			GcStop::PurgedBeforeHandoff => {
+				*mgr.continuity_test_holds
+					.gc_before_clear_hold
+					.lock()
+					.unwrap() = hold;
+				true
+			}
 			GcStop::RunDroppedReserved => {
 				index
 					.cut_next_progress_txn_after_two(crate::storage::index::OpTxnCut::BeforeCommit);
@@ -57574,12 +57588,29 @@ async fn reopen_gc_at(stop: GcStop) -> ReopenedGc {
 				.unwrap()
 				.unwrap()
 				.forget();
-			owner.begin_close();
+			if stop == GcStop::PurgedBeforeHandoff {
+				let rows = index.load_op_intents().await.unwrap();
+				let [row] = rows.as_slice() else {
+					panic!("the live purge must hold exactly its own intent: {rows:?}");
+				};
+				assert_eq!(row.key(), key);
+				assert!(matches!(row, LoadedOp::Submittable(_)));
+				assert!(matches!(row.progress(), Some(OpProgress::Purged(_))));
+				index.cut_next_op_txn(crate::storage::index::OpTxnCut::BeforeCommit);
+			} else {
+				owner.begin_close();
+			}
 			release.add_permits(8);
 		}
-		let _ = tokio::time::timeout(Duration::from_secs(60), sweep)
+		let finished = tokio::time::timeout(Duration::from_secs(60), sweep)
 			.await
 			.expect("the sweep ends");
+		if stop == GcStop::PurgedBeforeHandoff {
+			let error = finished
+				.unwrap()
+				.expect_err("the live handoff fails before commit");
+			assert_eq!(error.to_string(), "injected fault before the op commit");
+		}
 	}
 	if matches!(
 		stop,
@@ -57616,7 +57647,7 @@ async fn reopen_gc_at(stop: GcStop) -> ReopenedGc {
 	let _ = owner.close(Duration::from_secs(5)).await;
 	let reopened = reopen_on_ring(dir, cluster, slab_id, plain).await;
 	assert_gc_stopped_at(&reopened, stop).await;
-	reopened
+	(reopened, key)
 }
 
 /// A control is worth what its starting point is: each stop must stand where it says.
@@ -57646,7 +57677,9 @@ async fn assert_gc_stopped_at(gc: &ReopenedGc, stop: GcStop) {
 		GcStop::PurgeAuthorizedEntryGone => {
 			matches!(progress, Some(P::PurgeAuthorized(_))) && !original && !entry
 		}
-		GcStop::Purged => matches!(progress, Some(P::Purged(_))) && !original && !entry,
+		GcStop::Purged | GcStop::PurgedBeforeHandoff => {
+			matches!(progress, Some(P::Purged(_))) && submittable && !original && !entry
+		}
 	};
 	assert!(
 		stands,
@@ -81564,4 +81597,294 @@ async fn dc283_an_artificial_fence_without_a_receipt_row_is_inconclusive() {
 		cleared.outcome,
 		Outcome::Incomplete("no row explains the bit".into())
 	);
+}
+
+// DC-283: use the same receipt-pending removal as the open-time witness, with
+// the driver under the control of the test. No background pass can settle it
+// before the helper first observes the obligation.
+async fn dc283_allocate_tier(
+	mgr: &SlabManager,
+) -> (
+	crate::consensus::slab_ops::OpKey,
+	crate::storage::index::OpOwnership,
+) {
+	use crate::consensus::slab_ops::{SlabCommand, TierOp};
+	let tier = owner_test_tier(mgr.owner_ref().unwrap(), SlabId::new(796));
+	let allocation = mgr
+		.require_op_index()
+		.unwrap()
+		.allocate_ops(
+			vec![SlabCommand::Tier(TierOp {
+				tier,
+				replaces: None,
+			})],
+			None,
+		)
+		.await
+		.unwrap();
+	(allocation.first.key(), allocation.ownership)
+}
+
+fn dc283_helper_task(
+	mgr: Arc<SlabManager>,
+	bound: Duration,
+) -> (
+	tokio::task::JoinHandle<Vec<CompactionJobId>>,
+	Arc<tokio::sync::Semaphore>,
+) {
+	let waiting = Arc::new(tokio::sync::Semaphore::new(0));
+	let notify = waiting.clone();
+	let task = tokio::spawn(async move {
+		crate::network::data_server::wait_for_startup_gc_obligations(
+			&mgr,
+			tokio::time::Instant::now() + bound,
+			|| notify.add_permits(1),
+		)
+		.await
+	});
+	(task, waiting)
+}
+
+async fn dc283_helper_failure(task: tokio::task::JoinHandle<Vec<CompactionJobId>>) -> String {
+	let error = task.await.expect_err("the helper must refuse this restart");
+	*error
+		.into_panic()
+		.downcast::<String>()
+		.expect("the helper's own diagnostic")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_waits_for_the_recorded_removal_to_clear() {
+	dc283_assert_removal_waits(
+		GcStop::CompleteAppliedAnswerLost,
+		pause_hooks::RemovalReceiptStep::RunDropped,
+	)
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_waits_for_the_purge_authorized_removal_to_clear() {
+	dc283_assert_removal_waits(
+		GcStop::PurgeAuthorizedEntryPresent,
+		pause_hooks::RemovalReceiptStep::PurgeAuthorized,
+	)
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_waits_for_the_purged_removal_to_clear() {
+	dc283_assert_removal_waits(
+		GcStop::PurgedBeforeHandoff,
+		pause_hooks::RemovalReceiptStep::Purged,
+	)
+	.await;
+}
+
+async fn dc283_assert_removal_waits(stop: GcStop, step: pause_hooks::RemovalReceiptStep) {
+	let (gc, original_key) =
+		tokio::time::timeout(Duration::from_secs(120), reopen_gc_at_with_key(stop))
+			.await
+			.expect("reopen the staged removal");
+	let row = gc.rows().await.remove(0);
+	assert!(matches!(row, LoadedOp::Submittable(_)));
+	assert_eq!(row.key(), original_key);
+	let witness = gc.mgr.startup_op_fence_witness_for_test().unwrap();
+	let [contributor] = witness.contributors.as_slice() else {
+		panic!("expected the reopened removal alone: {witness:?}");
+	};
+	assert!(witness.fenced);
+	assert_eq!(contributor.key, original_key);
+	assert!(witness.seed_linked_ops.is_empty());
+	if step == pause_hooks::RemovalReceiptStep::Purged {
+		eprintln!("ADR 0139 P4 retained the Purged operation across reopen: {original_key:?}");
+	}
+	let index = gc.mgr.require_op_index().unwrap();
+	let hold = index.try_acquire_ops(vec![row.key().op_seq]).unwrap();
+	let (mut task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
+	tokio::select! {
+		joined = &mut task => {
+			let error = joined.expect_err("an outstanding removal must be waited on");
+			let failure = error.into_panic().downcast::<String>().expect("helper diagnostic");
+			drop(hold);
+			gc.close().await;
+			panic!("DC283 rejected {step:?} before Wait: {failure}");
+		}
+		permit = tokio::time::timeout(Duration::from_secs(35), waiting.acquire()) => {
+			permit.expect("the actual helper entered Wait").unwrap().forget();
+		}
+	}
+	assert_eq!(
+		contributor.gc_remove_receipt_pending,
+		Some((original_key.owner, step))
+	);
+	drop(hold);
+	tokio::time::timeout(Duration::from_secs(20), gc.finish(("DC-283 removal", step)))
+		.await
+		.expect("finish the removal before the fixture deadline");
+	task.await.expect("helper observed clearance");
+	assert!(!gc.mgr.raw_op_fence() && gc.rows().await.is_empty());
+	gc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_names_the_held_removal_at_its_deadline() {
+	let gc = reopen_gc_at(GcStop::CompleteAppliedAnswerLost).await;
+	let row = gc.rows().await.remove(0);
+	let hold = gc
+		.mgr
+		.require_op_index()
+		.unwrap()
+		.try_acquire_ops(vec![row.key().op_seq])
+		.unwrap();
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
+	let text = dc283_helper_failure(task).await;
+	assert!(
+		waiting.available_permits() > 0,
+		"the helper must have waited: {text}"
+	);
+	assert!(text.starts_with("the startup GC obligations []: an obstruction outside the restart's GC obligations: readiness \"UnresolvedOpIntent\", pending false\n"), "{text}");
+	assert!(
+		text.contains(&format!("{:?}", row.key())) && text.contains("deadline"),
+		"{text}"
+	);
+	drop(hold);
+	gc.close().await;
+}
+
+#[tokio::test]
+async fn dc283_helper_refuses_a_tier_at_open_before_waiting() {
+	let (dirs, mgr, l2, _, _, _) = unpublished_drop_fixture_serving(1).await;
+	let tier = dc283_allocate_tier(&mgr).await.0;
+	let mgr = try_restart_tier_manager(mgr, &dirs, &l2).await.unwrap();
+	let hold = mgr
+		.require_op_index()
+		.unwrap()
+		.try_acquire_ops(vec![tier.op_seq])
+		.unwrap();
+	let open = mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(open.fenced && open.contributors.len() == 1);
+	assert_eq!(open.contributors[0].key, tier);
+	let (task, waiting) = dc283_helper_task(mgr, Duration::from_secs(30));
+	let text = dc283_helper_failure(task).await;
+	assert!(
+		text.lines().next()
+			== Some(
+				"the startup GC obligations []: an obstruction outside the restart's GC obligations: readiness \"UnresolvedOpIntent\", pending false"
+			),
+		"{text}"
+	);
+	assert!(waiting.available_permits() == 0, "{text}");
+	drop(hold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_a_resolved_unsupported_open_contributor_allows_the_seed_only_step_to_finish() {
+	let gc = reopen_gc_at(GcStop::RunDroppedReserved).await;
+	let key = gc.rows().await.remove(0).key();
+	let open = gc.mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(open.fenced && open.contributors.len() == 1);
+	assert_eq!(open.contributors[0].key, key);
+	assert!(open.contributors[0].gc_remove_receipt_pending.is_none());
+
+	gc.finish("reserved removal before the helper starts").await;
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
+	assert!(task.await.unwrap().is_empty());
+	assert_eq!(waiting.available_permits(), 0);
+	gc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_refuses_a_pending_reserved_run_drop() {
+	let gc = reopen_gc_at(GcStop::RunDroppedReserved).await;
+	let row = gc.rows().await.remove(0);
+	assert!(matches!(row, LoadedOp::Reserved(_)));
+	assert!(matches!(
+		row.progress(),
+		Some(crate::storage::index::OpProgress::RunDropped(Some(_)))
+	));
+	let witness = gc.mgr.startup_op_fence_witness_for_test().unwrap();
+	let [contributor] = witness.contributors.as_slice() else {
+		panic!("expected the reserved removal alone: {witness:?}");
+	};
+	assert!(witness.fenced);
+	assert_eq!(contributor.key, row.key());
+	assert!(contributor.gc_remove_receipt_pending.is_none());
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
+	let failure = dc283_helper_failure(task).await;
+	assert!(failure.starts_with("the startup GC obligations []: an obstruction outside the restart's GC obligations: readiness \"UnresolvedOpIntent\", pending false"), "{failure}");
+	assert_eq!(waiting.available_permits(), 0, "{failure}");
+	gc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_refuses_a_mixed_open_witness_before_waiting() {
+	let gc = reopen_gc_at(GcStop::CompleteAppliedAnswerLost).await;
+	let removal = gc.rows().await.remove(0).key();
+	let tier = dc283_allocate_tier(&gc.mgr).await.0;
+	let gc = gc.reopen().await;
+	let open = gc.mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(open.contributors.iter().any(|r| r.key == removal
+		&& r.gc_remove_receipt_pending
+			== Some((removal.owner, pause_hooks::RemovalReceiptStep::RunDropped))));
+	assert!(
+		open.contributors
+			.iter()
+			.any(|r| r.key == tier && r.gc_remove_receipt_pending.is_none())
+	);
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_millis(500));
+	let text = dc283_helper_failure(task).await;
+	assert!(
+		text.contains(&format!("unsupported open-time contributor {tier:?}")),
+		"{text}"
+	);
+	assert!(waiting.available_permits() == 0, "{text}");
+	gc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_helper_refuses_a_new_qualifying_key_after_open() {
+	let gc = reopen_gc_at(GcStop::CompleteAppliedAnswerLost).await;
+	let row = gc.rows().await.remove(0);
+	let hold = gc
+		.mgr
+		.require_op_index()
+		.unwrap()
+		.try_acquire_ops(vec![row.key().op_seq])
+		.unwrap();
+	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
+	tokio::time::timeout(Duration::from_secs(30), waiting.acquire())
+		.await
+		.expect("first Wait precedes the stranger")
+		.unwrap()
+		.forget();
+	let tier = dc283_allocate_tier(&gc.mgr).await;
+	let text = dc283_helper_failure(task).await;
+	assert!(
+		text.contains(&format!("new receipt obligation {:?}", tier.0)),
+		"{text}"
+	);
+	drop(tier);
+	drop(hold);
+	gc.close().await;
+}
+
+#[tokio::test]
+async fn dc283_without_an_open_receipt_obligation_the_seed_only_rule_still_decides() {
+	let (dirs, mgr, l2, _, _, _) = unpublished_drop_fixture_serving(1).await;
+	let mgr = try_restart_tier_manager(mgr, &dirs, &l2).await.unwrap();
+	let open = mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(!open.fenced && open.contributors.is_empty());
+	// This control starts from a verified tier, independent of the later operation.
+	tokio::time::timeout(Duration::from_secs(30), mgr.wait_tier_authority_ready())
+		.await
+		.expect("the tier authority verified before the seed-only control")
+		.expect("tier authority setup succeeds");
+	// A subsequent operation is outside the empty open-time obligation set.
+	let tier = dc283_allocate_tier(&mgr).await;
+	// The seed-only decision never waits on an obligation in this control, but
+	// the durable snapshot read before it still needs its I/O budget.
+	let (task, waiting) = dc283_helper_task(mgr, Duration::from_secs(30));
+	assert!(task.await.unwrap().is_empty());
+	assert_eq!(waiting.available_permits(), 0);
+	drop(tier);
 }

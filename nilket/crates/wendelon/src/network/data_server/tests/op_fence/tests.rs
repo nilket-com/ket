@@ -2,6 +2,57 @@ use super::*;
 use crate::storage::manager::fence_tests::{Outcome, observe};
 use tokio::time::Instant;
 
+use crate::consensus::{OwnerRef, slab_ops::OpKey};
+use crate::schema::CompactionJobId;
+
+pub(super) fn admitted_removal(
+	own: OwnerRef,
+	key: OpKey,
+	removal_owner: Option<OwnerRef>,
+	linked: bool,
+) -> bool {
+	key.owner == own && removal_owner == Some(own) && !linked
+}
+
+pub(super) fn removal_step(
+	admitted: &[OpKey],
+	rows: &Result<Vec<(OpKey, bool)>, String>,
+	bit: bool,
+	named: &[CompactionJobId],
+	scopes: &[(CompactionJobId, bool, bool, bool)],
+	durable: &[CompactionJobId],
+	readiness: Option<&str>,
+) -> StartupObligation {
+	use StartupObligation::*;
+	let rows = match rows {
+		Ok(rows) => rows,
+		Err(why) => return Fail(why.clone()),
+	};
+	if let Fail(why) = startup_gc_obligation_step(named, scopes, durable, None) {
+		return Fail(why);
+	}
+	if let Some((stranger, _)) = rows
+		.iter()
+		.find(|(key, needed)| *needed && !admitted.contains(key))
+	{
+		return Fail(format!("new receipt obligation {stranger:?}"));
+	}
+	// A stale UnresolvedOpIntent is permitted only for the admitted removal.
+	// Every other seed/readiness failure wins, even when its row remains.
+	let seed = startup_gc_obligation_step(named, scopes, durable, readiness);
+	if readiness != Some("UnresolvedOpIntent") && matches!(seed, Fail(_)) {
+		return seed;
+	}
+	if bit
+		|| rows.iter().any(|(key, _)| admitted.contains(key))
+		|| readiness == Some("UnresolvedOpIntent")
+	{
+		Wait
+	} else {
+		seed
+	}
+}
+
 pub(super) async fn fail_with_observation<F: Future<Output = String> + Send + 'static>(
 	message: String,
 	started: Instant,
@@ -422,4 +473,81 @@ async fn dc283_case(
 	)
 	.await?;
 	Ok(())
+}
+
+#[test]
+fn dc283_only_the_open_removals_own_store_and_incarnation_are_admitted() {
+	let own = OwnerRef::for_test(38, 1);
+	let key = OpKey {
+		owner: own,
+		op_seq: 37,
+	};
+	for other in [OwnerRef::for_test(39, 1), OwnerRef::for_test(38, 2)] {
+		assert!(!admitted_removal(
+			own,
+			OpKey {
+				owner: other,
+				..key
+			},
+			Some(own),
+			false
+		));
+		assert!(!admitted_removal(own, key, Some(other), false));
+	}
+	assert!(!admitted_removal(own, key, Some(own), true));
+	assert!(!admitted_removal(own, key, None, false));
+	assert!(admitted_removal(own, key, Some(own), false));
+}
+
+#[test]
+fn dc283_an_admitted_removal_cannot_mask_a_different_obstruction() {
+	use StartupObligation::*;
+	let key = OpKey {
+		owner: OwnerRef::for_test(38, 1),
+		op_seq: 37,
+	};
+	let other = OpKey { op_seq: 38, ..key };
+	let job = CompactionJobId::new(7);
+	let step = |rows: &Result<Vec<(OpKey, bool)>, String>, bit, r| {
+		removal_step(&[key], rows, bit, &[], &[], &[], r)
+	};
+	let present = Ok(vec![(key, true)]);
+	let absent = Ok(Vec::new());
+	let unresolved = Some("UnresolvedOpIntent");
+	assert!(matches!(
+		step(&Err("unread".into()), true, unresolved),
+		Fail(_)
+	));
+	assert!(matches!(
+		removal_step(
+			&[key],
+			&present,
+			true,
+			&[],
+			&[(job, false, false, true)],
+			&[],
+			unresolved
+		),
+		Fail(_)
+	));
+	assert!(matches!(
+		step(&Ok(vec![(key, true), (other, true)]), true, unresolved),
+		Fail(_)
+	));
+	assert!(matches!(
+		step(&present, false, Some("TierAuthorityFenced")),
+		Fail(_)
+	));
+	for r in ["TierAuthorityLsmUnresolved", "DeferredOpenIncomplete"] {
+		assert!(matches!(step(&present, true, Some(r)), Fail(_)));
+	}
+	assert_eq!(step(&present, true, unresolved), Wait);
+	assert_eq!(step(&absent, true, unresolved), Wait);
+	assert_eq!(step(&Ok(vec![(key, false)]), false, None), Wait);
+	assert_eq!(step(&absent, false, unresolved), Wait);
+	assert_eq!(step(&absent, false, None), Done);
+	assert_eq!(
+		removal_step(&[key], &absent, false, &[job], &[], &[job], None),
+		Wait
+	);
 }
