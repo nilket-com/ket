@@ -24,6 +24,7 @@ use crate::storage::index::LoadedOp;
 use crate::storage::io_uring::spawn_io_thread;
 use crate::storage::l2::{LocalFsObjectStore, ObjectStore};
 use crate::storage::multirow::pack_record_batch_by_bucket;
+use crate::storage::ownership::DataDirectoryBusy;
 use crate::storage::secondary_index_backfill::SECONDARY_INDEX_BACKFILL_ATTEMPT_BUDGET;
 use crate::storage::stats::{
 	ARROW_STATS_TAG_FLOAT64, ARROW_STATS_TAG_INT64, ARROW_STATS_TAG_LARGE_UTF8,
@@ -34528,6 +34529,189 @@ fn gc_owned_test_config(dir: &Path) -> SlabManagerConfig {
 	}
 }
 
+#[derive(Debug)]
+struct ReleasedOwner {
+	owner: DataDirectoryOwner,
+	attempts: usize,
+}
+
+#[derive(Debug)]
+struct ReleaseWaitError {
+	error: std::io::Error,
+	attempts: usize,
+	elapsed: Duration,
+}
+
+fn is_retryable_owner_busy(
+	error: &std::io::Error,
+	canonical_directory: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> bool {
+	error.kind() == ErrorKind::WouldBlock
+		&& error
+			.get_ref()
+			.and_then(|cause| cause.downcast_ref::<DataDirectoryBusy>())
+			.is_some_and(|busy| canonical_directory().is_ok_and(|path| path == busy.path))
+}
+
+async fn acquire_released_owner(
+	dir: &Path,
+	bound: Duration,
+	mut first_busy: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<ReleasedOwner, ReleaseWaitError> {
+	let started = std::time::Instant::now();
+	let mut attempts = 0;
+	loop {
+		attempts += 1;
+		let error = match DataDirectoryOwner::acquire_existing(dir) {
+			Ok(owner) => return Ok(ReleasedOwner { owner, attempts }),
+			Err(error) => error,
+		};
+		if !is_retryable_owner_busy(&error, || std::fs::canonicalize(dir)) {
+			return Err(ReleaseWaitError {
+				error,
+				attempts,
+				elapsed: started.elapsed(),
+			});
+		}
+		if let Some(sender) = first_busy.take() {
+			let _ = sender.send(());
+		}
+
+		let backoff = bound
+			.saturating_sub(started.elapsed())
+			.min(Duration::from_millis(10));
+		if !backoff.is_zero() {
+			// This wait is bounded by wall time even in a paused test runtime.
+			tokio::task::spawn_blocking(move || std::thread::sleep(backoff))
+				.await
+				.expect("owner-release backoff worker panicked");
+		}
+		let elapsed = started.elapsed();
+		if elapsed >= bound {
+			return Err(ReleaseWaitError {
+				error: std::io::Error::new(ErrorKind::TimedOut, error),
+				attempts,
+				elapsed,
+			});
+		}
+	}
+}
+
+mod gc_owner_release_tests {
+	use super::*;
+
+	async fn hold_owner_past_manager_drop() -> (crate::test_support::TestDir, DataDirectoryOwner) {
+		let dir = fresh_dir("gc-owner-release");
+		let owner = DataDirectoryOwner::acquire_existing(&dir).unwrap();
+		let manager =
+			SlabManager::initialize_new_store_with_owner(gc_owned_test_config(&dir), owner)
+				.await
+				.unwrap();
+		let held_owner = manager.directory_owner().unwrap();
+		let weak = Arc::downgrade(&manager);
+		drop(manager);
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while weak.upgrade().is_some() {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("manager reference survived its drop");
+		(dir, held_owner)
+	}
+
+	fn assert_busy_path(error: &std::io::Error, dir: &Path) {
+		assert_eq!(error.kind(), ErrorKind::WouldBlock);
+		let busy = error
+			.get_ref()
+			.and_then(|cause| cause.downcast_ref::<DataDirectoryBusy>())
+			.expect("owned directory refused with typed Busy");
+		assert_eq!(busy.path, std::fs::canonicalize(dir).unwrap());
+	}
+
+	#[tokio::test]
+	async fn dropping_the_manager_does_not_release_a_held_owner() {
+		let (dir, held_owner) = hold_owner_past_manager_drop().await;
+		let busy = DataDirectoryOwner::acquire_existing(&dir).unwrap_err();
+		assert_busy_path(&busy, &dir);
+		drop(held_owner);
+	}
+
+	#[tokio::test]
+	async fn owned_gc_reopen_waits_for_the_observed_busy_owner() {
+		let (dir, held_owner) = hold_owner_past_manager_drop().await;
+		let (first_busy, observed_busy) = tokio::sync::oneshot::channel();
+		let release_owner = async move {
+			let witnessed = tokio::time::timeout(Duration::from_secs(30), observed_busy).await;
+			drop(held_owner);
+			witnessed
+		};
+		let (reopened, witnessed) = tokio::join!(
+			acquire_released_owner(&dir, Duration::from_secs(30), Some(first_busy)),
+			release_owner,
+		);
+		let ReleasedOwner { owner, attempts } =
+			reopened.expect("reacquire after the witnessed Busy");
+		witnessed.unwrap().unwrap();
+		assert!(attempts >= 2);
+		let reopened = SlabManager::open_with_owner(gc_owned_test_config(&dir), owner)
+			.await
+			.unwrap();
+		assert!(!reopened.control_node_bound());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn owner_release_deadline_preserves_the_last_busy() {
+		let dir = fresh_dir("gc-owner-release-timeout");
+		let held_owner = DataDirectoryOwner::acquire_existing(&dir).unwrap();
+		let bound = Duration::from_millis(500);
+		let error = acquire_released_owner(&dir, bound, None).await.unwrap_err();
+		assert_eq!(error.error.kind(), ErrorKind::TimedOut);
+		let busy = error
+			.error
+			.get_ref()
+			.and_then(|cause| cause.downcast_ref::<std::io::Error>())
+			.expect("timeout carries the last acquisition error");
+		assert_busy_path(busy, &dir);
+		assert!(error.elapsed >= bound);
+		drop(held_owner);
+	}
+
+	#[tokio::test]
+	async fn owner_release_does_not_retry_missing_or_invalid_directories() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = fresh_dir("gc-owner-release-refusals");
+		let sentinel = dir.join("LOCK");
+		std::fs::write(&sentinel, []).unwrap();
+		std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o660)).unwrap();
+		for (path, expected) in [
+			(dir.join("missing"), ErrorKind::NotFound),
+			(dir.to_path_buf(), ErrorKind::PermissionDenied),
+		] {
+			let error = acquire_released_owner(&path, Duration::from_secs(5), None)
+				.await
+				.unwrap_err();
+			assert_eq!(error.error.kind(), expected);
+			assert_eq!(error.attempts, 1);
+		}
+	}
+
+	#[test]
+	fn owner_release_rejects_busy_for_a_different_directory() {
+		let expected = fresh_dir("gc-owner-release-expected");
+		let other = fresh_dir("gc-owner-release-other");
+		let error = std::io::Error::new(
+			ErrorKind::WouldBlock,
+			DataDirectoryBusy {
+				path: std::fs::canonicalize(&other).unwrap(),
+			},
+		);
+		let expected = std::fs::canonicalize(&expected).unwrap();
+		assert!(!is_retryable_owner_busy(&error, || Ok(expected)));
+	}
+}
+
 #[tokio::test]
 async fn gc_crash_steps_preserve_or_complete_deletion_on_reopen() {
 	const CHILD_DIR: &str = "WENDELON_GC_CRASH_STEP_DIR";
@@ -34558,8 +34742,11 @@ async fn gc_crash_steps_preserve_or_complete_deletion_on_reopen() {
 				}
 			})
 			.await
-			.expect("the bound lifetime releases its store before the reopen");
-			let owner = DataDirectoryOwner::acquire_existing(&dir).unwrap();
+			.expect("the bound manager drops before the reopen");
+			let ReleasedOwner { owner, .. } =
+				acquire_released_owner(&dir, Duration::from_secs(30), None)
+					.await
+					.expect("the bound lifetime releases its directory owner before the reopen");
 			let raw = SlabManager::open_with_owner(gc_owned_test_config(&dir), owner)
 				.await
 				.unwrap();
