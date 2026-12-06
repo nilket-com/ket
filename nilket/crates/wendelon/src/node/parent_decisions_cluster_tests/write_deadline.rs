@@ -353,6 +353,9 @@ pub(super) async fn shut_down(cluster: Cluster) {
 	}
 }
 
+#[path = "verifier_deadline_timeline_tests.rs"]
+mod verifier_deadline_timeline;
+
 /// A write whose deadline passes before it would reserve answers the deadline
 /// and proposes nothing, then or after its hold is released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

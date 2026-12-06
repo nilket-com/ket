@@ -25,6 +25,9 @@ use super::coordinator::Settled;
 use super::child_writes::ChildRefusal;
 
 pub(crate) mod attempts;
+#[cfg(test)]
+#[path = "write_stall_trace/deadlines/tests.rs"]
+pub(crate) mod deadlines;
 
 tokio::task_local! {
 	/// DC-290: the frame-in-hand reading of the table write this task is serving, set only by
@@ -368,6 +371,8 @@ pub(crate) struct WriteStallTrace {
 	pub(crate) leases: super::lease_evidence::LeaseWitness,
 	/// DC-290: the last answered attempts, whatever their answer.
 	pub(crate) attempts: attempts::WriteAttemptRing,
+	#[cfg(test)]
+	pub(crate) deadlines: deadlines::DeadlineTrace,
 }
 
 impl WriteStallTrace {
@@ -377,6 +382,8 @@ impl WriteStallTrace {
 			ring: Default::default(),
 			leases: Default::default(),
 			attempts: Default::default(),
+			#[cfg(test)]
+			deadlines: Default::default(),
 		})
 	}
 

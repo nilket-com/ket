@@ -50,6 +50,11 @@ impl AttemptGate {
 		self.deadline
 	}
 
+	#[cfg(test)]
+	pub(super) fn was_claimed(&self) -> bool {
+		self.state.load(Ordering::Acquire) == OWNED
+	}
+
 	/// Claims the gate for the attempt, unless its deadline has passed on the
 	/// clock or has already expired the gate. The clock is read and the gate
 	/// taken with nothing awaited between them, so a deadline that passed
@@ -97,11 +102,14 @@ pub(super) async fn answer_by_deadline<T>(
 	gate: &AttemptGate,
 	attempt: impl Future<Output = T>,
 	answer_now: impl FnOnce(),
+	#[cfg(test)] observe_expiry: impl FnOnce(bool),
 ) -> Option<T> {
 	let Some(deadline) = gate.deadline else {
 		return Some(attempt.await);
 	};
 	if Instant::now() >= deadline && gate.expire() {
+		#[cfg(test)]
+		observe_expiry(false);
 		return None;
 	}
 	tokio::pin!(attempt);
@@ -111,8 +119,12 @@ pub(super) async fn answer_by_deadline<T>(
 		_ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
 	}
 	if gate.expire() {
+		#[cfg(test)]
+		observe_expiry(false);
 		return None;
 	}
+	#[cfg(test)]
+	observe_expiry(true);
 	answer_now();
 	let _ = attempt.await;
 	None

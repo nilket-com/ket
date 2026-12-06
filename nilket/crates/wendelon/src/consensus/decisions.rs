@@ -4390,6 +4390,9 @@ pub mod instances;
 #[path = "decisions/reserve_witness_tests.rs"]
 pub(crate) mod reserve_witness;
 pub mod settlement;
+#[cfg(test)]
+#[path = "decisions/verifier_reserve_witness_tests.rs"]
+pub(crate) mod verifier_reserve_witness;
 pub use generations::{Certificate, ChunkSum, Generations, ReportBody, Target};
 
 /// Wendelon ADR 0113: what the applied decisions say about a TABLE operation

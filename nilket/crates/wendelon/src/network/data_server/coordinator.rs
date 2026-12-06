@@ -492,6 +492,8 @@ impl WendelonDataServer {
 		let attempt =
 			AttemptTrace::enter(traced.filter(|_| dispatch.is_none()), &meta).with_frame_reading();
 		let mut given = None;
+		#[cfg(test)]
+		let mut continuing = None;
 		let settled = answer_by_deadline(
 			&gate,
 			// ADR 0727: on the heap; the deadline wrapper polls the same future.
@@ -506,8 +508,24 @@ impl WendelonDataServer {
 				}
 				given = Some(response);
 			},
+			#[cfg(test)]
+			|claimed| {
+				let record = attempt.observe_deadline(claimed);
+				if claimed {
+					continuing = record;
+				}
+			},
 		)
 		.await;
+		#[cfg(test)]
+		{
+			if let Some(seq) = continuing {
+				attempt.finish_after_deadline(seq);
+			} else if settled == Some(Settled::Deadline) {
+				// A claim can see expiry itself before the timer gets polled.
+				let _ = attempt.observe_deadline(gate.was_claimed());
+			}
+		}
 		// Only a stall that is this attempt's own answer is published; after a deadline answer the
 		// attempt's result is discarded, and so is its held stall.
 		attempt.publish_if_answered(settled);
@@ -828,7 +846,7 @@ impl WendelonDataServer {
 					let built = self
 						.state_machine
 						.read_state(move |state| {
-							build_claim(
+							let built = build_claim(
 								state,
 								local,
 								key,
@@ -837,7 +855,13 @@ impl WendelonDataServer {
 								batch,
 								positions,
 								commit_hlc,
-							)
+							);
+							#[cfg(test)]
+							crate::consensus::decisions::verifier_reserve_witness::selected(
+								state,
+								built.as_ref().ok(),
+							);
+							built
 						})
 						.await;
 					let built = match built {
@@ -898,6 +922,12 @@ impl WendelonDataServer {
 						built,
 						signer.signer,
 					);
+					#[cfg(test)]
+					if crate::consensus::decisions::verifier_reserve_witness::watching_attempt() {
+						self.decisions
+							.pause_at(super::child_writes::PauseStage::VerifierBeforeReserve)
+							.await;
+					}
 					// The Reserve boundary: nothing is awaited between this claim
 					// and the proposal's first poll.
 					let Some(claimed) = gate.claim() else {
@@ -914,8 +944,12 @@ impl WendelonDataServer {
 							floor_ms,
 						},
 					);
+					#[cfg(test)]
+					crate::consensus::decisions::verifier_reserve_witness::submitted(&claim);
 					let reserve = ForwardedDecision::Reserve { claim };
 					let reserved = propose_owned(&proposals, &claimed, reserve).await;
+					#[cfg(test)]
+					crate::consensus::decisions::verifier_reserve_witness::answered(&reserved);
 					owned = Some(claimed);
 					match reserved {
 						// A fresh reservation, a duplicate of a racing one, or one already
@@ -1001,6 +1035,10 @@ impl WendelonDataServer {
 			} else {
 				RetirementWait::NONE
 			};
+		#[cfg(test)]
+		self.decisions
+			.pause_at(super::child_writes::PauseStage::BeforeChildren)
+			.await;
 		attempt.children_start(claim.children.len());
 		let (acks, holder, lease) = self
 			.write_children(
@@ -1107,6 +1145,10 @@ impl WendelonDataServer {
 				},
 			);
 			if child.holder.node == self.local_node.id {
+				#[cfg(test)]
+				self.decisions
+					.pause_at(super::child_writes::PauseStage::BeforeHolderWrite)
+					.await;
 				let sink = self.lease_evidence_sink((child.range_start, child.range_end));
 				match self
 					.holder_write(

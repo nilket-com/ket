@@ -6486,6 +6486,13 @@ fn apply_entry_to_state(
 				req,
 				&applied.0,
 			);
+			#[cfg(test)]
+			crate::consensus::decisions::verifier_reserve_witness::applied(
+				state,
+				entry.log_id.index,
+				req,
+				&applied.0,
+			);
 			applied
 		}
 		EntryPayload::Membership(membership) => {
@@ -11915,6 +11922,8 @@ fn apply_lease_grant(
 		return WendelonResponse::LeaseDenied;
 	}
 	if let Some(effect) = effect {
+		#[cfg(test)]
+		crate::consensus::decisions::verifier_reserve_witness::grant(state, &lease, effect);
 		crate::consensus::decisions::record_grant(state, &lease, effect);
 	}
 	state.leases.insert(lease.range_start, lease);

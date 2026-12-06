@@ -57,9 +57,14 @@ async fn a_ready_result_wins_a_tie_with_the_deadline() {
 		std::thread::sleep(Duration::from_millis(120));
 		owned.is_some()
 	};
-	let result = answer_by_deadline(&gate, attempt, || {
-		answered.fetch_add(1, Ordering::SeqCst);
-	})
+	let result = answer_by_deadline(
+		&gate,
+		attempt,
+		|| {
+			answered.fetch_add(1, Ordering::SeqCst);
+		},
+		|_| panic!("the ready result won"),
+	)
 	.await;
 	assert!(Instant::now() >= deadline);
 	assert_eq!(result, Some(true), "the ready result is the answer");
@@ -74,6 +79,7 @@ async fn a_deadline_already_past_never_polls_the_attempt() {
 		&gate,
 		async { polled.store(true, Ordering::SeqCst) },
 		|| panic!("nothing was claimed"),
+		|claimed| assert!(!claimed),
 	)
 	.await;
 	assert_eq!(result, None);
@@ -93,6 +99,7 @@ async fn an_attempt_that_has_not_claimed_is_dropped_at_its_deadline() {
 			std::future::pending::<()>().await;
 		},
 		|| panic!("nothing was claimed"),
+		|claimed| assert!(!claimed),
 	)
 	.await;
 	assert_eq!(result, None);
@@ -112,7 +119,12 @@ async fn an_attempt_that_claimed_is_answered_at_its_deadline_and_polled_to_its_e
 		finished.store(true, Ordering::SeqCst);
 		7
 	};
-	let driven = answer_by_deadline(&gate, attempt, || answered.notify_one());
+	let driven = answer_by_deadline(
+		&gate,
+		attempt,
+		|| answered.notify_one(),
+		|claimed| assert!(claimed),
+	);
 	let observer = async {
 		answered.notified().await;
 		// The answer is given while the attempt is still held.
@@ -134,6 +146,7 @@ async fn an_attempt_without_a_deadline_is_only_awaited() {
 			gate.claim().is_some()
 		},
 		|| panic!("no deadline"),
+		|_| panic!("no deadline"),
 	)
 	.await;
 	assert_eq!(result, Some(true));

@@ -1801,8 +1801,14 @@ pub(crate) enum PauseStage {
 	/// Wendelon ADR 0120: a CTAS chunk after its coordinator saw the chain
 	/// dispatching and built its claim, before its Reserve.
 	AfterCtasPhase,
+	/// After selecting the claim, before this fixture owns its Reserve proposal.
+	VerifierBeforeReserve,
 	/// After a Reserve answer, before the record is read again.
 	AfterReserve,
+	/// After the recorded claim is read and claimed, before the children are sent.
+	BeforeChildren,
+	/// During child dispatch, before the local holder starts its write.
+	BeforeHolderWrite,
 	/// After the children are written, before Finalize.
 	BeforeFinalize,
 	/// In a reader, after its cut is applied and before its inventory.
