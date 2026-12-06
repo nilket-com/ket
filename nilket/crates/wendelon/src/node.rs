@@ -2631,7 +2631,7 @@ impl WendelonNode {
 		if let Some(fault) = &cfg.startup_fault {
 			for listener in &startup_listeners {
 				if let BootstrapListener::TcpTls { listener, .. } = listener {
-					fault.bound_tcp.lock().unwrap().push(listener.local_addr()?);
+					fault.record_listener(listener)?;
 				}
 			}
 		}

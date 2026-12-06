@@ -610,7 +610,103 @@ pub(crate) struct StartupFault {
 	snapshot: Arc<StdMutex<Option<FaultSnapshot>>>,
 	entered: Arc<Notify>,
 	last_site: Arc<StdMutex<Option<&'static str>>>,
-	pub(super) bound_tcp: Arc<StdMutex<Vec<std::net::SocketAddr>>>,
+	bound_tcp: Arc<StdMutex<Vec<ListenerObservation>>>,
+}
+#[derive(Clone, Debug)]
+struct ListenerObservation {
+	address: std::net::SocketAddr,
+	#[cfg(target_os = "linux")]
+	socket: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn socket_link(fd: &impl std::os::fd::AsRawFd) -> std::io::Result<std::path::PathBuf> {
+	let link = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+	let inode = link
+		.to_str()
+		.and_then(|s| s.strip_prefix("socket:["))
+		.and_then(|s| s.strip_suffix(']'))
+		.and_then(|s| s.parse::<u64>().ok());
+	if inode.is_none() {
+		return Err(std::io::Error::new(
+			ErrorKind::InvalidData,
+			format!("expected socket link, found {link:?}"),
+		));
+	}
+	Ok(link)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct ListenerEvidenceIncomplete(std::io::Error);
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for ListenerEvidenceIncomplete {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "listener evidence incomplete: {}", self.0)
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl ListenerObservation {
+	fn present_using(
+		&self,
+		read_link: impl Fn(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+	) -> std::io::Result<bool> {
+		let mut present = false;
+		for entry in std::fs::read_dir("/proc/self/fd")? {
+			let path = entry?.path();
+			match read_link(&path) {
+				Ok(target) => present |= target == self.socket,
+				Err(e) if e.kind() == ErrorKind::NotFound => continue,
+				Err(e) => {
+					return Err(std::io::Error::new(
+						e.kind(),
+						format!("inspect {}: {e}", path.display()),
+					));
+				}
+			}
+		}
+		Ok(present)
+	}
+
+	fn observation(
+		&self,
+		read_link: impl Fn(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+	) -> Result<bool, ListenerEvidenceIncomplete> {
+		self.present_using(read_link)
+			.map_err(ListenerEvidenceIncomplete)
+	}
+
+	fn present(&self) -> bool {
+		self.observation(|p| std::fs::read_link(p))
+			.unwrap_or_else(|e| panic!("{e} for {:?}", self.socket))
+	}
+
+	async fn bind_replacement(&self) -> tokio::net::TcpListener {
+		let listener = tokio::net::TcpListener::bind(self.address)
+			.await
+			.unwrap_or_else(|e| panic!("replacement setup: bind {}: {e}", self.address));
+		let replacement = socket_link(&listener).expect("replacement setup: socket identity");
+		assert_ne!(replacement, self.socket);
+		let client = tokio::net::TcpStream::connect(self.address)
+			.await
+			.expect("replacement setup: connect");
+		let (_, peer) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+			.await
+			.expect("replacement setup: accept timeout")
+			.expect("replacement setup: accept");
+		assert_eq!(peer, client.local_addr().unwrap());
+		assert!(
+			!self.present(),
+			"replacement setup: original socket still present"
+		);
+		eprintln!(
+			"PD25 replacement listening at {}, replacement {:?}, original {:?} absent",
+			self.address, replacement, self.socket
+		);
+		listener
+	}
 }
 impl PartialEq for StartupFault {
 	fn eq(&self, other: &Self) -> bool {
@@ -625,6 +721,19 @@ struct FaultSnapshot {
 	lifecycle: Option<ServerLifecycle>,
 }
 impl StartupFault {
+	pub(super) fn record_listener(
+		&self,
+		listener: &tokio::net::TcpListener,
+	) -> std::io::Result<()> {
+		let observed = ListenerObservation {
+			address: listener.local_addr()?,
+			#[cfg(target_os = "linux")]
+			socket: socket_link(listener)?,
+		};
+		self.bound_tcp.lock().unwrap().push(observed);
+		Ok(())
+	}
+
 	/// A fault that parks startup at `site` for as long as the task lives.
 	pub(crate) fn parked_at(site: &'static str) -> Self {
 		Self {
@@ -733,10 +842,50 @@ async fn formation_completes(node: &WendelonNode, site: &str, mode: FaultMode) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pd25_every_adopted_prefix_err_cancel_panic_releases_real_tls_socket_and_reboots() {
+	pd25_matrix(
+		PREFIX_SITES,
+		&[FaultMode::Error, FaultMode::Cancel, FaultMode::Panic],
+		false,
+	)
+	.await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pd25_replacement_listener_at_released_address() {
+	pd25_matrix(&["io_workers"], &[FaultMode::Panic], true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pd25_listener_census_requires_readable_evidence() {
+	use std::os::fd::AsRawFd;
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let observed = ListenerObservation {
+		address: listener.local_addr().unwrap(),
+		socket: socket_link(&listener).unwrap(),
+	};
+	let target = std::path::PathBuf::from(format!("/proc/self/fd/{}", listener.as_raw_fd()));
+	let error = observed
+		.observation(|path| {
+			if path == target {
+				Err(std::io::Error::from(ErrorKind::PermissionDenied))
+			} else {
+				std::fs::read_link(path)
+			}
+		})
+		.expect_err("unreadable live descriptor must fail the census");
+	assert_eq!(error.0.kind(), ErrorKind::PermissionDenied);
+	assert!(error.to_string().contains("listener evidence incomplete"));
+}
+
+async fn pd25_matrix(sites: &[&'static str], modes: &[FaultMode], force_rebind: bool) {
+	#[cfg(not(target_os = "linux"))]
+	assert!(!force_rebind);
 	let pki_dir = crate::test_support::TestDir::new("pd25-matrix-pki");
 	let pki = tls_pki::write_test_pki(&pki_dir);
-	for &site in PREFIX_SITES {
-		for mode in [FaultMode::Error, FaultMode::Cancel, FaultMode::Panic] {
+	for &site in sites {
+		for &mode in modes {
 			let dir = crate::test_support::TestDir::new("pd25-matrix-case");
 
 			let fault = StartupFault {
@@ -789,6 +938,21 @@ async fn pd25_every_adopted_prefix_err_cancel_panic_releases_real_tls_socket_and
 				);
 			}
 			if mode == FaultMode::Cancel && early.is_none() {
+				#[cfg(target_os = "linux")]
+				if site == "io_workers" {
+					let observed = fault.bound_tcp.lock().unwrap().clone();
+					assert!(
+						!observed.is_empty(),
+						"no listener at parked Cancel checkpoint"
+					);
+					for listener in observed {
+						assert!(
+							listener.present(),
+							"parked live listener missing: {listener:?}"
+						);
+					}
+					eprintln!("PD25 parked io_workers Cancel: original listener present");
+				}
 				task.abort();
 			}
 			let outcome = match early {
@@ -845,7 +1009,21 @@ async fn pd25_every_adopted_prefix_err_cancel_panic_releases_real_tls_socket_and
 				!bound.is_empty(),
 				"actual TLS listener missing from fixture observation"
 			);
-			for address in bound {
+			for observed in bound {
+				#[cfg(not(target_os = "linux"))]
+				let address = observed.address;
+				#[cfg(target_os = "linux")]
+				let _replacement = if force_rebind {
+					Some(observed.bind_replacement().await)
+				} else {
+					None
+				};
+				#[cfg(target_os = "linux")]
+				assert!(
+					!observed.present(),
+					"{site} {mode:?}: original listener still present: {observed:?}"
+				);
+				#[cfg(not(target_os = "linux"))]
 				assert!(
 					tokio::net::TcpStream::connect(address).await.is_err(),
 					"{site}: TLS listener still accepts {address}"
