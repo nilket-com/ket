@@ -1746,7 +1746,7 @@ pub(crate) struct DecisionPeer {
 	/// the same inputs, with every survivor proved on the ordinary path; whether the two
 	/// computations gave the same entries and the same aged omission is left here.
 	#[cfg(test)]
-	pub(crate) compare_ungrouped: Arc<std::sync::atomic::AtomicBool>,
+	pub(crate) compare_ungrouped: Arc<std::sync::atomic::AtomicU64>,
 	#[cfg(test)]
 	pub(crate) reference_progress: Arc<super::certification::reference_progress::ReferenceProgress>,
 	/// Only real query attempts explicitly watched by a test are recorded.
@@ -2234,10 +2234,16 @@ impl WendelonDataServer {
 	/// the same inputs; [`Self::ungrouped_equal_for_test`] then says whether the two agree.
 	#[cfg(test)]
 	pub(crate) fn compare_ungrouped_for_test(&self) -> u64 {
-		let invocation = self.decisions.reference_progress.next_invocation();
+		let invocation = self.decisions.reference_progress.reserve_invocation();
 		self.decisions
 			.compare_ungrouped
-			.store(true, std::sync::atomic::Ordering::Release);
+			.compare_exchange(
+				0,
+				invocation,
+				std::sync::atomic::Ordering::AcqRel,
+				std::sync::atomic::Ordering::Acquire,
+			)
+			.expect("comparison already armed");
 		invocation
 	}
 

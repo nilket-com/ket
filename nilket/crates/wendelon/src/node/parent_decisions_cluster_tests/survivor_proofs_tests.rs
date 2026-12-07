@@ -110,6 +110,11 @@ fn comparison_phase(
 	})
 }
 
+#[path = "survivor_twin_wait_tests.rs"]
+mod twin_wait;
+use crate::network::data_server::certification::reference_progress::twin::{ArmedTwin, ProofEnd};
+use twin_wait::{BuildOutcome, WaitFailure, WaitLimits};
+
 /// A one-voter store with the lineitem-like table, nothing written.
 async fn store() -> Store {
 	let (dir, cfg) = one_voter();
@@ -191,26 +196,55 @@ impl Store {
 			.unwrap();
 	}
 
-	/// The first build's outcome: its candidate (staged, or already installed), or its refusal.
-	async fn outcome(&self) -> Result<Vec<BaseEntry>, String> {
+	/// The production leg keeps its fixed outcome budget, including pending index reads.
+	async fn outcome_with_bound(&self, bound: Duration) -> Result<BuildOutcome, WaitFailure> {
 		let index = self.node.slab.persistent_index().unwrap();
 		let refusals = self.node.data_server.build_refusals_for_test();
-		let deadline = tokio::time::Instant::now() + BOUND;
-		loop {
-			if let Some(refusal) = refusals.lock().unwrap().first() {
-				return Err(refusal.clone());
+		let read = async {
+			loop {
+				if let Some(refusal) = refusals.lock().unwrap().first() {
+					return BuildOutcome::Refused(refusal.clone());
+				}
+				let meta = index.base_meta().await.unwrap();
+				let entries = index.base_entries(meta.staged.is_some()).await.unwrap();
+				if !entries.is_empty() {
+					return BuildOutcome::Staged(entries);
+				}
+				tokio::time::sleep(Duration::from_millis(20)).await;
 			}
-			let meta = index.base_meta().await.unwrap();
-			let entries = index.base_entries(meta.staged.is_some()).await.unwrap();
-			if !entries.is_empty() {
-				return Ok(entries);
-			}
-			assert!(
-				tokio::time::Instant::now() < deadline,
-				"no candidate and no refusal within the bound"
-			);
-			tokio::time::sleep(Duration::from_millis(20)).await;
-		}
+		};
+		tokio::time::timeout(bound, read).await.map_err(|_| {
+			WaitFailure(format!(
+				"production (early): no candidate and no refusal within {bound:?}"
+			))
+		})
+	}
+
+	async fn early_refusal(&self) -> String {
+		let began = Instant::now();
+		let outcome = self
+			.outcome_with_bound(BOUND)
+			.await
+			.expect("production (early) outcome");
+		eprintln!(
+			"ADR0143 production (early) outcome after {:?}",
+			began.elapsed()
+		);
+		outcome.expect_refusal()
+	}
+
+	fn watch_twin(&self) -> ArmedTwin<'_> {
+		self.node
+			.data_server
+			.reference_progress_for_test()
+			.arm_twin()
+	}
+
+	async fn twin_refusal(&self, watch: &ArmedTwin<'_>, limits: WaitLimits) -> String {
+		self.twin_outcome(watch, limits)
+			.await
+			.expect("reference (ordinary twin) outcome")
+			.expect_refusal()
 	}
 
 	/// The watch stays live while the candidate read is pending. Both arms judge the same
@@ -319,10 +353,12 @@ impl Store {
 	}
 }
 
-async fn reached(reached: &tokio::sync::Notify) {
+async fn reached(reached: &tokio::sync::Notify, site: &str) {
 	tokio::time::timeout(BOUND, reached.notified())
 		.await
-		.expect("the build reaches its hold");
+		.unwrap_or_else(|_| {
+			panic!("production lead-up: {site} did not reach its hold within {BOUND:?}")
+		});
 }
 
 /// A store whose builds prove early and one whose builds prove every survivor on the ordinary
@@ -432,26 +468,21 @@ async fn a_fence_raised_after_the_early_proofs_refuses_as_the_ordinary_proof_doe
 
 	let (held, release) = early.hold(PauseStage::CertificationEarlyProofsMade);
 	early.due().await;
-	reached(&held).await;
+	reached(&held, "early CertificationEarlyProofsMade").await;
 	assert!(!early.node.slab.retirement_fence_stands_for_test());
 	early.node.slab.raise_retirement_fence_for_test(slab);
 	assert!(early.node.slab.retirement_fence_stands_for_test());
 	release.notify_one();
-	let refused = early
-		.outcome()
-		.await
-		.expect_err("the fenced build stages nothing");
+	let refused = early.early_refusal().await;
 	assert!(early.node.slab.retirement_fence_stands_for_test());
 
+	let watch = ordinary.watch_twin();
 	let (held, release) = ordinary.hold(PauseStage::CertificationBetweenProofs);
 	ordinary.due().await;
-	reached(&held).await;
+	reached(&held, "ordinary twin CertificationBetweenProofs").await;
 	ordinary.node.slab.raise_retirement_fence_for_test(slab);
 	release.notify_one();
-	let expected = ordinary
-		.outcome()
-		.await
-		.expect_err("the ordinary build refuses");
+	let expected = ordinary.twin_refusal(&watch, WaitLimits::DEFAULT).await;
 
 	assert_eq!(refused, expected, "the ordinary proof's refusal");
 	assert!(refused.contains("fenced"), "{refused}");
@@ -475,7 +506,7 @@ async fn a_store_gone_from_under_an_unchanged_index_gives_the_ordinary_outcome()
 
 	let (held, release) = early.hold(PauseStage::CertificationEarlyProofsMade);
 	early.due().await;
-	reached(&held).await;
+	reached(&held, "early CertificationEarlyProofsMade").await;
 	assert_eq!(
 		early.node.slab.backing_class_for_test(location).await,
 		"local"
@@ -492,17 +523,15 @@ async fn a_store_gone_from_under_an_unchanged_index_gives_the_ordinary_outcome()
 	);
 	assert!(!early.node.slab.is_compaction_slab_quarantined(slab));
 	release.notify_one();
-	let refused = early.outcome().await.expect_err("nothing is staged");
+	let refused = early.early_refusal().await;
 
+	let watch = ordinary.watch_twin();
 	let (held, release) = ordinary.hold(PauseStage::CertificationBetweenProofs);
 	ordinary.due().await;
-	reached(&held).await;
+	reached(&held, "ordinary twin CertificationBetweenProofs").await;
 	assert!(ordinary.node.slab.drop_sealed_store_for_test(slab).await);
 	release.notify_one();
-	let expected = ordinary
-		.outcome()
-		.await
-		.expect_err("the ordinary build refuses");
+	let expected = ordinary.twin_refusal(&watch, WaitLimits::DEFAULT).await;
 
 	assert_eq!(refused, expected, "the ordinary proof's refusal");
 	assert!(refused.contains("no slab with id"), "{refused}");
@@ -522,7 +551,28 @@ async fn a_store_gone_from_under_an_unchanged_index_gives_the_ordinary_outcome()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_second_copy_changed_with_the_first_unchanged_gives_the_ordinary_outcome() {
-	let (early, ordinary) = pair(&[1024, 1024]).await;
+	second_copy_case([1024, 1024], false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_live_twin_reaches_the_same_second_copy_refusal() {
+	second_copy_case([12, 12], true).await;
+}
+
+const SHORT_OUTCOME_BOUND: Duration = Duration::from_millis(350);
+
+fn assert_outlasted_old_wait(control: &str, elapsed: Duration) {
+	assert!(
+		elapsed > 2 * SHORT_OUTCOME_BOUND,
+		"ADR0143 {control} reference took {elapsed:?}, expected longer than twice the old {SHORT_OUTCOME_BOUND:?} outcome bound"
+	);
+	eprintln!(
+		"ADR0143 {control} reference proof duration: {elapsed:?}, exceeds twice the old {SHORT_OUTCOME_BOUND:?} outcome bound"
+	);
+}
+
+async fn second_copy_case(writes: [usize; 2], slow: bool) {
+	let (early, ordinary) = pair(&writes).await;
 	for store in [&early, &ordinary] {
 		let versions = store.versions().await;
 		let last = *versions.last().unwrap();
@@ -542,21 +592,50 @@ async fn a_second_copy_changed_with_the_first_unchanged_gives_the_ordinary_outco
 	let versions = early.versions().await;
 	let (held, release) = early.hold(PauseStage::CertificationEarlyProofsMade);
 	early.due().await;
-	reached(&held).await;
+	reached(&held, "early CertificationEarlyProofsMade").await;
 	change(&early, &versions);
 	release.notify_one();
-	let refused = early.outcome().await.expect_err("nothing is staged");
+	let refused = early.early_refusal().await;
 
 	let versions = ordinary.versions().await;
+	let reference = ordinary.node.data_server.reference_progress_for_test();
+	let first = slow.then(|| {
+		reference.delay_proofs_for_test(Duration::from_millis(80));
+		reference.park_after_for_test(1)
+	});
+	let watch = ordinary.watch_twin();
 	let (held, release) = ordinary.hold(PauseStage::CertificationBetweenProofs);
 	ordinary.due().await;
-	reached(&held).await;
+	reached(&held, "ordinary twin CertificationBetweenProofs").await;
 	change(&ordinary, &versions);
 	release.notify_one();
-	let expected = ordinary
-		.outcome()
-		.await
-		.expect_err("the ordinary build refuses");
+	if let Some(first) = first {
+		tokio::time::timeout(BOUND, first.reached())
+			.await
+			.expect("first twin proof");
+		assert_eq!(
+			reference
+				.twin_snapshot(watch.invocation())
+				.unwrap()
+				.proof
+				.unwrap()
+				.proved,
+			1
+		);
+		eprintln!("ADR0143 C1 premise: early refusal recorded and ordinary twin proved 1 survivor");
+		drop(first);
+	}
+	let expected = ordinary.twin_refusal(&watch, WaitLimits::DEFAULT).await;
+	if slow {
+		let attempt = reference
+			.twin_snapshot(watch.invocation())
+			.expect("watched twin");
+		let proof = attempt.proof.expect("live twin proof phase");
+		let Some(ProofEnd::Refused { at, .. }) = attempt.end else {
+			panic!("the live twin must record its refusal");
+		};
+		assert_outlasted_old_wait("C1", at.duration_since(proof.began));
+	}
 
 	assert_eq!(refused, expected, "the ordinary proof's repair and refusal");
 	let proofs = early.proofs();
@@ -575,6 +654,15 @@ async fn a_second_copy_changed_with_the_first_unchanged_gives_the_ordinary_outco
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn versions_that_do_not_fit_are_proved_on_the_ordinary_path_as_a_whole() {
+	whole_version_case(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_live_whole_version_comparison_preserves_the_candidate() {
+	whole_version_case(true).await;
+}
+
+async fn whole_version_case(slow: bool) {
 	let mut store = store().await;
 	store.write(512).await;
 	let versions = store.versions().await;
@@ -587,9 +675,29 @@ async fn versions_that_do_not_fit_are_proved_on_the_ordinary_path_as_a_whole() {
 	for version in &versions[1..=100] {
 		store.list(version, store.locations(version)[0]);
 	}
-	store.node.data_server.compare_ungrouped_for_test();
+	let reference = store.node.data_server.reference_progress_for_test();
+	let first = slow.then(|| {
+		reference.delay_proofs_for_test(Duration::from_millis(4));
+		reference.park_after_for_test(1)
+	});
+	let invocation = store.node.data_server.compare_ungrouped_for_test();
 	store.due().await;
-	let entries = store.outcome().await.expect("a candidate");
+	if let Some(first) = first {
+		tokio::time::timeout(BOUND, first.reached())
+			.await
+			.expect("first comparison proof");
+		assert_eq!(reference.snapshot().unwrap().proved, 1);
+		eprintln!("ADR0143 C5 premise: whole-version comparison proved 1 survivor");
+		drop(first);
+	}
+	let (entries, times, snapshot) = store
+		.outcome_around_the_comparison(invocation, REFERENCE_LIMITS)
+		.await
+		.expect("a candidate");
+	if slow {
+		assert_outlasted_old_wait("C5", times[1]);
+	}
+	eprintln!("ADR0143 whole-version comparison: {times:?}, {snapshot:?}");
 	assert_candidate(&entries, &versions);
 	assert_eq!(
 		store.node.data_server.ungrouped_equal_for_test(),
@@ -615,17 +723,15 @@ async fn versions_that_do_not_fit_are_proved_on_the_ordinary_path_as_a_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_differing_later_copy_is_met_by_the_ordinary_proof() {
 	let (early, ordinary) = pair(&[1024]).await;
+	let watch = ordinary.watch_twin();
 	for store in [&early, &ordinary] {
 		let versions = store.versions().await;
 		let last = *versions.last().unwrap();
 		store.relist(&last, store.another_rows_location(&versions, &last));
 		store.due().await;
 	}
-	let refused = early.outcome().await.expect_err("nothing is staged");
-	let expected = ordinary
-		.outcome()
-		.await
-		.expect_err("the ordinary build refuses");
+	let refused = early.early_refusal().await;
+	let expected = ordinary.twin_refusal(&watch, WaitLimits::DEFAULT).await;
 	assert_eq!(refused, expected, "the ordinary proof's repair and refusal");
 	let proofs = early.proofs();
 	eprintln!("ADR0130 differing later copy: {proofs:?}");
@@ -662,7 +768,7 @@ async fn a_copy_that_is_not_a_local_stores_leaves_its_version_to_the_ordinary_pr
 
 	let (held, release) = early.hold(PauseStage::CertificationEarlyProofsMade);
 	early.due().await;
-	reached(&held).await;
+	reached(&held, "early CertificationEarlyProofsMade").await;
 	let proofs = early.proofs();
 	eprintln!("ADR0130 not a local store's, at the hold: {proofs:?}");
 	assert_eq!(
@@ -675,13 +781,11 @@ async fn a_copy_that_is_not_a_local_stores_leaves_its_version_to_the_ordinary_pr
 		"an early proof accounts no missing slab"
 	);
 	release.notify_one();
-	let refused = early.outcome().await.expect_err("nothing is staged");
+	let refused = early.early_refusal().await;
 
+	let watch = ordinary.watch_twin();
 	ordinary.due().await;
-	let expected = ordinary
-		.outcome()
-		.await
-		.expect_err("the ordinary build refuses");
+	let expected = ordinary.twin_refusal(&watch, WaitLimits::DEFAULT).await;
 	assert_eq!(refused, expected, "the ordinary proof's refusal");
 	assert!(refused.contains("no slab with id"), "{refused}");
 	assert_eq!(
@@ -702,7 +806,7 @@ async fn a_stop_between_two_early_proofs_stages_nothing() {
 		store.node.data_server.proof_reads_for_test(),
 	);
 	store.due().await;
-	reached(&held).await;
+	reached(&held, "early CertificationBetweenEarlyProofs").await;
 	let Store {
 		_dir, node, rows, ..
 	} = store;

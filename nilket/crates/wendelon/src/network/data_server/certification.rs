@@ -720,7 +720,15 @@ impl StoreCertification<'_> {
 				if built.load(std::sync::atomic::Ordering::Acquire) != gid {
 					reused = false;
 					let (entries, aged) = match self
-						.build_candidate(build, &index, &children, exclusion, aged_floor)
+						.build_candidate(
+							build,
+							&index,
+							&children,
+							exclusion,
+							aged_floor,
+							#[cfg(test)]
+							None,
+						)
 						.await
 					{
 						Ok(built) => built,
@@ -776,12 +784,38 @@ impl StoreCertification<'_> {
 			}
 			_ => {
 				reused = false;
+				#[cfg(test)]
+				let twin = build.peer.and_then(|peer| {
+					let twin = peer.reference_progress.claim_twin()?;
+					assert!(
+						peer.ungrouped_proofs
+							.load(std::sync::atomic::Ordering::Acquire)
+					);
+					assert_eq!(
+						peer.compare_ungrouped
+							.load(std::sync::atomic::Ordering::Acquire),
+						0
+					);
+					Some(twin)
+				});
 				let (entries, aged) = match self
-					.build_candidate(build, &index, &children, exclusion, aged_floor)
+					.build_candidate(
+						build,
+						&index,
+						&children,
+						exclusion,
+						aged_floor,
+						#[cfg(test)]
+						twin.as_ref(),
+					)
 					.await
 				{
 					Ok(built) => built,
 					Err(refusal) => {
+						#[cfg(test)]
+						if let Some(twin) = &twin {
+							twin.refused(refusal.describe());
+						}
 						#[cfg(test)]
 						if let Some(peer) = build.peer {
 							peer.build_refusals.lock().unwrap().push(refusal.describe());
@@ -794,16 +828,25 @@ impl StoreCertification<'_> {
 				// every survivor proved on the ordinary path, compared whole.
 				#[cfg(test)]
 				if let Some(peer) = build.peer
-					&& peer
+					&& let invocation = peer
 						.compare_ungrouped
-						.swap(false, std::sync::atomic::Ordering::AcqRel)
+						.swap(0, std::sync::atomic::Ordering::AcqRel)
+					&& invocation != 0
 				{
 					use std::sync::atomic::Ordering::Release;
-					peer.reference_progress.begin();
+					peer.reference_progress.begin(invocation);
 					peer.ungrouped_proofs.store(true, Release);
 					peer.reference_progress.before_first().await;
 					let ungrouped = self
-						.build_candidate(build, &index, &children, exclusion, aged_floor)
+						.build_candidate(
+							build,
+							&index,
+							&children,
+							exclusion,
+							aged_floor,
+							#[cfg(test)]
+							None,
+						)
 						.await;
 					peer.ungrouped_proofs.store(false, Release);
 					peer.reference_progress.publish(
@@ -822,6 +865,10 @@ impl StoreCertification<'_> {
 					aged: aged_floor
 						.map(|_| crate::storage::index::certified_base::aged_evidence(&aged)),
 				};
+				#[cfg(test)]
+				if let Some(twin) = &twin {
+					twin.proved();
+				}
 				let staged = entries.len() as u64;
 				// DC-296: the last observation; a stop after it lets the submitted stage
 				// finish under its owner.
@@ -829,8 +876,18 @@ impl StoreCertification<'_> {
 					return Ok(None);
 				}
 				build.select(crate::network::decision_proposals::MaintenanceStep::CertifyStage);
+				#[cfg(test)]
+				let ack = twin.as_ref().map(|_| reference_progress::twin::StageAck {
+					gid,
+					target_digest: candidate.target_digest,
+					chunks: candidate.chunks.clone(),
+				});
 				if index.stage_base(candidate, entries, aged).await?.is_err() {
 					return Ok(None);
+				}
+				#[cfg(test)]
+				if let (Some(twin), Some(ack)) = (&twin, ack) {
+					twin.staged(ack);
 				}
 				CertificationWork::add(&self.progress.work.staged_rows, staged);
 				built.store(gid, std::sync::atomic::Ordering::Release);
@@ -963,6 +1020,7 @@ impl StoreCertification<'_> {
 		children: &[ClosedChild],
 		exclusion: Option<u64>,
 		aged_floor: Option<crate::schema::HybridTimestamp>,
+		#[cfg(test)] twin: Option<&reference_progress::twin::TwinRun<'_>>,
 	) -> Result<(Vec<BaseEntry>, Vec<BaseEntry>), BuildRefusal> {
 		use survivor_proofs::{ProofWindow, Slot};
 		let storage = |error: std::io::Error| BuildRefusal::Storage(error.to_string());
@@ -1104,6 +1162,10 @@ impl StoreCertification<'_> {
 			});
 		#[cfg(not(test))]
 		let early_proof_reads = build.early_proof_reads;
+		#[cfg(test)]
+		if let Some(twin) = twin {
+			twin.begin().await;
+		}
 		let mut early = early_proof_reads.then(|| ProofWindow::reserved(winners.len()));
 		#[cfg(test)]
 		if let (Some(window), Some(peer)) = (early.as_mut(), build.peer) {
@@ -1228,7 +1290,11 @@ impl StoreCertification<'_> {
 						.ungrouped_proofs
 						.load(std::sync::atomic::Ordering::Acquire)
 				{
-					peer.reference_progress.after_proof().await;
+					if let Some(twin) = twin {
+						twin.after_proof().await;
+					} else {
+						peer.reference_progress.after_proof().await;
+					}
 				}
 			}
 			if visited < window_rows {

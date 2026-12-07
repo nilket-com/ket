@@ -1978,6 +1978,10 @@ impl PersistentLocalIndex {
 }
 
 #[cfg(test)]
+#[path = "certified_base_snapshot_tests.rs"]
+mod snapshot_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::consensus::decisions::generations::GENERATION_CHUNKS;

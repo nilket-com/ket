@@ -1,8 +1,12 @@
 //! Timing and progress of the fixture's second, ordinary survivor-proof build.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+#[path = "twin/tests.rs"]
+pub(crate) mod twin;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Published {
@@ -23,6 +27,28 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+	fn new(invocation: u64) -> Self {
+		let began = Instant::now();
+		Self {
+			invocation,
+			began,
+			proved: 0,
+			last_progress: began,
+			max_gap: Duration::ZERO,
+			first_after: None,
+			published: None,
+		}
+	}
+
+	fn record_proof(&mut self) {
+		let at = Instant::now();
+		let gap = at - self.last_progress;
+		self.first_after.get_or_insert(gap);
+		self.max_gap = self.max_gap.max(gap);
+		self.last_progress = at;
+		self.proved += 1;
+	}
+
 	pub(crate) fn duration(self, now: Instant) -> Duration {
 		self.published.map_or(now, |result| result.at) - self.began
 	}
@@ -31,6 +57,8 @@ impl Snapshot {
 #[derive(Default)]
 pub(crate) struct ReferenceProgress {
 	state: Mutex<Option<Snapshot>>,
+	ids: AtomicU64,
+	twin: Mutex<twin::State>,
 	controls: Mutex<Controls>,
 }
 
@@ -65,25 +93,19 @@ impl Drop for HeldReference {
 }
 
 impl ReferenceProgress {
-	pub(crate) fn next_invocation(&self) -> u64 {
-		self.snapshot()
-			.map_or(1, |previous| previous.invocation + 1)
+	pub(crate) fn reserve_invocation(&self) -> u64 {
+		self.ids
+			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+			.expect("reference invocation exhausted")
+			+ 1
 	}
 
-	pub(crate) fn begin(&self) {
+	pub(super) fn begin(&self, invocation: u64) {
 		let mut state = self.state.lock().unwrap();
-		assert!(state.is_none_or(|previous| previous.published.is_some()));
-		let invocation = state.map_or(1, |previous| previous.invocation + 1);
-		let began = Instant::now();
-		*state = Some(Snapshot {
-			invocation,
-			began,
-			proved: 0,
-			last_progress: began,
-			max_gap: Duration::ZERO,
-			first_after: None,
-			published: None,
-		});
+		assert!(state.is_none_or(
+			|previous| previous.published.is_some() && previous.invocation < invocation
+		));
+		*state = Some(Snapshot::new(invocation));
 	}
 
 	pub(crate) fn snapshot(&self) -> Option<Snapshot> {
@@ -147,12 +169,7 @@ impl ReferenceProgress {
 			let Some(state) = state.as_mut().filter(|state| state.published.is_none()) else {
 				return;
 			};
-			let at = Instant::now();
-			let gap = at - state.last_progress;
-			state.first_after.get_or_insert(gap);
-			state.max_gap = state.max_gap.max(gap);
-			state.last_progress = at;
-			state.proved += 1;
+			state.record_proof();
 			state.proved
 		};
 		self.controls_at(proved).await;
