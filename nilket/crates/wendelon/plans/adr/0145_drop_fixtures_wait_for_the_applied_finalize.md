@@ -1,0 +1,23 @@
+# ADR 0145: drop fixtures wait for the applied finalize
+
+The single loaded S1f gate on released main `d6d62d39c4cf` stopped at 5,472 of 5,473 passes. Receipt `80ad62e06281` records DC-329 in `the_generation_past_a_finalized_drop_excludes_it_and_keeps_every_survivor`. The applied outcome records the fixture's operation at log 250, and the fixture's direct Finalize at log 251 reports an outcome conflict. This plan implements option (a) from the agreed desk `0dc01202991f` and addendum `ac86633c6549`.
+
+## Wait for the durable outcome
+
+The live-cluster helper `drop_logically` submits Prepare directly to Raft and asserts success. The leader's drop-reclaim sweeper can then finalize that prepared fence. It runs independently every 200 ms through `reconcile_drop_reclaim_once`. Admin DropTable can also submit Finalize and already recognizes a matching applied outcome under ADR 0118. This fixture bypasses admin DropTable, so the sweeper is the competing proposer here. The failure records one applied outcome and the conflict from the helper's later entry.
+
+Keep the real Prepare and its success assertion. After Prepare applies, `drop_logically` waits for the sweeper to finalize the drop and returns the stored `finalize_log_index` as F. Read the outcome by tenant and table key and compare the entire `DropOperationId`, including schema generation, in the same applied-state observation that supplies F. A foreign outcome or F at or before the applied Prepare index fails immediately. Reacquire the leader as needed within one absolute deadline for the outcome wait, using the fixture's existing 60-second `BOUND`. The same budget covers leader resolution, applied-state reads and waiting between observations. An expired wait reports `drop never finalized` and names the operation and applied Prepare index.
+
+All five callers retain their cut, applied-state, exclusion, survivor and reclaim assertions with the actual stored F. The census found one direct Finalize helper in live-cluster fixtures. The direct state-machine tests in `raft_storage`, `decision_mode_tests` and `decisions_tests` keep driving the reducer without a sweeper. The existing unattended roll-forward control keeps its role. Production request handling, Raft apply and the sweeper's normal scheduling stay as they are.
+
+## Deterministic controls
+
+- **RED.** On the plan parent plus the test seam, exercise the failing fixture with the original direct Finalize. After successful Prepare, wait for the live sweeper to record this exact operation and log its stored F before submitting the duplicate. Credit the original finalize-conflict assertion only when the response identifies that same operation, its existing index equals the witnessed F, and the duplicate index is later. The gate's adjacent indices are evidence for that run. A missing or foreign outcome, a setup timeout or another response fails attribution.
+- **GREEN.** Run the same fixture through the corrected helper. Require an applied outcome for the same operation with F after Prepare, and require the helper's return to equal that stored index. Complete the original cut and survivor assertions. Preserve a separate focused check of the unattended roll-forward, which demonstrates progress through the real sweeper.
+- **Deadline.** Before submitting Prepare, arm a fixture-owned cfg(test) roll-forward skip on every member eligible to lead the disposable cluster. Check the flag after the reconciler takes its state snapshot and before it selects a prepared drop. This lets the rest of the task run and prevents a pass that can see this Prepare from bypassing the hold. The fixture owns release on cleanup. Establish the applied Prepare for the exact operation and absence of its outcome, then start the same outcome wait with a shortened budget. Credit only the named deadline with the same prepared operation still awaiting Finalize. Keep new test cases in a `tests.rs` module.
+
+## Evidence and landing
+
+Approve this plan before authoring the RED test and GREEN implementation. Qualify with fmt, the fixed Clippy oracle, the complete architecture checks on the literal plan and implementation, the exact RED and GREEN controls, and at least five focused loaded rounds on slim. Cover all four `drop_exclusion` callers, `retention_window::one_generation_excludes_a_dropped_table_and_omits_an_aged_row`, and the new controls. Preserve each lane's first outcome.
+
+Keep `80ad62e06281` sealed as the spent main S1f result. Stack Product CI, publication and the single loaded S1f gate on main have separate votes. The five-consecutive-green requirement for the held fold still applies.
