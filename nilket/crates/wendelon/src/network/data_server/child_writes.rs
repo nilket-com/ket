@@ -1692,6 +1692,9 @@ pub(crate) struct DecisionPeer {
 	/// LSM step are paused, so a test drives certified LSM itself.
 	#[cfg(test)]
 	pub(crate) pause_cleanup: Arc<std::sync::atomic::AtomicBool>,
+	/// Test-only (Wendelon ADR 0145): skip selecting a prepared drop for roll-forward.
+	#[cfg(test)]
+	pub(crate) skip_drop_roll_forward: Arc<std::sync::atomic::AtomicBool>,
 	/// Test-only (wendelon ADR 0118 interval controls): this store does not build,
 	/// stage or report a pending generation, so no target can commit while it is
 	/// held; activation of committed generations, writes and reads continue.
@@ -1972,6 +1975,8 @@ impl Default for DecisionPeer {
 			fail_copy_read_once: Default::default(),
 			#[cfg(test)]
 			pause_cleanup: Default::default(),
+			#[cfg(test)]
+			skip_drop_roll_forward: Default::default(),
 			#[cfg(test)]
 			hold_certification: Default::default(),
 			#[cfg(test)]

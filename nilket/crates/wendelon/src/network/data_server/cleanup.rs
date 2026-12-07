@@ -12,6 +12,7 @@
 //! behind the boundary; tiered slabs are never touched.
 
 use super::*;
+use crate::consensus::TableDropLogicalFinalizeRequest;
 use crate::storage::index::certified_base::{CoherentFacts, DebtSource, VersionKey};
 use crate::storage::manager::certified_cleanup::{ContentEvidence, ReclamationPlan, StoredCopy};
 
@@ -19,6 +20,55 @@ use crate::storage::manager::certified_cleanup::{ContentEvidence, ReclamationPla
 const DEBT_SWEEP_BATCH: usize = 64;
 
 impl WendelonDataServer {
+	pub(super) async fn roll_forward_one_prepared_drop(
+		&self,
+		state: &SmState,
+	) -> std::io::Result<bool> {
+		// The caller has taken its snapshot. A pass that could see the
+		// fixture's Prepare must observe its pre-armed hold here.
+		#[cfg(test)]
+		if self
+			.decisions
+			.skip_drop_roll_forward
+			.load(std::sync::atomic::Ordering::Acquire)
+		{
+			return Ok(false);
+		}
+		let mut prepared = state
+			.table_drop_fences
+			.iter()
+			.filter(|fence| {
+				state
+					.table_drop_outcomes
+					.get(
+						fence.operation_id.tenant_id,
+						fence.operation_id.table_object_id,
+					)
+					.is_none() && state
+					.table_drop_reclaim_debts
+					.get(
+						fence.operation_id.tenant_id,
+						fence.operation_id.table_object_id,
+					)
+					.is_none()
+			})
+			.copied()
+			.collect::<Vec<_>>();
+		prepared.sort_by_key(|fence| fence.fence_log_index);
+		let Some(fence) = prepared.into_iter().next() else {
+			return Ok(false);
+		};
+		self.submit_drop_reclaim_control_request(
+			WendelonRequest::TableDropLogicalFinalize(TableDropLogicalFinalizeRequest {
+				operation_id: fence.operation_id,
+				fence_log_index: fence.fence_log_index,
+			}),
+			"prepared-drop roll-forward",
+		)
+		.await?;
+		Ok(true)
+	}
+
 	/// Whether this store may clean now: in mode, its base validated for this
 	/// start and not behind the boundary.
 	fn may_clean(&self) -> bool {

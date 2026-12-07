@@ -30,7 +30,13 @@
 //! fresh id is then included by the next generation, which still excludes T.
 
 use super::*;
+use crate::integration::compute::DropOperationId;
+use crate::schema::TableDropOutcome;
 use crate::storage::index::certified_base::{BaseEntry, DebtSource};
+use tokio::time::Instant;
+
+#[path = "drop_exclusion/tests.rs"]
+mod finalize_tests;
 
 async fn base_of(cluster: &Cluster, node: u32) -> Vec<BaseEntry> {
 	let index = cluster.node(node).slab.persistent_index().unwrap();
@@ -117,12 +123,10 @@ async fn certified(rows: i64) -> Certified {
 	}
 }
 
-/// T's drop: the real Prepare, then the logical finalize; returns its
-/// operation id and F, the finalize's index.
-pub(super) async fn drop_logically(
+async fn prepare_drop(
 	cluster: &Cluster,
 	table_t: &TableSchemaDescriptor,
-) -> (crate::integration::compute::DropOperationId, u64) {
+) -> (DropOperationId, u64) {
 	let drop_id = crate::integration::compute::DropOperationId {
 		tenant_id: TenantId::ZERO,
 		table_object_id: table_t.table_object_id,
@@ -144,23 +148,80 @@ pub(super) async fn drop_logically(
 		"{:?}",
 		prepared.data
 	);
-	let finalized = cluster
-		.node(leader)
-		.raft
-		.client_write(crate::consensus::WendelonRequest::TableDropLogicalFinalize(
-			crate::consensus::TableDropLogicalFinalizeRequest {
-				operation_id: drop_id,
-				fence_log_index: prepared.log_id.index,
-			},
-		))
+	(drop_id, prepared.log_id.index)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DropFinalizeWaitError {
+	Deadline,
+	Foreign(TableDropOutcome),
+	AtOrBeforePrepare(TableDropOutcome),
+}
+
+impl std::fmt::Display for DropFinalizeWaitError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Deadline => f.write_str("drop never finalized"),
+			Self::Foreign(outcome) => write!(f, "foreign drop outcome {outcome:?}"),
+			Self::AtOrBeforePrepare(outcome) => {
+				write!(f, "drop outcome at or before Prepare: {outcome:?}")
+			}
+		}
+	}
+}
+
+async fn wait_for_drop_outcome(
+	cluster: &Cluster,
+	drop_id: DropOperationId,
+	prepare_index: u64,
+	deadline: Instant,
+) -> Result<TableDropOutcome, DropFinalizeWaitError> {
+	tokio::time::timeout_at(deadline, async {
+		loop {
+			if Instant::now() >= deadline {
+				return Err(DropFinalizeWaitError::Deadline);
+			}
+			if let Some(leader) = leader_slot_now(cluster).await {
+				let outcome = cluster
+					.node(leader)
+					.state_machine
+					.read_state(|state| {
+						state
+							.table_drop_outcomes
+							.get(drop_id.tenant_id, drop_id.table_object_id)
+							.copied()
+					})
+					.await;
+				if Instant::now() >= deadline {
+					return Err(DropFinalizeWaitError::Deadline);
+				}
+				if let Some(outcome) = outcome {
+					if outcome.operation_id != drop_id {
+						return Err(DropFinalizeWaitError::Foreign(outcome));
+					}
+					if outcome.finalize_log_index <= prepare_index {
+						return Err(DropFinalizeWaitError::AtOrBeforePrepare(outcome));
+					}
+					return Ok(outcome);
+				}
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.unwrap_or(Err(DropFinalizeWaitError::Deadline))
+}
+
+/// Prepares the drop and returns its operation id and the sweeper's applied F.
+pub(super) async fn drop_logically(
+	cluster: &Cluster,
+	table_t: &TableSchemaDescriptor,
+) -> (DropOperationId, u64) {
+	let (drop_id, prepare_index) = prepare_drop(cluster, table_t).await;
+	let outcome = wait_for_drop_outcome(cluster, drop_id, prepare_index, Instant::now() + BOUND)
 		.await
-		.unwrap();
-	assert!(
-		matches!(finalized.data, crate::consensus::WendelonResponse::Success),
-		"{:?}",
-		finalized.data
-	);
-	(drop_id, finalized.log_id.index)
+		.unwrap_or_else(|error| panic!("{error} for {drop_id:?} at Prepare {prepare_index}"));
+	(drop_id, outcome.finalize_log_index)
 }
 
 /// The committed cut, and whether the leader's trigger is quiet.
@@ -214,6 +275,10 @@ async fn until_applied(cluster: &Cluster, nodes: &[u32], at: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_generation_past_a_finalized_drop_excludes_it_and_keeps_every_survivor() {
+	assert_generation_excludes_drop(false).await;
+}
+
+async fn assert_generation_excludes_drop(observe_finalize: bool) {
 	const ROWS: i64 = 32;
 	const CHILDREN: i64 = 4;
 	let Certified {
@@ -263,7 +328,10 @@ async fn the_generation_past_a_finalized_drop_excludes_it_and_keeps_every_surviv
 
 	// Cleanup is held on every node so activation's debt stays observable.
 	pause_cleanup(&cluster, true);
-	let (_, f) = drop_logically(&cluster, &table_t).await;
+	let (drop_id, f) = drop_logically(&cluster, &table_t).await;
+	if observe_finalize {
+		finalize_tests::assert_stored_finalize(&cluster, drop_id, f).await;
+	}
 
 	jump_floor(&cluster, now + 120_000).await;
 	until_active(&cluster, 2).await;

@@ -46,9 +46,8 @@ use crate::consensus::monitor::{NodeTracker, PhysicalClock};
 use crate::consensus::raft_storage::{SmState, WendelonLogStore};
 use crate::consensus::{
 	AdmissionSnapshot, HybridLogicalClockDriver, MigrationComplete, MigrationLedgerEntry,
-	MigrationState, TableDropLogicalFinalizeRequest, TableDropSettlementRequest,
-	TenantFinalization, TenantLifecycleState, WendelonRaft, WendelonRequest, WendelonResponse,
-	WendelonStateMachine,
+	MigrationState, TableDropSettlementRequest, TenantFinalization, TenantLifecycleState,
+	WendelonRaft, WendelonRequest, WendelonResponse, WendelonStateMachine,
 };
 use crate::governance::{AutonomousActionSurface, authorize_autonomous_action};
 use crate::metrics::{
@@ -3163,41 +3162,6 @@ impl WendelonDataServer {
 				format!("drop reclaim {stage} waits for a backup hold ({held:?})"),
 			)),
 		}
-	}
-	async fn roll_forward_one_prepared_drop(&self, state: &SmState) -> std::io::Result<bool> {
-		let mut prepared = state
-			.table_drop_fences
-			.iter()
-			.filter(|fence| {
-				state
-					.table_drop_outcomes
-					.get(
-						fence.operation_id.tenant_id,
-						fence.operation_id.table_object_id,
-					)
-					.is_none() && state
-					.table_drop_reclaim_debts
-					.get(
-						fence.operation_id.tenant_id,
-						fence.operation_id.table_object_id,
-					)
-					.is_none()
-			})
-			.copied()
-			.collect::<Vec<_>>();
-		prepared.sort_by_key(|fence| fence.fence_log_index);
-		let Some(fence) = prepared.into_iter().next() else {
-			return Ok(false);
-		};
-		self.submit_drop_reclaim_control_request(
-			WendelonRequest::TableDropLogicalFinalize(TableDropLogicalFinalizeRequest {
-				operation_id: fence.operation_id,
-				fence_log_index: fence.fence_log_index,
-			}),
-			"prepared-drop roll-forward",
-		)
-		.await?;
-		Ok(true)
 	}
 
 	pub(crate) async fn reconcile_drop_reclaim_once(&self) -> std::io::Result<bool> {
