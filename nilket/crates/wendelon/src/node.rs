@@ -417,6 +417,9 @@ pub struct NodeBootstrapConfig {
 	/// Settle step paused, before its first pass, so a restart proposes no settlement.
 	#[cfg(test)]
 	pub(crate) hold_settlement_at_start_for_test: bool,
+	/// ADR 0144 test seam: skip retention binding from the first maintenance pass.
+	#[cfg(test)]
+	pub(crate) hold_retention_at_start_for_test: bool,
 	#[cfg(test)]
 	pub(crate) startup_probe: Option<startup_ownership_tests::StartupProbe>,
 	#[cfg(test)]
@@ -582,6 +585,8 @@ impl std::fmt::Debug for NodeBootstrapConfig {
 			#[cfg(test)]
 			hold_settlement_at_start_for_test,
 			#[cfg(test)]
+			hold_retention_at_start_for_test,
+			#[cfg(test)]
 			startup_probe,
 			#[cfg(test)]
 			startup_fault,
@@ -665,6 +670,11 @@ impl std::fmt::Debug for NodeBootstrapConfig {
 		d.field(
 			"hold_settlement_at_start_for_test",
 			hold_settlement_at_start_for_test,
+		);
+		#[cfg(test)]
+		d.field(
+			"hold_retention_at_start_for_test",
+			hold_retention_at_start_for_test,
 		);
 		#[cfg(test)]
 		d.field("startup_probe", startup_probe);
@@ -810,6 +820,8 @@ impl NodeBootstrapConfig {
 			hold_certification_at_start_for_test: false,
 			#[cfg(test)]
 			hold_settlement_at_start_for_test: false,
+			#[cfg(test)]
+			hold_retention_at_start_for_test: false,
 			decision_mode: Default::default(),
 			decision_signing_secret: None,
 			trusted_decision_signers: BTreeMap::new(),
@@ -3303,6 +3315,12 @@ impl WendelonNode {
 					.hold_certification
 					.store(true, std::sync::atomic::Ordering::Release);
 			}
+			#[cfg(test)]
+			if cfg.hold_retention_at_start_for_test {
+				proposals
+					.retention_bind_paused
+					.store(true, std::sync::atomic::Ordering::Release);
+			}
 			let decision_lease_ttl = cfg.data_ring_lease_ttl;
 			let mut stop = data_server.decision_maintenance_stop();
 			// DC-296 (Codex 01a20716): the task's selected step; the node keeps the read side
@@ -3355,6 +3373,14 @@ impl WendelonNode {
 						let _ = maintenance.ensure_signer_once(incarnation).await;
 						// Wendelon ADR 0121 D1: bind the window before any write.
 						maintenance.select(Step::Retention);
+						#[cfg(test)]
+						if !proposals
+							.retention_bind_paused
+							.load(std::sync::atomic::Ordering::Acquire)
+						{
+							let _ = maintenance.ensure_retention_once().await;
+						}
+						#[cfg(not(test))]
 						let _ = maintenance.ensure_retention_once().await;
 						maintenance.select(Step::Floor);
 						let _ = maintenance.advance_floor_once().await;
@@ -5532,6 +5558,10 @@ impl TransportProvider for NoDialTransportProvider {
 // ============================================================
 
 #[cfg(test)]
+#[path = "node/startup_retention/tests.rs"]
+mod startup_retention_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -5783,120 +5813,7 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn the_parent_decisions_mode_serves_only_its_surfaces_and_binds_its_store() {
-		use crate::consensus::decision_mode::DecisionMode;
-		let dir = tempdir("node-parent-decisions");
-		let mut cfg = NodeBootstrapConfig::dev(7004, dir.to_path_buf(), "127.0.0.1:0".into());
-		cfg.decision_mode = DecisionMode::ParentDecisions;
-		crate::node::provision_formation_intent(&cfg.data_dir).unwrap();
-
-		let node = WendelonNode::bootstrap_single_node(cfg.clone())
-			.await
-			.unwrap();
-		// ADR 0700: the store becomes Ready once it can serve: its base
-		// validated, its signer bound and its primary ranges leased.
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-		loop {
-			let snapshot = node.readiness_reporter().snapshot().await;
-			if snapshot.is_ready() {
-				break;
-			}
-			match snapshot.degraded_reason.as_deref() {
-				Some(
-					"CertifiedBaseUnvalidated"
-					| "DecisionSignerUnbound"
-					| "IncarnationNotCurrent"
-					| "PrimaryRangeNotLeased",
-				) => {
-					assert!(
-						tokio::time::Instant::now() < deadline,
-						"never ready: {snapshot:?}"
-					);
-					tokio::time::sleep(Duration::from_millis(100)).await;
-				}
-				other => panic!("unexpected readiness {other:?}"),
-			}
-		}
-		// ADR 0700: no CDC heartbeat producer runs in this mode.
-		assert!(node.handles.cdc_locality_heartbeat.is_finished());
-		let refuse = |msg_type: u8, version: u8| {
-			use crate::network::tls::ActorIdentity;
-			let router = node.router.clone();
-			async move {
-				let local = crate::schema::NodeId {
-					id: 7004,
-					_reserved: 0,
-				};
-				let context = crate::network::server::RequestContext {
-					remote: Some(local),
-					actor: ActorIdentity::data_node(local),
-				};
-				let frame = crate::network::core::HrftFrame {
-					header: crate::schema::FrameHeader {
-						magic: HRFT_MAGIC,
-						version,
-						msg_type,
-						flags: 0,
-						stream_id: 1,
-						meta_len: 0,
-						arrow_len: 0,
-						trailing_len: 0,
-					},
-					meta: crate::network::pool::PooledBuf::orphan(Vec::new()),
-					arrow_payload: None,
-					trailing: None,
-				};
-				crate::network::server::HrftService::handle_frame(&*router, context, frame)
-					.await
-					.err()
-					.map(|error| error.kind())
-			}
-		};
-		// Surfaces outside the checkpoint are refused at dispatch, by a real
-		// frame through the router; a served one passes the restriction (this
-		// empty frame then fails on its own terms, not as Unsupported).
-		assert_eq!(
-			refuse(crate::schema::MsgType::BULK_WRITE_REQ.0, 1).await,
-			Some(std::io::ErrorKind::Unsupported),
-		);
-		assert_eq!(
-			refuse(crate::schema::MsgType::COUNTER_ADD_REQ.0, 1).await,
-			Some(std::io::ErrorKind::Unsupported),
-		);
-		assert_ne!(
-			refuse(crate::schema::MsgType::READ_REQ.0, 1).await,
-			Some(std::io::ErrorKind::Unsupported),
-		);
-		// A Raft frame on the other authority's envelope is refused before decode.
-		assert_eq!(
-			refuse(crate::schema::MsgType::VOTE_REQ.0, 1).await,
-			Some(std::io::ErrorKind::PermissionDenied),
-		);
-		// The other envelope on a non-Raft frame is refused where frames are read,
-		// which these in-memory frames skip: `decision_mode::tests` covers it.
-		node.shutdown().await.unwrap();
-
-		// Its own authority reopens it. The other is refused, leaving it usable.
-		let mut other = cfg.clone();
-		other.decision_mode = DecisionMode::Today;
-		assert!(WendelonNode::bootstrap_single_node(other).await.is_err());
-		let node = WendelonNode::bootstrap_single_node(cfg.clone())
-			.await
-			.unwrap();
-		node.shutdown().await.unwrap();
-
-		// A store with data whose marker has gone is never adopted, by either
-		// authority. The interrupted-creation state, which holds only the first
-		// control-log record, is covered where admission and the log store are tested.
-		std::fs::remove_file(dir.join("PARENT_DECISIONS")).unwrap();
-		let mut today = cfg.clone();
-		today.decision_mode = DecisionMode::Today;
-		assert!(WendelonNode::bootstrap_single_node(today).await.is_err());
-		assert!(
-			WendelonNode::bootstrap_single_node(cfg.clone())
-				.await
-				.is_err()
-		);
-		assert!(!dir.join("PARENT_DECISIONS").exists());
+		startup_retention_tests::assert_startup_surfaces(false).await;
 	}
 
 	/// A cleanly stopped store refused at start keeps every byte, its clean-shutdown

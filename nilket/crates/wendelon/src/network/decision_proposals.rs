@@ -905,6 +905,9 @@ pub struct DecisionProposals {
 	/// can advance the clock past a threshold and choose when a visit runs.
 	#[cfg(test)]
 	pub(crate) settle_paused: std::sync::atomic::AtomicBool,
+	/// ADR 0144: skip only the Retention step while the startup control owns the hold.
+	#[cfg(test)]
+	pub(crate) retention_bind_paused: std::sync::atomic::AtomicBool,
 	/// Test-only (wendelon ADR 0739 control 5): how far this coordinator's hint leads its
 	/// local clock (its local clock running fast); never the leader's stamp.
 	#[cfg(test)]
@@ -1121,6 +1124,8 @@ impl DecisionProposals {
 			settle_holds: Default::default(),
 			#[cfg(test)]
 			settle_paused: std::sync::atomic::AtomicBool::new(false),
+			#[cfg(test)]
+			retention_bind_paused: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(test)]
 			settle_hint_lead_ms: std::sync::atomic::AtomicU64::new(0),
 		}

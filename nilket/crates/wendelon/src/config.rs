@@ -1425,6 +1425,8 @@ impl RawConfig {
 			#[cfg(test)]
 			hold_settlement_at_start_for_test: false,
 			#[cfg(test)]
+			hold_retention_at_start_for_test: false,
+			#[cfg(test)]
 			startup_fault: None,
 			#[cfg(test)]
 			test_time: None,
