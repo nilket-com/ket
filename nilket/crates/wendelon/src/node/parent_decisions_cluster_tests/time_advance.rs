@@ -11,8 +11,9 @@
 //! - **After it**, each Full follower without a post-step sample sends the ordinary
 //!   authenticated CUT (the test-directed sampling entry); each current Full lifetime's
 //!   maintenance owner, then its lease owner, answers a fresh ticket.
-//! - **Restoration**, all observed together at the same leader, no later than the step's one
-//!   real deadline (clamped by the lease slack and the overall deadline):
+//! - **Restoration**, all observed together in one observation at one leader (ADR 0147), no
+//!   later than the step's one real deadline (clamped by the lease slack and the overall
+//!   deadline):
 //!   - every other voter's fresh sample has `remote_ms >= W`, at least `floor(n/2)` of them,
 //!     and the leader's `clock_gate` passes;
 //!   - the applied decision clock is `>= W` (a stamped command committed after the step);
@@ -23,10 +24,21 @@
 //!   - no lineage of a Full holder changed (no takeover, regrant or new generation);
 //!   - the cluster's abort latch is empty and every Full maintenance owner is running.
 //!
+//! An observation belongs to one [`Leadership`]: a leader slot, its Raft instance and term,
+//! with that node reporting itself leader immediately before and after every input is read
+//! from it (the view, the applied entries, the samples and the generation-scan entries). A
+//! change between those reads discards the observation whole: no verdict, no scan progress.
+//! When the step's leadership changes, at selection, in the wake or in a judgment, only the
+//! wake runs again at the new leadership, with the original `W`, pre-step baselines and
+//! deadline. Every change is recorded as a [`Transition`] and printed, even on a pass.
+//!
 //! A pass ticket alone is evidence of nothing here. Nothing edits a cache, a sample or a floor.
 
 #[path = "time_advance/lease_window.rs"]
 mod lease_window;
+#[cfg(test)]
+#[path = "time_advance/tests.rs"]
+mod tests;
 use super::*;
 use crate::consensus::decisions::{Certificate, DecisionCommand, Lineage, Signer, Target};
 use crate::network::decision_proposals::{
@@ -43,6 +55,140 @@ use tokio::time::Instant;
 /// One step's whole real budget: an owner-less voter's age-out (at most the freshness bound)
 /// plus restoration, which the lease slack bounds further.
 pub(super) const STEP_BOUND: Duration = Duration::from_secs(10);
+
+/// ADR 0147: whom an observation belongs to: a leader slot, the Raft instance in it and its
+/// term, as that node reports itself leader. A new term at the same slot is another leadership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Leadership {
+	pub(super) slot: u32,
+	pub(super) instance: u32,
+	pub(super) term: u64,
+}
+
+/// The leadership `slot` reports now: `None` unless it leads in its own view.
+pub(super) fn leadership(cluster: &Cluster, slot: u32) -> Option<Leadership> {
+	leading(cluster, slot).map(|(instance, term)| Leadership {
+		slot,
+		instance,
+		term,
+	})
+}
+
+/// ADR 0147: whether one observation's reads were all made under `current`: its leader
+/// reported `current` both before (`opening`) and after (`closing`) them.
+pub(super) fn held(
+	current: Leadership,
+	opening: Option<Leadership>,
+	closing: Option<Leadership>,
+) -> bool {
+	opening == Some(current) && closing == Some(current)
+}
+
+/// The cluster's leadership as its named leader slot reports itself, by `deadline`.
+async fn current_leadership(cluster: &Cluster, deadline: Instant) -> Result<Leadership, String> {
+	loop {
+		let slot = within(deadline, "the leader", cluster.leader()).await?;
+		if let Some(own) = leadership(cluster, slot) {
+			return Ok(own);
+		}
+		if Instant::now() >= deadline {
+			return Err(format!(
+				"slot {slot} was named leader but did not report itself leader by the deadline"
+			));
+		}
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+}
+
+/// ADR 0147: a change of a step's leadership: where it was seen, the scan mark then, how much
+/// of the step's one deadline was left, and whether an observation read across it was
+/// discarded.
+#[derive(Clone, Debug)]
+pub(super) struct Transition {
+	pub(super) step: u64,
+	pub(super) from: Leadership,
+	pub(super) to: Leadership,
+	pub(super) stage: String,
+	pub(super) discarded: bool,
+	pub(super) scanned_through: u64,
+	pub(super) before_deadline: Duration,
+}
+
+/// ADR 0147: one run of a step's wake: the leadership it served and the step's own target,
+/// baseline, deadline and scan mark when it began. Every wake of one step keeps them.
+#[derive(Clone, Debug)]
+pub(super) struct Wake {
+	pub(super) step: u64,
+	pub(super) leadership: Leadership,
+	pub(super) w: u64,
+	pub(super) pre_applied: u64,
+	pub(super) deadline: Instant,
+	pub(super) scanned_through: u64,
+}
+
+/// ADR 0147 controls: a named point inside a step where a control may act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Point {
+	/// After `W = advance(s)`, before the wake.
+	Stepped,
+	/// Before the step's first judgment reads anything.
+	Judging,
+	/// Inside the step's first judgment, between its view read and its other reads.
+	BetweenReads,
+}
+
+/// ADR 0147 controls: holds the first step that reaches `at` until the control releases it.
+/// The step's deadline keeps running meanwhile.
+pub(super) struct Pause {
+	at: Point,
+	used: std::sync::atomic::AtomicBool,
+	reached: tokio::sync::Notify,
+	release: tokio::sync::Notify,
+}
+
+impl std::fmt::Debug for Pause {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Pause")
+			.field("at", &self.at)
+			.field("used", &self.used)
+			.finish()
+	}
+}
+
+impl Pause {
+	pub(super) fn new(at: Point) -> Arc<Self> {
+		Arc::new(Self {
+			at,
+			used: std::sync::atomic::AtomicBool::new(false),
+			reached: tokio::sync::Notify::new(),
+			release: tokio::sync::Notify::new(),
+		})
+	}
+
+	/// The control's side: waits until a step is held at the point.
+	pub(super) async fn reached(&self) {
+		self.reached.notified().await;
+	}
+
+	/// The control's side: lets the held step go on.
+	pub(super) fn release(&self) {
+		self.release.notify_one();
+	}
+
+	async fn hold(&self, here: Point) {
+		if here == self.at && !self.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
+			self.reached.notify_one();
+			self.release.notified().await;
+		}
+	}
+}
+
+/// Holds here if the record's control asked to.
+async fn pause_at(pause: &Option<Arc<Pause>>, here: Point) {
+	if let Some(pause) = pause {
+		pause.hold(here).await;
+	}
+}
 
 /// The leader's applied view, from one state read.
 #[derive(Clone, Debug)]
@@ -67,6 +213,12 @@ pub(super) struct Record {
 	/// Directed samples whose first CUT was Indeterminate and whose one retry was a Cut in
 	/// time from the step's leader (DC-297), with each first result.
 	pub(super) directed_retries: Vec<String>,
+	/// ADR 0147: every change of a step's leadership, in order, kept on a pass too.
+	pub(super) transitions: Vec<Transition>,
+	/// ADR 0147: every wake, in order, a repeated one at a new leadership included.
+	pub(super) wakes: Vec<Wake>,
+	/// ADR 0147 controls: where a control holds the next step, if anywhere.
+	pub(super) pause: Option<Arc<Pause>>,
 	pub(super) age_out_waits: u64,
 	pub(super) sizing_waits: u64,
 	pub(super) repeated_passes: u64,
@@ -252,13 +404,9 @@ pub(super) fn judge(
 	pre_now_ms: u64,
 	missing_ranges: &mut Vec<LeaseTarget>,
 ) -> Vec<String> {
+	// ADR 0147: `post` is one observation at one leadership; whose it is, and whether it held
+	// across the reads, is the caller's bracket, never a comparison with the pre-step slot.
 	let mut missing = Vec::new();
-	if post.leader != pre.leader {
-		missing.push(format!(
-			"leadership moved from {} to {}",
-			pre.leader, post.leader
-		));
-	}
 	let mut post_step = 0usize;
 	for voter in post.voters.iter().filter(|voter| **voter != post.leader) {
 		let fresh = samples
@@ -368,6 +516,15 @@ impl Restoration {
 
 	pub(super) fn enter(&mut self, phase: &'static str) {
 		self.phase = phase;
+	}
+
+	/// ADR 0147: the step moved to a new leadership. Judgments made at the one it left are
+	/// forgotten, so a failure reports only the new leadership's own observations (or that it
+	/// made none). The step's start and deadline are kept.
+	pub(super) fn moved(&mut self) {
+		self.judgments = 0;
+		self.in_time = None;
+		self.later = None;
 	}
 
 	/// One judgment, concluded as [`conclude`] does, and kept by when it was observed.
@@ -553,6 +710,7 @@ pub(super) async fn advance_to(
 ) -> Result<(), String> {
 	let wall_start = time.clock.now_ms();
 	let retries_before = record.directed_retries.len();
+	let transitions_before = record.transitions.len();
 	if record.scanned_through == 0 {
 		let leader = within(overall, "the leader", cluster.leader()).await?;
 		record.scanned_through = within(overall, "the starting view", view(cluster, leader))
@@ -575,6 +733,10 @@ pub(super) async fn advance_to(
 	// DC-297: a retried directed sample's first result stays observable on a passing run.
 	for retry in &record.directed_retries[retries_before..] {
 		eprintln!("DC-297 directed sample retried: {retry}");
+	}
+	// ADR 0147: every change of a step's leadership stays observable on a passing run.
+	for transition in &record.transitions[transitions_before..] {
+		eprintln!("ADR 0147 leadership transition: {transition:?}");
 	}
 	result
 }
@@ -650,6 +812,19 @@ pub(super) async fn scan_generations(
 		log_entries(cluster, leader, record.scanned_through + 1..=through),
 	)
 	.await?;
+	record_generations(record, &entries, through)
+}
+
+/// Records the generation events of `entries`, which must be exactly the record's mark through
+/// `through`; the mark moves only here, and not at all on an error.
+pub(super) fn record_generations(
+	record: &mut Record,
+	entries: &[LogEntry],
+	through: u64,
+) -> Result<(), String> {
+	if through <= record.scanned_through {
+		return Ok(());
+	}
 	contiguous(
 		entries.iter().map(|entry| entry.log_id.index),
 		record.scanned_through,
@@ -658,12 +833,48 @@ pub(super) async fn scan_generations(
 	let at = record.begun.get_or_insert_with(Instant::now).elapsed();
 	let steps = record.steps;
 	record.generations.extend(
-		generation_events(&entries)
+		generation_events(entries)
 			.into_iter()
 			.map(|event| (event, steps, at)),
 	);
 	record.scanned_through = through;
 	Ok(())
+}
+
+/// ADR 0147: the step's leadership `from` changed, seen at `stage`. Returns the new leadership,
+/// recorded as a [`Transition`], or fails when no leader reports itself by the deadline or the
+/// new leader is not a Full member here.
+async fn transition(
+	cluster: &Cluster,
+	full: &BTreeSet<u32>,
+	record: &mut Record,
+	from: Leadership,
+	stage: String,
+	discarded: bool,
+	deadline: Instant,
+) -> Result<Leadership, String> {
+	let to = current_leadership(cluster, deadline)
+		.await
+		.map_err(|why| format!("the leadership {from:?} changed at {stage}: {why}"))?;
+	if !full.contains(&to.slot) {
+		return Err(format!(
+			"the leadership moved from {from:?} to {to:?} at {stage}; slot {} is not a Full \
+			 member here",
+			to.slot
+		));
+	}
+	if to != from || discarded {
+		record.transitions.push(Transition {
+			step: record.steps + 1,
+			from,
+			to,
+			stage,
+			discarded,
+			scanned_through: record.scanned_through,
+			before_deadline: deadline.saturating_duration_since(Instant::now()),
+		});
+	}
+	Ok(to)
 }
 
 /// Codex 01a1e655 R2: the scanned entries must be exactly `(after, through]`, in order, with
@@ -879,13 +1090,45 @@ pub(super) enum Directed {
 	/// The first CUT was Indeterminate; its one retry was a Cut in time from the step's
 	/// leader.
 	Retried { first: String },
+	/// ADR 0147: the step's leader slot stopped reporting the selected instance and term during
+	/// this sample. The sample ends here, uncredited; the step moves to the new leadership,
+	/// and no retry is granted for the one that was left.
+	Moved { first: String },
 }
 
 /// The node in `slot`, as it reports itself: its instance and term if it leads in its own
 /// view, `None` otherwise.
 pub(super) fn leading(cluster: &Cluster, slot: u32) -> Option<(u32, u64)> {
 	let metrics = cluster.node(slot).raft.metrics().borrow().clone();
-	(metrics.current_leader == Some(metrics.id)).then_some((metrics.id, metrics.current_term))
+	let raised = SCRIPTED_TERMS
+		.try_with(|script| script.raised(slot))
+		.unwrap_or(0);
+	(metrics.current_leader == Some(metrics.id))
+		.then_some((metrics.id, metrics.current_term + raised))
+}
+
+/// ADR 0147 controls: a scripted later term in one slot's own report, from when the control
+/// raises it. Every identity read of the advancer goes through [`leading`], so a step driven
+/// inside [`SCRIPTED_TERMS`] sees that slot lead in a new term while the cluster serves it as
+/// before.
+#[derive(Debug, Default)]
+pub(super) struct TermScript(std::sync::Mutex<Option<(u32, u64)>>);
+
+impl TermScript {
+	pub(super) fn raise(&self, slot: u32, by: u64) {
+		*self.0.lock().unwrap() = Some((slot, by));
+	}
+
+	fn raised(&self, slot: u32) -> u64 {
+		match *self.0.lock().unwrap() {
+			Some((raised, by)) if raised == slot => by,
+			_ => 0,
+		}
+	}
+}
+
+tokio::task_local! {
+	pub(super) static SCRIPTED_TERMS: Arc<TermScript>;
 }
 
 /// DC-297: one follower's directed sample, the ordinary authenticated read-only CUT, bounded by
@@ -898,10 +1141,13 @@ pub(super) fn leading(cluster: &Cluster, slot: u32) -> Option<(u32, u64)> {
 /// term), it still reports that same instance and term, it holds a fresh post-step sample
 /// from this follower (`remote >= w`), and time remains. The retry succeeds only as a Cut that
 /// this call sent to the step's leader slot, with that slot still reporting the selected
-/// instance and term, observed by the deadline after that evidence. Anything else fails the
-/// step and names both results: a refusal, NotLeader, a second Indeterminate, another
-/// responder, a changed instance or term, or a late result. A sample never stands in for the
-/// read, and nothing here requests a wake or pass.
+/// instance and term, observed by the deadline after that evidence. ADR 0147: after every
+/// answer, first or retry, and before it is credited or classified as misrouted, the slot
+/// selected as leader must still report the selected instance and term; otherwise the sample
+/// ends as [`Directed::Moved`], uncredited. Anything else fails the step
+/// and names both results: a refusal, NotLeader, a second Indeterminate, another responder or
+/// a late result. A sample never stands in for the read, and nothing here requests a wake or
+/// pass.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn directed_sample<F, Fut>(
 	cluster: &Cluster,
@@ -917,11 +1163,26 @@ where
 	Fut: std::future::Future<Output = (Option<u32>, CutResponse)>,
 {
 	let what = format!("node {follower}'s directed sample");
-	let Ok((_, first)) = tokio::time::timeout_at(deadline, attempt(1)).await else {
+	let Ok((served, first)) = tokio::time::timeout_at(deadline, attempt(1)).await else {
 		return Err(format!("{what} passed its deadline"));
 	};
 	let first = match first {
 		CutResponse::Cut(_) => {
+			let now_leading = leading(cluster, leader);
+			if at_selection.is_some() && now_leading != at_selection {
+				return Ok(Directed::Moved {
+					first: format!(
+						"a first Cut; slot {leader} now reports {now_leading:?}, not the \
+						 selected {at_selection:?}"
+					),
+				});
+			}
+			if served != Some(leader) {
+				return Err(format!(
+					"{what}: a first Cut served by slot {served:?}, not the step's leader slot \
+					 {leader}"
+				));
+			}
 			let observed = Instant::now();
 			if observed > deadline {
 				return Err(format!(
@@ -935,15 +1196,35 @@ where
 			"Indeterminate({why:?}) {:?} before the deadline",
 			deadline.saturating_duration_since(Instant::now())
 		),
-		other => return Err(format!("{what}: {other:?}")),
+		other => {
+			let now_leading = leading(cluster, leader);
+			if at_selection.is_some() && now_leading != at_selection {
+				return Ok(Directed::Moved {
+					first: format!(
+						"{other:?}; slot {leader} now reports {now_leading:?}, not the selected \
+						 {at_selection:?}"
+					),
+				});
+			}
+			return Err(format!("{what}: {other:?}"));
+		}
 	};
+	let now_leading = leading(cluster, leader);
+	if at_selection.is_some() && now_leading != at_selection {
+		return Ok(Directed::Moved {
+			first: format!(
+				"{first}; slot {leader} now reports {now_leading:?}, not the selected \
+				 {at_selection:?}"
+			),
+		});
+	}
 	let sampled = samples_at(cluster, leader)
 		.iter()
 		.any(|(peer, remote, age)| {
 			*peer == follower && *remote >= w && *age <= CLOCK_SAMPLE_FRESHNESS
 		});
 	let witnessed = at_selection.is_some();
-	let same = witnessed && leading(cluster, leader) == at_selection;
+	let same = witnessed && now_leading == at_selection;
 	let left = Instant::now() < deadline;
 	if !(sampled && same && left) {
 		return Err(format!(
@@ -957,17 +1238,19 @@ where
 	};
 	match second {
 		CutResponse::Cut(_) => {
+			let now_leading = leading(cluster, leader);
+			if now_leading != at_selection {
+				return Ok(Directed::Moved {
+					first: format!(
+						"{first}; its retry was a Cut served by slot {to:?}; slot {leader} now \
+						 reports {now_leading:?}, not the selected {at_selection:?}"
+					),
+				});
+			}
 			if to != Some(leader) {
 				return Err(format!(
 					"{what}: {first}; its retry was a Cut served by slot {to:?}, not the step's \
 					 leader slot {leader}"
-				));
-			}
-			let now_leading = leading(cluster, leader);
-			if now_leading != at_selection {
-				return Err(format!(
-					"{what}: {first}; its retry was a Cut served by slot {leader}, which now \
-					 reports {now_leading:?}, not the selected {at_selection:?}"
 				));
 			}
 			let observed = Instant::now();
@@ -979,7 +1262,18 @@ where
 			}
 			Ok(Directed::Retried { first })
 		}
-		other => Err(format!("{what}: {first}; its retry: {other:?}")),
+		other => {
+			let now_leading = leading(cluster, leader);
+			if now_leading != at_selection {
+				return Ok(Directed::Moved {
+					first: format!(
+						"{first}; its retry: {other:?}; slot {leader} now reports \
+						 {now_leading:?}, not the selected {at_selection:?}"
+					),
+				});
+			}
+			Err(format!("{what}: {first}; its retry: {other:?}"))
+		}
 	}
 }
 
@@ -994,15 +1288,15 @@ async fn one_step(
 ) -> Result<bool, String> {
 	let step_started = Instant::now();
 	let step_deadline = overall.min(step_started + STEP_BOUND);
-	let leader = within(step_deadline, "the leader", cluster.leader()).await?;
-	// The step's leader as it reported itself when chosen: its instance and term, if it led
-	// in its own view (DC-297). A directed sample's retry needs this witness.
-	let at_selection = leading(cluster, leader);
+	// The step's leadership as its leader reported itself when chosen (DC-297, ADR 0147).
+	let mut selected = current_leadership(cluster, step_deadline).await?;
+	let mut leader = selected.slot;
+	let pause = record.pause.clone();
 	if !full.contains(&leader) {
 		return Err(format!("the leader {leader} is not a Full member here"));
 	}
-	let ttl_ms = cluster.configs[&leader].data_ring_lease_ttl.as_millis() as u64;
-	let margin = margin_ms(ttl_ms);
+	let mut ttl_ms = cluster.configs[&leader].data_ring_lease_ttl.as_millis() as u64;
+	let mut margin = margin_ms(ttl_ms);
 	let latched = |time: &TestTime| {
 		let latched = time.abort.latched();
 		if latched.is_empty() {
@@ -1019,10 +1313,32 @@ async fn one_step(
 		if Instant::now() > step_deadline {
 			return Err("no step fitted before its deadline".to_owned());
 		}
+		// ADR 0147: sizing reads belong to the selected leadership; a change before the step
+		// discards them, and the step is selected and sized again.
+		if leadership(cluster, leader) != Some(selected) {
+			selected = transition(
+				cluster,
+				full,
+				record,
+				selected,
+				"selection".to_owned(),
+				false,
+				step_deadline,
+			)
+			.await?;
+			leader = selected.slot;
+			ttl_ms = cluster.configs[&leader].data_ring_lease_ttl.as_millis() as u64;
+			margin = margin_ms(ttl_ms);
+			continue;
+		}
 		let voters = within(step_deadline, "the pre-step view", view(cluster, leader))
 			.await?
 			.voters;
 		let fresh = ownerless_fresh(&voters, leader, full, &samples_at(cluster, leader));
+		// The reads above close under the selection before anything acts on them.
+		if leadership(cluster, leader) != Some(selected) {
+			continue;
+		}
 		if let Some(left) = fresh
 			.iter()
 			.map(|(_, age)| CLOCK_SAMPLE_FRESHNESS.saturating_sub(*age))
@@ -1040,6 +1356,9 @@ async fn one_step(
 		let pre_vote = leader_vote(cluster, leader);
 		let pre = within(step_deadline, "the pre-step view", view(cluster, leader)).await?;
 		let now = time.clock.now_ms();
+		if leadership(cluster, leader) != Some(selected) {
+			continue;
+		}
 		if let Some(lapsed) = pre.leases.values().find(|lease| {
 			full.contains(&lease.holder.id)
 				&& lease.lease_expiry.physical_ms <= now
@@ -1056,6 +1375,7 @@ async fn one_step(
 			.collect();
 		match plan(now, target_ms, ttl_ms, margin, expiries.iter().copied()) {
 			Plan::Reached => return Ok(false),
+			Plan::Step(_) if leadership(cluster, leader) != Some(selected) => continue,
 			Plan::Step(step) => break (pre, now, step, expiries.iter().copied().min(), pre_vote),
 			Plan::NoFit => {
 				sized = true;
@@ -1088,168 +1408,307 @@ async fn one_step(
 		deadline: restore_deadline,
 		last: None,
 	};
+	pause_at(&pause, Point::Stepped).await;
+	let mut current = selected;
 	let restored = async {
-		// Test-directed samples: each Full follower without a post-step sample at the leader.
-		let samples = samples_at(cluster, leader);
-		for follower in full
-			.iter()
-			.filter(|id| **id != leader && pre.voters.contains(id))
-		{
-			let post_step = samples.iter().any(|(peer, remote, age)| {
-				peer == follower && *remote >= w && *age <= CLOCK_SAMPLE_FRESHNESS
+		// ADR 0147: one pass per leadership. A change moves the step to the new leadership and
+		// runs only the wake again, with the same W, pre-step baselines and deadline.
+		'leadership: loop {
+			restoration.enter("directed samples");
+			if Instant::now() > restore_deadline {
+				return Err(format!(
+					"the deadline passed while the step moved to leadership {current:?}"
+				));
+			}
+			if leadership(cluster, current.slot) != Some(current) {
+				current = transition(
+					cluster,
+					full,
+					record,
+					current,
+					"the wake".to_owned(),
+					false,
+					restore_deadline,
+				)
+				.await?;
+				window.leader = current.slot;
+				window.pre_vote = leader_vote(cluster, current.slot);
+				window.last = None;
+				restoration.moved();
+				continue 'leadership;
+			}
+			record.wakes.push(Wake {
+				step: record.steps + 1,
+				leadership: current,
+				w,
+				pre_applied: pre.applied,
+				deadline: restore_deadline,
+				scanned_through: record.scanned_through,
 			});
-			if post_step {
-				continue;
-			}
-			record.directed_samples += 1;
-			let proposals = cluster
-				.node(*follower)
-				.data_server
-				.decision_proposals_for_test();
-			// Codex 01a23a4d, 01a23a66: armed, each attempt runs under its own token and its
-			// account joins a failure; unarmed, the original directed sample runs.
-			let sampled = if crate::consensus::read_confirmation_witness::armed() {
-				let attempts = crate::consensus::read_confirmation_witness::Attempts::default();
-				directed_sample(
-					cluster,
-					*follower,
-					leader,
-					at_selection,
-					w,
-					restore_deadline,
-					|n| witnessed_attempt(proposals.clone(), *follower, leader, n, &attempts),
-				)
-				.await
-				.map_err(|why| {
-					format!(
-						"{why}{}",
-						crate::consensus::read_confirmation_witness::report(&attempts)
+			let at_selection = Some((current.instance, current.term));
+			// Test-directed samples: each Full follower without a post-step sample at the
+			// current leader.
+			let samples = samples_at(cluster, current.slot);
+			let mut moved = None;
+			for follower in full
+				.iter()
+				.filter(|id| **id != current.slot && pre.voters.contains(id))
+			{
+				let post_step = samples.iter().any(|(peer, remote, age)| {
+					peer == follower && *remote >= w && *age <= CLOCK_SAMPLE_FRESHNESS
+				});
+				if post_step {
+					continue;
+				}
+				record.directed_samples += 1;
+				let proposals = cluster
+					.node(*follower)
+					.data_server
+					.decision_proposals_for_test();
+				// Codex 01a23a4d, 01a23a66: armed, each attempt runs under its own token and its
+				// account joins a failure; unarmed, the original directed sample runs.
+				let sampled = if crate::consensus::read_confirmation_witness::armed() {
+					let attempts = crate::consensus::read_confirmation_witness::Attempts::default();
+					directed_sample(
+						cluster,
+						*follower,
+						current.slot,
+						at_selection,
+						w,
+						restore_deadline,
+						|n| {
+							witnessed_attempt(
+								proposals.clone(),
+								*follower,
+								current.slot,
+								n,
+								&attempts,
+							)
+						},
 					)
-				})?
-			} else {
-				directed_sample(
-					cluster,
-					*follower,
-					leader,
-					at_selection,
-					w,
-					restore_deadline,
-					|_| {
-						let proposals = proposals.clone();
-						async move { proposals.test_directed_sample_routed().await }
-					},
-				)
-				.await?
-			};
-			if let Directed::Retried { first } = sampled {
-				record
-					.directed_retries
-					.push(format!("node {follower}: {first}"));
-			}
-		}
-		phase(record, 1);
-		restoration.enter("maintenance passes");
-		passes(
-			time,
-			full,
-			|wakes| &*wakes.maintenance,
-			"maintenance",
-			restore_deadline,
-		)
-		.await?;
-		phase(record, 2);
-		restoration.enter("lease passes");
-		for id in full {
-			time.wakes(*id).leases.watch_leases();
-		}
-		// The issued tickets are kept even when their wait fails, so the report names them.
-		window.tickets = request_passes(time, full, |wakes| &*wakes.leases);
-		await_passes(
-			time,
-			&window.tickets,
-			|wakes| &*wakes.leases,
-			"lease",
-			restore_deadline,
-		)
-		.await?;
-		phase(record, 3);
-		restoration.enter("judgments");
-		loop {
-			latched(time)?;
-			for id in full {
-				if cluster
-					.node(*id)
-					.handles
-					.decision_maintenance
-					.as_ref()
-					.is_none_or(|task| task.is_finished())
-				{
-					return Err(format!("node {id}'s maintenance owner is not running"));
+					.await
+					.map_err(|why| {
+						format!(
+							"{why}{}",
+							crate::consensus::read_confirmation_witness::report(&attempts)
+						)
+					})?
+				} else {
+					directed_sample(
+						cluster,
+						*follower,
+						current.slot,
+						at_selection,
+						w,
+						restore_deadline,
+						|_| {
+							let proposals = proposals.clone();
+							async move { proposals.test_directed_sample_routed().await }
+						},
+					)
+					.await?
+				};
+				match sampled {
+					Directed::First => {}
+					Directed::Retried { first } => record
+						.directed_retries
+						.push(format!("node {follower}: {first}")),
+					Directed::Moved { first } => {
+						moved = Some(format!("node {follower}'s directed sample: {first}"));
+						break;
+					}
 				}
 			}
-			let started = Instant::now();
-			let mut post = within(
+			if let Some(stage) = moved {
+				current = transition(
+					cluster,
+					full,
+					record,
+					current,
+					stage,
+					false,
+					restore_deadline,
+				)
+				.await?;
+				window.leader = current.slot;
+				window.pre_vote = leader_vote(cluster, current.slot);
+				window.last = None;
+				restoration.moved();
+				continue 'leadership;
+			}
+			phase(record, 1);
+			restoration.enter("maintenance passes");
+			passes(
+				time,
+				full,
+				|wakes| &*wakes.maintenance,
+				"maintenance",
 				restore_deadline,
-				"the post-step view",
-				view(cluster, leader),
 			)
 			.await?;
-			post.leader =
-				within(restore_deadline, "the post-step leader", cluster.leader()).await?;
-			let entries = if post.applied > pre.applied {
-				within(
-					restore_deadline,
-					"the post-step log entries",
-					log_entries(cluster, leader, pre.applied + 1..=post.applied),
-				)
-				.await?
-			} else {
-				Vec::new()
-			};
-			let samples = samples_at(cluster, leader);
-			let mut missing_ranges = Vec::new();
-			let missing = judge(
-				&pre,
-				&post,
-				&entries,
-				&samples,
-				time.clock.now_ms(),
-				w,
-				margin,
-				full,
-				pre_now,
-				&mut missing_ranges,
-			);
-			let vote = leader_vote(cluster, leader);
-			let observed = Instant::now();
-			if observed <= restore_deadline {
-				window.last = Some(Judgment {
-					started,
-					vote,
-					missing: missing_ranges,
-				});
+			phase(record, 2);
+			restoration.enter("lease passes");
+			for id in full {
+				time.wakes(*id).leases.watch_leases();
 			}
-			match restoration.judged(missing, observed) {
-				Some(Ok(())) => break Ok(post.applied),
-				Some(Err(_)) => {
-					return Err("the post-step judgment was observed after its deadline".to_owned());
-				}
-				None => {
-					// Ask again where evidence is missing; never waited on past the deadline.
-					record.repeated_passes += 1;
-					for id in full {
-						time.wakes(*id).leases.request();
+			// The issued tickets are kept even when their wait fails, so the report names them.
+			window.tickets = request_passes(time, full, |wakes| &*wakes.leases);
+			await_passes(
+				time,
+				&window.tickets,
+				|wakes| &*wakes.leases,
+				"lease",
+				restore_deadline,
+			)
+			.await?;
+			phase(record, 3);
+			restoration.enter("judgments");
+			pause_at(&pause, Point::Judging).await;
+			loop {
+				latched(time)?;
+				for id in full {
+					if cluster
+						.node(*id)
+						.handles
+						.decision_maintenance
+						.as_ref()
+						.is_none_or(|task| task.is_finished())
+					{
+						return Err(format!("node {id}'s maintenance owner is not running"));
 					}
-					time.wakes(leader).maintenance.request();
-					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+				// One observation: every input from the current leader, bracketed by its own
+				// report of the leadership before and after the reads.
+				let opening = leadership(cluster, current.slot);
+				if opening != Some(current) {
+					current = transition(
+						cluster,
+						full,
+						record,
+						current,
+						"a judgment".to_owned(),
+						false,
+						restore_deadline,
+					)
+					.await?;
+					window.leader = current.slot;
+					window.pre_vote = leader_vote(cluster, current.slot);
+					window.last = None;
+					restoration.moved();
+					continue 'leadership;
+				}
+				let started = Instant::now();
+				let post = within(
+					restore_deadline,
+					"the post-step view",
+					view(cluster, current.slot),
+				)
+				.await?;
+				pause_at(&pause, Point::BetweenReads).await;
+				let entries = if post.applied > pre.applied {
+					within(
+						restore_deadline,
+						"the post-step log entries",
+						log_entries(cluster, current.slot, pre.applied + 1..=post.applied),
+					)
+					.await?
+				} else {
+					Vec::new()
+				};
+				let samples = samples_at(cluster, current.slot);
+				let leader_now_ms = time.clock.now_ms();
+				let mut missing_ranges = Vec::new();
+				let missing = judge(
+					&pre,
+					&post,
+					&entries,
+					&samples,
+					leader_now_ms,
+					w,
+					margin,
+					full,
+					pre_now,
+					&mut missing_ranges,
+				);
+				// The generation-scan entries belong to the same observation; they are read
+				// only for one that would restore, and recorded only once it is credited.
+				let scan = if missing.is_empty() && post.applied > record.scanned_through {
+					within(
+						restore_deadline,
+						"the generation scan",
+						log_entries(
+							cluster,
+							current.slot,
+							record.scanned_through + 1..=post.applied,
+						),
+					)
+					.await?
+				} else {
+					Vec::new()
+				};
+				let vote = leader_vote(cluster, current.slot);
+				let closing = leadership(cluster, current.slot);
+				if !held(current, opening, closing) {
+					// Read across a change of leadership: discarded whole, never judged.
+					current = transition(
+						cluster,
+						full,
+						record,
+						current,
+						"an observation".to_owned(),
+						true,
+						restore_deadline,
+					)
+					.await?;
+					window.leader = current.slot;
+					window.pre_vote = leader_vote(cluster, current.slot);
+					window.last = None;
+					restoration.moved();
+					continue 'leadership;
+				}
+				let observed = Instant::now();
+				if observed <= restore_deadline {
+					window.last = Some(Judgment {
+						started,
+						vote,
+						missing: missing_ranges,
+					});
+				}
+				match restoration.judged(missing, observed) {
+					Some(Ok(())) => break 'leadership Ok((post.applied, scan)),
+					Some(Err(_)) => {
+						return Err(
+							"the post-step judgment was observed after its deadline".to_owned()
+						);
+					}
+					None => {
+						// Ask again where evidence is missing; never waited on past the deadline.
+						record.repeated_passes += 1;
+						for id in full {
+							time.wakes(*id).leases.request();
+						}
+						time.wakes(current.slot).maintenance.request();
+						tokio::time::sleep(Duration::from_millis(5)).await;
+					}
 				}
 			}
 		}
 	}
 	.await;
+	let this_step = record.steps + 1;
 	let restored = restored.map_err(|why| {
+		let moved: Vec<&Transition> = record
+			.transitions
+			.iter()
+			.filter(|t| t.step == this_step)
+			.collect();
+		let moved = if moved.is_empty() {
+			String::new()
+		} else {
+			format!("; leadership transitions in this step: {moved:?}")
+		};
 		format!(
-			"W {w}, step {step} ms: {}{}",
+			"W {w}, step {step} ms: {}{moved}{}",
 			restoration.failure(&why),
 			window.report(time, cluster)
 		)
@@ -1257,10 +1716,10 @@ async fn one_step(
 	if record.keep_lease_window {
 		record.lease_window = Some(window);
 	}
-	let restored_through = restored?;
+	let (restored_through, scan) = restored?;
 	phase(record, 4);
-	// Bookkeeping after the judged restoration: every generation event applied through it.
-	scan_generations(cluster, leader, record, overall, restored_through).await?;
+	// Bookkeeping after the judged restoration: the generation events its own observation read.
+	record_generations(record, &scan, restored_through)?;
 	let restored = stepped.elapsed();
 	record.renewals += pre
 		.leases
@@ -1286,12 +1745,12 @@ mod controls {
 	use crate::schema::{HybridTimestamp, NodeId};
 	use bytemuck::Zeroable;
 
-	const W: u64 = 1_000_000;
-	const MARGIN: u64 = 1_500;
-	const HOLDER: u32 = 2;
-	const RANGE: u64 = 100;
+	pub(super) const W: u64 = 1_000_000;
+	pub(super) const MARGIN: u64 = 1_500;
+	pub(super) const HOLDER: u32 = 2;
+	pub(super) const RANGE: u64 = 100;
 
-	fn at(physical_ms: u64) -> HybridTimestamp {
+	pub(super) fn at(physical_ms: u64) -> HybridTimestamp {
 		HybridTimestamp {
 			physical_ms,
 			logical: 0,
@@ -1299,7 +1758,7 @@ mod controls {
 		}
 	}
 
-	fn lease(start: u64, expiry: u64) -> LeaseDescriptor {
+	pub(super) fn lease(start: u64, expiry: u64) -> LeaseDescriptor {
 		let mut lease = LeaseDescriptor::zeroed();
 		lease.epoch = 1;
 		lease.holder = NodeId {
@@ -1313,7 +1772,7 @@ mod controls {
 		lease
 	}
 
-	fn lineage(generation: u64) -> Lineage {
+	pub(super) fn lineage(generation: u64) -> Lineage {
 		Lineage {
 			range_end: RANGE + 99,
 			epoch: 1,
@@ -1329,7 +1788,12 @@ mod controls {
 		}
 	}
 
-	fn view(applied: u64, lease: LeaseDescriptor, lineage: Lineage, clock_ms: u64) -> View {
+	pub(super) fn view(
+		applied: u64,
+		lease: LeaseDescriptor,
+		lineage: Lineage,
+		clock_ms: u64,
+	) -> View {
 		View {
 			leader: 1,
 			applied,
@@ -1340,7 +1804,12 @@ mod controls {
 		}
 	}
 
-	fn entry(index: u64, stamp_ms: u64, lease: LeaseDescriptor, generation: u64) -> LogEntry {
+	pub(super) fn entry(
+		index: u64,
+		stamp_ms: u64,
+		lease: LeaseDescriptor,
+		generation: u64,
+	) -> LogEntry {
 		LogEntry {
 			log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
 			payload: openraft::EntryPayload::Normal(WendelonRequest::AcquireLeases(
@@ -1915,7 +2384,7 @@ mod controls {
 
 	/// DC-297: a healthy cluster for the directed-sample retry controls, its leader slot, that
 	/// leader's own report of itself, and one follower.
-	async fn retry_cluster() -> (TestTime, Cluster, u32, (u32, u64), u32) {
+	pub(super) async fn retry_cluster() -> (TestTime, Cluster, u32, (u32, u64), u32) {
 		let time = TestTime::new();
 		let cluster = {
 			let time = time.clone();
@@ -1951,7 +2420,7 @@ mod controls {
 	/// The real CUT from `follower`, routed by that call itself. With `missed`, the leader's
 	/// routes to both other members are blocked around it, so the follower's request reaches
 	/// the leader (which records its sample) and the read barrier cannot reach a quorum.
-	async fn routed_cut(
+	pub(super) async fn routed_cut(
 		cluster: &Cluster,
 		leader: u32,
 		follower: u32,
@@ -2267,12 +2736,13 @@ mod controls {
 		shut_down(cluster).await;
 	}
 
-	/// DC-297: a retry served by the step's own leader slot in a later term is refused. Between
-	/// the checks and the retry that slot stands for election again and wins a later term (the
-	/// followers cannot dial, so only it can win); the follower's retry is a Cut from that slot,
-	/// and the changed term refuses it.
+	/// DC-297, ADR 0147: a retry served by the step's own leader slot in a later term is not
+	/// credited; it ends the sample as a transition. Between the checks and the retry that slot
+	/// stands for election again and wins a later term (the followers cannot dial, so only it
+	/// can win); the follower's retry is a Cut from that slot, the changed term makes it
+	/// [`Directed::Moved`], and no further retry is attempted for the term that was left.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-	async fn a_retry_answered_by_the_same_slot_in_a_later_term_is_refused() {
+	async fn a_retry_answered_by_the_same_slot_in_a_later_term_is_a_transition() {
 		use crate::consensus::monitor::PhysicalClock;
 		let (time, cluster, leader, at_selection, follower) = retry_cluster().await;
 		let others: Vec<u32> = NODES.into_iter().filter(|id| *id != leader).collect();
@@ -2350,8 +2820,9 @@ mod controls {
 			"the step's slot led again, same instance, later term: {regained:?}"
 		);
 		assert!(
-			result.as_ref().is_err_and(|e| e.contains(&format!(
-				"its retry was a Cut served by slot {leader}, which now reports {regained:?}"
+			matches!(&result, Ok(Directed::Moved { first }) if first.contains(&format!(
+				"its retry was a Cut served by slot Some({leader}); slot {leader} now reports \
+				 {regained:?}"
 			))),
 			"{result:?}"
 		);
