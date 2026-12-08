@@ -35,7 +35,7 @@ async fn require_no_verifier_copy(node: &WendelonNode, reservation: u64) {
 	assert_eq!(node.slab.verifier_frame_allowance().used(), 0);
 }
 
-async fn classify_dense_lease_lapse(renew_same_generation: bool) {
+async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_fresh: bool) {
 	let (_dir, node, descriptor) = store().await;
 	stop_test_task(&node.handles.lease_manager).await;
 	stop_test_task(node.handles.decision_maintenance.as_ref().unwrap()).await;
@@ -172,7 +172,7 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool) {
 		meta
 	} else {
 		manual_grant(&node).await;
-		let (_, current, floor) = applied_test_lease(&node).await;
+		let (_, current, _) = applied_test_lease(&node).await;
 		assert!(current > generation);
 		let watermark = trace.snapshot().recorded;
 		let ended = write_after_reserve_gap(&node.data_server, key, meta, batch.clone()).await;
@@ -211,10 +211,32 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool) {
 			MutationCommitKnowledge::KNOWN_NOT_COMMITTED
 		);
 		require_no_verifier_copy(&node, record.rsv).await;
+		if expire_before_fresh {
+			let (grant, _, _) = applied_test_lease(&node).await;
+			wait_for_lease_clock(&node, grant.lease_expiry.physical_ms + 1).await;
+		}
+		manual_grant(&node).await;
+		let (lease, _, floor) = applied_test_lease(&node).await;
 		wait_for_lease_clock(&node, floor + 1).await;
+		let now = node.clock.now_ms();
+		assert!(lease.lease_start.physical_ms <= now && now < lease.lease_expiry.physical_ms);
 		let fresh = write_meta(&descriptor, 4096, uuid_v7());
 		let fresh_key = key_of(&descriptor, &fresh);
+		let watermark = trace.snapshot().recorded;
 		let committed = write_after_reserve_gap(&node.data_server, fresh_key, fresh, batch).await;
+		if expire_before_fresh && committed.write.status == WriteStatus::WRITE_STALLED {
+			let stalled = answered_stall(&trace.snapshot(), watermark, fresh, committed);
+			assert_eq!(stalled.site, StallSite::Finalize);
+			assert_eq!(
+				stalled.answer.decision,
+				Some(DecisionResult::PendingEvidence)
+			);
+			assert_eq!(
+				stalled.holder.unwrap().refusal,
+				Some(ChildRefusal::LeaseMissing.code())
+			);
+			panic!("fresh identity stalled at finalize with PendingEvidence and LeaseMissing");
+		}
 		assert_committed(&committed, "a new identity after the terminal old one");
 		assert_ne!(parent(&node, fresh_key).await.rsv, record.rsv);
 		fresh
@@ -231,12 +253,12 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verifier_diagnoses_the_lapse_that_keeps_the_original_reservation() {
-	classify_dense_lease_lapse(true).await;
+	classify_dense_lease_lapse(true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verifier_diagnoses_the_lapse_that_closes_the_original_reservation() {
-	classify_dense_lease_lapse(false).await;
+	classify_dense_lease_lapse(false, false).await;
 }
 
 #[test]
@@ -317,3 +339,6 @@ fn verifier_requires_a_fresh_unambiguous_stall_record() {
 	};
 	assert!(std::panic::catch_unwind(|| answered_stall(&overwritten, 0, meta, reply)).is_err());
 }
+
+#[path = "lease_budget/tests.rs"]
+mod lease_budget;

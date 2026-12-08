@@ -9,6 +9,9 @@
 use super::offload::until_offloaded;
 use super::*;
 
+#[path = "control_only/source_probe.rs"]
+mod source_probe;
+
 const TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Every unordered map of `state` in key order, then the rest: equal
@@ -58,6 +61,14 @@ struct ControlOnly {
 
 impl ControlOnly {
 	async fn open(cluster: &Cluster, id: u32) -> Self {
+		Self::open_with_probe(cluster, id, None).await
+	}
+
+	async fn open_with_probe(
+		cluster: &Cluster,
+		id: u32,
+		probe: Option<(Arc<source_probe::Probe>, u32)>,
+	) -> Self {
 		let cfg = &cluster.configs[&id];
 		let owner = DataDirectoryOwner::acquire_existing(&cfg.data_dir).unwrap();
 		let io = spawn_io_thread_named_for_class(
@@ -69,7 +80,7 @@ impl ControlOnly {
 		.with_data_directory_owner(owner.clone());
 		let (wal, vote, snapshot) = control_artifact_paths(&cfg.data_dir);
 		let retention = RetentionGuard::new(cfg.control_retention);
-		let store = WendelonLogStore::open_with_retention_and_owner(
+		let mut store = WendelonLogStore::open_with_retention_and_owner(
 			&wal,
 			&vote,
 			&snapshot,
@@ -81,11 +92,16 @@ impl ControlOnly {
 		.await
 		.unwrap();
 		let checkpoints = CheckpointCoordinator::new(store.clone());
-		let state_machine = store
+		let mut state_machine = store
 			.recovered_state_machine()
 			.await
 			.unwrap()
 			.with_checkpoint_observer(checkpoints.clone());
+		if let Some((probe, slot)) = &probe {
+			probe
+				.check_floor(&mut store, &mut state_machine, cluster, *slot, false)
+				.await;
+		}
 		let emitter = checkpoints.spawn();
 		let node = crate::schema::NodeId { id, _reserved: 0 };
 		let pool = BufPool::new(64, 1024 * 1024);
@@ -113,6 +129,13 @@ impl ControlOnly {
 			WendelonRaftInternalServer::new(raft.clone(), pool, retention)
 				.with_decision_mode(cfg.decision_mode),
 		);
+		let server: Arc<dyn crate::network::router::RaftInternalServer> = match probe {
+			Some((probe, _)) => Arc::new(source_probe::ObservedServer {
+				inner: server,
+				probe,
+			}),
+			None => server,
+		};
 		let router: Arc<dyn crate::network::server::HrftService> = Arc::new(
 			MsgRouterBuilder::default()
 				.with_raft_internal(server)
@@ -200,6 +223,10 @@ async fn snapshot_through(raft: &WendelonRaft, at: u64, what: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_control_only_member_installs_applies_snapshots_and_replays_without_a_slab_manager() {
+	control_only_catch_up(false).await;
+}
+
+pub(super) async fn control_only_catch_up(change_leader: bool) {
 	let root = crate::test_support::TestDir::new("control-only-l2");
 	let path = root.to_path_buf();
 	let (mut cluster, leader, descriptor) = ready_with(Cluster::start_with(move |_, cfg| {
@@ -218,45 +245,67 @@ async fn a_control_only_member_installs_applies_snapshots_and_replays_without_a_
 	until_offloaded(&cluster, member, own, "the member's own offload").await;
 	cluster.stop(member, false).await;
 
-	// While it is down: the leader's slab is tiered, and the leader's log is
-	// purged past it, so the member can only catch up by snapshot.
+	// Tier the leader's slab while the member is down, then prepare all live sources.
 	let sealed = cluster.node(leader).slab.force_seal_active_for_test().await;
 	until_offloaded(&cluster, leader, sealed, "the leader's offload").await;
-	let at = cluster
-		.node(leader)
-		.raft
-		.metrics()
-		.borrow()
-		.last_applied
-		.unwrap()
-		.index;
-	snapshot_through(&cluster.node(leader).raft, at, "the leader").await;
-	cluster
-		.node(leader)
-		.raft
-		.trigger()
-		.purge_log(at)
-		.await
-		.unwrap();
-	let deadline = tokio::time::Instant::now() + BOUND;
-	while cluster
-		.node(leader)
-		.raft
-		.metrics()
-		.borrow()
-		.purged
-		.is_none_or(|id| id.index < at)
-	{
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the leader never purged"
+	let marker = if change_leader {
+		let commit = cluster
+			.node(leader)
+			.raft
+			.client_write(WendelonRequest::SchemaUpdate(schema_update(
+				&super::append_only::append_only_descriptor(),
+			)))
+			.await
+			.expect("control setup: marker commit failed");
+		assert_eq!(
+			commit.data,
+			crate::consensus::WendelonResponse::Success,
+			"control setup: marker rejected"
 		);
-		tokio::time::sleep(TICK).await;
+		Some(*commit.log_id())
+	} else {
+		None
+	};
+	let at = marker.map_or_else(
+		|| {
+			cluster
+				.node(leader)
+				.raft
+				.metrics()
+				.borrow()
+				.last_applied
+				.unwrap()
+				.index
+		},
+		|m| m.index,
+	);
+	super::snapshot_catch_up::prepare(&cluster, at).await;
+
+	if change_leader {
+		super::snapshot_catch_up::elect_source(&cluster, other).await;
 	}
 
 	// 1. Install through Raft, with no slab manager anywhere in the stack.
-	let control = ControlOnly::open(&cluster, member).await;
+	let probe = marker.map(|marker| {
+		cluster
+			.network
+			.block_route(node_id(leader), node_id(member));
+		let m = cluster.node(other).raft.metrics().borrow().clone();
+		assert_eq!(
+			m.current_leader,
+			Some(m.id),
+			"control setup: requested leader lost"
+		);
+		Arc::new(source_probe::Probe::new(m.id, m.current_term, marker))
+	});
+	let control =
+		ControlOnly::open_with_probe(&cluster, member, probe.clone().map(|p| (p, other))).await;
 	until_same_state(&cluster, &control, "after the snapshot install").await;
+	if let Some(probe) = probe {
+		probe.judge(&cluster, &control, at).await;
+		probe.disarm();
+		cluster.network.heal_route(node_id(leader), node_id(member));
+	}
 	assert!(
 		control
 			.raft

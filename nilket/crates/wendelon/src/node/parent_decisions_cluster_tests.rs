@@ -7642,6 +7642,8 @@ mod control_only;
 /// ADR 0104 (wendelon): a lost voter replaced by a new Raft instance.
 #[path = "parent_decisions_cluster_tests/replacement_tests.rs"]
 mod replacement;
+#[path = "parent_decisions_cluster_tests/snapshot_catch_up.rs"]
+mod snapshot_catch_up;
 
 /// DST stage 1: the wall-time advancer and its protocol controls.
 #[path = "parent_decisions_cluster_tests/read_confirmation.rs"]

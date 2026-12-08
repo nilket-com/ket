@@ -707,6 +707,10 @@ async fn until_covered(cluster: &Cluster, rsv: u64) -> u64 {
 /// the bound window, it serves again and the generation commits. Nothing is rebound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_member_installed_with_another_window_neither_serves_nor_signs() {
+	installed_with_another_window(false).await;
+}
+
+pub(super) async fn installed_with_another_window(delay_purge: bool) {
 	let time = TestTime::new();
 	let (mut cluster, leader, _, append) = windowed(&time).await;
 	// A row written while every member serves.
@@ -728,41 +732,38 @@ async fn a_member_installed_with_another_window_neither_serves_nor_signs() {
 		.last_applied
 		.unwrap()
 		.index;
-	cluster
-		.node(leader)
-		.raft
-		.trigger()
-		.snapshot()
-		.await
-		.unwrap();
-	let deadline = tokio::time::Instant::now() + BOUND;
-	while cluster
-		.node(leader)
-		.raft
-		.metrics()
-		.borrow()
-		.snapshot
-		.is_none_or(|id| id.index < at)
-	{
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"no snapshot through {at}"
-		);
-		tokio::time::sleep(Duration::from_millis(50)).await;
-	}
-	cluster
-		.node(leader)
-		.raft
-		.trigger()
-		.purge_log(at)
-		.await
-		.unwrap();
+	let prepare = super::snapshot_catch_up::prepare(&cluster, at);
+	let pending = if delay_purge {
+		let instance = cluster.node(leader).raft.metrics().borrow().id;
+		super::snapshot_catch_up::hold_purge(instance, prepare).await
+	} else {
+		prepare.await;
+		None
+	};
 	cluster
 		.configs
 		.get_mut(&member)
 		.unwrap()
 		.parent_decisions_retention_window = Duration::ZERO;
 	cluster.reopen(member).await;
+	if let Some((raft, through)) = pending {
+		let mut metrics = cluster.node(member).raft.metrics();
+		let caught_up = tokio::time::timeout(
+			BOUND,
+			metrics.wait_for(|m| m.last_applied.is_some_and(|log| log.index >= through)),
+		)
+		.await
+		.expect("control did not catch up while purge was held")
+		.unwrap();
+		assert!(
+			caught_up.snapshot.is_none_or(|log| log.index < through),
+			"control did not demonstrate log-only catch-up"
+		);
+		drop(caught_up);
+		raft.trigger().purge_log(through).await.unwrap();
+		panic!("member reopened and caught up without a snapshot while purge was held");
+	}
+
 	let deadline = tokio::time::Instant::now() + BOUND;
 	while cluster
 		.node(member)
@@ -3476,52 +3477,7 @@ async fn a_settled_receipt_survives_log_replay_and_snapshot_install() {
 		.last_applied
 		.unwrap()
 		.index;
-	cluster
-		.node(leader)
-		.raft
-		.trigger()
-		.snapshot()
-		.await
-		.unwrap();
-	let deadline = tokio::time::Instant::now() + BOUND;
-	while cluster
-		.node(leader)
-		.raft
-		.metrics()
-		.borrow()
-		.snapshot
-		.is_none_or(|id| id.index < at)
-	{
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"no snapshot through {at}"
-		);
-		tokio::time::sleep(Duration::from_millis(50)).await;
-	}
-	cluster
-		.node(leader)
-		.raft
-		.trigger()
-		.purge_log(at)
-		.await
-		.unwrap();
-	// The purge is asynchronous: the member is reopened only once the leader's log is
-	// purged past it, so it can catch up by the snapshot alone.
-	let deadline = tokio::time::Instant::now() + BOUND;
-	while cluster
-		.node(leader)
-		.raft
-		.metrics()
-		.borrow()
-		.purged
-		.is_none_or(|id| id.index < at)
-	{
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the leader never purged through {at}"
-		);
-		tokio::time::sleep(Duration::from_millis(50)).await;
-	}
+	super::snapshot_catch_up::prepare(&cluster, at).await;
 	cluster.reopen(installed).await;
 	let deadline = tokio::time::Instant::now() + BOUND;
 	while cluster
