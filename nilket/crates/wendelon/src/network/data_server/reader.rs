@@ -1210,6 +1210,38 @@ impl WendelonDataServer {
 		};
 		#[cfg(test)]
 		let cut = super::tests::table_query_capture::apply_cut_override(local.id, meta.request_id, cut);
+		// Test-only (Wendelon ADR 0148): the member-wide form of the same substitution, which
+		// reaches a query no capture watches.
+		#[cfg(test)]
+		let cut = match cut {
+			CutResponse::Cut(_)
+				if self
+					.decisions
+					.leaderless_table_cuts_left
+					.fetch_update(
+						std::sync::atomic::Ordering::Relaxed,
+						std::sync::atomic::Ordering::Relaxed,
+						|left| match left {
+							0 => None,
+							usize::MAX => Some(usize::MAX),
+							left => Some(left - 1),
+						},
+					)
+					.is_ok() =>
+			{
+				let made = self
+					.decisions
+					.leaderless_table_cuts_made
+					.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+					+ 1;
+				eprintln!("ADR 0148 seam: a leaderless cut at {} ({made})", local.id);
+				super::tests::table_query_capture::observe(|| {
+					super::tests::table_query_capture::Observation::CutOverridden
+				});
+				CutResponse::Indeterminate("has to forward request to: None, None".into())
+			}
+			cut => cut,
+		};
 		#[cfg(test)]
 		super::tests::table_query_capture::observe(|| {
 			super::tests::table_query_capture::Observation::Cut(format!("{cut:?}"))

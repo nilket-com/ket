@@ -1465,6 +1465,21 @@ impl AgedL2 {
 ///   three; a clean reopen of the leader replays the log and its new store earns nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn aged_rows_leave_the_leaders_tiered_objects_by_their_own_applied_effects() {
+	let fx = aged_rows_through_the_reopen().await;
+	reopened_read::append_rows_once_served(
+		&fx.cluster,
+		&fx.append,
+		&[(4, "n")],
+		fx.leader,
+		"after the reopen",
+	)
+	.await;
+	shut_down(fx.cluster, &fx.time).await;
+}
+
+/// `aged_rows_leave_the_leaders_tiered_objects_by_their_own_applied_effects` through the
+/// leader's clean reopen and everything checked after it, up to the read at every member.
+async fn aged_rows_through_the_reopen() -> AgedL2 {
 	let mut fx = aged_l2().await;
 	let slab = fx.slab();
 	let export = retention_series(L2_DATA);
@@ -1528,9 +1543,12 @@ async fn aged_rows_leave_the_leaders_tiered_objects_by_their_own_applied_effects
 	assert_eq!(fx.tally(), AgedRows::default(), "no recount on replay");
 	assert_eq!(slab.aged_rows_pruned_for_test(AgedLevel::L2), aged_data(3));
 	fx.s1_holds_only_n().await;
-	append_rows_everywhere(&fx.cluster, &fx.append, &[(4, "n")], "after the reopen").await;
-	shut_down(fx.cluster, &fx.time).await;
+	fx
 }
+
+/// Wendelon ADR 0148: the read at every member after one member's clean reopen.
+#[path = "retention_window/reopened_read.rs"]
+mod reopened_read;
 
 /// Wendelon ADR 0122 D4, R1 (Codex 01a20151): observer-first success. S2 is retired by its worker
 /// (2). S1's rewrite is then held right after the ring decides its `Tier` Applied; the leader's

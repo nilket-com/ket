@@ -1734,6 +1734,13 @@ pub(crate) struct DecisionPeer {
 	/// different key at the same position.
 	#[cfg(test)]
 	pub(crate) kv_position_override: Arc<std::sync::Mutex<Option<(Vec<u8>, u64)>>>,
+	/// Test-only (Wendelon ADR 0148): how many more table queries at this member answer their
+	/// successful cut as leaderless, after the ordinary read barrier (`usize::MAX`: every one),
+	/// and how many did.
+	#[cfg(test)]
+	pub(crate) leaderless_table_cuts_left: Arc<std::sync::atomic::AtomicUsize>,
+	#[cfg(test)]
+	pub(crate) leaderless_table_cuts_made: Arc<std::sync::atomic::AtomicUsize>,
 	/// Test-only (Wendelon ADR 0130): what each certification build's survivor proofs did, in
 	/// the order the builds began, and each build refusal's reason, in order.
 	#[cfg(test)]
@@ -1995,6 +2002,10 @@ impl Default for DecisionPeer {
 			malformed_lease_results: Default::default(),
 			#[cfg(test)]
 			kv_position_override: Default::default(),
+			#[cfg(test)]
+			leaderless_table_cuts_left: Default::default(),
+			#[cfg(test)]
+			leaderless_table_cuts_made: Default::default(),
 		}
 	}
 }
