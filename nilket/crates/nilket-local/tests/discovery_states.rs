@@ -106,7 +106,7 @@ fn held_lock_with_marker_but_no_manifest_is_starting() {
 }
 
 #[test]
-fn released_lock_makes_a_complete_manifest_stale() {
+fn missing_lock_path_makes_a_complete_manifest_stale() {
 	let root = fresh_root("stale");
 	let paths = ProfilePaths::new(root.clone());
 	let marker = write_marker(&paths);
@@ -114,7 +114,7 @@ fn released_lock_makes_a_complete_manifest_stale() {
 	assert!(matches!(
 		blocking_discover(Some(&root)),
 		LocalWorkspace::Stale {
-			cause: StaleCause::LockFree,
+			cause: StaleCause::LockFileMissing,
 			..
 		}
 	));

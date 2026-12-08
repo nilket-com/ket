@@ -6,10 +6,12 @@
 
 #![deny(unsafe_code)]
 
+mod lock_reader;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -132,7 +134,7 @@ pub enum Evidence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaleCause {
-	LockFree,
+	LockFileMissing,
 	OwnerMismatch { lock_owner_pid: u32 },
 	OwnerGone,
 	PidRecycled,
@@ -325,6 +327,7 @@ struct RuntimeVersionHeader {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IdentityObservation {
+	Changed,
 	Verified {
 		identity: WorkspaceIdentity,
 		sql_endpoint: SocketAddr,
@@ -412,6 +415,14 @@ fn discover_async_root_with<'a>(
 		} = first
 		else {
 			return match first {
+				IdentityObservation::Changed if !retried => {
+					discover_async_root_with(root, true, probe).await
+				}
+				IdentityObservation::Changed => LocalWorkspace::Unverifiable {
+					context: ObservationContext::Root { profile_root: root },
+					evidence: Evidence::StableIdentity,
+					cause: "workspace identity changed twice during discovery".into(),
+				},
 				IdentityObservation::Settled(state) => state,
 				_ => unreachable!(),
 			};
@@ -470,6 +481,14 @@ fn discover_blocking_root_with(
 	} = first
 	else {
 		return match first {
+			IdentityObservation::Changed if !retried => {
+				discover_blocking_root_with(root, true, probe)
+			}
+			IdentityObservation::Changed => LocalWorkspace::Unverifiable {
+				context: ObservationContext::Root { profile_root: root },
+				evidence: Evidence::StableIdentity,
+				cause: "workspace identity changed twice during discovery".into(),
+			},
 			IdentityObservation::Settled(state) => state,
 			_ => unreachable!(),
 		};
@@ -524,7 +543,9 @@ fn confirm_identity(
 		{
 			Confirmation::Stable
 		}
-		IdentityObservation::Verified { .. } => Confirmation::Changed,
+		IdentityObservation::Changed | IdentityObservation::Verified { .. } => {
+			Confirmation::Changed
+		}
 		IdentityObservation::Settled(state) => Confirmation::Settled(state),
 	}
 }
@@ -534,6 +555,14 @@ fn observe_identity(root: &Path) -> IdentityObservation {
 }
 
 fn observe_identity_with(root: &Path, pause: &dyn Fn()) -> IdentityObservation {
+	observe_identity_with_token(root, pause, &classified_process_start_token)
+}
+
+fn observe_identity_with_token(
+	root: &Path,
+	pause: &dyn Fn(),
+	token_for: &dyn Fn(u32) -> Result<String, ProcessTokenError>,
+) -> IdentityObservation {
 	let root_context = || ObservationContext::Root {
 		profile_root: root.to_path_buf(),
 	};
@@ -569,11 +598,12 @@ fn observe_identity_with(root: &Path, pause: &dyn Fn()) -> IdentityObservation {
 		}
 	}
 	let lock_owner = match observe_lock_owner_with(&paths.lock, pause) {
+		Ok(LockObservation::Changed) => return IdentityObservation::Changed,
 		Ok(owner) => owner,
 		Err(error) => return unverifiable(root_context(), Evidence::OwnershipLock, error),
 	};
 	if !paths.marker.exists() {
-		if let Some(owner_pid) = lock_owner {
+		if let LockObservation::Granted(owner_pid) = lock_owner {
 			return IdentityObservation::Settled(LocalWorkspace::Starting {
 				profile_root: root.to_path_buf(),
 				owner_pid,
@@ -620,11 +650,12 @@ fn observe_identity_with(root: &Path, pause: &dyn Fn()) -> IdentityObservation {
 	};
 	if !paths.runtime.exists() {
 		return IdentityObservation::Settled(match lock_owner {
-			Some(owner_pid) => LocalWorkspace::Starting {
+			LockObservation::Granted(owner_pid) => LocalWorkspace::Starting {
 				profile_root: root.to_path_buf(),
 				owner_pid,
 			},
-			None => LocalWorkspace::Absent {
+			LockObservation::Changed => unreachable!(),
+			LockObservation::Missing | LockObservation::NoGrantedRow => LocalWorkspace::Absent {
 				profile_root: root.to_path_buf(),
 			},
 		});
@@ -663,19 +694,21 @@ fn observe_identity_with(root: &Path, pause: &dyn Fn()) -> IdentityObservation {
 		started_unix_ms: runtime.started_unix_ms,
 	};
 	let runtime_context = || ObservationContext::Runtime(identity.clone());
-	let Some(lock_owner_pid) = lock_owner else {
+	if lock_owner == LockObservation::Missing {
 		return IdentityObservation::Settled(LocalWorkspace::Stale {
 			identity,
-			cause: StaleCause::LockFree,
+			cause: StaleCause::LockFileMissing,
 		});
 	};
-	if lock_owner_pid != runtime.pid {
+	if let LockObservation::Granted(lock_owner_pid) = lock_owner
+		&& lock_owner_pid != runtime.pid
+	{
 		return IdentityObservation::Settled(LocalWorkspace::Stale {
 			identity,
 			cause: StaleCause::OwnerMismatch { lock_owner_pid },
 		});
 	}
-	let token = match classified_process_start_token(runtime.pid) {
+	let token = match token_for(runtime.pid) {
 		Ok(token) => token,
 		Err(ProcessTokenError::Gone) => {
 			return IdentityObservation::Settled(LocalWorkspace::Stale {
@@ -693,6 +726,13 @@ fn observe_identity_with(root: &Path, pause: &dyn Fn()) -> IdentityObservation {
 			cause: StaleCause::PidRecycled,
 		});
 	}
+	let LockObservation::Granted(lock_owner_pid) = lock_owner else {
+		return unverifiable(
+			runtime_context(),
+			Evidence::OwnershipLock,
+			"no granted lock row for the live manifest owner",
+		);
+	};
 	let sql_endpoint = match runtime.sql_endpoint.parse::<SocketAddr>() {
 		Ok(endpoint) if endpoint.ip().is_loopback() => endpoint,
 		Ok(_) => {
@@ -741,29 +781,67 @@ fn read_regular(path: &Path) -> Result<Vec<u8>, io::Error> {
 	Ok(bytes)
 }
 
-fn observe_lock_owner_with(lock_path: &Path, pause: &dyn Fn()) -> Result<Option<u32>, io::Error> {
-	let metadata = match fs::symlink_metadata(lock_path) {
-		Ok(metadata) => metadata,
-		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-		Err(error) => return Err(error),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockObservation {
+	Changed,
+	Missing,
+	NoGrantedRow,
+	Granted(u32),
+}
+
+fn lock_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+	match fs::symlink_metadata(path) {
+		Ok(m) if m.is_file() => Ok(Some((m.dev(), m.ino()))),
+		Ok(_) => Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			"lock path is not a regular file",
+		)),
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+		Err(e) => Err(e),
+	}
+}
+
+fn observe_lock_owner_with(lock_path: &Path, pause: &dyn Fn()) -> io::Result<LockObservation> {
+	let Some(identity) = lock_identity(lock_path)? else {
+		pause();
+		return Ok(LockObservation::Missing);
 	};
-	let device_major = u64::from(libc::major(metadata.dev()));
-	let device_minor = u64::from(libc::minor(metadata.dev()));
-	let inode = metadata.ino();
-	let locks = fs::read_to_string("/proc/locks")?;
-	for line in locks.lines() {
+	for pass in 0..2 {
+		let owner = scan_lock_rows(
+			BufReader::with_capacity(8192, lock_reader::open()?),
+			identity,
+		)?;
+		if lock_identity(lock_path)? != Some(identity) {
+			pause();
+			return Ok(LockObservation::Changed);
+		}
+		if owner.is_some() || pass == 1 {
+			pause();
+			return Ok(owner.map_or(LockObservation::NoGrantedRow, LockObservation::Granted));
+		}
+	}
+	unreachable!()
+}
+
+fn scan_lock_rows(reader: impl BufRead, (dev, inode): (u64, u64)) -> io::Result<Option<u32>> {
+	let device_major = u64::from(libc::major(dev));
+	let device_minor = u64::from(libc::minor(dev));
+	for line in reader.lines() {
+		let line = line?;
 		let fields: Vec<_> = line.split_ascii_whitespace().collect();
-		let offset = usize::from(fields.get(1) == Some(&"->"));
-		if fields.len() < 8 + offset {
+		if fields.get(1) == Some(&"->") {
+			continue;
+		}
+		if fields.len() < 8 {
 			return Err(io::Error::new(
 				io::ErrorKind::InvalidData,
 				format!("unrecognized /proc/locks line: {line}"),
 			));
 		}
-		if fields[1 + offset] != "FLOCK" || fields[3 + offset] != "WRITE" {
+		if fields[1] != "FLOCK" || fields[3] != "WRITE" {
 			continue;
 		}
-		let mut identity = fields[5 + offset].split(':');
+		let mut identity = fields[5].split(':');
 		let major = parse_hex(identity.next(), "lock device major")?;
 		let minor = parse_hex(identity.next(), "lock device minor")?;
 		let lock_inode = identity
@@ -778,14 +856,12 @@ fn observe_lock_owner_with(lock_path: &Path, pause: &dyn Fn()) -> Result<Option<
 			));
 		}
 		if major == device_major && minor == device_minor && lock_inode == inode {
-			let owner = fields[4 + offset]
+			let owner = fields[4]
 				.parse::<u32>()
 				.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-			pause();
 			return Ok(Some(owner));
 		}
 	}
-	pause();
 	Ok(None)
 }
 
@@ -808,24 +884,41 @@ enum ProcessTokenError {
 }
 
 fn classified_process_start_token(pid: u32) -> Result<String, ProcessTokenError> {
-	let stat = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|error| {
-		if error.kind() == io::ErrorKind::NotFound {
-			ProcessTokenError::Gone
-		} else {
-			ProcessTokenError::Unreadable(format!("read process start token: {error}"))
-		}
-	})?;
-	let after_name = stat
-		.rsplit_once(')')
-		.map(|(_, fields)| fields)
-		.ok_or_else(|| ProcessTokenError::Unreadable("malformed /proc process stat".to_owned()))?;
-	after_name
+	let mut bytes = [0; 4096];
+	let count = File::open(format!("/proc/{pid}/stat"))
+		.and_then(|mut f| f.read(&mut bytes))
+		.map_err(process_read_error)?;
+	parse_stat_token(&bytes[..count], pid)
+}
+
+fn process_read_error(error: io::Error) -> ProcessTokenError {
+	if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) {
+		ProcessTokenError::Gone
+	} else {
+		ProcessTokenError::Unreadable(format!("read process start token: {error}"))
+	}
+}
+
+fn parse_stat_token(bytes: &[u8], pid: u32) -> Result<String, ProcessTokenError> {
+	let malformed =
+		|| ProcessTokenError::Unreadable("incomplete or malformed /proc process stat".into());
+	if bytes.len() >= 4096
+		|| !bytes.ends_with(b"\n")
+		|| !bytes.starts_with(format!("{pid} (").as_bytes())
+	{
+		return Err(malformed());
+	}
+	let close = bytes
+		.iter()
+		.rposition(|&b| b == b')')
+		.ok_or_else(malformed)?;
+	let fields = std::str::from_utf8(&bytes[close + 1..]).map_err(|_| malformed())?;
+	let token = fields
 		.split_ascii_whitespace()
 		.nth(19)
-		.map(str::to_owned)
-		.ok_or_else(|| {
-			ProcessTokenError::Unreadable("missing /proc process start token".to_owned())
-		})
+		.ok_or_else(malformed)?;
+	token.parse::<u64>().map_err(|_| malformed())?;
+	Ok(token.to_owned())
 }
 
 pub fn process_start_token(pid: u32) -> Result<String, String> {
@@ -884,6 +977,9 @@ fn evidence_for(artifact: Artifact) -> Evidence {
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests {
+	mod lock_owner_evidence {
+		mod tests;
+	}
 	use super::*;
 	use std::fs::OpenOptions;
 	use std::os::fd::AsRawFd;
@@ -1020,7 +1116,7 @@ mod tests {
 			}
 			assert_eq!(
 				observe_lock_owner_with(&paths.lock, &|| {}).unwrap(),
-				Some(pid),
+				LockObservation::Granted(pid),
 				"helper pid must be the kernel-recorded flock owner"
 			);
 			Self {
@@ -1576,7 +1672,7 @@ mod tests {
 			.next()
 			.expect("production discovery source");
 		assert!(
-			!forbidden(production),
+			!forbidden(production) && !forbidden(include_str!("lock_reader.rs")),
 			"PRODUCT-0005 discovery must not acquire ownership or mutate lifecycle state"
 		);
 		assert!(
@@ -1585,7 +1681,8 @@ mod tests {
 		);
 		assert!(production.contains("libc::major"));
 		assert!(production.contains("libc::minor"));
-		assert_eq!(production.matches("libc::").count(), 2);
+		assert!(production.contains("libc::ESRCH"));
+		assert_eq!(production.matches("libc::").count(), 3);
 	}
 
 	#[test]
