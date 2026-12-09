@@ -4328,6 +4328,8 @@ struct SnapshotRuntime {
 	/// so readers of the applied state are never blocked by it.
 	#[cfg(test)]
 	before_lease_batch_apply: Arc<std::sync::Mutex<Option<LeaseApplyHold>>>,
+	#[cfg(test)]
+	fresh_lease_trace: Arc<std::sync::OnceLock<FreshLeaseTrace>>,
 }
 
 /// Test-only (DC-287 lease control): see [`WendelonStateMachine::hold_next_lease_batch_apply_for_test`].
@@ -4338,6 +4340,30 @@ pub(crate) struct LeaseApplyHold {
 	pub(crate) log_id: Arc<std::sync::Mutex<Option<LogId<u32>>>>,
 	pub(crate) entered: Arc<tokio::sync::Notify>,
 	pub(crate) release: Arc<tokio::sync::Notify>,
+}
+
+/// Per-store history for the one-voter fresh-write control, populated at apply.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct FreshLeaseTrace {
+	pub(crate) original: crate::consensus::decisions::ParentKey,
+	pub(crate) grants: std::sync::Mutex<Vec<crate::schema::LeaseDescriptor>>,
+}
+
+#[cfg(test)]
+impl WendelonStateMachine {
+	pub(crate) fn trace_fresh_leases(&self, original: crate::consensus::decisions::ParentKey) {
+		self.snapshot_runtime
+			.fresh_lease_trace
+			.set(FreshLeaseTrace {
+				original,
+				grants: Default::default(),
+			})
+			.expect("one fresh identity per store");
+	}
+	pub(crate) fn fresh_lease_trace(&self) -> Option<&FreshLeaseTrace> {
+		self.snapshot_runtime.fresh_lease_trace.get()
+	}
 }
 
 impl SnapshotRuntime {
@@ -4361,6 +4387,8 @@ impl SnapshotRuntime {
 			after_joint_membership: Arc::new(std::sync::Mutex::new(None)),
 			#[cfg(test)]
 			before_lease_batch_apply: Arc::new(std::sync::Mutex::new(None)),
+			#[cfg(test)]
+			fresh_lease_trace: Default::default(),
 		}
 	}
 
@@ -5695,6 +5723,26 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 					apply_entry_to_state(&mut guard.state, &entry).map_err(|unknown| {
 						StorageIOError::write_state_machine(AnyError::error(unknown.to_string()))
 					})?;
+				#[cfg(test)]
+				if let EntryPayload::Normal(WendelonRequest::AcquireLeases(batch)) = &entry.payload
+					&& let Some(trace) = self.fresh_lease_trace()
+					&& let WendelonResponse::LeaseResults(results) = &resp
+				{
+					for (grant, result) in batch.grants().iter().zip(results.results()) {
+						if result.granted {
+							let lease = grant.lease;
+							trace.grants.lock().unwrap().push(lease);
+							eprintln!(
+								"fresh lease apply original={:?} log={} stamp={} start={} expiry={}",
+								trace.original,
+								entry.log_id.index,
+								batch.stamp_ms(),
+								lease.lease_start.physical_ms,
+								lease.lease_expiry.physical_ms
+							);
+						}
+					}
+				}
 				#[cfg(test)]
 				if let EntryPayload::Membership(membership) = &entry.payload
 					&& membership.get_joint_config().len() > 1

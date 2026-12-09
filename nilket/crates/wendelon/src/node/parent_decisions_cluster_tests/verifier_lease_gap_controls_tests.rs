@@ -36,7 +36,9 @@ async fn require_no_verifier_copy(node: &WendelonNode, reservation: u64) {
 }
 
 async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_fresh: bool) {
-	let (_dir, node, descriptor) = store().await;
+	let mut configured_ttl = Duration::ZERO;
+	let (_dir, mut node, descriptor) =
+		store_with(|cfg| configured_ttl = cfg.data_ring_lease_ttl).await;
 	stop_test_task(&node.handles.lease_manager).await;
 	stop_test_task(node.handles.decision_maintenance.as_ref().unwrap()).await;
 	manual_grant(&node).await;
@@ -215,17 +217,148 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 			let (grant, _, _) = applied_test_lease(&node).await;
 			wait_for_lease_clock(&node, grant.lease_expiry.physical_ms + 1).await;
 		}
-		manual_grant(&node).await;
-		let (lease, _, floor) = applied_test_lease(&node).await;
+		node.state_machine.trace_fresh_leases(key);
+		let previous = applied_test_lease(&node).await.0;
+		let timing = DataRingLeaseTiming::try_from_duration(configured_ttl).unwrap();
+		node.handles.lease_manager = node.data_server.clone().spawn_lease_manager(
+			node.ring.clone(),
+			node.clock.clone(),
+			node.epoch_tx.subscribe(),
+			timing.renew_interval(),
+			timing.ttl_millis(),
+		);
+		let _abort_on_unwind = AbortRenewal(node.handles.lease_manager.abort_handle());
+		tokio::time::timeout(BOUND, async {
+			loop {
+				let (grant, _, floor) = applied_test_lease(&node).await;
+				let now = node.clock.now_ms();
+				if grant.lease_expiry > previous.lease_expiry
+					&& now > floor && grant.lease_start.physical_ms <= now
+					&& now < grant.lease_expiry.physical_ms
+				{
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("fresh setup: manager did not establish a serving grant");
+		let (lease, generation, floor) = applied_test_lease(&node).await;
 		wait_for_lease_clock(&node, floor + 1).await;
 		let now = node.clock.now_ms();
 		assert!(lease.lease_start.physical_ms <= now && now < lease.lease_expiry.physical_ms);
 		let fresh = write_meta(&descriptor, 4096, uuid_v7());
 		let fresh_key = key_of(&descriptor, &fresh);
 		let watermark = trace.snapshot().recorded;
-		let committed = write_after_reserve_gap(&node.data_server, fresh_key, fresh, batch).await;
+		eprintln!(
+			"fresh start original={key:?} fresh={fresh_key:?} now={} floor={floor} generation={generation} start={} expiry={}",
+			node.clock.now_ms(),
+			lease.lease_start.physical_ms,
+			lease.lease_expiry.physical_ms
+		);
+		let write = write_after_reserve_gap(&node.data_server, fresh_key, fresh, batch);
+		let (committed, held_reservation) = if expire_before_fresh {
+			let (reached, release) = node
+				.data_server
+				.pause_coordinator_for_test(PauseStage::AfterReserve);
+			let release = ReleasePause(release);
+			let (answer, reservation) = tokio::join!(write, async {
+				super::super::write_deadline::until_reached("fresh reservation", &reached).await;
+				let held = parent(&node, fresh_key).await;
+				assert_eq!(held.status, ParentStatus::Reserved);
+				let (original, at_generation, at_floor) = applied_test_lease(&node).await;
+				assert_eq!(held.claim.children[0].lineage.generation, at_generation);
+				assert_eq!(at_generation, generation);
+				eprintln!(
+					"fresh reserved key={fresh_key:?} rsv={} now={} generation={at_generation} floor={at_floor} start={} expiry={}",
+					held.rsv,
+					node.clock.now_ms(),
+					original.lease_start.physical_ms,
+					original.lease_expiry.physical_ms
+				);
+				wait_for_lease_clock(&node, original.lease_expiry.physical_ms + 1).await;
+				let (current, current_generation, _) = applied_test_lease(&node).await;
+				assert_eq!(
+					current_generation, at_generation,
+					"fresh setup: lineage changed under hold"
+				);
+				let now = node.clock.now_ms();
+				assert!(
+					current.lease_start.physical_ms <= now
+						&& now < current.lease_expiry.physical_ms,
+					"fresh setup: no covering renewal at release"
+				);
+				let history = node
+					.state_machine
+					.fresh_lease_trace()
+					.unwrap()
+					.grants
+					.lock()
+					.unwrap();
+				let start = history
+					.iter()
+					.position(|g| *g == original)
+					.expect("reserved descriptor was observed at apply");
+				let end = history
+					.iter()
+					.rposition(|g| *g == current)
+					.expect("release descriptor was observed at apply");
+				assert!(
+					end > start
+						&& history[start..=end]
+							.windows(2)
+							.all(|pair| pair[1].lease_start < pair[0].lease_expiry
+								&& pair[1].lease_expiry >= pair[0].lease_expiry),
+					"fresh setup: renewal chain did not cover reservation"
+				);
+				eprintln!(
+					"fresh release key={fresh_key:?} rsv={} now={} expiry={}",
+					held.rsv,
+					node.clock.now_ms(),
+					current.lease_expiry.physical_ms
+				);
+				drop(release);
+				held.rsv
+			});
+			(answer, Some(reservation))
+		} else {
+			(write.await, None)
+		};
+		eprintln!(
+			"fresh completed key={fresh_key:?} now={} status={:?}",
+			node.clock.now_ms(),
+			committed.write.status
+		);
+		if let Some(rsv) = held_reservation {
+			let recorded = parent(&node, fresh_key).await;
+			if committed.write.status == WriteStatus::WRITE_REFUSED {
+				eprintln!(
+					"fresh refused key={fresh_key:?} held_rsv={rsv} recorded_rsv={} status={:?}",
+					recorded.rsv, recorded.status
+				);
+			}
+			assert_eq!(recorded.rsv, rsv);
+		}
 		if expire_before_fresh && committed.write.status == WriteStatus::WRITE_STALLED {
-			let stalled = answered_stall(&trace.snapshot(), watermark, fresh, committed);
+			let snapshot = trace.snapshot();
+			let stalled = answered_stall(&snapshot, watermark, fresh, committed);
+			let evidence = snapshot
+				.records
+				.iter()
+				.zip(snapshot.leases)
+				.find(|(row, _)| row.seq == stalled.seq)
+				.and_then(|(_, ev)| ev)
+				.expect("fresh keyed holder capture");
+			eprintln!(
+				"fresh refusal key={fresh_key:?} rsv={held_reservation:?} holder_now={} evidence={evidence:?}",
+				evidence.now_ms
+			);
+			assert!(evidence.hint_matches && !evidence.truncated);
+			assert_eq!(evidence.class, RowClass::Expired);
+			assert!(evidence.rows.iter().flatten().any(|row| row.covered
+				&& row.digest == descriptor_digest(&lease)
+				&& evidence.now_ms >= row.expiry.physical_ms));
+
 			assert_eq!(stalled.site, StallSite::Finalize);
 			assert_eq!(
 				stalled.answer.decision,
@@ -342,3 +475,10 @@ fn verifier_requires_a_fresh_unambiguous_stall_record() {
 
 #[path = "lease_budget/tests.rs"]
 mod lease_budget;
+
+struct AbortRenewal(tokio::task::AbortHandle);
+impl Drop for AbortRenewal {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}

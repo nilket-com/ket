@@ -2620,6 +2620,21 @@ impl WendelonDataServer {
 						leases.push((lease.range_start, lease.range_end, lease.epoch));
 					}
 				}
+				#[cfg(test)]
+				if let Some(run) = state_machine.fresh_lease_trace() {
+					for row in capture.rows.iter().flatten() {
+						eprintln!(
+							"fresh holder read original={:?} cutoff={} now={} target={target:?} start={} expiry={} live={} verification={:?}",
+							run.original,
+							capture.cutoff,
+							capture.now_ms,
+							row.lease.lease_start.physical_ms,
+							row.lease.lease_expiry.physical_ms,
+							row.filter_live,
+							row.verify
+						);
+					}
+				}
 				(leases, capture)
 			})
 		})
