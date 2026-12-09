@@ -14,7 +14,10 @@ The cut is every member of the swap's joint configuration other than the leader.
 
 ## Deterministic controls
 
-- **RED.** On the plan parent plus the coverage check alone (the original cut), the check fails deterministically, naming `ALLOCATED_BASE` as an uncut joint member. Credit only that panic at the check, with the joint entry's log ID.
+The post-gate fixes qualify together, in one combined build. So the RED for this fixture runs in the same binary as the GREEN, against the cut this ADR replaces, rather than on a separate parent build. The cut is built by `swap_cut(leader)`. The coverage check is the pure function `uncut_joint_members(cut, joint voter sets, leader)`, which returns the symmetric difference between the cut and the joint members other than the leader. The live test asserts it is empty.
+
+- **RED.** A unit test builds the original cut (the full members other than the leader) for every leader and replaced-voter pair the control can choose. It requires the check to return exactly `[ALLOCATED_BASE]`. It passes only if the check catches the defect gate r3 exposed.
+- **Unit GREEN.** For the same pairs, `swap_cut` leaves nothing uncut.
 - **GREEN.** With the corrected cut, the coverage check passes and the test completes: both members at or before the joint entry, the resumed swap Done with `r_new = ALLOCATED_BASE`, the target membership after the joint entry, and the replacement caught up.
 - **Loaded smoke.** The failure appeared only under load, so the GREEN binary runs one 12-process concurrent wave of this test under the lapse smoke's envelope (eight pinned load workers, CPUs 0–11). Require 12/12 passes, with no abort or panic. One wave, no retry.
 

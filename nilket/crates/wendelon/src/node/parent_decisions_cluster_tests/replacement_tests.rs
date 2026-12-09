@@ -340,6 +340,39 @@ async fn a_lost_follower_is_replaced_by_a_new_control_only_instance() {
 	}
 }
 
+/// Wendelon ADR 0150: the failed leader's cut in the swap control. It is every
+/// other member of the swap's joint configuration: the full members other than
+/// the leader, and the replacement, which joins as `ALLOCATED_BASE`.
+fn swap_cut(leader: u32) -> Vec<crate::schema::NodeId> {
+	NODES
+		.into_iter()
+		.filter(|id| *id != leader)
+		.chain([ALLOCATED_BASE])
+		.map(|id| crate::schema::NodeId { id, _reserved: 0 })
+		.collect()
+}
+
+/// Wendelon ADR 0150: the members of a joint configuration's voter sets, other
+/// than the leader, that `cut` leaves out, and any node it cuts that is not one
+/// of them. Empty when the cut is exactly the other joint members.
+fn uncut_joint_members(
+	cut: &[crate::schema::NodeId],
+	sets: &[std::collections::BTreeSet<u32>],
+	leader: u32,
+) -> Vec<u32> {
+	let members: std::collections::BTreeSet<u32> = sets
+		.iter()
+		.flatten()
+		.copied()
+		.filter(|id| *id != leader)
+		.collect();
+	let cut: std::collections::BTreeSet<u32> = cut.iter().map(|node| node.id).collect();
+	members.symmetric_difference(&cut).copied().collect()
+}
+
+#[path = "replacement_cut/tests.rs"]
+mod cut;
+
 /// Control 6: the leader commits the swap's joint configuration and fails
 /// before it proposes the uniform one. As it applies the joint configuration
 /// it is cut off from the other members and its next append fails, poisoning
@@ -361,11 +394,7 @@ async fn a_swap_stopped_after_its_joint_configuration_resumes_to_its_target() {
 	// Armed before anything can reach a joint configuration: at the leader's
 	// next one, it is cut off and its log poisoned, so its uniform step is
 	// neither appended nor sent.
-	let cut: Vec<crate::schema::NodeId> = NODES
-		.into_iter()
-		.filter(|id| *id != leader)
-		.map(|id| crate::schema::NodeId { id, _reserved: 0 })
-		.collect();
+	let cut = swap_cut(leader);
 	let leader_id = crate::schema::NodeId {
 		id: leader,
 		_reserved: 0,
@@ -413,6 +442,30 @@ async fn a_swap_stopped_after_its_joint_configuration_resumes_to_its_target() {
 		.await
 		.expect("the swap reached its joint configuration at the armed leader")
 		.unwrap();
+	// Wendelon ADR 0150: the cut is a checked precondition, not a race outcome. It is
+	// every member of the joint configuration the leader applied, other than the leader.
+	let applied = cluster
+		.node(leader)
+		.state_machine
+		.state_snapshot()
+		.await
+		.last_membership;
+	assert_eq!(
+		*applied.log_id(),
+		Some(joint),
+		"the leader's applied membership is the joint entry"
+	);
+	let sets = applied.membership().get_joint_config();
+	assert_eq!(
+		sets.len(),
+		2,
+		"the joint entry has both voter sets: {sets:?}"
+	);
+	assert_eq!(
+		uncut_joint_members(&cut, sets, leader),
+		Vec::<u32>::new(),
+		"the cut leaves joint members out at {joint:?}"
+	);
 	// The failed leader is closed (its close may report the poisoned log) and
 	// comes back on its own store: the failure was one write, not its disk.
 	let _ = cluster.close_with_result(leader).await;
