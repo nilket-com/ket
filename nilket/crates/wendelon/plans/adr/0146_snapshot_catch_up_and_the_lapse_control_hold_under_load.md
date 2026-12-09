@@ -64,3 +64,11 @@ Diagnostics. Print keyed, timestamped stderr records for applied floor, grant st
 Loaded smoke. One concurrent wave on the GREEN binary: 12 isolated instances of the named expiry-before-fresh test, one execution per process, private temp directories, all within the single shared S1f CPU/memory quota on CPUs 0–11 with eight yes workers on 0–7. Prebuild once. Verify all 12 test lifetimes overlapped and worker coverage spanned the wave. A shortfall is an invalid load setup. Require all 12 exact results PASS with fresh-identity commit and renewal evidence, no aborts or retries; preserve all logs on failure. This targets LeaseMissing at finalize under concurrent dense writes. It samples contention without claiming to reproduce the full gate's workload mix.
 
 Sequence. Review the plan and control delta, build both trees, run one unloaded RED/GREEN pair, then vote on the focused loaded smoke. Only after successful qualification propose the signed combined revision and a fresh full S1f packet. Stack r2 is spent.
+
+### Source election after gate r4
+
+Gate r4 (receipt `bbcc15d5766e`) timed out waiting for both survivors to observe the requested source. The receipt contains no vote history. OpenRaft 0.9.24 starts a new term on an explicit election trigger, even if the requester is already a candidate. A grant for the earlier term can no longer elect it.
+
+Poll the requested core's role and vote. Request an election at most once per observed follower vote. A candidate relies on Raft's election timer for failed rounds. Retain the existing deadline, survivor agreement, marker and snapshot-install checks. Record survivor views on deadline.
+
+In a two-survivor control, disable automatic elections on both members and block their route in both directions. Observe a failed vote RPC to the live peer for the exact candidate vote. Drive the fixture poll once, then read the core state behind a barrier. RED requires the poll to advance the same candidate's term. GREEN requires the vote to remain identical. Heal the route and enable automatic elections on the source alone; without another fixture nudge, both survivors must observe the source's later committed vote. The test holds no vote RPC across controller work. It does not establish the cause of the historical timeout.
