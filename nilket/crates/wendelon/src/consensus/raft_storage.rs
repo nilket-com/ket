@@ -5734,13 +5734,13 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 			}
 			matched.and_then(|index| Some((armed.take()?, index)))
 		};
+		#[cfg(test)]
+		if let Some((observation, index)) = &observed {
+			observation.sequence.record(
+				crate::network::data_server::row_work_pause::Event::Attempt(*index),
+			);
+		}
 		let pending_checkpoint = {
-			#[cfg(test)]
-			if let Some((observation, index)) = &observed {
-				observation.sequence.record(
-					crate::network::data_server::row_work_pause::Event::Attempt(*index),
-				);
-			}
 			let mut guard = self.inner.write().await;
 			#[cfg(test)]
 			if let Some((observation, index)) = &observed {

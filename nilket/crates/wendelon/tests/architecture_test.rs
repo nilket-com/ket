@@ -9497,6 +9497,9 @@ fn adr077_data_server_source_concatenates_submodules() {
 			"reader.rs",
 			"repair.rs",
 			"replica_routing.rs",
+			// Wendelon ADR 0149: the `cfg(test)` pause seam its contention controls arm
+			// at child admission and claim construction. Not production source.
+			"row_work_pause.rs",
 			// ADR 0089's per-request scan accounting: the decode audit that makes
 			// read amortization checkable, the bounded cache that produces it, and
 			// the sampled phase trace that attributes what the amortization left
