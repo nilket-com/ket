@@ -109,3 +109,17 @@ Approve this plan before authoring the RED tests and GREEN implementation. Quali
 The loaded check is the ADR 0146 lapse smoke (`adr0146-lapse-smoke-r1`, unchanged), rerun on a stack carrying this ADR and the ADR 0146 amendment: the same 12-process wave, lease settings and 12/12 criterion. Its named target is a renewal lapse during dense planning. Each instance's stamp-to-read and read-to-next intervals are reported. A refused fresh write is reported with the recorded parent status, cause and deciding index for the fresh key and reservation. That is keyed to the fresh identity, and needs a print in ADR 0146's control, which is that ADR's change. A final record alone may not distinguish which command or branch concluded it, and the report says so. One wave, no automatic repeat.
 
 `db455f0a8b3b` stays sealed as the STOP that found this defect. ADR 0146's amendment, the combined stack, the next full S1f gate, Stack Product CI and publication each have separate votes.
+
+## Post-gate amendment: the architecture guards
+
+Gate `stack-s1f-0146-0149-r3` (receipt `bc1109569367`) failed two `wendelon::architecture_test` guards. One failure, the ADR 0077 manifest, comes from this ADR. Reviewing the other failure, whose cause is the ADR 0146 amendment's selector, found a second defect from this ADR: a guard that passed while checking the wrong code. The qualification above required the complete architecture checks, but the build and control packets ran only the library tests, so neither was caught before the gate.
+
+**The ADR 0077 manifest.** `adr077_data_server_source_concatenates_submodules` pins the production source files under `network/data_server/`. This ADR added `row_work_pause.rs`, the `cfg(test)` pause seam that the contention controls arm. Moving it under a `tests.rs` path would hide it from the crate-visible callers it serves. Instead, the manifest names it deliberately, with a comment that it is this ADR's test-only seam.
+
+**The apply-lock literal.** `snapshot_lease_writers_do_not_await_local_publication_locks` finds the apply's lock by the literal `let pending_checkpoint = {` immediately followed by `let mut guard = self.inner.write().await;`. On the base, that literal occurs twice: once for apply and once for install. This ADR put the `cfg(test)` `Attempt` record between the two lines, so only install's occurrence was left. The guard still passed, but it inspected install where it meant apply. The `Attempt` record moves to just before `let pending_checkpoint = {`. It is still recorded before the apply awaits the write guard, and only the block's opening lies between them. The literal is byte-identical to the base again. The guard's selector is hardened separately in the ADR 0146 amendment's change; this ADR does not depend on that.
+
+**Controls.**
+- **RED** on the implementation commit (`d31df799`): the manifest guard fails with exactly `row_work_pause.rs` added, and the apply literal occurs once.
+- **GREEN:** the full `wendelon::architecture_test` passes, the literal occurs twice, and `Attempt` still comes before `Acquired` in the GREEN contention controls at both sites.
+- The RED contention arm is unchanged, because its pauses and the `Attempt` placement relative to the lock are unchanged.
+- From now on, the combined-tree qualification runs the full `architecture_test` before an expensive gate.
