@@ -72,3 +72,17 @@ Gate r4 (receipt `bbcc15d5766e`) timed out waiting for both survivors to observe
 Poll the requested core's role and vote. Request an election at most once per observed follower vote. A candidate relies on Raft's election timer for failed rounds. Retain the existing deadline, survivor agreement, marker and snapshot-install checks. Record survivor views on deadline.
 
 In a two-survivor control, disable automatic elections on both members and block their route in both directions. Observe a failed vote RPC to the live peer for the exact candidate vote. Drive the fixture poll once, then read the core state behind a barrier. RED requires the poll to advance the same candidate's term. GREEN requires the vote to remain identical. Heal the route and enable automatic elections on the source alone; without another fixture nudge, both survivors must observe the source's later committed vote. The test holds no vote RPC across controller work. It does not establish the cause of the historical timeout.
+
+### Order original lease admission in all three dense lapse controls
+
+The r5 reservation landed 1,017 ms past the applied six-second grant. Reserve checks claim lineage and floor and records replicated time. Holder admission checks live lease authority. All three callers of `classify_dense_lease_lapse` need a reservation inside the original grant, regardless of time spent hashing. A grant at `VerifierBeforeReserve` could change the generation or floor after the claim is signed. The existing lineage-gap control exercises the resulting refusal.
+
+Hold the one-voter fixture wall clock before manual grant. Read the applied floor and step above it inside the original descriptor. In the same-generation arm, issue the twelve-second renewal inside that window, observe its held apply after Reserve, then move past the original expiry before releasing children. Release the held renewal only after holder refusal. In the other two arms, move past expiry after observing Reserve and before releasing children. Restore advancing time after the original write, before resume, adjudication or fresh-write measurement.
+
+Clock audit (source paths relative to src):
+
+- node.rs selects the configured TestTime clock and passes the node clock to the drift monitor. consensus/monitor.rs reads it for drift and requires two peer samples. This fixture starts one voter.
+- verifier_frames_tests.rs passes node.clock to refresh_leases_once. network/data_server/lease_batch.rs samples the injected clock. network/decision_proposals.rs uses decision_clock_now to stamp Reserve. consensus/decisions.rs records the maximum of that stamp and replicated decision time.
+- network/data_server/child_writes.rs samples the server clock for the traced holder lease read. wait_for_lease_clock polls node.clock. Each wall-time threshold inside the hold is advanced explicitly. Raft timers, the pre-Reserve sleep and operation deadlines run on monotonic time.
+
+Delay the signed claim in the expiry-before-fresh control by the applied TTL plus one millisecond on both trees. Credit RED only for the original reservation stamped at or past its applied expiry. GREEN requires an in-window original reservation, an expired-holder refusal and the existing successful fresh-write evidence with a covering renewal chain. Verify the same-generation and closing sibling outcomes on GREEN, then run twelve loaded instances of each of the three controls before the combined gate.
