@@ -40,11 +40,25 @@ pub(super) async fn prepare(cluster: &Cluster, at: u64) {
 	}
 }
 
+/// A candidate already has an election in flight. Raft's own election timer
+/// handles a lost round; fixture polling should never reset its term.
+async fn poll_source(raft: &WendelonRaft, last_nudge: &mut Option<openraft::Vote<u32>>) {
+	let (role, vote) = raft
+		.with_raft_state(|st| (st.server_state, *st.vote_ref()))
+		.await
+		.unwrap();
+	if role == openraft::ServerState::Follower && *last_nudge != Some(vote) {
+		*last_nudge = Some(vote);
+		raft.trigger().elect().await.unwrap();
+	}
+}
+
 /// Elect the surviving follower and verify both live voters see it as leader.
 pub(super) async fn elect_source(cluster: &Cluster, slot: u32) {
 	let raft = &cluster.node(slot).raft;
 	let elected = raft.metrics().borrow().id;
 	tokio::time::timeout(BOUND, async {
+		let mut last_nudge = None;
 		loop {
 			if cluster
 				.nodes
@@ -53,14 +67,17 @@ pub(super) async fn elect_source(cluster: &Cluster, slot: u32) {
 			{
 				break;
 			}
-			if raft.metrics().borrow().current_leader != Some(elected) {
-				raft.trigger().elect().await.unwrap();
-			}
+			poll_source(raft, &mut last_nudge).await;
 			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 		}
 	})
 	.await
-	.expect("surviving voters did not agree on the requested leader");
+	.unwrap_or_else(|_| {
+		panic!(
+			"surviving voters did not agree on source {elected}: {:?}",
+			super::setup_leadership::views(cluster)
+		)
+	});
 }
 
 // Delay delivery of one asynchronous purge request while leaving the Raft core free

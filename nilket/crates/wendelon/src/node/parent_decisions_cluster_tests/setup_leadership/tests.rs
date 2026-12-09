@@ -24,7 +24,10 @@ async fn guard_all<'a>(
 	Ok(guard)
 }
 
-async fn guard_members(cl: &Cluster, owner: Option<u32>) -> Result<ElectionGuard<'_>, String> {
+pub(super) async fn guard_members(
+	cl: &Cluster,
+	owner: Option<u32>,
+) -> Result<ElectionGuard<'_>, String> {
 	let members = move || {
 		cl.nodes
 			.iter()
