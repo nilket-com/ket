@@ -31,14 +31,45 @@ pub(crate) struct TestWallClock {
 }
 
 struct WallState {
+	held: bool,
 	offset_ms: u64,
 	last_ms: u64,
 }
 
+pub(crate) struct WallHold<'a>(&'a TestWallClock);
+
+impl WallHold<'_> {
+	pub(crate) fn move_to_at_least(&self, at: u64) {
+		let mut state = self.0.state.lock().unwrap();
+		state.last_ms = state.last_ms.max(at);
+	}
+}
+
+impl Drop for WallHold<'_> {
+	fn drop(&mut self) {
+		let mut state = self.0.state.lock().unwrap();
+		state.offset_ms = state
+			.offset_ms
+			.max(state.last_ms.saturating_sub(SystemClock.now_ms()));
+		state.held = false;
+	}
+}
+
 impl TestWallClock {
+	pub(crate) fn hold(&self) -> WallHold<'_> {
+		let mut state = self.state.lock().unwrap();
+		assert!(!state.held, "one clock hold per cluster");
+		state.last_ms = state
+			.last_ms
+			.max(SystemClock.now_ms().saturating_add(state.offset_ms));
+		state.held = true;
+		WallHold(self)
+	}
+
 	pub(crate) fn new() -> Arc<Self> {
 		Arc::new(Self {
 			state: Mutex::new(WallState {
+				held: false,
 				offset_ms: 0,
 				last_ms: 0,
 			}),
@@ -50,6 +81,7 @@ impl TestWallClock {
 	pub(crate) fn advance(&self, by_ms: u64) -> u64 {
 		assert!(by_ms > 0, "a step moves wall time forward");
 		let mut state = self.state.lock().unwrap();
+		assert!(!state.held, "advance the held clock through its guard");
 		let current = SystemClock
 			.now_ms()
 			.saturating_add(state.offset_ms)
@@ -69,6 +101,9 @@ impl TestWallClock {
 impl PhysicalClock for TestWallClock {
 	fn now_ms(&self) -> u64 {
 		let mut state = self.state.lock().unwrap();
+		if state.held {
+			return state.last_ms;
+		}
 		let reading = SystemClock
 			.now_ms()
 			.saturating_add(state.offset_ms)

@@ -36,12 +36,22 @@ async fn require_no_verifier_copy(node: &WendelonNode, reservation: u64) {
 }
 
 async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_fresh: bool) {
+	let time = crate::node::test_time::TestTime::new();
 	let mut configured_ttl = Duration::ZERO;
-	let (_dir, mut node, descriptor) =
-		store_with(|cfg| configured_ttl = cfg.data_ring_lease_ttl).await;
+	let (_dir, mut node, descriptor) = store_with(|cfg| {
+		configured_ttl = cfg.data_ring_lease_ttl;
+		cfg.test_time = Some(time.clone());
+	})
+	.await;
 	stop_test_task(&node.handles.lease_manager).await;
 	stop_test_task(node.handles.decision_maintenance.as_ref().unwrap()).await;
 
+	let admission = expire_before_fresh.then(|| {
+		let (reached, release) = node
+			.data_server
+			.pause_coordinator_for_test(PauseStage::VerifierBeforeReserve);
+		(reached, ReleasePause(release))
+	});
 	let stage = if renew_same_generation {
 		PauseStage::BeforeChildren
 	} else {
@@ -60,13 +70,23 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 	let watermark = trace.snapshot().recorded;
 	crate::storage::manager::verifier_calls::watch(node.slab.verifier_frame_allowance());
 
+	let held = time.clock.hold();
 	manual_grant(&node).await;
 	let (lease, generation, floor) = applied_test_lease(&node).await;
+	held.move_to_at_least(floor + 1);
+	assert!(node.clock.now_ms() < lease.lease_expiry.physical_ms);
 	wait_for_lease_clock(&node, floor + 1).await;
 
 	let (first, record) = tokio::join!(
 		write_after_reserve_gap(&node.data_server, key, meta, batch.clone()),
 		async {
+			if let Some((reached, release)) = admission {
+				super::super::write_deadline::until_reached("original claim signed", &reached)
+					.await;
+				let ttl = lease.lease_expiry.physical_ms - lease.lease_start.physical_ms;
+				tokio::time::sleep(Duration::from_millis(ttl + 1)).await;
+				drop(release);
+			}
 			super::super::write_deadline::until_reached("verifier parent Reserved", &reserved)
 				.await;
 			let record = parent(&node, key).await;
@@ -111,6 +131,7 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 							record.rsv
 						);
 						assert!(node.clock.now_ms() < lease.lease_expiry.physical_ms);
+						held.move_to_at_least(lease.lease_expiry.physical_ms + 1);
 						wait_for_lease_clock(&node, lease.lease_expiry.physical_ms + 1).await;
 						drop(send_children);
 						super::super::write_deadline::until_reached(
@@ -127,6 +148,7 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 				assert!(renewed.lease_start < lease.lease_expiry);
 				assert!(renewed.lease_expiry > lease.lease_expiry);
 			} else {
+				held.move_to_at_least(lease.lease_expiry.physical_ms + 1);
 				wait_for_lease_clock(&node, lease.lease_expiry.physical_ms + 1).await;
 				drop(send_children);
 				super::super::write_deadline::until_reached(
@@ -139,6 +161,7 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 			record
 		},
 	);
+	drop(held);
 	let snapshot = trace.snapshot();
 	let stalled = answered_stall(&snapshot, watermark, meta, first);
 	assert_eq!(stalled.site, StallSite::Finalize);
