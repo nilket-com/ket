@@ -2024,7 +2024,7 @@ fn position_of(n: u8) -> u64 {
 }
 
 /// A matched delete of row `n` above a winner at `winner_ms`.
-fn delete_claim(state: &SmState, sequence_no: u64, n: u8, winner_ms: u64) -> Claim {
+pub(crate) fn delete_claim(state: &SmState, sequence_no: u64, n: u8, winner_ms: u64) -> Claim {
 	let request = delete_request(n);
 	let position = position_of(n);
 	Claim {

@@ -12,7 +12,7 @@
 
 use super::child_writes::{
 	ChildAuthority, ChildRefusal, ChildRole, ChildWriteMeta, MAX_CHILD_META_BYTES,
-	MAX_CHILD_ROWS_BYTES, persist_locked, plan_child_keyed, stored_row_projected,
+	MAX_CHILD_ROWS_BYTES, child_facts, persist_locked, plan_child_rows, stored_row_projected,
 	verify_owned_rows,
 };
 use super::*;
@@ -466,20 +466,18 @@ pub(crate) async fn repair_child_in(
 		// Wendelon ADR 0108 D5: the index admission guard is taken after the
 		// fetch and before the plan reads its descriptors; a failed plan drops
 		// it before the next source is asked.
-		let plan =
-			super::child_writes::AdmittedPlan::admit(&ctx.slab, &ctx.state_machine, move |state| {
-				plan_child_keyed(
-					state,
-					local,
-					source,
-					ChildRole::Repair,
-					&write,
-					batch,
-					given,
-					|_, _| false,
-				)
-			})
-			.await;
+		// Wendelon ADR 0149: the rows are planned with the state guard released.
+		let plan = super::child_writes::AdmittedPlan::admit(
+			&ctx.slab,
+			&ctx.state_machine,
+			|state| {
+				child_facts(state, local, source, ChildRole::Repair, &write, |_, _| {
+					false
+				})
+			},
+			move |facts| plan_child_rows(facts, local, batch, given),
+		)
+		.await;
 		let plan = match plan {
 			Ok(plan) if ctx.index_buffers => plan,
 			Ok(plan) => plan.without_index_buffers(),

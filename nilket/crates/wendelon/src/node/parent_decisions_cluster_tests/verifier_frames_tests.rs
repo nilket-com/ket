@@ -680,6 +680,8 @@ async fn stop_test_task(task: &tokio::task::JoinHandle<()>) {
 
 #[path = "verifier_lease_gap_controls_tests.rs"]
 mod lease_gap_controls;
+#[path = "row_work_lock/tests.rs"]
+mod row_work_lock;
 
 /// A write has selected a live lineage. A real same-store grant after expiration closes it
 /// before Reserve: the fixture can recover only by submitting the same write identity again.

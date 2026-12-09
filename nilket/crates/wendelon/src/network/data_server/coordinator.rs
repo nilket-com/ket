@@ -196,6 +196,9 @@ impl From<Settled> for ClaimStop {
 /// Builds a claim for a fresh parent, or says why this node cannot. Rows are
 /// grouped by the replica segment holding their position, each group a child
 /// of its lineage. Which rows each child carries is `rows_of_claim`'s to say.
+/// In one call, for tests; the coordinator reads [`claim_facts`] under the state
+/// guard and runs [`build_claim_rows`] after it (Wendelon ADR 0149).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_claim(
 	state: &SmState,
@@ -207,6 +210,46 @@ pub(super) fn build_claim(
 	positions: &[u64],
 	commit_hlc: HybridTimestamp,
 ) -> Result<Claim, ClaimStop> {
+	let facts = claim_facts(state, local, key, positions)?;
+	build_claim_rows(facts, key, request_digest, descriptor, batch, commit_hlc)
+}
+
+/// Wendelon ADR 0149: one child group's applied-state facts, owned.
+#[derive(Clone, Debug)]
+struct GroupFacts {
+	rows: Vec<u32>,
+	low: u64,
+	high: u64,
+	lineage: LineageRef,
+	holder: Signer,
+	plan: Vec<Signer>,
+}
+
+/// Wendelon ADR 0149: what `build_claim` reads from applied state, owned, so its rows are
+/// hashed after the state guard is released. The groups whose facts passed, in segment
+/// order, then the first group's facts failure, if any; no group after it is read.
+#[derive(Clone, Debug)]
+pub(super) struct ClaimFacts {
+	first: u64,
+	groups: Vec<GroupFacts>,
+	stop: Option<ClaimStop>,
+	/// The store that read them, for the row-work pause.
+	#[cfg(test)]
+	node: u32,
+	/// The applied leases and index the verifier fixture's witness compares, from this read.
+	#[cfg(test)]
+	seen: crate::consensus::decisions::verifier_reserve_witness::Seen,
+}
+
+/// The applied-state half of `build_claim`, under the state guard: the first lineage, the
+/// epoch, the tenant, the ring's segments, then per group in segment order its lineage and
+/// its replica plan, stopping at the first group that fails.
+pub(super) fn claim_facts(
+	state: &SmState,
+	local: Signer,
+	key: ParentKey,
+	positions: &[u64],
+) -> Result<ClaimFacts, ClaimStop> {
 	use super::write_stall_trace::ClaimCheck as Check;
 	let stalled = ClaimStop::Stalled;
 	let refused = || ClaimStop::Settled(Settled::Refused(WriteStatus::INTERNAL_ERROR));
@@ -248,8 +291,8 @@ pub(super) fn build_claim(
 			.ok_or(stalled(Check::Segment))?;
 		groups.entry(segment.start).or_default().push(row as u32);
 	}
-	let mut children = Vec::with_capacity(groups.len());
-	let mut coordinator = None;
+	let mut passed = Vec::with_capacity(groups.len());
+	let mut stop = None;
 	for (segment_start, rows) in groups {
 		let segment = segments
 			.iter()
@@ -265,7 +308,10 @@ pub(super) fn build_claim(
 			.map(|row| positions[*row as usize])
 			.max()
 			.expect("a non-empty group");
-		let (lineage_start, lineage) = lineage_at(low).ok_or(stalled(Check::ChildLineage))?;
+		let Some((lineage_start, lineage)) = lineage_at(low) else {
+			stop = Some(stalled(Check::ChildLineage));
+			break;
+		};
 		let current = |node: u32| {
 			state
 				.incarnations
@@ -273,15 +319,71 @@ pub(super) fn build_claim(
 				.and_then(|registry| registry.current)
 				.map(|incarnation| Signer { node, incarnation })
 		};
-		let plan = segment
+		let Some(plan) = segment
 			.replicas
 			.iter()
 			.map(|node| current(node.id))
 			.collect::<Option<Vec<_>>>()
-			.ok_or(stalled(Check::Plan))?;
+		else {
+			stop = Some(stalled(Check::Plan));
+			break;
+		};
+		passed.push(GroupFacts {
+			rows,
+			low,
+			high,
+			lineage: LineageRef {
+				range_start: lineage_start,
+				generation: lineage.generation,
+			},
+			holder: Signer {
+				node: lineage.holder.id,
+				incarnation: lineage.incarnation,
+			},
+			plan,
+		});
+	}
+	Ok(ClaimFacts {
+		first,
+		#[cfg(test)]
+		node: local.node,
+		#[cfg(test)]
+		seen: crate::consensus::decisions::verifier_reserve_witness::seen(
+			state,
+			passed.iter().map(|group| group.lineage.range_start),
+		),
+		groups: passed,
+		stop,
+	})
+}
+
+/// The row half of `build_claim`, on owned facts and after the state guard: each passed
+/// group's rows are selected and hashed in segment order. A hashing error in an earlier group
+/// is returned before a later group's facts failure, as when both were read in one pass; the
+/// coordinator check runs last.
+pub(super) fn build_claim_rows(
+	facts: ClaimFacts,
+	key: ParentKey,
+	request_digest: [u8; 32],
+	descriptor: &TableSchemaDescriptor,
+	batch: &RecordBatch,
+	commit_hlc: HybridTimestamp,
+) -> Result<Claim, ClaimStop> {
+	use super::write_stall_trace::ClaimCheck as Check;
+	let stalled = ClaimStop::Stalled;
+	let mut children = Vec::with_capacity(facts.groups.len());
+	let mut coordinator = None;
+	for group in facts.groups {
+		// Wendelon ADR 0149: this child's row work begins here.
+		#[cfg(test)]
+		super::row_work_pause::reached(
+			super::row_work_pause::Site::ClaimConstruction,
+			facts.node,
+			key,
+		);
 		let sub = arrow::compute::take_record_batch(
 			batch,
-			&arrow::array::UInt32Array::from(rows.clone()),
+			&arrow::array::UInt32Array::from(group.rows.clone()),
 		)
 		.map_err(|_| Settled::Refused(WriteStatus::INTERNAL_ERROR))?;
 		let request = child_request_meta(
@@ -297,34 +399,31 @@ pub(super) fn build_claim(
 			&sub,
 			descriptor,
 			commit_hlc,
-			super::child_writes::RowKeys::of_request(descriptor, &rows),
+			super::child_writes::RowKeys::of_request(descriptor, &group.rows),
 		)
 		.map_err(|_| Settled::Refused(WriteStatus::INTERNAL_ERROR))?;
-		if rows.contains(&0) {
+		if group.rows.contains(&0) {
 			coordinator = Some(children.len() as u16);
 		}
 		children.push(ChildClaim {
-			range_start: low,
-			range_end: high,
-			lineage: LineageRef {
-				range_start: lineage_start,
-				generation: lineage.generation,
-			},
-			holder: Signer {
-				node: lineage.holder.id,
-				incarnation: lineage.incarnation,
-			},
-			plan,
+			range_start: group.low,
+			range_end: group.high,
+			lineage: group.lineage,
+			holder: group.holder,
+			plan: group.plan,
 			rows: manifest.len() as u32,
 			content: super::child_writes::manifest_content(&manifest),
 		});
+	}
+	if let Some(stop) = facts.stop {
+		return Err(stop);
 	}
 	Ok(Claim {
 		key,
 		request_digest,
 		commit_hlc,
 		coordinator: coordinator.ok_or(stalled(Check::Coordinator))?,
-		first_row_position: first,
+		first_row_position: facts.first,
 		children,
 		operation: crate::consensus::decisions::Operation::Write,
 	})
@@ -843,27 +942,29 @@ impl WendelonDataServer {
 					let commit_hlc = self.merge_commit_hlc(above_floor(meta.client_hlc, floor_ms));
 					let local = signer.signer;
 					let claim_descriptor = descriptor.clone();
-					let built = self
+					// Wendelon ADR 0149: the facts under the state guard, the rows after it.
+					let facts = self
 						.state_machine
-						.read_state(move |state| {
-							let built = build_claim(
-								state,
-								local,
-								key,
-								digest,
-								&claim_descriptor,
-								batch,
-								positions,
-								commit_hlc,
-							);
-							#[cfg(test)]
-							crate::consensus::decisions::verifier_reserve_witness::selected(
-								state,
-								built.as_ref().ok(),
-							);
-							built
-						})
+						.read_state(move |state| claim_facts(state, local, key, positions))
 						.await;
+					let built = facts.and_then(|facts| {
+						#[cfg(test)]
+						let seen = facts.seen.clone();
+						let built = build_claim_rows(
+							facts,
+							key,
+							digest,
+							&claim_descriptor,
+							batch,
+							commit_hlc,
+						);
+						#[cfg(test)]
+						crate::consensus::decisions::verifier_reserve_witness::selected(
+							&seen,
+							built.as_ref().ok(),
+						);
+						built
+					});
 					let built = match built {
 						Ok(built) => built,
 						// ADR 0729: no hint to a holder whose applied lease has
@@ -871,7 +972,7 @@ impl WendelonDataServer {
 						// renews or a replica takes over. Retryable, names no node.
 						Err(ClaimStop::Settled(Settled::Redirect(holder))) => {
 							// Re-read for this request's own range: the lineage may
-							// have moved since `build_claim` read it.
+							// have moved since `claim_facts` read it.
 							let Some(first) = positions.first().copied() else {
 								return attempt.stall(Site::ClaimNoPosition, || StallAnswer::STATE);
 							};

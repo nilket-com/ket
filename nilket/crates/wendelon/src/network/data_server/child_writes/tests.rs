@@ -1497,17 +1497,22 @@ async fn a_child_planned_before_an_index_is_not_lost_to_its_cut() {
 	let index = id_index(&r);
 	let table = r.descriptor.clone();
 	// The plan is admitted while no index exists: it carries no descriptor.
-	let planned = AdmittedPlan::admit(&slab, &machine, |state| {
-		plan_child(
-			state,
-			r.holder,
-			r.holder.node,
-			ChildRole::Holder,
-			&r.meta,
-			r.batch.clone(),
-			|_, _| true,
-		)
-	})
+	let planned = AdmittedPlan::admit(
+		&slab,
+		&machine,
+		|state| {
+			plan_child(
+				state,
+				r.holder,
+				r.holder.node,
+				ChildRole::Holder,
+				&r.meta,
+				r.batch.clone(),
+				|_, _| true,
+			)
+		},
+		Ok,
+	)
 	.await
 	.unwrap();
 	assert!(planned.plan().secondary_indexes.is_empty());
@@ -1610,17 +1615,22 @@ async fn a_cut_between_a_childs_append_and_its_index_entry_loses_no_row() {
 	)
 	.await
 	.unwrap();
-	let planned = AdmittedPlan::admit(&slab, &machine, |state| {
-		plan_child(
-			state,
-			r.holder,
-			r.holder.node,
-			ChildRole::Holder,
-			&r.meta,
-			r.batch.clone(),
-			|_, _| true,
-		)
-	})
+	let planned = AdmittedPlan::admit(
+		&slab,
+		&machine,
+		|state| {
+			plan_child(
+				state,
+				r.holder,
+				r.holder.node,
+				ChildRole::Holder,
+				&r.meta,
+				r.batch.clone(),
+				|_, _| true,
+			)
+		},
+		Ok,
+	)
 	.await
 	.unwrap();
 	assert_eq!(planned.plan().secondary_indexes, vec![index.clone()]);
@@ -1725,17 +1735,22 @@ async fn a_cancelled_child_write_keeps_the_cut_out_until_its_work_ends() {
 	)
 	.await
 	.unwrap();
-	let planned = AdmittedPlan::admit(&slab, &machine, |state| {
-		plan_child(
-			state,
-			r.holder,
-			r.holder.node,
-			ChildRole::Holder,
-			&r.meta,
-			r.batch.clone(),
-			|_, _| true,
-		)
-	})
+	let planned = AdmittedPlan::admit(
+		&slab,
+		&machine,
+		|state| {
+			plan_child(
+				state,
+				r.holder,
+				r.holder.node,
+				ChildRole::Holder,
+				&r.meta,
+				r.batch.clone(),
+				|_, _| true,
+			)
+		},
+		Ok,
+	)
 	.await
 	.unwrap();
 	let reached = Arc::new(tokio::sync::Notify::new());
@@ -2400,18 +2415,23 @@ mod holder_retirement_fence {
 		crate::consensus::decisions::Signed<crate::consensus::decisions::ChildAckBody>,
 		ChildRefusal,
 	> {
-		let planned = AdmittedPlan::admit(&h.slab, &h.machine, |state| {
-			plan_child_keyed(
-				state,
-				h.r.holder,
-				h.r.holder.node,
-				ChildRole::Holder,
-				&h.r.meta,
-				h.r.batch.clone(),
-				section(encode_ordinals(&[0, 1])),
-				|_, _| true,
-			)
-		})
+		let planned = AdmittedPlan::admit(
+			&h.slab,
+			&h.machine,
+			|state| {
+				plan_child_keyed(
+					state,
+					h.r.holder,
+					h.r.holder.node,
+					ChildRole::Holder,
+					&h.r.meta,
+					h.r.batch.clone(),
+					section(encode_ordinals(&[0, 1])),
+					|_, _| true,
+				)
+			},
+			Ok,
+		)
 		.await
 		.unwrap();
 		persist_child(
@@ -2638,18 +2658,23 @@ mod holder_retirement_fence {
 		crate::consensus::decisions::Signed<crate::consensus::decisions::ChildAckBody>,
 		ChildRefusal,
 	> {
-		let planned = AdmittedPlan::admit(&h.slab, &h.machine, |state| {
-			plan_child_keyed(
-				state,
-				h.r.holder,
-				h.r.holder.node,
-				ChildRole::Holder,
-				&h.r.meta,
-				h.r.batch.clone(),
-				section(encode_ordinals(&[0, 1])),
-				|_, _| true,
-			)
-		})
+		let planned = AdmittedPlan::admit(
+			&h.slab,
+			&h.machine,
+			|state| {
+				plan_child_keyed(
+					state,
+					h.r.holder,
+					h.r.holder.node,
+					ChildRole::Holder,
+					&h.r.meta,
+					h.r.batch.clone(),
+					section(encode_ordinals(&[0, 1])),
+					|_, _| true,
+				)
+			},
+			Ok,
+		)
 		.await
 		.unwrap();
 		persist_child_waiting(
@@ -3122,3 +3147,6 @@ mod verifier_semantics;
 
 #[path = "verifier_charge/tests.rs"]
 mod verifier_charge;
+
+#[path = "admission_split/tests.rs"]
+mod admission_split;

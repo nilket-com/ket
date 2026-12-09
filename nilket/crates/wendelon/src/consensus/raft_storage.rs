@@ -4330,6 +4330,21 @@ struct SnapshotRuntime {
 	before_lease_batch_apply: Arc<std::sync::Mutex<Option<LeaseApplyHold>>>,
 	#[cfg(test)]
 	fresh_lease_trace: Arc<std::sync::OnceLock<FreshLeaseTrace>>,
+	/// Wendelon ADR 0149: the next lease batch apply this store observes.
+	#[cfg(test)]
+	lease_apply_observed: Arc<std::sync::Mutex<Option<LeaseApplyObservation>>>,
+}
+
+/// Test-only (Wendelon ADR 0149): one store's next `AcquireLeases` entry granting the range at
+/// `range_start`, numbered on a control's sequence when its apply reaches the state write
+/// guard, holds it, and answers the entry. Other lease entries are recorded apart, never matched.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct LeaseApplyObservation {
+	pub(crate) range_start: u64,
+	pub(crate) sequence: Arc<crate::network::data_server::row_work_pause::Sequence>,
+	/// The observed entry's descriptors its apply granted, by its results.
+	pub(crate) grants: Arc<std::sync::Mutex<Vec<crate::schema::LeaseDescriptor>>>,
 }
 
 /// Test-only (DC-287 lease control): see [`WendelonStateMachine::hold_next_lease_batch_apply_for_test`].
@@ -4373,6 +4388,8 @@ impl SnapshotRuntime {
 			before_lease_batch_apply: Arc::new(std::sync::Mutex::new(None)),
 			#[cfg(test)]
 			fresh_lease_trace: Default::default(),
+			#[cfg(test)]
+			lease_apply_observed: Arc::new(std::sync::Mutex::new(None)),
 		}
 	}
 
@@ -5061,6 +5078,29 @@ impl WendelonStateMachine {
 		hold
 	}
 
+	/// Wendelon ADR 0149: numbers the apply of this store's next `AcquireLeases` entry granting
+	/// the range at `range_start` on `sequence`.
+	#[cfg(test)]
+	pub(crate) fn observe_next_lease_apply_for_test(
+		&self,
+		range_start: u64,
+		sequence: Arc<crate::network::data_server::row_work_pause::Sequence>,
+	) -> LeaseApplyObservation {
+		let observation = LeaseApplyObservation {
+			range_start,
+			sequence,
+			grants: Arc::default(),
+		};
+		*self.snapshot_runtime.lease_apply_observed.lock().unwrap() = Some(observation.clone());
+		observation
+	}
+
+	/// Wendelon ADR 0149: whether the state write guard could be taken now; nothing is held.
+	#[cfg(test)]
+	pub(crate) fn state_write_free_for_test(&self) -> bool {
+		self.inner.try_write().is_ok()
+	}
+
 	#[cfg(test)]
 	pub(crate) fn on_next_joint_membership_for_test(
 		&self,
@@ -5667,8 +5707,47 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 			}
 			entries
 		};
+		// Wendelon ADR 0149 (test-only): the observed lease batch's guard wait and answer.
+		#[cfg(test)]
+		let observed = {
+			use crate::network::data_server::row_work_pause::Event;
+			let mut armed = self.snapshot_runtime.lease_apply_observed.lock().unwrap();
+			let mut matched = None;
+			if let Some(observation) = armed.as_ref() {
+				for entry in &entries {
+					if let EntryPayload::Normal(WendelonRequest::AcquireLeases(batch)) =
+						&entry.payload
+					{
+						let grants_range = batch
+							.grants()
+							.iter()
+							.any(|grant| grant.lease.range_start == observation.range_start);
+						if matched.is_none() && grants_range {
+							matched = Some(entry.log_id.index);
+						} else {
+							observation
+								.sequence
+								.record(Event::OtherLeaseApply(entry.log_id.index));
+						}
+					}
+				}
+			}
+			matched.and_then(|index| Some((armed.take()?, index)))
+		};
 		let pending_checkpoint = {
+			#[cfg(test)]
+			if let Some((observation, index)) = &observed {
+				observation.sequence.record(
+					crate::network::data_server::row_work_pause::Event::Attempt(*index),
+				);
+			}
 			let mut guard = self.inner.write().await;
+			#[cfg(test)]
+			if let Some((observation, index)) = &observed {
+				observation
+					.sequence
+					.record(crate::network::data_server::row_work_pause::Event::Acquired(*index));
+			}
 			for entry in entries {
 				if guard.tier_revision == u64::MAX {
 					return Err(StorageIOError::write_state_machine(AnyError::error(
@@ -5741,6 +5820,33 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 							);
 						}
 					}
+				}
+				#[cfg(test)]
+				if let Some((observation, index)) = &observed
+					&& entry.log_id.index == *index
+					&& let EntryPayload::Normal(WendelonRequest::AcquireLeases(batch)) =
+						&entry.payload
+				{
+					// Only what this apply granted, by its own results.
+					let granted: Vec<u64> = match &resp {
+						WendelonResponse::LeaseResults(results) => results
+							.results()
+							.iter()
+							.filter(|result| result.granted)
+							.map(|result| result.range_start)
+							.collect(),
+						_ => Vec::new(),
+					};
+					observation.grants.lock().unwrap().extend(
+						batch
+							.grants()
+							.iter()
+							.map(|grant| grant.lease)
+							.filter(|lease| granted.contains(&lease.range_start)),
+					);
+					observation.sequence.record(
+						crate::network::data_server::row_work_pause::Event::Applied(*index),
+					);
 				}
 				#[cfg(test)]
 				if let EntryPayload::Membership(membership) = &entry.payload

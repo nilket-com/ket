@@ -461,15 +461,18 @@ pub(crate) struct AdmittedPlan {
 }
 
 impl AdmittedPlan {
-	/// Takes the guard, then reads the plan (with its descriptors) from
-	/// applied state.
-	pub(crate) async fn admit(
+	/// Takes the guard, then reads the plan's facts (with its descriptors) from
+	/// applied state, then, with the state guard released and the admission
+	/// guard still held, plans its rows from them (Wendelon ADR 0149).
+	pub(crate) async fn admit<Facts>(
 		slab: &SlabManager,
 		state_machine: &WendelonStateMachine,
-		plan: impl FnOnce(&SmState) -> Result<ChildPlan, ChildRefusal>,
+		facts: impl FnOnce(&SmState) -> Result<Facts, ChildRefusal>,
+		rows: impl FnOnce(Facts) -> Result<ChildPlan, ChildRefusal>,
 	) -> Result<Self, ChildRefusal> {
 		let admission = slab.acquire_secondary_index_admission_guard().await;
-		let plan = state_machine.read_state(plan).await?;
+		let facts = state_machine.read_state(facts).await?;
+		let plan = rows(facts)?;
 		Ok(Self { plan, admission })
 	}
 
@@ -560,7 +563,34 @@ pub(crate) fn plan_child_keyed(
 	given: GivenKeys,
 	lease_covers: impl Fn(u64, u64) -> bool,
 ) -> Result<ChildPlan, ChildRefusal> {
-	use crate::consensus::decisions::{ChildAckBody, lineage_is_open};
+	let facts = child_facts(state, local, sender, role, meta, lease_covers)?;
+	plan_child_rows(facts, local, batch, given)
+}
+
+/// Wendelon ADR 0149: what a child's admission reads from applied state, owned, so its rows
+/// are planned after the state guard is released.
+#[derive(Clone, Debug)]
+pub(crate) struct ChildFacts {
+	role: ChildRole,
+	meta: ChildWriteMeta,
+	claim: crate::consensus::decisions::Claim,
+	child: crate::consensus::decisions::ChildClaim,
+	descriptor: TableSchemaDescriptor,
+	secondary_indexes: Vec<SecondaryIndexDescriptor>,
+}
+
+/// The applied-state half of [`plan_child_keyed`]: the reservation and claim, the sender's
+/// recorded role, this store's place in the plan, the holder's lineage and lease, and the
+/// recorded descriptors, copied out. Run under the state guard; refuses as before.
+pub(crate) fn child_facts(
+	state: &SmState,
+	local: crate::consensus::decisions::Signer,
+	sender: u32,
+	role: ChildRole,
+	meta: &ChildWriteMeta,
+	lease_covers: impl Fn(u64, u64) -> bool,
+) -> Result<ChildFacts, ChildRefusal> {
+	use crate::consensus::decisions::lineage_is_open;
 	let decisions = state.decisions.as_ref().ok_or(ChildRefusal::ModeToday)?;
 	let body = decisions
 		.body(meta.rsv)
@@ -623,6 +653,48 @@ pub(crate) fn plan_child_keyed(
 	let descriptor =
 		recorded_table_descriptor(state, claim.key.tenant, table, meta.schema_generation)
 			.ok_or(ChildRefusal::SchemaUnknown)?;
+	// Read here, refused by nothing: the plan carries them as before.
+	let secondary_indexes = WendelonDataServer::secondary_index_admission_descriptors(
+		&state.secondary_indexes,
+		claim.key.tenant,
+		&descriptor,
+	);
+	Ok(ChildFacts {
+		role,
+		meta: meta.clone(),
+		claim: claim.clone(),
+		child: child.clone(),
+		descriptor,
+		secondary_indexes,
+	})
+}
+
+/// The row half of [`plan_child_keyed`], on owned facts and after the state guard: the rows
+/// are checked and hashed exactly as before, in the same order, and the plan assembled.
+pub(crate) fn plan_child_rows(
+	facts: ChildFacts,
+	local: crate::consensus::decisions::Signer,
+	batch: RecordBatch,
+	given: GivenKeys,
+) -> Result<ChildPlan, ChildRefusal> {
+	use crate::consensus::decisions::ChildAckBody;
+	let ChildFacts {
+		role,
+		meta,
+		claim,
+		child,
+		descriptor,
+		secondary_indexes,
+	} = facts;
+	let (meta, claim, child) = (&meta, &claim, &child);
+	let table = parent_table(claim.key.namespace);
+	// Wendelon ADR 0149: the child's row work begins here.
+	#[cfg(test)]
+	super::row_work_pause::reached(
+		super::row_work_pause::Site::ChildAdmission,
+		local.node,
+		claim.key,
+	);
 	// ADR 0699 S4b, wendelon ADR 0112: a delete child's versions are derived from
 	// the recorded claim; its payload only names its rows, which must be exactly
 	// the claim's matched rows in this child's range, in identity order.
@@ -713,11 +785,6 @@ pub(crate) fn plan_child_keyed(
 	if manifest.len() != child.rows as usize || manifest_content(&manifest) != child.content {
 		return Err(ChildRefusal::ContentMismatch);
 	}
-	let secondary_indexes = WendelonDataServer::secondary_index_admission_descriptors(
-		&state.secondary_indexes,
-		claim.key.tenant,
-		&descriptor,
-	);
 	Ok(ChildPlan {
 		intent: crate::storage::index::parent_intents::ParentIntent {
 			tenant: claim.key.tenant,
@@ -2713,7 +2780,8 @@ impl WendelonDataServer {
 		let capturing = lease_evidence.is_some();
 		let local = signer.signer;
 		let configured_window = self.decisions.retention_window_ms;
-		let plan = AdmittedPlan::admit(&self.slab, &self.state_machine, move |state| {
+		let written = &meta;
+		let facts = move |state: &SmState| {
 			// Wendelon ADR 0121 D1: a store whose configured window is not the bound
 			// one acknowledges nothing.
 			if let Err(reason) =
@@ -2725,27 +2793,20 @@ impl WendelonDataServer {
 				.epoch_history
 				.last_key_value()
 				.map(|(_, config)| config.epoch);
-			plan_child_keyed(
-				state,
-				local,
-				sender,
-				role,
-				&meta,
-				batch,
-				given,
-				|start, end| {
-					let covered = leases.iter().any(|(low, high, lease_epoch)| {
-						Some(*lease_epoch) == epoch && *low <= start && end <= *high
-					});
-					if !covered && capturing {
-						*refused_at.lock().unwrap_or_else(|e| e.into_inner()) =
-							Some(((start, end), epoch));
-					}
-					covered
-				},
-			)
-		})
-		.await;
+			child_facts(state, local, sender, role, written, |start, end| {
+				let covered = leases.iter().any(|(low, high, lease_epoch)| {
+					Some(*lease_epoch) == epoch && *low <= start && end <= *high
+				});
+				if !covered && capturing {
+					*refused_at.lock().unwrap_or_else(|e| e.into_inner()) =
+						Some(((start, end), epoch));
+				}
+				covered
+			})
+		};
+		// Wendelon ADR 0149: the rows are planned with the state guard released.
+		let rows = move |facts| plan_child_rows(facts, local, batch, given);
+		let plan = AdmittedPlan::admit(&self.slab, &self.state_machine, facts, rows).await;
 		let plan = match plan {
 			Err(ChildRefusal::LeaseMissing) => {
 				let checked = refused_check

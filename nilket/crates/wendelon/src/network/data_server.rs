@@ -221,6 +221,9 @@ pub(crate) mod child_writes;
 pub(crate) mod coordinator;
 pub(crate) mod lease_evidence;
 mod observation;
+// Wendelon ADR 0149: a pause in a dense write's row work, numbered with a lease apply.
+#[cfg(test)]
+pub(crate) mod row_work_pause;
 mod write_replication;
 pub(crate) mod write_stall_trace;
 #[cfg(test)]

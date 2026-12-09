@@ -192,8 +192,32 @@ pub(crate) fn watching_attempt() -> bool {
 	ATTEMPT.try_with(|_| ()).is_ok()
 }
 
-/// Under the same state read that chose the claim. The fixture has one child on one voter.
-pub(crate) fn selected(state: &SmState, claim: Option<&Claim>) {
+/// Wendelon ADR 0149: what [`selected`] compares, owned, from the state read that chose the
+/// claim's facts.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Seen {
+	leases: BTreeMap<u64, Option<Lease>>,
+	applied_index: Option<u64>,
+}
+
+/// Under the state read that chose the claim's facts: each selected lineage's applied lease,
+/// and the applied index. Nothing is read outside a watched attempt.
+pub(crate) fn seen(state: &SmState, lineages: impl IntoIterator<Item = u64>) -> Seen {
+	if !watching_attempt() {
+		return Seen::default();
+	}
+	Seen {
+		leases: lineages
+			.into_iter()
+			.map(|start| (start, Lease::applied(state, start)))
+			.collect(),
+		applied_index: state.last_applied_log_id.map(|applied| applied.index),
+	}
+}
+
+/// After the claim is assembled, against what its facts' state read saw. The fixture has one
+/// child on one voter.
+pub(crate) fn selected(seen: &Seen, claim: Option<&Claim>) {
 	let _ = ATTEMPT.try_with(|watched| {
 		let Some(claim) = claim.filter(|claim| claim.key == watched.key) else {
 			return;
@@ -201,10 +225,15 @@ pub(crate) fn selected(state: &SmState, claim: Option<&Claim>) {
 		let [child] = claim.children.as_slice() else {
 			return;
 		};
-		let Some(lease) = Lease::applied(state, child.lineage.range_start) else {
+		let Some(lease) = seen
+			.leases
+			.get(&child.lineage.range_start)
+			.copied()
+			.flatten()
+		else {
 			return;
 		};
-		let Some(applied) = state.last_applied_log_id else {
+		let Some(applied_index) = seen.applied_index else {
 			return;
 		};
 		if child.holder != lease.range.holder
@@ -219,7 +248,7 @@ pub(crate) fn selected(state: &SmState, claim: Option<&Claim>) {
 			.selected
 			.replace(Selected {
 				body: claim_digest(claim),
-				applied_index: applied.index,
+				applied_index,
 				lease,
 			})
 			.is_some();

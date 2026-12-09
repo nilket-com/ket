@@ -454,3 +454,6 @@ fn the_client_route_of_an_append_only_write_is_its_coordinators_row_zero_positio
 		assert_eq!(client.get(), coordinator, "operation {sequence}");
 	}
 }
+
+#[path = "claim_split/tests.rs"]
+mod claim_split;
