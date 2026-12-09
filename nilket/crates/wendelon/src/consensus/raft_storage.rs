@@ -4350,22 +4350,6 @@ pub(crate) struct FreshLeaseTrace {
 	pub(crate) grants: std::sync::Mutex<Vec<crate::schema::LeaseDescriptor>>,
 }
 
-#[cfg(test)]
-impl WendelonStateMachine {
-	pub(crate) fn trace_fresh_leases(&self, original: crate::consensus::decisions::ParentKey) {
-		self.snapshot_runtime
-			.fresh_lease_trace
-			.set(FreshLeaseTrace {
-				original,
-				grants: Default::default(),
-			})
-			.expect("one fresh identity per store");
-	}
-	pub(crate) fn fresh_lease_trace(&self) -> Option<&FreshLeaseTrace> {
-		self.snapshot_runtime.fresh_lease_trace.get()
-	}
-}
-
 impl SnapshotRuntime {
 	fn new(
 		file_ops: Arc<dyn AsyncFileOps>,
@@ -4998,6 +4982,21 @@ pub struct WendelonStateMachine {
 }
 
 impl WendelonStateMachine {
+	#[cfg(test)]
+	pub(crate) fn trace_fresh_leases(&self, original: crate::consensus::decisions::ParentKey) {
+		self.snapshot_runtime
+			.fresh_lease_trace
+			.set(FreshLeaseTrace {
+				original,
+				grants: Default::default(),
+			})
+			.expect("one fresh identity per store");
+	}
+	#[cfg(test)]
+	pub(crate) fn fresh_lease_trace(&self) -> Option<&FreshLeaseTrace> {
+		self.snapshot_runtime.fresh_lease_trace.get()
+	}
+
 	/// Test-only (wendelon ADR 0118 D1): clears this machine's derived drop index
 	/// in place, or rebuilds it from the outcomes, under one write guard (so it is
 	/// serialized with apply). A member-side control holds a state whose policy

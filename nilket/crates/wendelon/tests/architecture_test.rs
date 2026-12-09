@@ -11818,35 +11818,57 @@ fn snapshot_lease_scopes_exclude_remote_io_and_backoff() {
 fn snapshot_lease_writers_do_not_await_local_publication_locks() {
 	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let source = fs::read_to_string(root.join("src/consensus/raft_storage.rs")).unwrap();
+	let require_unique = |text: &'_ str, marker: &str| {
+		assert_eq!(text.matches(marker).count(), 1, "expected one {marker}");
+	};
+	let start = "impl WendelonStateMachine {";
+	require_unique(&source, start);
 	let sm = source
-		.split("impl WendelonStateMachine {")
-		.nth(1)
+		.split_once(start)
 		.unwrap()
-		.split("fn apply_entry_to_state(")
-		.next()
-		.unwrap();
-	// Twelve cfg(test) seeding helpers (ADR 0728 added the tenant keysets'; wendelon
-	// ADR 0115 the in-place admission of its member-side control; wendelon ADR
-	// 0116 the simulated settlement of 0115's restage control; wendelon ADR 0123
-	// the L3 fixture-local pressure thresholds) plus the two production writers.
+		.1
+		.split_once("fn apply_entry_to_state(")
+		.unwrap()
+		.0;
+	// Twelve seeding helpers and two production writers.
 	assert_eq!(sm.matches("self.inner.write().await").count(), 14);
-	let apply = sm
-		.split("let pending_checkpoint = {\n\t\t\tlet mut guard = self.inner.write().await;")
-		.nth(1)
-		.unwrap()
-		.split("\n\t\t};")
-		.next()
-		.unwrap();
-	let install = sm
-		.rsplit("let pending_checkpoint = {\n\t\t\tlet mut guard = self.inner.write().await;")
-		.next()
-		.unwrap()
-		.split("\n\t\t};")
-		.next()
-		.unwrap();
-	for guarded in [apply, install] {
-		assert!(!guarded.contains(".await"));
-		assert!(!guarded.contains("self.slab"));
+	for (method, next, mutation) in [
+		(
+			"async fn apply<I>(",
+			"async fn get_snapshot_builder(",
+			"apply_entry_to_state(&mut guard.state",
+		),
+		(
+			"async fn install_snapshot(",
+			"async fn get_current_snapshot(",
+			"guard.state = state;",
+		),
+	] {
+		require_unique(sm, method);
+		let after = sm.split_once(method).unwrap().1;
+		require_unique(after, next);
+		let body = after.split_once(next).unwrap().0;
+		let lock = "let mut guard = self.inner.write().await;";
+		require_unique(body, lock);
+		let guarded = body
+			.split_once(lock)
+			.unwrap()
+			.1
+			.split_once("\n\t\t};")
+			.unwrap()
+			.0;
+		assert!(
+			guarded.contains(mutation),
+			"{method} lost its guarded mutation"
+		);
+		assert!(
+			!guarded.contains(".await"),
+			"{method} awaits under its writer"
+		);
+		assert!(
+			!guarded.contains("self.slab"),
+			"{method} touches the slab under its writer"
+		);
 	}
 	let builder = source
 		.split("impl RaftSnapshotBuilder<WendelonTypeConfig> for WendelonSnapshotBuilder {")

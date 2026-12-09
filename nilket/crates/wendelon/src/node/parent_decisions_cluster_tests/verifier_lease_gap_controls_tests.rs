@@ -41,9 +41,6 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 		store_with(|cfg| configured_ttl = cfg.data_ring_lease_ttl).await;
 	stop_test_task(&node.handles.lease_manager).await;
 	stop_test_task(node.handles.decision_maintenance.as_ref().unwrap()).await;
-	manual_grant(&node).await;
-	let (lease, generation, floor) = applied_test_lease(&node).await;
-	wait_for_lease_clock(&node, floor + 1).await;
 
 	let stage = if renew_same_generation {
 		PauseStage::BeforeChildren
@@ -63,6 +60,10 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 	let watermark = trace.snapshot().recorded;
 	crate::storage::manager::verifier_calls::watch(node.slab.verifier_frame_allowance());
 
+	manual_grant(&node).await;
+	let (lease, generation, floor) = applied_test_lease(&node).await;
+	wait_for_lease_clock(&node, floor + 1).await;
+
 	let (first, record) = tokio::join!(
 		write_after_reserve_gap(&node.data_server, key, meta, batch.clone()),
 		async {
@@ -70,8 +71,16 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 				.await;
 			let record = parent(&node, key).await;
 			assert_eq!(record.status, ParentStatus::Reserved);
-			assert!(node.clock.now_ms() < lease.lease_expiry.physical_ms);
+			assert!(
+				(lease.lease_start.physical_ms..lease.lease_expiry.physical_ms)
+					.contains(&record.reserved_ms),
+				"original reservation {} admitted at {}, lease {:?}",
+				record.rsv,
+				record.reserved_ms,
+				lease
+			);
 			if renew_same_generation {
+				assert!(node.clock.now_ms() < lease.lease_expiry.physical_ms);
 				// The renewal is issued before expiry, held before apply. The holder must
 				// decide under the old expired lease, before this renewal starts serving.
 				let hold = node.state_machine.hold_next_lease_batch_apply_for_test();
