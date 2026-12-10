@@ -19086,22 +19086,17 @@ pub(crate) async fn wait_for_startup_gc_obligations(
 		.startup_op_fence_witness_for_test()
 		.expect("missing open-time operation fence witness");
 	let own = slab.owner_ref().expect("reopened store identity");
-	let mut admitted = Vec::new();
-	let mut unsupported = None;
-	for row in &open.contributors {
-		let linked = open.seed_linked_ops.iter().any(|seed| seed.op == row.key);
-		if open.fenced
-			&& op_fence::admitted_removal(
-				own,
-				row.key,
-				row.gc_remove_receipt_pending.map(|(owner, _)| owner),
-				linked,
-			) {
-			admitted.push(row.key);
-		} else {
-			unsupported.get_or_insert(row.key);
-		}
-	}
+	let contributors: Vec<_> = open
+		.contributors
+		.iter()
+		.map(|row| op_fence::OpenContributor {
+			key: row.key,
+			receipt_pending: row.gc_remove_receipt_pending.map(|(owner, _)| owner),
+			reserved_run_drop: row.reserved_run_drop,
+			linked: open.seed_linked_ops.iter().any(|seed| seed.op == row.key),
+		})
+		.collect();
+	let (admitted, unsupported) = op_fence::admitted_contributors(own, open.fenced, &contributors);
 	// Only the wider wait depends on the open witness. With no admitted
 	// removal, the seed-only step judges the current obstruction.
 	let mixed = unsupported.filter(|_| !admitted.is_empty());

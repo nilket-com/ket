@@ -865,6 +865,9 @@ pub(crate) struct StartupOpState {
 	pub(crate) key: crate::consensus::slab_ops::OpKey,
 	/// Slab owner and durable step of a submittable GcRemove awaiting its receipt.
 	pub(crate) gc_remove_receipt_pending: Option<(crate::consensus::OwnerRef, RemovalReceiptStep)>,
+	/// Slab owner of a Reserved GcRemove whose run is dropped with its file recorded: the
+	/// one Reserved stage the reopen fixture may wait on (ADR 0152).
+	pub(crate) reserved_run_drop: Option<crate::consensus::OwnerRef>,
 	/// The command's variant, with its job and slab where it has them.
 	pub(crate) command: String,
 	/// `Reserved` or `Submittable`.
@@ -891,6 +894,21 @@ impl StartupOpState {
 			_ => return None,
 		};
 		Some((remove.slab.owner(), step))
+	}
+
+	fn reserved_run_drop_removal(
+		submittable: bool,
+		command: &crate::consensus::slab_ops::SlabCommand,
+		progress: Option<&crate::storage::index::OpProgress>,
+	) -> Option<crate::consensus::OwnerRef> {
+		use crate::consensus::slab_ops::SlabCommand;
+		use crate::storage::index::OpProgress;
+		let (false, SlabCommand::GcRemove(remove), Some(OpProgress::RunDropped(Some(_)))) =
+			(submittable, command, progress)
+		else {
+			return None;
+		};
+		Some(remove.slab.owner())
 	}
 
 	pub(super) fn of(op: &crate::storage::index::LoadedOp) -> Self {
@@ -922,6 +940,11 @@ impl StartupOpState {
 		Self {
 			key: op.key(),
 			gc_remove_receipt_pending: Self::receipt_pending_removal(
+				matches!(op, LoadedOp::Submittable(_)),
+				op.command(),
+				op.progress(),
+			),
+			reserved_run_drop: Self::reserved_run_drop_removal(
 				matches!(op, LoadedOp::Submittable(_)),
 				op.command(),
 				op.progress(),

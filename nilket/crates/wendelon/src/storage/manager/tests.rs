@@ -81779,14 +81779,50 @@ async fn dc283_helper_refuses_a_tier_at_open_before_waiting() {
 	drop(hold);
 }
 
+/// The seed-only step after a genuinely unsupported open-time contributor: an undecided tier,
+/// fenced at open and excluded by both typed fields, is driven to its decision and handoff by
+/// the operation driver before the helper starts (the recipe of
+/// `an_undecided_tier_op_cancels_and_keeps_its_candidate_after_a_reopen`). Its still pending
+/// twin is `dc283_helper_refuses_a_tier_at_open_before_waiting`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dc283_a_resolved_unsupported_open_contributor_allows_the_seed_only_step_to_finish() {
+	let tier = reopen_tier_op(false, async |_, _| {}).await;
+	let [row] = tier
+		.rows()
+		.await
+		.try_into()
+		.expect("the one tier row at open");
+	let open = tier.mgr.startup_op_fence_witness_for_test().unwrap();
+	let [contributor] = open.contributors.as_slice() else {
+		panic!("expected the tier alone: {open:?}");
+	};
+	assert!(open.fenced);
+	assert_eq!(contributor.key, row.key());
+	assert!(contributor.command.starts_with("Tier "), "{contributor:?}");
+	assert!(contributor.gc_remove_receipt_pending.is_none());
+	assert!(contributor.reserved_run_drop.is_none());
+	tokio::time::timeout(
+		Duration::from_secs(60),
+		tier.drive_until_no_rows("the tier at open, before the helper starts"),
+	)
+	.await
+	.expect("drive the tier before the fixture deadline");
+	assert!(!tier.mgr.raw_op_fence());
+	let (task, waiting) = dc283_helper_task(tier.mgr.clone(), Duration::from_secs(30));
+	assert!(task.await.unwrap().is_empty());
+	assert_eq!(waiting.available_permits(), 0);
+}
+
+/// ADR 0152: the admitted Reserved run drop, finished before the helper starts, needs no Wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_a_reserved_run_drop_finished_before_the_helper_starts_needs_no_wait() {
 	let gc = reopen_gc_at(GcStop::RunDroppedReserved).await;
 	let key = gc.rows().await.remove(0).key();
 	let open = gc.mgr.startup_op_fence_witness_for_test().unwrap();
 	assert!(open.fenced && open.contributors.len() == 1);
 	assert_eq!(open.contributors[0].key, key);
 	assert!(open.contributors[0].gc_remove_receipt_pending.is_none());
+	assert_eq!(open.contributors[0].reserved_run_drop, Some(key.owner));
 
 	gc.finish("reserved removal before the helper starts").await;
 	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
@@ -81795,9 +81831,13 @@ async fn dc283_a_resolved_unsupported_open_contributor_allows_the_seed_only_step
 	gc.close().await;
 }
 
+/// ADR 0152 (amending ADR 0139 D2): the helper waits for a held Reserved removal at its run
+/// drop, the sole own-store contributor at open, and passes once ordinary recovery clears it.
+/// On main this stage was refused before any Wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dc283_helper_refuses_a_pending_reserved_run_drop() {
+async fn dc283_helper_waits_for_a_held_reserved_run_drop_to_clear() {
 	let gc = reopen_gc_at(GcStop::RunDroppedReserved).await;
+	let own = gc.mgr.owner_ref().unwrap();
 	let row = gc.rows().await.remove(0);
 	assert!(matches!(row, LoadedOp::Reserved(_)));
 	assert!(matches!(
@@ -81810,11 +81850,37 @@ async fn dc283_helper_refuses_a_pending_reserved_run_drop() {
 	};
 	assert!(witness.fenced);
 	assert_eq!(contributor.key, row.key());
+	assert_eq!(contributor.key.owner, own);
+	assert!(witness.seed_linked_ops.is_empty());
 	assert!(contributor.gc_remove_receipt_pending.is_none());
-	let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
-	let failure = dc283_helper_failure(task).await;
-	assert!(failure.starts_with("the startup GC obligations []: an obstruction outside the restart's GC obligations: readiness \"UnresolvedOpIntent\", pending false"), "{failure}");
-	assert_eq!(waiting.available_permits(), 0, "{failure}");
+	assert_eq!(contributor.reserved_run_drop, Some(own));
+	let index = gc.mgr.require_op_index().unwrap();
+	let hold = index.try_acquire_ops(vec![row.key().op_seq]).unwrap();
+	let (mut task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
+	tokio::select! {
+		joined = &mut task => {
+			let error = joined.expect_err("the held Reserved removal must be waited on");
+			let failure = error.into_panic().downcast::<String>().expect("helper diagnostic");
+			drop(hold);
+			gc.close().await;
+			panic!("ADR 0152 rejected the Reserved run drop before Wait: {failure}");
+		}
+		permit = tokio::time::timeout(Duration::from_secs(35), waiting.acquire()) => {
+			permit.expect("the actual helper entered Wait").unwrap().forget();
+		}
+	}
+	drop(hold);
+	tokio::time::timeout(
+		Duration::from_secs(20),
+		gc.finish("ADR 0152 Reserved run drop"),
+	)
+	.await
+	.expect("finish the removal before the fixture deadline");
+	assert!(
+		task.await.expect("helper observed clearance").is_empty(),
+		"the restart left no named GC obligations"
+	);
+	assert!(!gc.mgr.raw_op_fence() && gc.rows().await.is_empty());
 	gc.close().await;
 }
 

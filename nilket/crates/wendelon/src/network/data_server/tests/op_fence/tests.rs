@@ -14,6 +14,39 @@ pub(super) fn admitted_removal(
 	key.owner == own && removal_owner == Some(own) && !linked
 }
 
+/// One open-time fence contributor, as the reopen fixture's admission reads it.
+pub(super) struct OpenContributor {
+	pub(super) key: OpKey,
+	/// Slab owner of a submittable removal awaiting its receipt (ADR 0139 D2).
+	pub(super) receipt_pending: Option<OwnerRef>,
+	/// Slab owner of a Reserved removal at `RunDropped(Some)` (ADR 0152 D1).
+	pub(super) reserved_run_drop: Option<OwnerRef>,
+	pub(super) linked: bool,
+}
+
+/// The open-time contributors the fixture waits on, and the first it does not support.
+/// A Reserved removal at its run drop is admitted only as the witness's sole contributor;
+/// several receipt-pending removals stay admissible together.
+pub(super) fn admitted_contributors(
+	own: OwnerRef,
+	fenced: bool,
+	contributors: &[OpenContributor],
+) -> (Vec<OpKey>, Option<OpKey>) {
+	let sole = contributors.len() == 1;
+	let mut admitted = Vec::new();
+	let mut unsupported = None;
+	for row in contributors {
+		let receipt = admitted_removal(own, row.key, row.receipt_pending, row.linked);
+		let reserved = sole && admitted_removal(own, row.key, row.reserved_run_drop, row.linked);
+		if fenced && (receipt || reserved) {
+			admitted.push(row.key);
+		} else {
+			unsupported.get_or_insert(row.key);
+		}
+	}
+	(admitted, unsupported)
+}
+
 pub(super) fn removal_step(
 	admitted: &[OpKey],
 	rows: &Result<Vec<(OpKey, bool)>, String>,
@@ -549,5 +582,87 @@ fn dc283_an_admitted_removal_cannot_mask_a_different_obstruction() {
 	assert_eq!(
 		removal_step(&[key], &absent, false, &[job], &[], &[job], None),
 		Wait
+	);
+}
+
+/// ADR 0152 D1: the classifier over an actual witness set. A Reserved removal at its run
+/// drop is admitted only alone; beside an admissible receipt-pending removal it is refused,
+/// so the mixed rule fails before any Wait.
+#[test]
+fn the_reopen_fixture_admits_a_reserved_run_drop_only_as_the_sole_contributor() {
+	let own = OwnerRef::for_test(38, 1);
+	let foreign_node = OwnerRef::for_test(39, 1);
+	let foreign_incarnation = OwnerRef::for_test(38, 2);
+	let key = |owner, op_seq| OpKey { owner, op_seq };
+	let reserved = |owner, slab_owner, linked| OpenContributor {
+		key: key(owner, 372),
+		receipt_pending: None,
+		reserved_run_drop: Some(slab_owner),
+		linked,
+	};
+	let pending = |op_seq| OpenContributor {
+		key: key(own, op_seq),
+		receipt_pending: Some(own),
+		reserved_run_drop: None,
+		linked: false,
+	};
+	let unsupported = |op_seq| OpenContributor {
+		key: key(own, op_seq),
+		receipt_pending: None,
+		reserved_run_drop: None,
+		linked: false,
+	};
+
+	let sole = [reserved(own, own, false)];
+	assert_eq!(
+		admitted_contributors(own, true, &sole),
+		(vec![key(own, 372)], None)
+	);
+	assert_eq!(
+		admitted_contributors(own, false, &sole),
+		(vec![], Some(key(own, 372)))
+	);
+
+	// The sole-contributor rule on its own: both keys are own-store and unlinked.
+	let beside_pending = [reserved(own, own, false), pending(392)];
+	assert_eq!(
+		admitted_contributors(own, true, &beside_pending),
+		(vec![key(own, 392)], Some(key(own, 372)))
+	);
+	// Several receipt-pending removals stay admissible together (ADR 0139).
+	assert_eq!(
+		admitted_contributors(own, true, &[pending(391), pending(392)]),
+		(vec![key(own, 391), key(own, 392)], None)
+	);
+	// Beside an unsupported contributor, such as a tier.
+	assert_eq!(
+		admitted_contributors(own, true, &[reserved(own, own, false), unsupported(796)]),
+		(vec![], Some(key(own, 372)))
+	);
+
+	for (label, row) in [
+		("foreign key node", reserved(foreign_node, own, false)),
+		(
+			"foreign key incarnation",
+			reserved(foreign_incarnation, own, false),
+		),
+		("foreign slab node", reserved(own, foreign_node, false)),
+		(
+			"foreign slab incarnation",
+			reserved(own, foreign_incarnation, false),
+		),
+		("seed-linked", reserved(own, own, true)),
+	] {
+		let rows = [row];
+		assert_eq!(
+			admitted_contributors(own, true, &rows),
+			(vec![], Some(rows[0].key)),
+			"{label}"
+		);
+	}
+	// A contributor with neither typed field: `RunDropped(None)`, earlier Reserved stages, a tier.
+	assert_eq!(
+		admitted_contributors(own, true, &[unsupported(372)]),
+		(vec![], Some(key(own, 372)))
 	);
 }

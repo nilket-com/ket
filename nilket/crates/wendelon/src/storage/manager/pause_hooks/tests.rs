@@ -418,8 +418,32 @@ fn dc283_only_a_submittable_removal_with_a_recorded_file_supplies_its_owner() {
 	}
 	assert_eq!(classify(true, Some(&OpProgress::RunDropped(None))), None);
 	assert_eq!(
-		classify(true, Some(&OpProgress::QuarantineRecorded(file))),
+		classify(true, Some(&OpProgress::QuarantineRecorded(file.clone()))),
 		None
 	);
 	assert_eq!(classify(true, None), None);
+
+	// ADR 0152: only a Reserved removal at `RunDropped(Some)` supplies the other field.
+	let reserved = |submitted, progress: Option<&OpProgress>| {
+		StartupOpState::reserved_run_drop_removal(submitted, &command, progress)
+	};
+	assert_eq!(
+		reserved(false, Some(&OpProgress::RunDropped(Some(file.clone())))),
+		Some(owner)
+	);
+	assert_eq!(
+		reserved(true, Some(&OpProgress::RunDropped(Some(file.clone())))),
+		None
+	);
+	assert_eq!(reserved(false, Some(&OpProgress::RunDropped(None))), None);
+	assert_eq!(
+		reserved(false, Some(&OpProgress::QuarantineRecorded(file.clone()))),
+		None
+	);
+	assert_eq!(
+		reserved(false, Some(&OpProgress::PurgeAuthorized(file.clone()))),
+		None
+	);
+	assert_eq!(reserved(false, Some(&OpProgress::Purged(file))), None);
+	assert_eq!(reserved(false, None), None);
 }
