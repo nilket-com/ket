@@ -697,4 +697,73 @@ Found on bigfoot in Product CI's nilket lane (`ci/nilket-check.sh`: `cargo test 
 |---|---|---|---|---|---|
 | PD-32 | `node::startup_ownership_tests::pd25_replacement_listener_at_released_address` | 1/1 in that lane run (wendelon lib: 4,717 passed, 1 failed); the same lane passed in `adr0145-0747-product-r1` | `replacement setup: bind 127.0.0.1:33027: Address already in use (os error 98)` at `startup_ownership_tests.rs:689`, after the test's injected `io_workers` constructor panic | Unverified. `bind_replacement` re-binds the exact address the failed listener released; another test running in parallel can take that ephemeral port in between. The ADR 0142 controls left historical port reuse unconfirmed. | Open: rate and cause unmeasured. Next: nextest `--stress-count` under full-lib load and repeated in-process runs at a fixed `--test-threads`. |
 | PD-33 | `engine::runtime::system::tests::scroll_viewport_to_line_reaches_end_of_wrapped_document` and `engine::runtime::system::tests::scroll_full_page_back_moves_viewport_anchor_on_real_engine_file` (libaryon, Product CI's ket lane, both in the controlled lane) | The first: 1/1 in the first `scripts/cargo-ctrl --locked` pass of `toron-core-r0-s0-qual-r3-run1` (SHA256SUMS `055ac7f8`); it passed in both passes of `toron-core-r0-s0-qual-r2-run1` and of `adr0145-0747-product-r1`, and in `toron-core-r0-s0-qual-r4-run1`. The second: 1/1 in `toron-core-r0-s0-qual-r4-run1` (SHA256SUMS `c8650922`); it passed in both passes of `toron-core-r0-s0-qual-r2-run1` and of `adr0145-0747-product-r1` | `viewport after refresh: Timeout` at `system.rs:4906`, the 2 s `recv_timeout` in the shared helper `load_rs_and_wait_for_graft`'s wait for DMA completion; each ran in the controlled lane (CPUs 22-23, one test at a time) while the general lane ran 22 workers | Unverified. A fixed 2 s wait for each refreshed viewport under host load, in the helper both tests share. `libaryon/plans/impl/0008-latest-viewport-delivery-findings.md` already lists the first among the tests that fail under plain all-worker `cargo test`; these are the first failures recorded in the controlled lane. | Open: rate and cause unmeasured. Next: repeated `cargo-ctrl` runs with and without background load, recording each helper user's failure rate. |
-| PD-34 | `network::data_server::tests::a_node_compacts_real_writes_and_serves_them_after_a_reopen` (wendelon lib, Product CI's nilket lane) | 1/1 in `toron-core-r0-s0-qual-r4-run1` (wendelon lib: 4,717 passed, 1 failed); it passed in `toron-core-r0-s0-qual-r2-run1` and `adr0145-0747-product-r1` | At `data_server/tests/op_fence/tests.rs:85`: `an obstruction outside the restart's GC obligations: readiness "UnresolvedOpIntent"`, with empty startup GC obligations. The open-time witness was fenced by a `GcRemove` op intent (`op_seq` 392); a later sample showed `gc_remove_receipt_pending` `RunDropped`, and the fence was clear by the sample at about 1.115 s | Unverified. The reopened node observed a still-unresolved `GcRemove` intent that the test's restart obligations did not name; whether this is a test-oracle gap or a product ordering defect is not established. | Open: rate and cause unmeasured. Next: nextest `--stress-count` under full-lib load and repeated in-process runs at a fixed `--test-threads`, keeping the op-fence samples on failure. |
+| PD-34 | `network::data_server::tests::a_node_compacts_real_writes_and_serves_them_after_a_reopen` (wendelon lib, Product CI's nilket lane) | 1/1 in `toron-core-r0-s0-qual-r4-run1` (wendelon lib: 4,717 passed, 1 failed); it passed in `toron-core-r0-s0-qual-r2-run1` and `adr0145-0747-product-r1`; 1/1 again in `toron-core-r0-s1a-r5-run1` (SHA256SUMS `de425d8f`, wendelon lib: 4,698 passed, 1 failed) on ADR 0749's S1-A commit `17b64867`, whose wendelon lib changes are re-exports and three test imports, nowhere near the op fence; it also failed in `unit4-s1f-a-e4134e78-run1` | At `data_server/tests/op_fence/tests.rs:85`: `an obstruction outside the restart's GC obligations: readiness "UnresolvedOpIntent"`, with empty startup GC obligations. The open-time witness was fenced by a `GcRemove` op intent (`op_seq` 392); a later sample showed `gc_remove_receipt_pending` `RunDropped`, and the fence was clear by the sample at about 1.115 s. The S1-A observation is the same assertion with the same witness: empty startup GC obligations, `UnresolvedOpIntent`, a `GcRemove` intent (`op_seq` 372) that a later sample showed `RunDropped`; the fence was clear by the sample at about 1.62 s | Unverified. The reopened node observed a still-unresolved `GcRemove` intent that the test's restart obligations did not name; whether this is a test-oracle gap or a product ordering defect is not established. | Open: rate and cause unmeasured. Next: nextest `--stress-count` under full-lib load and repeated in-process runs at a fixed `--test-threads`, keeping the op-fence samples on failure. ADR 0749 S1-A's r6 packet permits exactly this observation, once (3/3, 2026-12-10); that is no standing waiver, and the candidate is flagged for a dedicated fix before S1-B. |
+
+## Candidate found by the ADR 0749 S1-A qualification (2026-12-10)
+
+Found on bigfoot in Product CI's ket lane (`ci/check.sh`, the first `scripts/cargo-ctrl --locked` pass: the general lane with 22 workers, the controlled lane on CPUs 22-23) at `17b64867`, a commit that changes no ket code outside the root manifest guard. Receipt: `toron-core-r0-s1a-r5-run1` (SHA256SUMS `de425d8f`), `product-ci-ket.log`. The system and user journals show no other unit in that window, and sar's one-minute load was 1.61 at 12:50 local; the lane ran 12:53-12:54.
+
+| ID | Test | Rate | Symptom | Hypothesis / finding | Status |
+|---|---|---|---|---|---|
+| PD-35 | 46 libaryon lib tests, listed below: 45 in the general lane and `engine::runtime::system::tests::write_file_as_redetects_language_and_re_resolves_theme` in the controlled lane | 1/1 for each in `toron-core-r0-s1a-r5-run1`. The general lane's libaryon binary reported 1,534 passed and 45 failed; the controlled lane stopped at its second test. `cargo test --workspace --lib` stops at the first failing binary, so the libraries after libaryon and the blocking-backend pass did not run | Every failure is a fixed wait timing out: `expected viewport after command` (31, `system.rs:4994`), `viewport after refresh: Timeout` (10, at `system.rs:4835`, `4906`, `5328`, `5954`, `7937` and `8008`), `viewport unavailable: timed out waiting on channel` (3, `runtime.rs:6531`), `expected viewport update: Timeout` (1, `test_support.rs:665`) and `timed out waiting for document B to load` (1, `host.rs:631`) | Unverified. PD-33's 2 s viewport wait, and its siblings in the other helpers, expiring in the general lane. That is far wider than PD-33's two controlled-lane tests; `libaryon/plans/impl/0008-latest-viewport-delivery-findings.md` already records all-worker failures. Why S0's qualification saw one failure and this run 46, with no outside load, is not established | Open: rate and cause unmeasured. ADR 0749 S1-A's r6 packet permits exactly these observations (test, sublane, panic site, message), once (3/3, 2026-12-10); no standing waiver. Next: repeated `cargo-ctrl` runs on bigfoot recording each helper's failure rate, then a dedicated fix. |
+
+PD-35's tests, by panic site (paths under `crates/libaryon/src/`; "controlled" marks the one controlled-lane test):
+
+- `engine/runtime/system.rs:4994`, `expected viewport after command`:
+  - `engine::runtime::system::tests::adjacent_cursors_retain_preferred_column_across_short_lines`
+  - `engine::runtime::system::tests::automatic_git_refresh_stays_bound_to_the_open_panels_repository`
+  - `engine::runtime::system::tests::canonical_tabedit_reuses_one_buffer`
+  - `engine::runtime::system::tests::close_after_browser_focused_split_keeps_focus_on_existing_pane`
+  - `engine::runtime::system::tests::diff_split_rejects_the_current_buffer_through_a_path_alias`
+  - `engine::runtime::system::tests::engine_poll_refreshes_without_a_frontend_timer`
+  - `engine::runtime::system::tests::failed_write_file_as_does_not_change_language_theme`
+  - `engine::runtime::system::tests::git_status_opens_a_reusable_styled_output_panel_and_shows_porcelain_entries`
+  - `engine::runtime::system::tests::load_file_applies_detected_language_theme`
+  - `engine::runtime::system::tests::load_file_from_focused_browser_targets_the_editor_pane`
+  - `engine::runtime::system::tests::local_theme_override_survives_global_theme_change_and_tab_switch`
+  - `engine::runtime::system::tests::markdown_preview_command_opens_rendered_side_pane`
+  - `engine::runtime::system::tests::markdown_preview_refreshes_after_source_edits`
+  - `engine::runtime::system::tests::markdown_preview_rejects_edit_commands`
+  - `engine::runtime::system::tests::multicursor_adjacent_insert_undo_redo_and_collapse`
+  - `engine::runtime::system::tests::multicursor_arbitrary_add_promotes_and_plain_click_collapses`
+  - `engine::runtime::system::tests::multicursor_boundary_noops_do_not_block_other_carets`
+  - `engine::runtime::system::tests::multicursor_point_edits_and_relative_motions_are_transactional`
+  - `engine::runtime::system::tests::multicursor_state_obeys_tab_visual_fold_and_reload_boundaries`
+  - `engine::runtime::system::tests::multicursor_unicode_replacements_preserve_boundaries_and_undo`
+  - `engine::runtime::system::tests::multicursor_word_find_and_vertical_motions_apply_to_every_caret`
+  - `engine::runtime::system::tests::new_pane_owns_an_independent_empty_buffer`
+  - `engine::runtime::system::tests::page_down_on_wrapped_markdown_preview_syncs_preview_snapshot`
+  - `engine::runtime::system::tests::page_motion_moves_every_caret`
+  - `engine::runtime::system::tests::page_motion_retains_preferred_column_across_short_lines`
+  - `engine::runtime::system::tests::revision_diff_refuses_paths_containing_newlines`
+  - `engine::runtime::system::tests::revision_diff_reports_files_outside_a_repository`
+  - `engine::runtime::system::tests::search_matches_from_an_older_session_pattern_are_hidden`
+  - `engine::runtime::system::tests::shared_views_clamp_anchors_after_reload_replaces_the_root`
+  - `engine::runtime::system::tests::split_commands_from_focused_browser_target_the_editor_pane`
+  - `engine::runtime::system::tests::write_file_as_redetects_language_and_re_resolves_theme` (controlled)
+- `engine/runtime/system.rs:4906`, `viewport after refresh: Timeout`:
+  - `engine::runtime::system::tests::append_at_line_end_full_engine_grafted_rust_file`
+  - `engine::runtime::system::tests::clear_search_clears_active_search_state_on_real_engine_file`
+  - `engine::runtime::system::tests::open_line_below_full_engine_grafted_rust_file`
+- `engine/runtime/system.rs:5328`, `viewport after refresh: Timeout`:
+  - `engine::runtime::system::tests::check_file_reload_refreshes_clean_changed_buffer`
+  - `engine::runtime::system::tests::reload_file_prompts_before_discarding_dirty_buffer`
+  - `engine::runtime::system::tests::reload_file_refreshes_clean_buffer_from_disk`
+- `engine/host.rs:631`, `timed out waiting for document B to load; last status=None`:
+  - `engine::host::tests::saving_multiple_documents_keeps_their_cold_backings_isolated`
+- `engine/runtime.rs:6531`, `viewport unavailable: timed out waiting on channel; last=Some((None, None))`:
+  - `engine::runtime::event_bus_integration_tests::goto_definition_focuses_an_already_visible_target_without_losing_dirty_source`
+- `engine/runtime.rs:6531`, `viewport unavailable: timed out waiting on channel; last=Some((None, Some("/tmp/baryon-generation-parking.txt-2345116-1796928793340087144")))`:
+  - `engine::runtime::event_bus_integration_tests::generation_ping_pong_parks_roots_after_the_first_ingest`
+- `engine/runtime.rs:6531`, `viewport unavailable: timed out waiting on channel; last=Some((None, Some("/tmp/baryon-goto-retarget-replacement-2345116-1796928793347409732")))`:
+  - `engine::runtime::event_bus_integration_tests::goto_definition_rejects_a_response_after_the_requesting_view_is_retargeted`
+- `engine/runtime/system.rs:4835`, `viewport after refresh: Timeout`:
+  - `engine::runtime::system::tests::append_at_line_end_moves_cursor_and_sets_insert_mode_integration`
+- `engine/runtime/system.rs:5954`, `viewport after refresh: Timeout`:
+  - `engine::runtime::system::tests::replace_document_clears_the_file_association`
+- `engine/runtime/system.rs:7937`, `viewport after refresh: Timeout`:
+  - `engine::runtime::system::tests::large_csv_scroll_keeps_visible_bytes_highlighted`
+- `engine/runtime/system.rs:8008`, `viewport after refresh: Timeout`:
+  - `engine::runtime::system::tests::deep_short_row_csv_keeps_visible_coloring_after_context_gap`
+- `engine/test_support.rs:665`, `expected viewport update: Timeout`:
+  - `engine::runtime::system::tests::split_focus_and_close_pane_commands_update_the_layout_tree`
