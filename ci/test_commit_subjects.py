@@ -632,6 +632,34 @@ class HistoryControls(unittest.TestCase):
         with self.assertRaises(lint.HistoryError):
             self.report()
 
+    def test_evidence_titled_decision_counts_for_lineage_and_next_number(self):
+        path = "plans/product/adr/0639_lock_owner_evidence.md"
+        self.write(path, "# ADR 639: require lock-owner evidence\n")
+        plan = self.commit("plan: adr 0639 product require lock owner evidence")
+        self.commit("impl: adr 0639 product check the lock owner")
+        self.plan("0640", "product use the shared checker")
+        report = self.report()
+        self.assertEqual(report["verdict"], "PASS", report["commits"])
+        self.assertEqual(report["commits"][1]["plan"]["commit"], plan)
+
+    def test_evidence_records_do_not_supply_an_adr_or_reserve_its_number(self):
+        self.write("plans/product/adr/0639_run_evidence.md", "# ADR 639 Implementation Evidence\n")
+        self.write("plans/product/adr/0640_wrong_number_evidence.md", "# ADR 639: lock ownership\n")
+        self.write("plans/product/impl/0641_run_evidence.md", "# ADR 0641: lock ownership\n")
+        self.publish("legacy evidence records")
+        self.commit("impl: adr 0639 product use a missing plan")
+        errors = self.report()["commits"][-1]["errors"]
+        self.assertTrue(any("exactly one file" in error for error in errors), errors)
+        self.git("reset", "--hard", self.base)
+        self.plan()
+        self.assertEqual(self.report()["verdict"], "PASS")
+
+    def test_evidence_titled_decision_cannot_hide_a_duplicate(self):
+        self.write("plans/product/adr/0638_other_evidence.md", "# ADR 0638 - other evidence\n")
+        self.commit("fix: copy a decision")
+        errors = self.report()["commits"][-1]["errors"]
+        self.assertTrue(any("introduces a second ADR 0638" in error for error in errors), errors)
+
     def test_short_summary_can_accompany_code_but_not_stand_alone(self):
         self.plan()
         p = self.repo / "plans/product/impl/0639_policy_evidence.md"

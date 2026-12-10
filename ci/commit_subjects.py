@@ -18,10 +18,10 @@ class HistoryError(Exception):
     pass
 
 
-def git(repo, *args):
+def git(repo, *args, errors="strict"):
     result = subprocess.run(
         ["git", "--no-replace-objects", "-C", str(repo), *args],
-        capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=60,
+        capture_output=True, text=True, encoding="utf-8", errors=errors, timeout=60,
     )
     if result.returncode:
         raise HistoryError(result.stderr.strip() or "git command failed")
@@ -70,10 +70,22 @@ def subject_error(subject):
 def adr_path(number=None):
     number = re.escape(number) if number is not None else r"[0-9]{4}"
     return re.compile(r"(plans/product/adr|(?:[^/]+/)*plans/adr)/(" +
-                      number + r")[_-][^/]+(?<!_evidence)\.md$")
+                      number + r")[_-][^/]+\.md$")
 
 
 ADR_DIRECTORY = re.compile(r"plans/product/adr|(?:[^/]+/)*plans/adr")
+
+
+def decision_blob(repo, path, number, blob, cache):
+    """Disambiguate the evidence suffix using the decision's numbered heading."""
+    if not path.endswith("_evidence.md"):
+        return True
+    key = "heading", blob
+    if key not in cache:
+        first_line = git(repo, "cat-file", "blob", blob, errors="replace").partition("\n")[0]
+        heading = re.fullmatch(r"# ADR ([0-9]{1,4})(?::| -) [^\s].*", first_line)
+        cache[key] = int(heading[1]) if heading else None
+    return cache[key] == int(number)
 
 
 def adr_tree(repo, commit, cache):
@@ -85,7 +97,11 @@ def adr_tree(repo, commit, cache):
         for entry in git(repo, "ls-tree", "-r", "-z", commit).split("\0"):
             meta, _, path = entry.partition("\t")
             match = adr_path().fullmatch(path)
-            if match and meta.split(" ")[:2] in (["100644", "blob"], ["100755", "blob"]):
+            if not match:
+                continue
+            mode, kind, blob = meta.split()
+            if (kind == "blob" and mode in {"100644", "100755"}
+                    and decision_blob(repo, path, match[2], blob, cache)):
                 tree.setdefault(match.group(1), {}).setdefault(match.group(2), []).append(path)
         cache[key] = tree
     return cache[key]
@@ -188,7 +204,7 @@ def unique_object(pairs):
     return result
 
 
-def limits(repo, head):
+def limits(repo, head, cache):
     if not git(repo, "ls-tree", "--name-only", head, "--", LIMITS).strip():
         return {}, {}
     try:
@@ -205,7 +221,9 @@ def limits(repo, head):
                 raise ValueError("oversize fields")
             if not all(isinstance(entry[k], str) and entry[k].strip() for k in entry):
                 raise ValueError("empty oversize field")
-            if not adr_path().fullmatch(entry["path"]) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", entry["blob"]):
+            match = adr_path().fullmatch(entry["path"])
+            if (not match or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", entry["blob"])
+                    or not decision_blob(repo, entry["path"], match[2], entry["blob"], cache)):
                 raise ValueError("oversize identity")
             key = entry["path"], entry["blob"]
             if key in oversize:
@@ -238,9 +256,10 @@ def evaluate(repo, candidate):
         raise HistoryError("complete history required; shallow repository")
     if git(repo, "merge-base", base, head).strip() != base:
         raise HistoryError("origin/main is not an ancestor of candidate")
-    oversize, count_limits = limits(repo, head)
+    cache = {}
+    oversize, count_limits = limits(repo, head, cache)
     commits = git(repo, "rev-list", "--reverse", "--topo-order", base + ".." + head).splitlines()
-    checked, cache = [], {}
+    checked = []
     for commit in commits:
         item = metadata(repo, commit)
         errors = []
@@ -263,7 +282,10 @@ def evaluate(repo, candidate):
                 if len(changes) != 1 or changes[0][0] not in {"A", "M"} or not adr_path(number).fullmatch(changes[0][1]):
                     errors.append("plan must add or amend exactly one ADR Markdown file and nothing else")
                 elif plan_document(repo, commit, number, cache) is None:
-                    errors.append("plan document " + changes[0][1] + " must be a regular file")
+                    requirement = " must be a regular file"
+                    if changes[0][1].endswith("_evidence.md"):
+                        requirement += " with a matching numbered ADR heading"
+                    errors.append("plan document " + changes[0][1] + requirement)
                 else:
                     status, path = changes[0]
                     item["adr_document"] = path

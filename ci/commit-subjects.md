@@ -37,6 +37,11 @@ subject's directory. An implementation or numbered doc needs exactly one
 regular file for its decision at the commit and an earlier plan of that
 decision in first-parent ancestry. Multiple implementations with different
 summaries and interleaved lanes are accepted.
+For a numbered file in an ADR directory whose slug ends in `_evidence`,
+the checker reads the first line of the committed blob. A matching decision
+heading (`# ADR 0747: title` or `# ADR 747 - title`) identifies the ADR.
+Other evidence records under that suffix do not reserve numbers or establish
+lineage. The evidence-only implementation rule still applies.
 Every introduced side-branch commit is checked too.
 Shallow, missing and non-ancestor histories refuse the check.
 
