@@ -1,5 +1,6 @@
 pub mod core;
 pub mod optimizer_facts;
+pub mod pbc;
 pub mod runtime_filter;
 pub mod table;
 pub mod units;

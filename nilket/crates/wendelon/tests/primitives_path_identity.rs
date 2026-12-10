@@ -1240,6 +1240,66 @@ mod values_cross_paths {
 		let new: nilket_primitives::client::TableReferenceIntegrityFailure = old;
 		takes_old_wendelon_client_tablereferenceintegrityfailure_2(new)
 	}
+	fn takes_old_wendelon_schema_pbc_program(
+		value: wendelon::schema::pbc::Program,
+	) -> wendelon::schema::pbc::Program {
+		value
+	}
+	fn new_to_old_wendelon_schema_pbc_program(
+		value: nilket_primitives::schema::pbc::Program,
+	) -> wendelon::schema::pbc::Program {
+		let old: wendelon::schema::pbc::Program = value;
+		let new: nilket_primitives::schema::pbc::Program = old;
+		takes_old_wendelon_schema_pbc_program(new)
+	}
+	fn takes_old_wendelon_schema_pbc_columnpredicate(
+		value: wendelon::schema::pbc::ColumnPredicate,
+	) -> wendelon::schema::pbc::ColumnPredicate {
+		value
+	}
+	fn new_to_old_wendelon_schema_pbc_columnpredicate(
+		value: nilket_primitives::schema::pbc::ColumnPredicate,
+	) -> wendelon::schema::pbc::ColumnPredicate {
+		let old: wendelon::schema::pbc::ColumnPredicate = value;
+		let new: nilket_primitives::schema::pbc::ColumnPredicate = old;
+		takes_old_wendelon_schema_pbc_columnpredicate(new)
+	}
+	fn takes_old_wendelon_schema_pbc_columnpredicatecomparison(
+		value: wendelon::schema::pbc::ColumnPredicateComparison,
+	) -> wendelon::schema::pbc::ColumnPredicateComparison {
+		value
+	}
+	fn new_to_old_wendelon_schema_pbc_columnpredicatecomparison(
+		value: nilket_primitives::schema::pbc::ColumnPredicateComparison,
+	) -> wendelon::schema::pbc::ColumnPredicateComparison {
+		let old: wendelon::schema::pbc::ColumnPredicateComparison = value;
+		let new: nilket_primitives::schema::pbc::ColumnPredicateComparison = old;
+		takes_old_wendelon_schema_pbc_columnpredicatecomparison(new)
+	}
+	fn takes_old_wendelon_schema_pbc_columnpredicateliteral(
+		value: wendelon::schema::pbc::ColumnPredicateLiteral,
+	) -> wendelon::schema::pbc::ColumnPredicateLiteral {
+		value
+	}
+	fn new_to_old_wendelon_schema_pbc_columnpredicateliteral(
+		value: nilket_primitives::schema::pbc::ColumnPredicateLiteral,
+	) -> wendelon::schema::pbc::ColumnPredicateLiteral {
+		let old: wendelon::schema::pbc::ColumnPredicateLiteral = value;
+		let new: nilket_primitives::schema::pbc::ColumnPredicateLiteral = old;
+		takes_old_wendelon_schema_pbc_columnpredicateliteral(new)
+	}
+	fn takes_old_wendelon_schema_pbc_predicatetree(
+		value: wendelon::schema::pbc::PredicateTree,
+	) -> wendelon::schema::pbc::PredicateTree {
+		value
+	}
+	fn new_to_old_wendelon_schema_pbc_predicatetree(
+		value: nilket_primitives::schema::pbc::PredicateTree,
+	) -> wendelon::schema::pbc::PredicateTree {
+		let old: wendelon::schema::pbc::PredicateTree = value;
+		let new: nilket_primitives::schema::pbc::PredicateTree = old;
+		takes_old_wendelon_schema_pbc_predicatetree(new)
+	}
 }
 
 #[test]
@@ -1757,6 +1817,31 @@ fn every_moved_type_is_one_type_at_each_old_path() {
 		TypeId::of::<nilket_primitives::client::TableReferenceIntegrityFailure>(),
 		"wendelon_client::TableReferenceIntegrityFailure"
 	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::pbc::Program>(),
+		TypeId::of::<nilket_primitives::schema::pbc::Program>(),
+		"wendelon::schema::pbc::Program"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::pbc::ColumnPredicate>(),
+		TypeId::of::<nilket_primitives::schema::pbc::ColumnPredicate>(),
+		"wendelon::schema::pbc::ColumnPredicate"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::pbc::ColumnPredicateComparison>(),
+		TypeId::of::<nilket_primitives::schema::pbc::ColumnPredicateComparison>(),
+		"wendelon::schema::pbc::ColumnPredicateComparison"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::pbc::ColumnPredicateLiteral>(),
+		TypeId::of::<nilket_primitives::schema::pbc::ColumnPredicateLiteral>(),
+		"wendelon::schema::pbc::ColumnPredicateLiteral"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::pbc::PredicateTree>(),
+		TypeId::of::<nilket_primitives::schema::pbc::PredicateTree>(),
+		"wendelon::schema::pbc::PredicateTree"
+	);
 }
 
 #[test]
@@ -2162,6 +2247,11 @@ fn every_moved_function_is_one_function_at_each_old_path() {
 		type_id_of_value(&wendelon::hash::identity::keyed),
 		type_id_of_value(&nilket_primitives::hash::identity::keyed),
 		"wendelon::hash::identity::keyed"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::pbc::survival_mask),
+		type_id_of_value(&nilket_primitives::schema::pbc::survival_mask),
+		"wendelon::schema::pbc::survival_mask"
 	);
 }
 
@@ -2571,5 +2661,110 @@ fn every_moved_constant_has_its_value_at_each_old_path() {
 		wendelon::hash::descriptor_fingerprint::PHYSICAL_DESCRIPTOR_DOMAIN,
 		nilket_primitives::hash::descriptor_fingerprint::PHYSICAL_DESCRIPTOR_DOMAIN,
 		"wendelon::hash::descriptor_fingerprint::PHYSICAL_DESCRIPTOR_DOMAIN"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_PUSH_COL,
+		nilket_primitives::schema::pbc::OP_PUSH_COL,
+		"wendelon::schema::pbc::OP_PUSH_COL"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_PUSH_INT,
+		nilket_primitives::schema::pbc::OP_PUSH_INT,
+		"wendelon::schema::pbc::OP_PUSH_INT"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_PUSH_STR,
+		nilket_primitives::schema::pbc::OP_PUSH_STR,
+		"wendelon::schema::pbc::OP_PUSH_STR"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_PUSH_BOOL,
+		nilket_primitives::schema::pbc::OP_PUSH_BOOL,
+		"wendelon::schema::pbc::OP_PUSH_BOOL"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_PUSH_FLOAT,
+		nilket_primitives::schema::pbc::OP_PUSH_FLOAT,
+		"wendelon::schema::pbc::OP_PUSH_FLOAT"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_PUSH_TS,
+		nilket_primitives::schema::pbc::OP_PUSH_TS,
+		"wendelon::schema::pbc::OP_PUSH_TS"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_EQ,
+		nilket_primitives::schema::pbc::OP_EQ,
+		"wendelon::schema::pbc::OP_EQ"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_NEQ,
+		nilket_primitives::schema::pbc::OP_NEQ,
+		"wendelon::schema::pbc::OP_NEQ"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_GT,
+		nilket_primitives::schema::pbc::OP_GT,
+		"wendelon::schema::pbc::OP_GT"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_LT,
+		nilket_primitives::schema::pbc::OP_LT,
+		"wendelon::schema::pbc::OP_LT"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_GTE,
+		nilket_primitives::schema::pbc::OP_GTE,
+		"wendelon::schema::pbc::OP_GTE"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_LTE,
+		nilket_primitives::schema::pbc::OP_LTE,
+		"wendelon::schema::pbc::OP_LTE"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_AND,
+		nilket_primitives::schema::pbc::OP_AND,
+		"wendelon::schema::pbc::OP_AND"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_OR,
+		nilket_primitives::schema::pbc::OP_OR,
+		"wendelon::schema::pbc::OP_OR"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_NOT,
+		nilket_primitives::schema::pbc::OP_NOT,
+		"wendelon::schema::pbc::OP_NOT"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_IN_LIST,
+		nilket_primitives::schema::pbc::OP_IN_LIST,
+		"wendelon::schema::pbc::OP_IN_LIST"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_IS_NULL,
+		nilket_primitives::schema::pbc::OP_IS_NULL,
+		"wendelon::schema::pbc::OP_IS_NULL"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_IS_NOT_NULL,
+		nilket_primitives::schema::pbc::OP_IS_NOT_NULL,
+		"wendelon::schema::pbc::OP_IS_NOT_NULL"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::OP_PROJECT,
+		nilket_primitives::schema::pbc::OP_PROJECT,
+		"wendelon::schema::pbc::OP_PROJECT"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::MAX_BYTECODE_BYTES,
+		nilket_primitives::schema::pbc::MAX_BYTECODE_BYTES,
+		"wendelon::schema::pbc::MAX_BYTECODE_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::pbc::STACK_DEPTH_LIMIT,
+		nilket_primitives::schema::pbc::STACK_DEPTH_LIMIT,
+		"wendelon::schema::pbc::STACK_DEPTH_LIMIT"
 	);
 }

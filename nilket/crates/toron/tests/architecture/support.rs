@@ -321,6 +321,7 @@ pub(crate) const WENDELON_FILES_MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
 		"src/schema/optimizer_facts.rs",
 		"src/schema/optimizer_facts.rs",
 	),
+	("src/schema/pbc.rs", "src/schema/pbc.rs"),
 	(
 		"src/schema/runtime_filter.rs",
 		"src/schema/runtime_filter.rs",

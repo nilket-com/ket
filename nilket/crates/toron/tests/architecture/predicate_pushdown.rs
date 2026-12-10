@@ -495,8 +495,7 @@ pub(crate) fn adr074_in_list_compiles_to_existing_op_in_list_opcode() {
 
 #[test]
 pub(crate) fn adr074_in_list_adds_no_new_wendelon_pbc_opcode() {
-	let wendelon_pbc = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/pbc.rs"))
-		.expect("read Wendelon pbc");
+	let wendelon_pbc = wendelon_source_with_moved_items("src/schema/pbc.rs");
 
 	assert!(wendelon_pbc.contains("pub const OP_IN_LIST: u8 = 0x30;"));
 	assert_eq!(wendelon_pbc.matches("pub const OP_IN_LIST").count(), 1);
@@ -1156,8 +1155,7 @@ pub(crate) fn adr094_no_new_ir_sql_pbc_wendelon_surface() {
 	let execution_ir = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
 		.expect("read execution ir");
 	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc");
-	let wendelon_pbc = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/pbc.rs"))
-		.expect("read Wendelon pbc");
+	let wendelon_pbc = wendelon_source_with_moved_items("src/schema/pbc.rs");
 
 	for source in [&ir, &execution_ir] {
 		assert!(!source.contains("MinimalResidual"));
@@ -1202,8 +1200,7 @@ pub(crate) fn adr078_no_new_sql_surface_pbc_opcode_wendelon_wire_storage_or_depe
 	let manifest =
 		std::fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("read manifest");
 	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc");
-	let wendelon_pbc = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/pbc.rs"))
-		.expect("read Wendelon pbc");
+	let wendelon_pbc = wendelon_source_with_moved_items("src/schema/pbc.rs");
 
 	assert!(!manifest.lines().any(|line| {
 		let line = line.trim_start();

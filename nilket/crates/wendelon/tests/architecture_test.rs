@@ -45,6 +45,7 @@ const MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
 		"src/schema/optimizer_facts.rs",
 		"src/schema/optimizer_facts.rs",
 	),
+	("src/schema/pbc.rs", "src/schema/pbc.rs"),
 	(
 		"src/schema/runtime_filter.rs",
 		"src/schema/runtime_filter.rs",
@@ -6228,7 +6229,7 @@ fn test_adr070_all_null_page_skip_sparse_projection_guards() {
 		fs::read_to_string(manifest_dir.join("src/storage/encoding/types.rs")).unwrap();
 	let config = fs::read_to_string(manifest_dir.join("src/config.rs")).unwrap();
 	let metrics = fs::read_to_string(manifest_dir.join("src/metrics/registry.rs")).unwrap();
-	let schema_pbc = fs::read_to_string(manifest_dir.join("src/schema/pbc.rs")).unwrap();
+	let schema_pbc = wendelon_source_with_moved_items(manifest_dir, "src/schema/pbc.rs");
 	let adr = fs::read_to_string(
 		manifest_dir.join("plans/adr/0070_all_null_page_skip_sparse_projection.md"),
 	)
@@ -6419,7 +6420,7 @@ fn test_adr060_sparse_projection_fetch_guards() {
 	let compute_types =
 		fs::read_to_string(manifest_dir.join("src/storage/encoding/compute/types.rs")).unwrap();
 	let config = fs::read_to_string(manifest_dir.join("src/config.rs")).unwrap();
-	let schema_pbc = fs::read_to_string(manifest_dir.join("src/schema/pbc.rs")).unwrap();
+	let schema_pbc = wendelon_source_with_moved_items(manifest_dir, "src/schema/pbc.rs");
 	let transport = fs::read_to_string(manifest_dir.join("src/network/transport.rs")).unwrap();
 	let metrics = fs::read_to_string(manifest_dir.join("src/metrics/registry.rs")).unwrap();
 
