@@ -347,9 +347,7 @@ pub(crate) fn adr118_no_ir_sql_rune_pbc_change() {
 
 #[test]
 pub(crate) fn adr014_runtime_filter_descriptor_is_kind_tagged_without_bloom_outer_fields() {
-	let source =
-		std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/runtime_filter.rs"))
-			.expect("read Wendelon runtime-filter source");
+	let source = wendelon_source_with_moved_items("src/schema/runtime_filter.rs");
 	let descriptor = source
 		.split("pub struct RuntimeFilterDescriptor")
 		.nth(1)
@@ -386,7 +384,8 @@ pub(crate) fn adr014_runtime_filter_descriptor_literals_name_kind() {
 	let source_paths = [
 		manifest_dir.join("src"),
 		manifest_dir.join("tests"),
-		wendelon_manifest_dir().join("src/schema/runtime_filter.rs"),
+		// ADR 0749: the runtime filter moved whole to nilket-primitives.
+		wendelon_manifest_dir().join("../nilket-primitives/src/schema/runtime_filter.rs"),
 		wendelon_manifest_dir().join("src/network/data_server.rs"),
 	];
 	let mut offenders = Vec::new();
@@ -2384,9 +2383,7 @@ pub(crate) fn adr097_cast_try_cast_remain_ephemeral_not_receipts() {
 
 #[test]
 pub(crate) fn adr097_no_wendelon_096_contract_pbc_executor_storage_or_wire_change() {
-	let wendelon_compute =
-		std::fs::read_to_string(wendelon_manifest_dir().join("src/integration/compute.rs"))
-			.expect("read Wendelon compute schema");
+	let wendelon_compute = wendelon_source_with_moved_items("src/integration/compute.rs");
 	let definition = first_block(&wendelon_compute, "pub struct LogicalTypeDefinition");
 	assert!(definition.contains("pub physical: LogicalTypePhysical"));
 	assert!(definition.contains("pub refinement: Option<LogicalTypeRefinementPredicate>"));

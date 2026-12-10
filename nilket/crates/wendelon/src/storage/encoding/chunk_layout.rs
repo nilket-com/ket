@@ -298,9 +298,8 @@ mod tests {
 				record_offset: crate::schema::RecordBodyByteOffset::ZERO,
 			},
 			row_count: RowCount::new(1024),
-			logical_schema_fingerprint: crate::schema::LogicalSchemaFingerprint::from_bytes(
-				[0; 32],
-			),
+			logical_schema_fingerprint:
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([0; 32]),
 			target_simd_page_values: SimdPageValueCount::new(1024),
 			cascades: vec![cascade],
 			buffers: vec![BufferEncoding {

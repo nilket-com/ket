@@ -5,16 +5,116 @@ use std::str::FromStr;
 use proc_macro2::{TokenStream, TokenTree};
 
 fn walk_dir(dir: &Path, callback: &mut impl FnMut(&Path)) {
+	walk_tree(dir, callback);
+	// ADR 0749: a scan of Wendelon source that lost items to nilket-primitives also
+	// scans the place they went. The path keeps `dir` as its prefix.
+	for moved in moved_to_primitives_from(dir, MOVED_DIRS_TO_PRIMITIVES) {
+		if moved.is_dir() {
+			walk_tree(&moved, callback);
+		} else {
+			callback(&moved);
+		}
+	}
+}
+
+fn walk_tree(dir: &Path, callback: &mut impl FnMut(&Path)) {
 	if let Ok(entries) = fs::read_dir(dir) {
 		for entry in entries.flatten() {
 			let path = entry.path();
 			if path.is_dir() {
-				walk_dir(&path, callback);
+				walk_tree(&path, callback);
 			} else {
 				callback(&path);
 			}
 		}
 	}
+}
+
+/// ADR 0749: Wendelon source files whose items moved to nilket-primitives, each
+/// with the nilket-primitives file that received them.
+const MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
+	("src/hash/blake3.rs", "src/hash/blake3.rs"),
+	(
+		"src/hash/descriptor_fingerprint.rs",
+		"src/hash/descriptor_fingerprint.rs",
+	),
+	("src/hash/identity.rs", "src/hash/identity.rs"),
+	("src/integration/compute.rs", "src/integration/compute.rs"),
+	("src/schema/core.rs", "src/schema/core.rs"),
+	(
+		"src/schema/optimizer_facts.rs",
+		"src/schema/optimizer_facts.rs",
+	),
+	(
+		"src/schema/runtime_filter.rs",
+		"src/schema/runtime_filter.rs",
+	),
+	("src/schema/table.rs", "src/schema/table.rs"),
+	("src/schema/units.rs", "src/schema/units.rs"),
+	("crates/wendelon-client/src/lib.rs", "src/client.rs"),
+];
+
+/// ADR 0749: Wendelon source directories whose scans also cover the
+/// nilket-primitives path that received their items.
+const MOVED_DIRS_TO_PRIMITIVES: &[(&str, &str)] = &[
+	("src", "src"),
+	("src/hash", "src/hash"),
+	("src/integration", "src/integration"),
+	("src/schema", "src/schema"),
+	("crates/wendelon-client/src", "src/client.rs"),
+];
+
+/// The nilket-primitives paths that received items from `path`, spelled from
+/// `path` itself so that every prefix of `path` stays a prefix of the result.
+fn moved_to_primitives_from(path: &Path, table: &[(&str, &str)]) -> Vec<PathBuf> {
+	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+	let Ok(path_identity) = path.canonicalize() else {
+		return Vec::new();
+	};
+	table
+		.iter()
+		.filter(|(wendelon_rel, _)| {
+			manifest_dir
+				.join(wendelon_rel)
+				.canonicalize()
+				.is_ok_and(|moved_from| moved_from == path_identity)
+		})
+		.map(|(wendelon_rel, primitives_rel)| {
+			let mut moved = path.to_path_buf();
+			for _ in Path::new(wendelon_rel).components() {
+				moved.push("..");
+			}
+			moved.push("../nilket-primitives");
+			moved.push(primitives_rel);
+			moved
+		})
+		.collect()
+}
+
+/// ADR 0749: a Wendelon source file followed by the nilket-primitives file that
+/// received its moved items; only the latter once the whole file moved.
+fn wendelon_source_with_moved_items(wendelon_dir: impl AsRef<Path>, rel: &str) -> String {
+	let wendelon_dir = wendelon_dir.as_ref();
+	let (_, primitives_rel) = MOVED_TO_PRIMITIVES
+		.iter()
+		.find(|(wendelon_rel, _)| *wendelon_rel == rel)
+		.unwrap_or_else(|| panic!("{rel}: not a file that moved items to nilket-primitives"));
+	let wendelon_path = wendelon_dir.join(rel);
+	let primitives_path = wendelon_dir
+		.join("../nilket-primitives")
+		.join(primitives_rel);
+	let mut source = if wendelon_path.exists() {
+		fs::read_to_string(&wendelon_path)
+			.unwrap_or_else(|err| panic!("{}: {err}", wendelon_path.display()))
+	} else {
+		String::new()
+	};
+	source.push('\n');
+	source.push_str(
+		&fs::read_to_string(&primitives_path)
+			.unwrap_or_else(|err| panic!("{}: {err}", primitives_path.display())),
+	);
+	source
 }
 
 fn rust_identifiers_from_source(source_name: &str, source: &str) -> Vec<String> {
@@ -130,7 +230,7 @@ fn manager_source(manifest_dir: &Path) -> String {
 #[test]
 fn test_adr039_wendelon_drop_migration_substrate_guards() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let compute = fs::read_to_string(manifest_dir.join("src/integration/compute.rs")).unwrap();
+	let compute = wendelon_source_with_moved_items(&manifest_dir, "src/integration/compute.rs");
 	let consensus_core = fs::read_to_string(manifest_dir.join("src/consensus/core.rs")).unwrap();
 	let raft_storage =
 		fs::read_to_string(manifest_dir.join("src/consensus/raft_storage.rs")).unwrap();
@@ -139,7 +239,7 @@ fn test_adr039_wendelon_drop_migration_substrate_guards() {
 	let data_server = data_server_source(manifest_dir.as_ref());
 	let storage_manager = manager_source(manifest_dir);
 	let node = fs::read_to_string(manifest_dir.join("src/node.rs")).unwrap();
-	let table_schema = fs::read_to_string(manifest_dir.join("src/schema/table.rs")).unwrap();
+	let table_schema = wendelon_source_with_moved_items(&manifest_dir, "src/schema/table.rs");
 	let lifecycle = fs::read_to_string(manifest_dir.join("src/schema/lifecycle.rs")).unwrap();
 
 	assert!(compute.contains("pub enum TableSchemaDropRequest"));
@@ -403,7 +503,7 @@ fn adr0096_drop_reclaim_observability_is_state_sourced_unlabeled_and_truthful() 
 fn test_adr055_lsm_compaction_substrate_guards() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap();
-	let units = fs::read_to_string(manifest_dir.join("src/schema/units.rs")).unwrap();
+	let units = wendelon_source_with_moved_items(&manifest_dir, "src/schema/units.rs");
 	let storage_lsm = fs::read_to_string(manifest_dir.join("src/storage/lsm.rs")).unwrap();
 	let storage_manifest =
 		fs::read_to_string(manifest_dir.join("src/storage/manifest.rs")).unwrap();
@@ -418,7 +518,7 @@ fn test_adr055_lsm_compaction_substrate_guards() {
 		fs::read_to_string(manifest_dir.join("src/consensus/raft_storage.rs")).unwrap();
 	let storage_sweeper = fs::read_to_string(manifest_dir.join("src/storage/sweeper.rs")).unwrap();
 	let node = fs::read_to_string(manifest_dir.join("src/node.rs")).unwrap();
-	let schema_core = fs::read_to_string(manifest_dir.join("src/schema/core.rs")).unwrap();
+	let schema_core = wendelon_source_with_moved_items(&manifest_dir, "src/schema/core.rs");
 	let transport = fs::read_to_string(manifest_dir.join("src/network/transport.rs")).unwrap();
 	let audit = fs::read_to_string(manifest_dir.join("src/audit.rs")).unwrap();
 	let lsm_runbook =
@@ -1092,7 +1192,7 @@ fn test_adr048_retention_policy_surface_stays_typed_and_brand_clean() {
 		"ADR 048 rejected at_generation retention snapshots"
 	);
 
-	let table_source = fs::read_to_string(manifest_dir.join("src/schema/table.rs")).unwrap();
+	let table_source = wendelon_source_with_moved_items(&manifest_dir, "src/schema/table.rs");
 	let descriptor_block = table_source
 		.split_once("pub struct TableSchemaDescriptor {")
 		.and_then(|(_, rest)| rest.split_once("\n}"))
@@ -1288,7 +1388,7 @@ fn test_adr043_storage_compression_surfaces_are_centralized() {
 		bare_stream_writers.join("\n")
 	);
 
-	let schema_table = fs::read_to_string(manifest_dir.join("src/schema/table.rs")).unwrap();
+	let schema_table = wendelon_source_with_moved_items(&manifest_dir, "src/schema/table.rs");
 	assert!(schema_table.contains("pub fn encode_arrow_schema_ipc"));
 	assert!(
 		!schema_table.contains("try_with_compression(Some"),
@@ -1323,7 +1423,7 @@ fn test_adr044_columnar_fetch_stays_read_side_and_provider_neutral() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let mut violations = Vec::new();
 
-	let descriptor_source = fs::read_to_string(manifest_dir.join("src/schema/table.rs")).unwrap();
+	let descriptor_source = wendelon_source_with_moved_items(&manifest_dir, "src/schema/table.rs");
 	for forbidden in [
 		concat!("column", "_fetch", "_policy"),
 		concat!("Column", "Fetch", "Policy"),
@@ -1830,7 +1930,7 @@ fn test_adr047_row_tombstone_boundaries() {
 		});
 	}
 
-	let schema = fs::read_to_string(manifest_dir.join("src/schema/table.rs")).unwrap();
+	let schema = wendelon_source_with_moved_items(&manifest_dir, "src/schema/table.rs");
 	if !schema.contains("STORAGE_ROW_TOMBSTONE_COLUMN") {
 		violations
 			.push("src/schema/table.rs: missing STORAGE_ROW_TOMBSTONE_COLUMN constant".to_string());
@@ -1864,7 +1964,7 @@ fn test_adr049_content_hash_identity_boundaries() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let mut violations = Vec::new();
 
-	let schema_source = fs::read_to_string(manifest_dir.join("src/schema/table.rs")).unwrap();
+	let schema_source = wendelon_source_with_moved_items(&manifest_dir, "src/schema/table.rs");
 	if !schema_source.contains("AppendOnlyContentHash") {
 		violations.push(
 			"src/schema/table.rs: missing RowIdentityPolicy::AppendOnlyContentHash".to_string(),
@@ -2060,7 +2160,7 @@ fn test_adr050_pk_delete_supersession_boundaries() {
 		}
 	}
 
-	let schema_source = fs::read_to_string(manifest_dir.join("src/schema/table.rs")).unwrap();
+	let schema_source = wendelon_source_with_moved_items(&manifest_dir, "src/schema/table.rs");
 	if !schema_source.contains("Self::PrimaryKey(_)") {
 		violations.push(
 			"src/schema/table.rs: PrimaryKey must support row tombstone admission".to_string(),
@@ -2170,7 +2270,7 @@ fn test_adr051_descriptor_fingerprint_split_boundaries() {
 	let mut violations = Vec::new();
 
 	let fingerprint_source =
-		fs::read_to_string(manifest_dir.join("src/hash/descriptor_fingerprint.rs")).unwrap();
+		wendelon_source_with_moved_items(&manifest_dir, "src/hash/descriptor_fingerprint.rs");
 	for needle in [
 		"pub struct LogicalSchemaFingerprint([u8; 32]);",
 		"pub struct PhysicalDescriptorFingerprint([u8; 32]);",
@@ -2192,7 +2292,7 @@ fn test_adr051_descriptor_fingerprint_split_boundaries() {
 		);
 	}
 
-	let schema_source = fs::read_to_string(manifest_dir.join("src/schema/table.rs")).unwrap();
+	let schema_source = wendelon_source_with_moved_items(&manifest_dir, "src/schema/table.rs");
 	let descriptor_block = schema_source
 		.split_once("pub struct TableSchemaDescriptor {")
 		.and_then(|(_, rest)| rest.split_once("\n}"))
@@ -2238,7 +2338,9 @@ fn test_adr051_descriptor_fingerprint_split_boundaries() {
 	for needle in [
 		"pub logical_schema_fingerprint: LogicalSchemaFingerprint",
 		"header.logical_schema_fingerprint.as_bytes()",
-		"LogicalSchemaFingerprint::from_bytes",
+		// ADR 0749 D2: the decoder builds the header fingerprint through Wendelon's
+		// bridge; the constructor itself stays private to nilket-primitives.
+		"logical_schema_fingerprint_from_bytes",
 	] {
 		if !stats_source.contains(needle) {
 			violations.push(format!(
@@ -2674,7 +2776,7 @@ fn test_adr081_secondary_index_declaration_and_lifecycle_guards() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let mut violations = Vec::new();
 	let client =
-		fs::read_to_string(manifest_dir.join("crates/wendelon-client/src/lib.rs")).unwrap();
+		wendelon_source_with_moved_items(&manifest_dir, "crates/wendelon-client/src/lib.rs");
 	for required in [
 		"pub async fn create_secondary_index(",
 		"pub async fn drop_secondary_index(",
@@ -2899,7 +3001,7 @@ fn test_adr053_wire_ipc_compression_architecture_guards() {
 			.push("src/network/mod.rs: ADR 053 network IPC module is not exported".to_string());
 	}
 
-	let schema_core = fs::read_to_string(manifest_dir.join("src/schema/core.rs")).unwrap();
+	let schema_core = wendelon_source_with_moved_items(&manifest_dir, "src/schema/core.rs");
 	if !schema_core.contains("FRAME_FLAG_KNOWN_MASK")
 		|| !schema_core.contains("pub const FRAME_FLAG_KNOWN_MASK: u16 = FRAME_FLAG_STREAM_END;")
 	{
@@ -3232,7 +3334,7 @@ fn adr054_cdc_subscription_substrate_contract() {
 		}
 	}
 
-	let schema_core = fs::read_to_string(manifest_dir.join("src/schema/core.rs")).unwrap();
+	let schema_core = wendelon_source_with_moved_items(&manifest_dir, "src/schema/core.rs");
 	for required in [
 		"pub const CDC_SUBSCRIBE_REQ: Self = Self(0x36)",
 		"pub const CDC_FRAME: Self = Self(0x37)",
@@ -3795,7 +3897,7 @@ fn adr080_local_lease_posture_is_guarded_at_each_ownership_boundary() {
 	let example = fs::read_to_string(manifest_dir.join("examples/wendelon.toml.example")).unwrap();
 	let node = fs::read_to_string(manifest_dir.join("src/node.rs")).unwrap();
 	let data_server = data_server_source(manifest_dir);
-	let schema = fs::read_to_string(manifest_dir.join("src/schema/core.rs")).unwrap();
+	let schema = wendelon_source_with_moved_items(&manifest_dir, "src/schema/core.rs");
 	let raft = fs::read_to_string(manifest_dir.join("src/consensus/raft_storage.rs")).unwrap();
 	let metrics = fs::read_to_string(manifest_dir.join("src/metrics/registry.rs")).unwrap();
 	let soak = fs::read_to_string(manifest_dir.join("src/idle_soak.rs")).unwrap();
@@ -3976,7 +4078,7 @@ fn forbidden_protocol_tokens_in_code(manifest_dir: &Path, violations: &mut Vec<S
 #[test]
 fn test_adr056_row_group_fetch_guards() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let units = fs::read_to_string(manifest_dir.join("src/schema/units.rs")).unwrap();
+	let units = wendelon_source_with_moved_items(&manifest_dir, "src/schema/units.rs");
 	let row_group = fs::read_to_string(manifest_dir.join("src/storage/row_group.rs")).unwrap();
 	let columnar = fs::read_to_string(manifest_dir.join("src/storage/columnar.rs")).unwrap();
 	let multirow = fs::read_to_string(manifest_dir.join("src/storage/multirow.rs")).unwrap();
@@ -3985,7 +4087,7 @@ fn test_adr056_row_group_fetch_guards() {
 	let audit = fs::read_to_string(manifest_dir.join("src/audit.rs")).unwrap();
 	let data_server = data_server_source(manifest_dir.as_ref());
 	let cargo = fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap();
-	let schema_core = fs::read_to_string(manifest_dir.join("src/schema/core.rs")).unwrap();
+	let schema_core = wendelon_source_with_moved_items(&manifest_dir, "src/schema/core.rs");
 	let transport = fs::read_to_string(manifest_dir.join("src/network/transport.rs")).unwrap();
 	let cdc = fs::read_to_string(manifest_dir.join("src/storage/cdc.rs")).unwrap();
 
@@ -4342,7 +4444,7 @@ fn test_adr062_row_group_sizing_profile_guards() {
 #[test]
 fn test_adr057_encoding_guards() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let units = fs::read_to_string(manifest_dir.join("src/schema/units.rs")).unwrap();
+	let units = wendelon_source_with_moved_items(&manifest_dir, "src/schema/units.rs");
 	let encoding_mod =
 		fs::read_to_string(manifest_dir.join("src/storage/encoding/types.rs")).unwrap();
 	let encoding_directory =
@@ -4363,7 +4465,7 @@ fn test_adr057_encoding_guards() {
 	let audit = fs::read_to_string(manifest_dir.join("src/audit.rs")).unwrap();
 	let data_server = data_server_source(manifest_dir.as_ref());
 	let cargo = fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap();
-	let schema_core = fs::read_to_string(manifest_dir.join("src/schema/core.rs")).unwrap();
+	let schema_core = wendelon_source_with_moved_items(&manifest_dir, "src/schema/core.rs");
 	let transport = fs::read_to_string(manifest_dir.join("src/network/transport.rs")).unwrap();
 	let cdc = fs::read_to_string(manifest_dir.join("src/storage/cdc.rs")).unwrap();
 
@@ -4770,7 +4872,7 @@ fn test_adr058_encoding_compute_guards() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let mut violations = Vec::new();
 
-	let units = fs::read_to_string(manifest_dir.join("src/schema/units.rs")).unwrap();
+	let units = wendelon_source_with_moved_items(&manifest_dir, "src/schema/units.rs");
 	let compute_mod =
 		fs::read_to_string(manifest_dir.join("src/storage/encoding/compute/mod.rs")).unwrap();
 	let compute_types =
@@ -4790,7 +4892,7 @@ fn test_adr058_encoding_compute_guards() {
 	let metrics = fs::read_to_string(manifest_dir.join("src/metrics/registry.rs")).unwrap();
 	let audit = fs::read_to_string(manifest_dir.join("src/audit.rs")).unwrap();
 	let data_server = data_server_source(manifest_dir.as_ref());
-	let schema_core = fs::read_to_string(manifest_dir.join("src/schema/core.rs")).unwrap();
+	let schema_core = wendelon_source_with_moved_items(&manifest_dir, "src/schema/core.rs");
 	let transport = fs::read_to_string(manifest_dir.join("src/network/transport.rs")).unwrap();
 	let cdc = fs::read_to_string(manifest_dir.join("src/storage/cdc.rs")).unwrap();
 	let example = fs::read_to_string(manifest_dir.join("examples/wendelon.toml.example")).unwrap();
@@ -6473,7 +6575,7 @@ fn test_adr061_authenticated_chunk_layout_guards() {
 	let mut violations = Vec::new();
 
 	let crypto = fs::read_to_string(manifest_dir.join("src/crypto.rs")).unwrap();
-	let units = fs::read_to_string(manifest_dir.join("src/schema/units.rs")).unwrap();
+	let units = wendelon_source_with_moved_items(&manifest_dir, "src/schema/units.rs");
 	let encoding_mod =
 		fs::read_to_string(manifest_dir.join("src/storage/encoding/mod.rs")).unwrap();
 	let chunk_layout =
@@ -6644,7 +6746,7 @@ fn test_adr063_page_level_predicate_stats_guards() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let mut violations = Vec::new();
 
-	let units = fs::read_to_string(manifest_dir.join("src/schema/units.rs")).unwrap();
+	let units = wendelon_source_with_moved_items(&manifest_dir, "src/schema/units.rs");
 	let stats = fs::read_to_string(manifest_dir.join("src/storage/stats.rs")).unwrap();
 	let encoding_types =
 		fs::read_to_string(manifest_dir.join("src/storage/encoding/types.rs")).unwrap();
@@ -6810,6 +6912,14 @@ fn workspace_root() -> PathBuf {
 }
 
 fn read_workspace(path: &str) -> String {
+	// ADR 0749: a Wendelon file that moved items to nilket-primitives reads with them.
+	if let Some(rel) = path.strip_prefix("crates/wendelon/")
+		&& MOVED_TO_PRIMITIVES
+			.iter()
+			.any(|(wendelon_rel, _)| *wendelon_rel == rel)
+	{
+		return wendelon_source_with_moved_items(workspace_root().join("crates/wendelon"), rel);
+	}
 	fs::read_to_string(workspace_root().join(path)).unwrap_or_else(|err| {
 		panic!("{path}: failed to read workspace file: {err}");
 	})
@@ -10295,7 +10405,7 @@ fn adr0093_quic_config_construction_is_confined_to_the_tls_choke_point() {
 fn adr0093_snapshot_v2_and_v3_fixtures_are_both_guarded() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let raft = fs::read_to_string(manifest_dir.join("src/consensus/raft_storage.rs")).unwrap();
-	let core = fs::read_to_string(manifest_dir.join("src/schema/core.rs")).unwrap();
+	let core = wendelon_source_with_moved_items(&manifest_dir, "src/schema/core.rs");
 	let v2 = fs::read_to_string(manifest_dir.join("tests/fixtures/consensus_body/snapshot_v2.txt"))
 		.unwrap();
 	let v3 = fs::read_to_string(manifest_dir.join("tests/fixtures/consensus_body/snapshot_v3.txt"))
@@ -10345,7 +10455,7 @@ fn adr0094_write_cap_and_legacy_replay_have_one_authority() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let core = fs::read_to_string(manifest_dir.join("src/network/core.rs")).unwrap();
 	let client = fs::read_to_string(manifest_dir.join("src/client/core.rs")).unwrap();
-	let schema = fs::read_to_string(manifest_dir.join("src/schema/core.rs")).unwrap();
+	let schema = wendelon_source_with_moved_items(&manifest_dir, "src/schema/core.rs");
 	let raft = fs::read_to_string(manifest_dir.join("src/consensus/raft_storage.rs")).unwrap();
 	assert!(schema.contains("pub const WAL_FORMAT_VERSION: u8 = 21;"));
 	assert_eq!(core.matches("pub const MAX_SECTION_BYTES:").count(), 1);
@@ -13387,7 +13497,7 @@ fn consensus_timing_fields_are_written_only_by_the_timing_profile() {
 #[test]
 fn a_mutation_receipt_is_built_only_from_a_committed_answer() {
 	let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let sdk = fs::read_to_string(manifest.join("crates/wendelon-client/src/lib.rs")).unwrap();
+	let sdk = wendelon_source_with_moved_items(&manifest, "crates/wendelon-client/src/lib.rs");
 	for status in ["WriteStatus::OK", "WriteStatus::DUPLICATE"] {
 		assert!(
 			!sdk.contains(status),

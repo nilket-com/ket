@@ -1,7 +1,7 @@
-pub mod blake3;
+pub use nilket_primitives::hash::blake3;
 pub mod content;
 pub mod descriptor_fingerprint;
-pub mod identity;
+pub use nilket_primitives::hash::identity;
 #[cfg(test)]
 mod lthash_baseline;
 pub mod sha256;

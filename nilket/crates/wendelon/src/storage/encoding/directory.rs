@@ -1219,7 +1219,10 @@ pub fn deserialize_encoding_directory_value(
 			record_offset,
 		},
 		row_count,
-		logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes(fingerprint_bytes),
+		logical_schema_fingerprint:
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+				fingerprint_bytes,
+			),
 		target_simd_page_values,
 		cascades,
 		buffers,
@@ -1905,7 +1908,8 @@ mod tests {
 			slab_id: SlabId::new(69),
 			record_offset: RecordBodyByteOffset::ZERO,
 		};
-		let fingerprint = LogicalSchemaFingerprint::from_bytes([0x69; 32]);
+		let fingerprint =
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([0x69; 32]);
 		let page_directory = RecordPageDirectory {
 			record_id,
 			row_count: RowCount::new(rows as u64),

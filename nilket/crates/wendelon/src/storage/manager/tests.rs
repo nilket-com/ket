@@ -250,7 +250,8 @@ fn optimizer_fact_stats_header(column_block_count: u32) -> ColumnStatsBlockHeade
 	ColumnStatsBlockHeader {
 		table_object_id: TableObjectId::new([0x42; 16]),
 		schema_generation: 7,
-		logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes([0x51; 32]),
+		logical_schema_fingerprint:
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([0x51; 32]),
 		row_count: 1,
 		column_block_count,
 	}
@@ -1504,7 +1505,8 @@ fn all_null_sparse_projection_disposition_materializes_null_page() {
 		}],
 		column_null_counts: vec![4],
 		storage_column_ordinals: BTreeMap::new(),
-		logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes([0x70; 32]),
+		logical_schema_fingerprint:
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([0x70; 32]),
 		page_directory: None,
 		encoding_directory: None,
 	};
@@ -18269,7 +18271,7 @@ async fn pd22_corrupt_downgrade_survives_planning_and_real_backfill_repairs_load
 		.unwrap();
 	let mut identity = original.identity();
 	identity.logical_schema_fingerprint =
-		crate::schema::LogicalSchemaFingerprint::from_bytes([0xe7; 32]);
+		crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([0xe7; 32]);
 	let wrong = SecondaryIndexSegment::build(
 		identity,
 		source,

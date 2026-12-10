@@ -602,7 +602,10 @@ pub fn deserialize_page_directory_value(
 		row_groups,
 		buffer_pages,
 		row_group_stats,
-		logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes(fingerprint_bytes),
+		logical_schema_fingerprint:
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+				fingerprint_bytes,
+			),
 	})
 }
 

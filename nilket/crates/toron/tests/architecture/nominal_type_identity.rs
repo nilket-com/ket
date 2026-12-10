@@ -52,13 +52,11 @@ fn rune_engine_source() -> String {
 }
 
 fn wendelon_table_source() -> String {
-	std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema source")
+	wendelon_source_with_moved_items("src/schema/table.rs")
 }
 
 fn wendelon_compute_source() -> String {
-	std::fs::read_to_string(wendelon_manifest_dir().join("src/integration/compute.rs"))
-		.expect("read Wendelon compute integration source")
+	wendelon_source_with_moved_items("src/integration/compute.rs")
 }
 
 fn wendelon_raft_storage_source() -> String {
@@ -77,14 +75,7 @@ fn wendelon_client_core_source() -> String {
 }
 
 fn wendelon_client_lib_source() -> String {
-	std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("crates")
-			.join("wendelon-client")
-			.join("src")
-			.join("lib.rs"),
-	)
-	.expect("read Wendelon client lib source")
+	wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs")
 }
 
 fn storage_source() -> String {

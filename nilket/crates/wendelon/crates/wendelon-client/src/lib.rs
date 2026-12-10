@@ -76,7 +76,7 @@ pub use wendelon::schema::COUNTER_INCARNATION_LIFETIME_MS as INCARNATION_LIFETIM
 pub use wendelon::client::{
 	CdcFrame, CdcSubscription, QueryLocalityRange, RowIdentityProjection, StreamingQueryResult,
 	TableQueryAttempt as WendelonTableQueryAttempt, TableQueryAttemptGuard,
-	TableWriteSectionEncodeError, encode_table_write_arrow_section,
+	TableReferenceIntegrityFailure, TableWriteSectionEncodeError, encode_table_write_arrow_section,
 };
 pub use wendelon::integration::compute::{
 	COMPUTE_STORAGE_CONTRACT_VERSION, ComputeQuerySessionHandoff, ComputeQuerySessionIssueRequest,
@@ -525,17 +525,6 @@ pub struct QueryResult {
 	pub value_hlc: HybridTimestamp,
 	pub rows: u64,
 	pub batches: Vec<RecordBatch>,
-}
-
-/// The typed counterpart of a terminal
-/// `TABLE_REFERENCE_INTEGRITY_FAILED` query response.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableReferenceIntegrityFailure {
-	pub tenant_id: TenantId,
-	pub table_object_id: TableObjectId,
-	pub reference_kind: u8,
-	pub missing_slab_id: u64,
-	pub origin: u8,
 }
 
 #[derive(Debug, Error)]

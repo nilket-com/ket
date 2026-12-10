@@ -346,9 +346,10 @@ pub fn parse_column_stats_block(bytes: &[u8]) -> std::io::Result<ParsedColumnSta
 		header: ColumnStatsBlockHeader {
 			table_object_id: TableObjectId::new(table_object_id),
 			schema_generation,
-			logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes(
-				logical_schema_fingerprint,
-			),
+			logical_schema_fingerprint:
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+					logical_schema_fingerprint,
+				),
 			row_count,
 			column_block_count: u32::try_from(column_block_count).expect("parsed from u32"),
 		},
@@ -3561,7 +3562,10 @@ mod tests {
 		let header = ColumnStatsBlockHeader {
 			table_object_id: TableObjectId::new([7; 16]),
 			schema_generation: 42,
-			logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes([0xAB; 32]),
+			logical_schema_fingerprint:
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+					[0xAB; 32],
+				),
 			row_count: 3,
 			column_block_count: 1,
 		};
@@ -3605,9 +3609,10 @@ mod tests {
 		let header = ColumnStatsBlockHeader {
 			table_object_id: TableObjectId::new(table_object_id),
 			schema_generation: 0x0102_0304_0506_0708,
-			logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes(
-				logical_schema_fingerprint,
-			),
+			logical_schema_fingerprint:
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+					logical_schema_fingerprint,
+				),
 			row_count: 3,
 			column_block_count: 1,
 		};
@@ -3672,7 +3677,8 @@ mod tests {
 		let header = ColumnStatsBlockHeader {
 			table_object_id: TableObjectId::new([1; 16]),
 			schema_generation: 1,
-			logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes([2; 32]),
+			logical_schema_fingerprint:
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([2; 32]),
 			row_count: 0,
 			column_block_count: 0,
 		};
@@ -3728,7 +3734,8 @@ mod tests {
 		let header = ColumnStatsBlockHeader {
 			table_object_id: TableObjectId::new([2; 16]),
 			schema_generation: 9,
-			logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes([3; 32]),
+			logical_schema_fingerprint:
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([3; 32]),
 			row_count: 4,
 			column_block_count: 2,
 		};
@@ -3746,7 +3753,8 @@ mod tests {
 		let mut mismatched = header.clone();
 		let mut fingerprint = *mismatched.logical_schema_fingerprint.as_bytes();
 		fingerprint[0] ^= 0xFF;
-		mismatched.logical_schema_fingerprint = LogicalSchemaFingerprint::from_bytes(fingerprint);
+		mismatched.logical_schema_fingerprint =
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(fingerprint);
 		let err = validate_column_stats_compaction_inputs(&[header, mismatched]).unwrap_err();
 		assert!(
 			err.to_string().contains("descriptor identity mismatch"),

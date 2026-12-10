@@ -157,7 +157,8 @@ fn is_forbidden_package(package: &str, boundary: ProductBoundary) -> bool {
 		|| package == "toron"
 		|| (package.starts_with("toron-") && package != "toron-client")
 		|| package == "wendelon"
-		|| package.starts_with("wendelon-");
+		|| package.starts_with("wendelon-")
+		|| package == "nilket-primitives";
 	let editor = matches!(
 		package.as_str(),
 		"libaryon" | "baryon" | "polariton" | "spectrometer"
@@ -624,6 +625,25 @@ mod tests {
 			forbidden_dependencies(manifest, "", ProductBoundary::Polariton),
 			["nilket", "toron", "toron-tpch", "wendelon"]
 		);
+	}
+
+	#[test]
+	fn editor_heads_and_boson_cannot_reach_the_shared_nilket_primitives() {
+		let manifest = r#"
+			[dependencies]
+			nilket-primitives = { path = "../nilket/crates/nilket-primitives" }
+		"#;
+		for boundary in [
+			ProductBoundary::Libaryon,
+			ProductBoundary::Baryon,
+			ProductBoundary::Polariton,
+			ProductBoundary::Boson,
+		] {
+			assert_eq!(
+				forbidden_dependencies(manifest, "", boundary),
+				["nilket-primitives"]
+			);
+		}
 	}
 
 	#[test]

@@ -483,9 +483,7 @@ pub(crate) fn adr053_sync_budget_rejection_maps_resource_exhausted() {
 pub(crate) fn adr053_descriptor_sync_uses_client_facade() {
 	let toron_catalog =
 		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
-	let client =
-		std::fs::read_to_string(wendelon_manifest_dir().join("crates/wendelon-client/src/lib.rs"))
-			.expect("read Wendelon client facade");
+	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 
 	assert!(client.contains("pub async fn get_table_schema_descriptor"));
 	assert!(client.contains("self.inner"));

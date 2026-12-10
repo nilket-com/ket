@@ -678,9 +678,7 @@ pub(crate) fn adr133_no_executor_fragmenter_scheduler_or_wendelon_change() {
 
 #[test]
 pub(crate) fn adr136_table_schema_descriptor_not_modified() {
-	let wendelon_table =
-		std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-			.expect("read Wendelon table schema source");
+	let wendelon_table = wendelon_source_with_moved_items("src/schema/table.rs");
 	let catalog = catalog_source();
 
 	assert!(!wendelon_table.contains("optimizer_facts"));
@@ -1541,8 +1539,7 @@ pub(crate) fn adr140_138_fact_split_untouched() {
 #[test]
 pub(crate) fn adr141_column_ndv_fact_is_descriptor_adjacent_not_schema_descriptor() {
 	let catalog = catalog_source();
-	let table_policy = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema");
+	let table_policy = wendelon_source_with_moved_items("src/schema/table.rs");
 
 	assert!(catalog.contains("pub struct DescriptorColumnNdvFact"));
 	assert!(catalog.contains("pub struct DescriptorOptimizerFacts"));
@@ -1669,13 +1666,7 @@ pub(crate) fn adr141_scan_ndv_is_bind_time_only_not_executed() {
 
 #[test]
 pub(crate) fn adr141_wendelon_producer_is_142_owned_and_toron_types_do_not_leak() {
-	let facts = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("src")
-			.join("schema")
-			.join("optimizer_facts.rs"),
-	)
-	.expect("read Wendelon optimizer facts");
+	let facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
 
 	assert!(facts.contains("pub struct TableOptimizerFacts"));
 	assert!(facts.contains("pub struct ColumnNdvFact"));
@@ -1693,13 +1684,7 @@ pub(crate) fn adr141_wendelon_producer_is_142_owned_and_toron_types_do_not_leak(
 pub(crate) fn adr142_wendelon_optimizer_facts_have_no_toron_dependency() {
 	let manifest = std::fs::read_to_string(wendelon_manifest_dir().join("Cargo.toml"))
 		.expect("read Wendelon manifest");
-	let facts = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("src")
-			.join("schema")
-			.join("optimizer_facts.rs"),
-	)
-	.expect("read Wendelon optimizer facts");
+	let facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
 	let ndv_fact = source_block(&facts, "pub enum NdvFact");
 
 	assert!(!manifest.contains("toron"));
@@ -1710,8 +1695,7 @@ pub(crate) fn adr142_wendelon_optimizer_facts_have_no_toron_dependency() {
 
 #[test]
 pub(crate) fn adr142_table_schema_descriptor_not_mutated_for_optimizer_facts() {
-	let table = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema");
+	let table = wendelon_source_with_moved_items("src/schema/table.rs");
 	let descriptor = source_block(&table, "pub struct TableSchemaDescriptor");
 
 	assert!(!descriptor.contains("TableOptimizerFacts"));
@@ -1721,8 +1705,7 @@ pub(crate) fn adr142_table_schema_descriptor_not_mutated_for_optimizer_facts() {
 
 #[test]
 pub(crate) fn adr142_descriptor_get_list_wire_contracts_unchanged_and_facts_are_separate() {
-	let core = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/core.rs"))
-		.expect("read Wendelon schema core");
+	let core = wendelon_source_with_moved_items("src/schema/core.rs");
 	let client = std::fs::read_to_string(wendelon_manifest_dir().join("src/client/core.rs"))
 		.expect("read Wendelon client");
 
@@ -1745,8 +1728,7 @@ pub(crate) fn adr142_descriptor_get_list_wire_contracts_unchanged_and_facts_are_
 
 #[test]
 pub(crate) fn adr142_default_stats_policy_stays_empty() {
-	let table = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema");
+	let table = wendelon_source_with_moved_items("src/schema/table.rs");
 
 	assert!(
 		table.contains("#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]")
@@ -1758,15 +1740,8 @@ pub(crate) fn adr142_default_stats_policy_stays_empty() {
 pub(crate) fn adr144_range_facts_are_descriptor_sidecars() {
 	let catalog = catalog_source();
 	let execution = execution_source();
-	let table = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema");
-	let wendelon_facts = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("src")
-			.join("schema")
-			.join("optimizer_facts.rs"),
-	)
-	.expect("read Wendelon optimizer facts");
+	let table = wendelon_source_with_moved_items("src/schema/table.rs");
+	let wendelon_facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
 	let descriptor = source_block(&table, "pub struct TableSchemaDescriptor");
 
 	assert!(wendelon_facts.contains("pub struct ColumnRangeFact"));
@@ -1783,8 +1758,7 @@ pub(crate) fn adr144_range_facts_are_descriptor_sidecars() {
 
 #[test]
 pub(crate) fn adr144_default_stats_policy_remains_empty() {
-	let table = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema");
+	let table = wendelon_source_with_moved_items("src/schema/table.rs");
 	let manager = wendelon_storage_manager_source();
 
 	assert!(table.contains("stats_policy: ColumnStatsPolicy::default()"));
@@ -1794,24 +1768,11 @@ pub(crate) fn adr144_default_stats_policy_remains_empty() {
 #[test]
 pub(crate) fn adr144_range_scalar_tags_are_schema_owned() {
 	let binder = binder_source();
-	let schema_facts = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("src")
-			.join("schema")
-			.join("optimizer_facts.rs"),
-	)
-	.expect("read Wendelon optimizer facts");
+	let schema_facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
 	let storage_stats =
 		std::fs::read_to_string(wendelon_manifest_dir().join("src/storage/stats.rs"))
 			.expect("read Wendelon storage stats");
-	let client = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("crates")
-			.join("wendelon-client")
-			.join("src")
-			.join("lib.rs"),
-	)
-	.expect("read wendelon-client lib");
+	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 
 	assert!(schema_facts.contains("pub const ARROW_STATS_TAG_INT64"));
 	assert!(schema_facts.contains("pub fn decode_signed_optimizer_fact_scalar"));
@@ -1827,13 +1788,7 @@ pub(crate) fn adr144_range_scalar_tags_are_schema_owned() {
 
 #[test]
 pub(crate) fn adr144_range_fact_wire_compatibility_is_explicit() {
-	let schema_facts = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("src")
-			.join("schema")
-			.join("optimizer_facts.rs"),
-	)
-	.expect("read Wendelon optimizer facts");
+	let schema_facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
 
 	assert!(schema_facts.contains("struct LegacyTableOptimizerFacts"));
 	assert!(schema_facts.contains("impl From<LegacyTableOptimizerFacts> for TableOptimizerFacts"));
@@ -1886,13 +1841,7 @@ pub(crate) fn adr144_ndv_helper_remains_equality_only() {
 #[test]
 pub(crate) fn adr144_no_kll_quantile_optimizer_fact() {
 	let binder = binder_source();
-	let schema_facts = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("src")
-			.join("schema")
-			.join("optimizer_facts.rs"),
-	)
-	.expect("read Wendelon optimizer facts");
+	let schema_facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
 	let range = source_block(&binder, "fn filter_range_selectivity_estimated_row_count");
 
 	for forbidden in [
@@ -1932,25 +1881,12 @@ pub(crate) fn adr144_range_producer_reuses_full_coverage_and_truncation_fence() 
 #[test]
 pub(crate) fn adr147_float_range_facts_are_finite_and_estimate_channel_only() {
 	let binder = binder_source();
-	let schema_facts = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("src")
-			.join("schema")
-			.join("optimizer_facts.rs"),
-	)
-	.expect("read Wendelon optimizer facts");
+	let schema_facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
 	let storage_stats =
 		std::fs::read_to_string(wendelon_manifest_dir().join("src/storage/stats.rs"))
 			.expect("read Wendelon storage stats");
 	let manager = wendelon_storage_manager_source();
-	let client = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("crates")
-			.join("wendelon-client")
-			.join("src")
-			.join("lib.rs"),
-	)
-	.expect("read wendelon-client lib");
+	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 	let arrow_tag = source_block(&storage_stats, "pub fn arrow_stats_type_tag");
 	let collect = source_block(&storage_stats, "fn collect_column_stats_in_one_pass");
 	let collect_f32 = source_block(&storage_stats, "fn collect_float32_column_stats");
@@ -2390,15 +2326,8 @@ pub(crate) fn adr145_no_wendelon_executor_storage_or_chooser_change() {
 #[test]
 pub(crate) fn adr146_hard_row_bounds_are_optimizer_facts_not_descriptor_metadata() {
 	let catalog = catalog_source();
-	let table = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema");
-	let wendelon_facts = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("src")
-			.join("schema")
-			.join("optimizer_facts.rs"),
-	)
-	.expect("read Wendelon optimizer facts");
+	let table = wendelon_source_with_moved_items("src/schema/table.rs");
+	let wendelon_facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
 	let descriptor = source_block(&table, "pub struct TableSchemaDescriptor");
 
 	assert!(wendelon_facts.contains("pub row_upper_bound: Option<u64>"));
@@ -2463,13 +2392,7 @@ pub(crate) fn adr146_hard_row_bound_drives_estimates_without_scan_elision() {
 #[test]
 pub(crate) fn adr146_no_compressed_bytes_or_descriptor_counts_as_hard_fact_source() {
 	let manager = wendelon_storage_manager_source();
-	let wendelon_facts = std::fs::read_to_string(
-		wendelon_manifest_dir()
-			.join("src")
-			.join("schema")
-			.join("optimizer_facts.rs"),
-	)
-	.expect("read Wendelon optimizer facts");
+	let wendelon_facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
 	let table_facts = source_block(&manager, "pub async fn table_optimizer_facts");
 
 	assert!(!wendelon_facts.contains("compressed"));

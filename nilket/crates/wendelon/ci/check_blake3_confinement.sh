@@ -3,7 +3,7 @@ set -euo pipefail
 
 is_boundary_file() {
 	case "$1" in
-		src/hash/blake3.rs|src/hash/content.rs|src/hash/identity.rs)
+		src/hash/content.rs|../nilket-primitives/src/hash/blake3.rs|../nilket-primitives/src/hash/identity.rs)
 			return 0
 			;;
 		*)
@@ -24,7 +24,7 @@ exception_reason() {
 }
 
 mapfile -t files < <(
-	grep -R -n 'blake3::' src \
+	grep -R -n 'blake3::' src ../nilket-primitives/src \
 		| grep -v 'hash::blake3::' \
 		| cut -d: -f1 \
 		| sort -u

@@ -23,7 +23,8 @@
 #   scripts/fix-gate <absolute-log> --full [--test-support]
 #
 # --test-support builds wendelon and toron with their test-support features,
-# which no default lane enables, and adds toron to the run.
+# which no default lane enables, and adds toron to the run. nilket-primitives,
+# which holds code that left wendelon, is always in the run.
 #
 # Exit status: the failing step's own status; 64 usage (including a log inside
 # the repository); 65 a selection that
@@ -36,7 +37,7 @@
 set -uo pipefail
 
 usage() {
-	sed -n '2,35p' "$0" >&2
+	sed -n '2,36p' "$0" >&2
 	exit 64
 }
 
@@ -56,7 +57,7 @@ case $log in
 esac
 mode=
 filter=
-packages=(-p wendelon)
+packages=(-p wendelon -p nilket-primitives)
 features=()
 while (($#)); do
 	case $1 in
@@ -71,7 +72,7 @@ while (($#)); do
 		shift
 		;;
 	--test-support)
-		packages=(-p wendelon -p toron)
+		packages=(-p wendelon -p nilket-primitives -p toron)
 		features=(--features wendelon/test-support,toron/test-support)
 		shift
 		;;

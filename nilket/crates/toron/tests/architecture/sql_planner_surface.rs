@@ -2368,11 +2368,8 @@ pub(crate) fn adr116_unordered_limit_is_take_not_sort() {
 pub(crate) fn adr116_row_limit_pushes_through_scan_request_to_wendelon_meta() {
 	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
 		.expect("read Toron storage source");
-	let client =
-		std::fs::read_to_string(wendelon_manifest_dir().join("crates/wendelon-client/src/lib.rs"))
-			.expect("read Wendelon client source");
-	let schema = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema");
+	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
+	let schema = wendelon_source_with_moved_items("src/schema/table.rs");
 	let data_server =
 		std::fs::read_to_string(wendelon_manifest_dir().join("src/network/data_server.rs"))
 			.expect("read Wendelon data server");

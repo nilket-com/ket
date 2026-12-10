@@ -60,10 +60,12 @@ case_() {
 		"$name" "$sh_code" "$rn_code" "$out" "$err"
 }
 
-case_ violating "$here/violating"
-case_ clean "$here/clean"
-case_ empty "$here/empty"
-case_ nosrc "$here/nosrc"
+# Each tree is a crate directory beside the nilket-primitives source it also
+# scans, as wendelon sits beside nilket-primitives (ADR 0749).
+case_ violating "$here/violating/wendelon"
+case_ clean "$here/clean/wendelon"
+case_ empty "$here/empty/wendelon"
+case_ nosrc "$here/nosrc/wendelon"
 # The crate as it actually is, which no fixture can stand in for.
 case_ live "$crate"
 

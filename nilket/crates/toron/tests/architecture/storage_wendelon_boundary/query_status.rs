@@ -26,10 +26,7 @@ pub(crate) fn adr540_query_statuses_cross_the_boundary_typed() {
 		"no stringly status construction may return to query_failure_error"
 	);
 
-	let client = std::fs::read_to_string(
-		workspace_root_dir().join("crates/wendelon/crates/wendelon-client/src/lib.rs"),
-	)
-	.expect("read wendelon-client");
+	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 	let conversion = &client[client
 		.find("fn table_query_client_error(")
 		.expect("table_query_client_error")..];
@@ -59,13 +56,13 @@ pub(crate) fn adr540_query_statuses_cross_the_boundary_typed() {
 	);
 
 	// Totality: the canonical list names every constant the newtype declares.
-	let schema =
-		std::fs::read_to_string(workspace_root_dir().join("crates/wendelon/src/schema/core.rs"))
-			.expect("read wendelon schema core");
+	// ADR 0749: ReadStatus moved to nilket-primitives with its status tests, so its
+	// block there ends at those tests; in Wendelon it ended at the next struct.
+	let schema = wendelon_source_with_moved_items("src/schema/core.rs");
 	let block_start = schema.find("pub struct ReadStatus").expect("ReadStatus");
 	let block = &schema[block_start..];
 	let block = &block[..block
-		.find("pub struct TableReferenceIntegrityFailureMeta")
+		.find("mod adr540_read_status_tests")
 		.expect("block end")];
 	let const_count = block.matches(": Self = Self(").count();
 	let list = &block[block.find("pub const ALL_NAMED").expect("ALL_NAMED")..];

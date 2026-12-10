@@ -10,9 +10,11 @@
 /// The files allowed to use BLAKE3 directly, because they are the boundary.
 fn boundary_files() {
 	[
-		"src/hash/blake3.rs",
 		"src/hash/content.rs",
-		"src/hash/identity.rs",
+		// ADR 0749: the two helpers moved to nilket-primitives, which is scanned too;
+		// their old Wendelon paths are no longer exempt.
+		"../nilket-primitives/src/hash/blake3.rs",
+		"../nilket-primitives/src/hash/identity.rs",
 	]
 }
 
@@ -59,7 +61,7 @@ const CAPTURE_TIMEOUT_MS = 60000;
 pub fn main(args) {
 	let found = host::process(
 		"grep",
-		["-R", "-n", "blake3::", "src"],
+		["-R", "-n", "blake3::", "src", "../nilket-primitives/src"],
 		CAPTURE_TIMEOUT_MS,
 	)?;
 	// An incomplete capture cannot be read as an inventory, because what is

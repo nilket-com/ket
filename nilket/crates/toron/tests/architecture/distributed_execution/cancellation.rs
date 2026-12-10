@@ -538,10 +538,7 @@ pub(crate) fn adr060_consumes_wendelon_adr073_without_new_wire() {
 	let cancellation =
 		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
 			.expect("read cancellation");
-	let wendelon_client = std::fs::read_to_string(
-		workspace_root_dir().join("crates/wendelon/crates/wendelon-client/src/lib.rs"),
-	)
-	.expect("read wendelon-client facade");
+	let wendelon_client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 
 	assert!(cancellation.contains("WendelonTableQueryAttempt"));
 	assert!(wendelon_client.contains("cancel_table_query_attempt"));
@@ -552,10 +549,7 @@ pub(crate) fn adr060_consumes_wendelon_adr073_without_new_wire() {
 
 #[test]
 pub(crate) fn adr060_client_hook_exposes_attempt_without_retry_duplication() {
-	let facade = std::fs::read_to_string(
-		workspace_root_dir().join("crates/wendelon/crates/wendelon-client/src/lib.rs"),
-	)
-	.expect("read wendelon-client facade");
+	let facade = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 	let core =
 		std::fs::read_to_string(workspace_root_dir().join("crates/wendelon/src/client/core.rs"))
 			.expect("read wendelon client core");

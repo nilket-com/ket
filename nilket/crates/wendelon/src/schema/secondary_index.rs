@@ -533,7 +533,7 @@ impl SecondaryIndexCatalog {
 			index_name: format!("index_{:02x}", index_object_id.as_bytes()[0]),
 			table_schema_generation: 1,
 			logical_schema_fingerprint:
-				crate::hash::descriptor_fingerprint::LogicalSchemaFingerprint::from_bytes(
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
 					[0x51; 32],
 				),
 			key: SecondaryIndexKeyDescriptor {

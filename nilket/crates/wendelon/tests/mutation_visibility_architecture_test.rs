@@ -38,6 +38,29 @@ fn no_explicit_capability_literal(tokens: proc_macro2::TokenStream) -> bool {
 
 use std::{fs, path::PathBuf};
 
+/// ADR 0749: Wendelon's `src` and the nilket-primitives `src` that received items
+/// from it, spelled from `src` so that every prefix of `src` stays a prefix.
+fn wendelon_src_scan_roots(src: &std::path::Path) -> [PathBuf; 2] {
+	[src.to_path_buf(), src.join("../../nilket-primitives/src")]
+}
+
+/// ADR 0749: a Wendelon source file followed by the nilket-primitives file that
+/// received its moved items.
+fn wendelon_source_with_moved_items(wendelon_dir: &std::path::Path, rel: &str) -> String {
+	let primitives_rel = match rel {
+		"src/schema/core.rs" => "src/schema/core.rs",
+		_ => panic!("{rel}: not a file that moved items to nilket-primitives"),
+	};
+	let wendelon = fs::read_to_string(wendelon_dir.join(rel)).unwrap();
+	let primitives = fs::read_to_string(
+		wendelon_dir
+			.join("../nilket-primitives")
+			.join(primitives_rel),
+	)
+	.unwrap();
+	format!("{wendelon}\n{primitives}")
+}
+
 #[test]
 fn dormant_authority_has_no_production_provider_or_activation() {
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -150,7 +173,8 @@ fn dormant_authority_has_no_production_provider_or_activation() {
 	}
 	// The live formats are pinned at their current versions; this substrate adds no
 	// boot/WAL/reader wiring.
-	let core = fs::read_to_string(root.join("src/schema/core.rs")).unwrap();
+	// ADR 0749: the format versions stay in Wendelon; core.rs is read with its moved items.
+	let core = wendelon_source_with_moved_items(&root, "src/schema/core.rs");
 	// ADR 0726 bumped both to 19 (the root check; 9 to 14 and 16 to 18 were
 	// ParentDecisions versions, 15 was ADR 0704's).
 	// ADR 0728 bumped both to 21 (a tier publication names a present tenant KEK;
@@ -195,7 +219,9 @@ fn dormant_authority_has_no_production_provider_or_activation() {
 			}
 		}
 	}
-	visit(root.join("src"), &module, &audit_cli);
+	for src in wendelon_src_scan_roots(&root.join("src")) {
+		visit(src, &module, &audit_cli);
+	}
 	// The audit module is crate-visible for that one import; its only crate-visible item is the
 	// entry point, the trace is root2-scoped, and its children stay private.
 	let root2_mod = fs::read_to_string(module.join("root2/mod.rs")).unwrap();
@@ -2501,7 +2527,9 @@ fn admission_registry_is_a_pure_registry() {
 		}
 	}
 	let mut files = Vec::new();
-	walk(src, &root.join("tests"), &mut files);
+	for src in wendelon_src_scan_roots(&src) {
+		walk(src, &root.join("tests"), &mut files);
+	}
 	assert!(files.len() > 100);
 	// The issuer gate is the one production caller of each transition (call graph pinned in
 	// admission_gate_call_graph_is_single_and_dormant).
@@ -2678,7 +2706,9 @@ fn admission_gate_call_graph_is_single_and_dormant() {
 		}
 	}
 	let mut files = Vec::new();
-	walk(src, &root.join("tests"), &mut files);
+	for src in wendelon_src_scan_roots(&src) {
+		walk(src, &root.join("tests"), &mut files);
+	}
 	let (mut reduce_calls, mut advance_defs, mut advance_calls) = (0, 0, 0);
 	for f in &files {
 		let t = without_test_items(fs::read_to_string(f).unwrap().parse().unwrap()).to_string();
@@ -2770,11 +2800,9 @@ fn admission_reserve_check_is_exactly_twice_and_trigger_is_unchanged() {
 		}
 	}
 	let mut files = Vec::new();
-	walk(
-		PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"),
-		&root.join("tests"),
-		&mut files,
-	);
+	for src in wendelon_src_scan_roots(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")) {
+		walk(src, &root.join("tests"), &mut files);
+	}
 	let total: usize = files
 		.iter()
 		.map(|f| calls(&fs::read_to_string(f).unwrap(), "admission_permission"))
@@ -2888,7 +2916,9 @@ fn recovery_is_pure_and_dormant() {
 		}
 	}
 	let mut files = Vec::new();
-	walk(src, &root.join("tests"), &mut files);
+	for src in wendelon_src_scan_roots(&src) {
+		walk(src, &root.join("tests"), &mut files);
+	}
 	for f in files {
 		if f.ends_with("root2/recovery.rs")
 			|| f.ends_with("root2/replay.rs")
@@ -3078,7 +3108,9 @@ fn durable_mark_store_is_std_only_with_four_methods() {
 		}
 	}
 	let mut all = Vec::new();
-	files(&src, &mut all);
+	for src in wendelon_src_scan_roots(&src) {
+		files(&src, &mut all);
+	}
 	let tests = src.join("storage/mutation_visibility/root2/tests");
 	let declaration = src.join("storage/mutation_visibility/root2/durable/mod.rs");
 	for file in all {
@@ -3525,7 +3557,9 @@ fn committed_adapter_is_pure_capability_gated_and_exhaustive() {
 		}
 	}
 	let mut all = Vec::new();
-	files(&src, &mut all);
+	for src in wendelon_src_scan_roots(&src) {
+		files(&src, &mut all);
+	}
 	let tests = root.join("tests");
 	for file in all {
 		let t = fs::read_to_string(&file).unwrap();

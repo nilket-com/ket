@@ -7,17 +7,22 @@ them writes there is its own, not a runtime's diagnostic.
 
 ## The trees
 
+Each tree is laid out as the crate is: a `wendelon` directory, where the check
+runs, beside the `nilket-primitives` source it also scans. Two of the three
+boundary files live in nilket-primitives since ADR 0749.
+
 | Tree | What it holds |
 | --- | --- |
-| `violating` | the three boundary files, the recorded exception, two violations, one file reaching BLAKE3 through the boundary module, and one that never mentions it |
+| `violating` | the three boundary files, the recorded exception, three violations (one a raw call left at the retired boundary path `src/hash/identity.rs`), one file reaching BLAKE3 through the boundary module, and one that never mentions it |
 | `clean` | only the boundary files and the exception |
-| `empty` | a source directory with no mention of BLAKE3 |
+| `empty` | source directories with no mention of BLAKE3 |
 | `nosrc` | no source directory at all |
 
 `violating` carries the case that separates a real violation from a false one:
 `src/storage/qualified.rs` says `crate::hash::blake3::content(v)`, which is a
 use of the boundary rather than of BLAKE3, and must not appear in the
-inventory at all.
+inventory at all. It also carries the retired path: a file at Wendelon's old
+`src/hash/identity.rs` is no longer exempt and must be reported.
 
 ## Running the comparison
 

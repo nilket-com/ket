@@ -281,7 +281,9 @@ impl CdcSubscribeRequestMeta {
 	}
 
 	pub fn decoded_logical_schema_fingerprint(self) -> LogicalSchemaFingerprint {
-		LogicalSchemaFingerprint::from_bytes(self.logical_schema_fingerprint)
+		crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+			self.logical_schema_fingerprint,
+		)
 	}
 }
 
@@ -303,7 +305,9 @@ impl CdcFrameMeta {
 	}
 
 	pub fn decoded_logical_schema_fingerprint(self) -> LogicalSchemaFingerprint {
-		LogicalSchemaFingerprint::from_bytes(self.logical_schema_fingerprint)
+		crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+			self.logical_schema_fingerprint,
+		)
 	}
 }
 

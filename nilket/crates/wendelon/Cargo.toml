@@ -35,6 +35,7 @@ io-uring = "0.7.11"
 key-guard = { path = "../key-guard" }
 libc = "0.2"
 lz4_flex = "0.13"
+nilket-primitives = { path = "../nilket-primitives" }
 observability = { path = "../observability", default-features = false, features = ["http", "audit", "telemetry"] }
 opendal = { version = "0.55", features = ["services-b2", "services-gcs", "services-s3"] }
 openraft = { version = "0.9", features = ["storage-v2", "serde"] }

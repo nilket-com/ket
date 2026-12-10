@@ -165,9 +165,7 @@ pub(crate) fn adr067_wendelon_dropped_span_metric_name_remains_ring_owned() {
 #[test]
 pub(crate) fn adr067_w3c_trace_context_validation_is_shared() {
 	let shared = observability_telemetry_source_text();
-	let compute =
-		std::fs::read_to_string(wendelon_manifest_dir().join("src/integration/compute.rs"))
-			.expect("read Wendelon compute integration");
+	let compute = wendelon_source_with_moved_items("src/integration/compute.rs");
 	assert!(shared.contains("pub struct TraceContext"));
 	assert!(shared.contains("pub fn validate_traceparent"));
 	assert!(shared.contains("pub fn validate_tracestate"));
@@ -178,9 +176,7 @@ pub(crate) fn adr067_w3c_trace_context_validation_is_shared() {
 
 #[test]
 pub(crate) fn adr067_compute_trace_context_v1_is_preserved_as_compatibility_surface() {
-	let compute =
-		std::fs::read_to_string(wendelon_manifest_dir().join("src/integration/compute.rs"))
-			.expect("read Wendelon compute integration");
+	let compute = wendelon_source_with_moved_items("src/integration/compute.rs");
 	assert!(compute.contains("pub struct ComputeTraceContext"));
 	assert!(compute.contains("impl ComputeTraceContext"));
 	assert!(compute.contains("shared_telemetry::TraceContext"));
@@ -427,9 +423,7 @@ pub(crate) fn adr067_new_shared_surface_is_brand_clean_and_has_no_v1_suffix() {
 #[test]
 pub(crate) fn adr067_wendelon_v1_trace_context_suffix_is_compatibility_scoped() {
 	let shared = observability_telemetry_source_text();
-	let compute =
-		std::fs::read_to_string(wendelon_manifest_dir().join("src/integration/compute.rs"))
-			.expect("read Wendelon compute integration");
+	let compute = wendelon_source_with_moved_items("src/integration/compute.rs");
 	assert!(!shared.contains("V1"));
 	assert!(compute.contains("pub struct ComputeTraceContext"));
 	assert!(compute.contains("shared_telemetry::TraceContext"));
@@ -716,11 +710,8 @@ pub(crate) fn adr068_storage_scan_spans_do_not_change_storage_results() {
 
 #[test]
 pub(crate) fn adr068_wendelon_table_query_trace_carrier_is_owned_by_wendelon_adr074() {
-	let client =
-		std::fs::read_to_string(wendelon_manifest_dir().join("crates/wendelon-client/src/lib.rs"))
-			.expect("read Wendelon client");
-	let table_schema = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema");
+	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
+	let table_schema = wendelon_source_with_moved_items("src/schema/table.rs");
 	let options = client
 		.split("pub struct TableQueryOptions")
 		.nth(1)

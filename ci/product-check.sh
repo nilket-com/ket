@@ -68,9 +68,16 @@ run_changed() {
 		printf 'No changed product paths relative to %s.\n' "$base"
 		return
 	fi
-	((ket)) && run_ket
-	((nilket)) && run_nilket
-	((cross)) && run_cross
+	# The status is the lanes' own: an unselected lane is not a failure.
+	if ((ket)); then
+		run_ket
+	fi
+	if ((nilket)); then
+		run_nilket
+	fi
+	if ((cross)); then
+		run_cross
+	fi
 }
 
 case "${1:-all}" in

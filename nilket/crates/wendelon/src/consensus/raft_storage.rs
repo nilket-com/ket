@@ -12364,7 +12364,7 @@ mod schema_state_tests {
 	};
 	use crate::schema::{
 		IndexArrowTypeTag, IndexKeyEncoding, IndexObjectId, LocalityPolicy,
-		LogicalSchemaFingerprint, MultiRowLayoutDescriptor, PolicyGeneration, PrimaryKeyDescriptor,
+		MultiRowLayoutDescriptor, PolicyGeneration, PrimaryKeyDescriptor,
 		RecordBodyCompressionPolicy, RecordLayoutPolicy, RetentionRejectCode,
 		RetentionWindowMillis, RowIdentityPolicy, SchemaEvolutionPolicy, SecondaryIndexDescriptor,
 		SecondaryIndexDropRequest, SecondaryIndexKeyDescriptor, SecondaryIndexLifecycleComplete,
@@ -14263,7 +14263,8 @@ mod schema_state_tests {
 		let mut descriptor = table_descriptor(1);
 		let mut fingerprint = *descriptor.logical_schema_fingerprint.as_bytes();
 		fingerprint[0] ^= 0xff;
-		descriptor.logical_schema_fingerprint = LogicalSchemaFingerprint::from_bytes(fingerprint);
+		descriptor.logical_schema_fingerprint =
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(fingerprint);
 		let payload = postcard::to_allocvec(&descriptor).unwrap();
 		let envelope = SchemaUpdateEnvelope {
 			contract_version: COMPUTE_STORAGE_CONTRACT_VERSION,

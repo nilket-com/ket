@@ -14,8 +14,7 @@ fn lib_source() -> String {
 }
 
 fn wendelon_optimizer_facts_source() -> String {
-	std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/optimizer_facts.rs"))
-		.expect("read Wendelon optimizer facts source")
+	wendelon_source_with_moved_items("src/schema/optimizer_facts.rs")
 }
 
 fn wendelon_manager_source() -> String {

@@ -4553,7 +4553,10 @@ fn decode_secondary_index_segment_row(
 	let table_object_id = TableObjectId::new(read_array_16(key, &mut key_cursor)?);
 	let index_object_id = IndexObjectId::new(read_array_16(key, &mut key_cursor)?);
 	let logical_schema_fingerprint =
-		LogicalSchemaFingerprint::from_bytes(read_array_32(key, &mut key_cursor)?);
+		crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(read_array_32(
+			key,
+			&mut key_cursor,
+		)?);
 	let source_slab_id = SlabId::new(read_u64(key, &mut key_cursor)?);
 
 	let mut value_cursor = 0;
@@ -5354,7 +5357,10 @@ mod tests {
 				tenant_id: TenantId::new(7),
 				table_object_id: TableObjectId::new([0x10; 16]),
 				index_object_id: IndexObjectId::new([0x52; 16]),
-				logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes([0x51; 32]),
+				logical_schema_fingerprint:
+					crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+						[0x51; 32],
+					),
 				source_slab_id: SlabId::new(41),
 			},
 			segment_path: "secondary_index/7/table/index/0000000000000029.idx".to_owned(),

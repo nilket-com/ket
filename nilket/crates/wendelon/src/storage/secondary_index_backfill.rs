@@ -546,7 +546,10 @@ mod tests {
 			namespace: "analytics".to_owned(),
 			index_name: "events_age_idx".to_owned(),
 			table_schema_generation: 4,
-			logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes([0x51; 32]),
+			logical_schema_fingerprint:
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+					[0x51; 32],
+				),
 			key: SecondaryIndexKeyDescriptor {
 				column_name: "age".to_owned(),
 				column_ordinal: 1,

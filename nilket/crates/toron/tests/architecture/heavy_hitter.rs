@@ -9,13 +9,11 @@ fn lib_source() -> String {
 }
 
 fn wendelon_schema_table_source() -> String {
-	std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema source")
+	wendelon_source_with_moved_items("src/schema/table.rs")
 }
 
 fn wendelon_optimizer_facts_source() -> String {
-	std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/optimizer_facts.rs"))
-		.expect("read Wendelon optimizer facts source")
+	wendelon_source_with_moved_items("src/schema/optimizer_facts.rs")
 }
 
 fn wendelon_manager_source() -> String {
@@ -114,9 +112,7 @@ pub(crate) fn adr156_no_count_min_or_approx_frequency_consumer() {
 #[test]
 pub(crate) fn adr156_storage_wire_does_not_use_toron_scalar_literal_key() {
 	let facts = wendelon_optimizer_facts_source();
-	let client =
-		std::fs::read_to_string(wendelon_manifest_dir().join("crates/wendelon-client/src/lib.rs"))
-			.expect("read Wendelon client source");
+	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 
 	assert!(facts.contains("pub struct ColumnHeavyHitterFact"));
 	assert!(facts.contains("pub struct ColumnHeavyHitterEntry"));

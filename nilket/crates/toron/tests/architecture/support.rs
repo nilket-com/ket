@@ -293,8 +293,106 @@ pub(crate) fn assert_bounded_resource_tenant_labels_only(observability: &str) {
 pub(crate) fn source_files(root: &Path) -> Vec<PathBuf> {
 	let mut files = Vec::new();
 	collect_rs_files(root, &mut files);
+	// ADR 0749: a scan of Wendelon source that lost items to nilket-primitives also
+	// scans the place they went. The path keeps `root` as its prefix.
+	for moved in wendelon_moved_to_primitives_from(root, WENDELON_DIRS_MOVED_TO_PRIMITIVES) {
+		if moved.is_dir() {
+			collect_rs_files(&moved, &mut files);
+		} else {
+			files.push(moved);
+		}
+	}
 	files.sort();
 	files
+}
+
+/// ADR 0749: Wendelon source files whose items moved to nilket-primitives, each
+/// with the nilket-primitives file that received them.
+pub(crate) const WENDELON_FILES_MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
+	("src/hash/blake3.rs", "src/hash/blake3.rs"),
+	(
+		"src/hash/descriptor_fingerprint.rs",
+		"src/hash/descriptor_fingerprint.rs",
+	),
+	("src/hash/identity.rs", "src/hash/identity.rs"),
+	("src/integration/compute.rs", "src/integration/compute.rs"),
+	("src/schema/core.rs", "src/schema/core.rs"),
+	(
+		"src/schema/optimizer_facts.rs",
+		"src/schema/optimizer_facts.rs",
+	),
+	(
+		"src/schema/runtime_filter.rs",
+		"src/schema/runtime_filter.rs",
+	),
+	("src/schema/table.rs", "src/schema/table.rs"),
+	("src/schema/units.rs", "src/schema/units.rs"),
+	("crates/wendelon-client/src/lib.rs", "src/client.rs"),
+];
+
+/// ADR 0749: Wendelon source directories whose scans also cover the
+/// nilket-primitives path that received their items.
+pub(crate) const WENDELON_DIRS_MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
+	("src", "src"),
+	("src/hash", "src/hash"),
+	("src/integration", "src/integration"),
+	("src/schema", "src/schema"),
+	("crates/wendelon-client/src", "src/client.rs"),
+];
+
+/// The nilket-primitives paths that received items from the Wendelon `path`,
+/// spelled from `path` itself so that every prefix of `path` stays a prefix.
+pub(crate) fn wendelon_moved_to_primitives_from(
+	path: &Path,
+	table: &[(&str, &str)],
+) -> Vec<PathBuf> {
+	let Ok(path_identity) = path.canonicalize() else {
+		return Vec::new();
+	};
+	table
+		.iter()
+		.filter(|(wendelon_rel, _)| {
+			wendelon_manifest_dir()
+				.join(wendelon_rel)
+				.canonicalize()
+				.is_ok_and(|moved_from| moved_from == path_identity)
+		})
+		.map(|(wendelon_rel, primitives_rel)| {
+			let mut moved = path.to_path_buf();
+			for _ in Path::new(wendelon_rel).components() {
+				moved.push("..");
+			}
+			moved.push("../nilket-primitives");
+			moved.push(primitives_rel);
+			moved
+		})
+		.collect()
+}
+
+/// ADR 0749: a Wendelon source file, by its path under the Wendelon crate,
+/// followed by the nilket-primitives file that received its moved items; only
+/// the latter once the whole file moved.
+pub(crate) fn wendelon_source_with_moved_items(rel: &str) -> String {
+	let (_, primitives_rel) = WENDELON_FILES_MOVED_TO_PRIMITIVES
+		.iter()
+		.find(|(wendelon_rel, _)| *wendelon_rel == rel)
+		.unwrap_or_else(|| panic!("{rel}: not a file that moved items to nilket-primitives"));
+	let wendelon_path = wendelon_manifest_dir().join(rel);
+	let primitives_path = wendelon_manifest_dir()
+		.join("../nilket-primitives")
+		.join(primitives_rel);
+	let mut source = if wendelon_path.exists() {
+		std::fs::read_to_string(&wendelon_path)
+			.unwrap_or_else(|err| panic!("{}: {err}", wendelon_path.display()))
+	} else {
+		String::new()
+	};
+	source.push('\n');
+	source.push_str(
+		&std::fs::read_to_string(&primitives_path)
+			.unwrap_or_else(|err| panic!("{}: {err}", primitives_path.display())),
+	);
+	source
 }
 
 pub(crate) fn binder_root_source() -> String {

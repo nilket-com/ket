@@ -763,7 +763,9 @@ fn pd22_segment(source: SlabId, fingerprint: u8, alternate_index: bool) -> Secon
 	let base = segment_with_key(source, i64::from(fingerprint));
 	let mut identity = base.identity();
 	identity.logical_schema_fingerprint =
-		crate::schema::LogicalSchemaFingerprint::from_bytes([fingerprint; 32]);
+		crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+			[fingerprint; 32],
+		);
 	if alternate_index {
 		identity.index_object_id = crate::schema::IndexObjectId::new([0xf2; 16]);
 	}
@@ -900,7 +902,9 @@ async fn pd22_loader_binds_header_and_payload_hash_to_the_row_and_downgrades_cov
 		let base = segment_with_key(SlabId::new(94), key);
 		let mut identity = base.identity();
 		identity.logical_schema_fingerprint =
-			crate::schema::LogicalSchemaFingerprint::from_bytes([fingerprint; 32]);
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+				[fingerprint; 32],
+			);
 		let wrong = SecondaryIndexSegment::build(
 			identity,
 			base.header.source_slab_id,

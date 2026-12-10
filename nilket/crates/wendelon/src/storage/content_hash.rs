@@ -794,9 +794,11 @@ mod tests {
 
 		let mut tampered = descriptor.clone();
 		tampered.logical_schema_fingerprint =
-			crate::schema::LogicalSchemaFingerprint::from_bytes([0x51; 32]);
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([0x51; 32]);
 		tampered.physical_descriptor_fingerprint =
-			crate::schema::PhysicalDescriptorFingerprint::from_bytes([0x52; 32]);
+			crate::hash::descriptor_fingerprint::physical_descriptor_fingerprint_from_bytes(
+				[0x52; 32],
+			);
 		let tampered_canonical = encode_row_canonical(&tampered, &batch, 0).unwrap();
 
 		assert_eq!(tampered_canonical, canonical);

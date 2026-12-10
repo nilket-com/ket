@@ -30,9 +30,7 @@ pub(crate) fn adr520_unique_key_proofs_are_proof_grade_and_planner_dark() {
 		.expect("read SQL planner source");
 	let exec =
 		std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read executor source");
-	let wendelon_table =
-		std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-			.expect("read Wendelon table schema");
+	let wendelon_table = wendelon_source_with_moved_items("src/schema/table.rs");
 
 	assert!(provenance.contains("EnforcedConstraint"));
 	assert!(provenance.contains("VerifiedSnapshot"));

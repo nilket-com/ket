@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
 use std::time::Duration;
 
+pub use nilket_primitives::integration::compute::HeldDropProgress;
+
 pub const COMPUTE_STORAGE_CONTRACT_VERSION: u16 = 1;
 pub const SCHEMA_UPDATE_ENVELOPE_V1_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub const TRACEPARENT_LEN: usize = shared_telemetry::TRACEPARENT_LEN;
@@ -196,17 +198,6 @@ pub enum WendelonAdminError {
 	BackupHoldActive {
 		progress: HeldDropProgress,
 	},
-}
-
-/// Wendelon ADR 0118 D5: how far a table drop a backup hold blocked had come,
-/// as a caller acts on it (never an internal stage; ADR 039's boundary).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HeldDropProgress {
-	/// Nothing was applied: the drop had no effect.
-	NotBegun,
-	/// The table is fenced (its Prepare is durable); the drop completes when the
-	/// same operation is retried or rolled forward after the hold.
-	Fenced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

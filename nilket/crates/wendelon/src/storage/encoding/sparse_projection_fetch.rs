@@ -843,9 +843,9 @@ mod tests {
 	use crate::schema::{
 		BaseValue, BitsPerValue, BufferValueCount, BufferValueIndex, EncodingCascadeIndex,
 		EncodingPageByteOffset, EncodingPageCount, EncryptedChunkCount, IpcBufferIndex,
-		IpcBufferLength, IpcBufferOffset, LogicalSchemaFingerprint, PageNullCount,
-		RecordBodyByteLen, RecordBodyByteOffset, RecordBodyCompressionPolicy, RecordRowIndex,
-		RowCount, RunCount, SimdPageValueCount, SlabId,
+		IpcBufferLength, IpcBufferOffset, PageNullCount, RecordBodyByteLen, RecordBodyByteOffset,
+		RecordBodyCompressionPolicy, RecordRowIndex, RowCount, RunCount, SimdPageValueCount,
+		SlabId,
 	};
 	use crate::storage::columnar::{
 		ColumnBufferRange, ColumnOrdinalSet, IpcBufferRange, PlaintextByteRange, TieredRecordId,
@@ -923,7 +923,10 @@ mod tests {
 				record_offset: RecordBodyByteOffset::ZERO,
 			};
 			let schema = Schema::new(vec![Field::new("value", data_type, field_nullable)]);
-			let fingerprint = LogicalSchemaFingerprint::from_bytes([0x60; 32]);
+			let fingerprint =
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+					[0x60; 32],
+				);
 			let record_directory = RecordBufferDirectory {
 				record_id,
 				record_plaintext_range: PlaintextByteRange {

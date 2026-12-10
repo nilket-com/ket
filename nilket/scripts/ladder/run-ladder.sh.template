@@ -100,11 +100,13 @@ lane_a() {
 lane_b() {
 	export TMPDIR=$TMPROOT/tmp-b; mkdir -p "$TMPDIR"
 	export CARGO_TARGET_DIR=$ROOT/target-b CARGO_CGROUP_CPUS=8-15 CARGO_CGROUP_CPU_QUOTA=800% CARGO_CGROUP_JOBS=6
-	step B fmt 5m fmt -p wendelon -p wendelon-client -p toron -p toron-tpch -p toron-client -p nilket -p key-guard -p wendelon-key -p tls-pki -p observability -p nilket-local --check
+	step B fmt 5m fmt -p wendelon -p nilket-primitives -p wendelon-client -p toron -p toron-tpch -p toron-client -p nilket -p key-guard -p wendelon-key -p tls-pki -p observability -p nilket-local --check
 	step B release-library 15m build --locked --verbose --release -p wendelon --lib --message-format=json-render-diagnostics
 	step B release-lib-test-build 50m test --locked --verbose --release -p wendelon --lib --no-run --message-format=json-render-diagnostics
 	step B release-raft-storage-pins 5m test --locked --verbose --release -p wendelon --lib consensus::raft_storage --no-fail-fast
 	step B release-pins 5m test --locked --verbose --release -p wendelon --lib mutation_visibility --no-fail-fast -- --nocapture
+	# The pure types and functions that left wendelon (ADR 0749) keep their unit tests here.
+	step B nilket-primitives-test 5m test --locked -p nilket-primitives --no-fail-fast
 	step B wendelon-client-test 15m test --locked -p wendelon-client --no-fail-fast
 	step B key-guard-test 5m test --locked -p key-guard --no-fail-fast
 	step B tls-pki-test 5m test --locked -p tls-pki --no-fail-fast

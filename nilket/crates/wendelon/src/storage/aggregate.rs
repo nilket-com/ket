@@ -1518,8 +1518,8 @@ mod tests {
 	use super::*;
 	use crate::schema::aggregate::{AGG_FORMAT_VERSION, AggregateBudgets};
 	use crate::schema::{
-		AggregateRequestId, ByteCount, Consistency, Locality, LocalityRange,
-		LogicalSchemaFingerprint, RowCount, TableObjectId, TenantId,
+		AggregateRequestId, ByteCount, Consistency, Locality, LocalityRange, RowCount,
+		TableObjectId, TenantId,
 	};
 	use arrow::array::{BooleanArray, Int64Array, StringArray, UInt32Array};
 	use arrow::datatypes::{Field, Schema};
@@ -1540,7 +1540,8 @@ mod tests {
 			tenant_id: TenantId::new(2),
 			table_object_id: TableObjectId::new([3; 16]),
 			schema_generation: 1,
-			logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes([4; 32]),
+			logical_schema_fingerprint:
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([4; 32]),
 			consistency: Consistency::LINEARIZABLE,
 			min_hlc: hlc(1),
 			as_of_hlc: hlc(2),
@@ -1745,7 +1746,8 @@ mod tests {
 			);
 
 		assert!(response_crossbind_matches(&request, &response));
-		response.logical_schema_fingerprint = LogicalSchemaFingerprint::from_bytes([0xA6; 32]);
+		response.logical_schema_fingerprint =
+			crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([0xA6; 32]);
 		assert!(!response_crossbind_matches(&request, &response));
 
 		assert_eq!(

@@ -676,11 +676,8 @@ pub(crate) fn adr035_wendelon_projection_change_is_privileged() {
 		.expect("insert_required_column body");
 	let core = std::fs::read_to_string(wendelon_manifest_dir().join("src/client/core.rs"))
 		.expect("read Wendelon client core source");
-	let table = std::fs::read_to_string(wendelon_manifest_dir().join("src/schema/table.rs"))
-		.expect("read Wendelon table schema source");
-	let client =
-		std::fs::read_to_string(wendelon_manifest_dir().join("crates/wendelon-client/src/lib.rs"))
-			.expect("read Wendelon client wrapper source");
+	let table = wendelon_source_with_moved_items("src/schema/table.rs");
+	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 
 	assert!(columnar.contains("cannot appear in PBC PROJECT output"));
 	assert!(insert_required.contains("RequirementColumn::Storage"));

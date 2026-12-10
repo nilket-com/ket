@@ -2616,6 +2616,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilket-primitives"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "blake3",
+ "bytemuck",
+ "postcard",
+ "serde",
+ "twox-hash",
+]
+
+[[package]]
 name = "nix"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6181,6 +6193,7 @@ dependencies = [
  "key-guard",
  "libc",
  "lz4_flex",
+ "nilket-primitives",
  "observability",
  "opendal",
  "openraft",

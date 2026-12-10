@@ -2,62 +2,16 @@ use crate::schema::{
 	ColumnStatsPolicy, LocalityPolicy, RecordBodyCompressionPolicy, RecordLayoutPolicy,
 	RowIdentityPolicy, SchemaEvolutionPolicy, TableObjectId,
 };
-use serde::{Deserialize, Serialize};
-use std::fmt;
+use serde::Serialize;
 use std::io::{Error, ErrorKind};
 
-pub const LOGICAL_SCHEMA_DOMAIN: &[u8] = b"digest.table.schema.logical.v1";
-pub const PHYSICAL_DESCRIPTOR_DOMAIN: &[u8] = b"digest.table.descriptor.physical.v1";
-
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct LogicalSchemaFingerprint([u8; 32]);
-
-impl LogicalSchemaFingerprint {
-	pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
-		Self(bytes)
-	}
-
-	pub const fn as_bytes(&self) -> &[u8; 32] {
-		&self.0
-	}
-}
-
-impl fmt::Debug for LogicalSchemaFingerprint {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "LogicalSchemaFingerprint(0x")?;
-		for byte in self.as_bytes() {
-			write!(f, "{byte:02x}")?;
-		}
-		write!(f, ")")
-	}
-}
-
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PhysicalDescriptorFingerprint([u8; 32]);
-
-impl PhysicalDescriptorFingerprint {
-	pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
-		Self(bytes)
-	}
-
-	pub const fn as_bytes(&self) -> &[u8; 32] {
-		&self.0
-	}
-}
-
-impl fmt::Debug for PhysicalDescriptorFingerprint {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "PhysicalDescriptorFingerprint(0x")?;
-		for byte in self.as_bytes() {
-			write!(f, "{byte:02x}")?;
-		}
-		write!(f, ")")
-	}
-}
+pub use nilket_primitives::hash::descriptor_fingerprint::{
+	LOGICAL_SCHEMA_DOMAIN, LogicalSchemaFingerprint, PHYSICAL_DESCRIPTOR_DOMAIN,
+	PhysicalDescriptorFingerprint,
+};
+pub(crate) use nilket_primitives::wendelon_bridge::{
+	logical_schema_fingerprint_from_bytes, physical_descriptor_fingerprint_from_bytes,
+};
 
 pub(crate) fn compute_logical_schema_fingerprint(
 	table_object_id: &TableObjectId,
@@ -75,7 +29,9 @@ pub(crate) fn compute_logical_schema_fingerprint(
 	update_length_prefixed(&mut hasher, arrow_schema_ipc)?;
 	update_length_prefixed_postcard(&mut hasher, row_identity_policy)?;
 	update_length_prefixed_postcard(&mut hasher, evolution_policy)?;
-	Ok(LogicalSchemaFingerprint(*hasher.finalize().as_bytes()))
+	Ok(logical_schema_fingerprint_from_bytes(
+		*hasher.finalize().as_bytes(),
+	))
 }
 
 pub(crate) fn compute_physical_descriptor_fingerprint(
@@ -92,7 +48,9 @@ pub(crate) fn compute_physical_descriptor_fingerprint(
 	update_length_prefixed_postcard(&mut hasher, record_layout_policy)?;
 	update_length_prefixed_postcard(&mut hasher, record_body_compression_policy)?;
 	update_length_prefixed_postcard(&mut hasher, stats_policy)?;
-	Ok(PhysicalDescriptorFingerprint(*hasher.finalize().as_bytes()))
+	Ok(physical_descriptor_fingerprint_from_bytes(
+		*hasher.finalize().as_bytes(),
+	))
 }
 
 fn update_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) -> std::io::Result<()> {
@@ -120,26 +78,4 @@ fn update_length_prefixed_postcard<T: Serialize>(
 		)
 	})?;
 	update_length_prefixed(hasher, &bytes)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn domain_tags_are_pinned() {
-		assert_eq!(LOGICAL_SCHEMA_DOMAIN, b"digest.table.schema.logical.v1");
-		assert_eq!(
-			PHYSICAL_DESCRIPTOR_DOMAIN,
-			b"digest.table.descriptor.physical.v1"
-		);
-	}
-
-	#[test]
-	fn debug_formats_hex_bytes() {
-		let logical = LogicalSchemaFingerprint::from_bytes([0xAB; 32]);
-		let physical = PhysicalDescriptorFingerprint::from_bytes([0xCD; 32]);
-		assert!(format!("{logical:?}").contains("abababab"));
-		assert!(format!("{physical:?}").contains("cdcdcdcd"));
-	}
 }

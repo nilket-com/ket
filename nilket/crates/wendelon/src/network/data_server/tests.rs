@@ -9506,9 +9506,10 @@ fn aggregate_csb_logical_slot_cliff_is_observable() {
 		header: ColumnStatsBlockHeader {
 			table_object_id: descriptor.table_object_id,
 			schema_generation: descriptor.schema_generation,
-			logical_schema_fingerprint: crate::schema::LogicalSchemaFingerprint::from_bytes(
-				[0xEE; 32],
-			),
+			logical_schema_fingerprint:
+				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes(
+					[0xEE; 32],
+				),
 			row_count: 2,
 			column_block_count: 0,
 		},
