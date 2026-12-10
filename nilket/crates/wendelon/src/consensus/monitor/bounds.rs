@@ -122,25 +122,42 @@ pub(super) fn median(samples: impl Iterator<Item = Observation>, at: Reading) ->
 	})
 }
 
-struct PeerClient {
+pub(crate) struct PeerClient {
 	network: WendelonRaftNetwork,
-	slot: Option<crate::schema::NodeId>,
 	retry_at: Instant,
 	failures: u32,
 }
-impl Drop for PeerClient {
-	fn drop(&mut self) {
-		if let Some(slot) = self.slot {
-			self.network.discard_interrupted_clock_call(slot);
+impl PeerClient {
+	pub(crate) fn new(network: WendelonRaftNetwork) -> Self {
+		Self {
+			network,
+			retry_at: Instant::now(),
+			failures: 0,
 		}
 	}
-}
 
-impl PeerClient {
-	fn failed(&mut self) {
-		if let Some(slot) = self.slot {
-			self.network.discard_clock_session(slot);
+	pub(crate) fn ready_at(&self, now: Instant) -> bool {
+		now >= self.retry_at
+	}
+
+	pub(crate) async fn probe(
+		&mut self,
+		local: u32,
+		clock: &dyn PhysicalClock,
+		deadline: tokio::time::Instant,
+	) -> Option<(u32, Observation)> {
+		match tokio::time::timeout_at(deadline, self.network.observe_clock(local, clock)).await {
+			Ok(Ok((slot, sample))) => {
+				self.failures = 0;
+				sample.map(|s| (slot, s))
+			}
+			_ => {
+				self.failed();
+				None
+			}
 		}
+	}
+	fn failed(&mut self) {
 		self.failures = self.failures.saturating_add(1);
 		self.retry_at =
 			Instant::now() + Duration::from_secs((1u64 << self.failures.min(6)).min(60));
@@ -192,38 +209,17 @@ impl Sampler {
 			if self
 				.clients
 				.get(&id)
-				.is_some_and(|c| c.retry_at > Instant::now())
+				.is_some_and(|c| !c.ready_at(Instant::now()))
 			{
 				continue;
 			}
 			let mut client = match self.clients.remove(&id) {
 				Some(client) => client,
-				None => PeerClient {
-					network: self.factory.new_client(id, node).await,
-					slot: None,
-					retry_at: Instant::now(),
-					failures: 0,
-				},
+				None => PeerClient::new(self.factory.new_client(id, node).await),
 			};
 			let clock = clock.clone();
 			tasks.spawn(async move {
-				let result = tokio::time::timeout_at(
-					deadline,
-					client
-						.network
-						.observe_clock(local, clock.as_ref(), &mut client.slot),
-				)
-				.await;
-				let observation = match result {
-					Ok(Ok((slot, sample))) => {
-						client.failures = 0;
-						sample.map(|s| (slot, s))
-					}
-					_ => {
-						client.failed();
-						None
-					}
-				};
+				let observation = client.probe(local, clock.as_ref(), deadline).await;
 				(id, client, observation)
 			});
 		}

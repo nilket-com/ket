@@ -57,7 +57,7 @@ use crate::consensus::WendelonTypeConfig;
 use crate::consensus::decision_mode::DecisionMode;
 use crate::network::core::{HRFT_MAGIC, read_frame, write_frame};
 use crate::network::pool::BufPool;
-use crate::network::transport::{TransportConnection, TransportProvider};
+use crate::network::transport::{TransportConnection, TransportProvider, TransportStream};
 use crate::network::wire;
 use crate::schema::{FrameHeader, MsgType, NodeId};
 use openraft::BasicNode;
@@ -203,6 +203,23 @@ pub struct WendelonRaftNetwork {
 	routing: Option<InstanceRouting>,
 }
 
+/// Owns just this clock attempt's factory entry. On cancellation during setup,
+/// or an explicit error, evict only the session on which the attempt failed.
+struct ClockAttempt<'a> {
+	provider: &'a dyn TransportProvider,
+	slot: NodeId,
+	connection: Arc<dyn TransportConnection>,
+	discard: bool,
+}
+
+impl Drop for ClockAttempt<'_> {
+	fn drop(&mut self) {
+		if self.discard || self.connection.is_closed() {
+			self.provider.discard(self.slot, &self.connection);
+		}
+	}
+}
+
 impl WendelonRaftNetwork {
 	/// A fresh bidi stream correlates a clock reply. Connect and authenticate before
 	/// taking the lower endpoint, so reconnecting cannot inflate the clock bracket.
@@ -210,20 +227,19 @@ impl WendelonRaftNetwork {
 		&mut self,
 		local: u32,
 		clock: &dyn crate::consensus::monitor::PhysicalClock,
-		dial_slot: &mut Option<NodeId>,
 	) -> std::io::Result<(u32, Option<crate::consensus::monitor::bounds::Observation>)> {
 		let target = self.target;
 		let slot = NodeId {
 			id: self.target_slot().await?,
 			_reserved: 0,
 		};
-		if *dial_slot != Some(slot) {
-			if let Some(old) = *dial_slot {
-				self.discard_clock_session(old);
-			}
-			*dial_slot = Some(slot);
-		}
-		let conn = self.ensure_connection_to(slot).await?;
+		let mut attempt = ClockAttempt {
+			provider: self.provider.as_ref(),
+			slot,
+			connection: self.provider.connect(slot, &self.address).await?,
+			discard: true,
+		};
+		let conn = &attempt.connection;
 		let context = crate::network::server::RequestContext {
 			remote: conn.remote_id(),
 			actor: conn.actor_identity().clone(),
@@ -238,14 +254,17 @@ impl WendelonRaftNetwork {
 		}
 		use crate::consensus::monitor::bounds::{Observation, Reading};
 		let start = Reading::take(clock);
-		let (sender, responder, stamp): (u32, u32, u64) = self
-			.call_on(
-				&conn,
-				MsgType::CLOCK_OBSERVE_REQ,
-				MsgType::CLOCK_OBSERVE_RESP,
-				&(local, target),
-			)
+		let mut stream = self
+			.send_request(conn, MsgType::CLOCK_OBSERVE_REQ, &(local, target))
 			.await?;
+		// Once finish succeeds, a missing reply on this stream alone does not
+		// invalidate the shared session. Explicit read/validation errors still do.
+		attempt.discard = false;
+		let reply = self
+			.read_response(&mut *stream, MsgType::CLOCK_OBSERVE_RESP)
+			.await;
+		attempt.discard = true;
+		let (sender, responder, stamp): (u32, u32, u64) = reply?;
 		let end = Reading::take(clock);
 		if (sender, responder) != (local, target) {
 			return Err(Error::new(
@@ -253,20 +272,8 @@ impl WendelonRaftNetwork {
 				"clock reply instance mismatch",
 			));
 		}
+		attempt.discard = false;
 		Ok((slot.id, Observation::new(start, end, stamp)))
-	}
-
-	pub(crate) fn discard_interrupted_clock_call(&mut self, slot: NodeId) {
-		if self.suspect {
-			self.discard_clock_session(slot);
-		}
-	}
-
-	pub(crate) fn discard_clock_session(&mut self, slot: NodeId) {
-		if let Some(session) = self.connection.take() {
-			self.provider.discard(slot, &session);
-		}
-		self.suspect = false;
 	}
 
 	/// The slot this client dials: Today's target is its own slot; a
@@ -356,6 +363,18 @@ impl WendelonRaftNetwork {
 		expected: MsgType,
 		req: &Req,
 	) -> std::io::Result<Resp> {
+		let mut stream = self.send_request(conn, msg_type, req).await?;
+		let response = self.read_response(&mut *stream, expected).await?;
+		self.suspect = false;
+		Ok(response)
+	}
+
+	async fn send_request<Req: Serialize>(
+		&self,
+		conn: &Arc<dyn TransportConnection>,
+		msg_type: MsgType,
+		req: &Req,
+	) -> std::io::Result<Box<dyn TransportStream>> {
 		let mut stream = conn.open_bi().await?;
 
 		// ADR 0104 (wendelon): a ParentDecisions request carries its route ahead
@@ -397,17 +416,21 @@ impl WendelonRaftNetwork {
 		// peer task could most benefit from reusing it.
 		drop(body);
 
-		let resp_frame = read_frame(&mut *stream, &self.pool).await?;
+		Ok(stream)
+	}
+
+	async fn read_response<Resp: DeserializeOwned>(
+		&self,
+		stream: &mut dyn TransportStream,
+		expected: MsgType,
+	) -> std::io::Result<Resp> {
+		let resp_frame = read_frame(stream, &self.pool).await?;
 		self.decision_mode.check_raft_response(
 			resp_frame.header.version,
 			resp_frame.header.msg_type,
 			expected.0,
 		)?;
-		let response = wire::decode::<Resp>(&resp_frame.meta)?;
-		// A complete, valid response: the session answers. A Raft error inside it is still
-		// an answer.
-		self.suspect = false;
-		Ok(response)
+		wire::decode::<Resp>(&resp_frame.meta)
 	}
 }
 
@@ -683,6 +706,11 @@ mod session_recovery_tests {
 	/// What the scripted provider saw, shared with its sessions.
 	#[derive(Default)]
 	struct Seen {
+		closed: Mutex<Option<usize>>,
+		hold_clock_once: std::sync::atomic::AtomicBool,
+		release_clock: tokio::sync::Notify,
+		late_result: Mutex<Option<bool>>,
+		late_done: tokio::sync::Notify,
 		/// Dials that reached the LOWEST provider.
 		dials: Mutex<usize>,
 		/// The session each stream was opened on, in order.
@@ -729,10 +757,35 @@ mod session_recovery_tests {
 			if self.behaviour != Behaviour::Silent {
 				let raft_error = self.behaviour == Behaviour::AnswersWithARaftError;
 				let pool = self.pool.clone();
+				let seen = self.seen.clone();
 				tokio::spawn(async move {
 					let Ok(request) = read_frame(&mut far, &pool).await else {
 						return;
 					};
+					if request.header.msg_type == MsgType::CLOCK_OBSERVE_REQ.0 {
+						let (local, target): (u32, u32) = wire::decode(&request.meta).unwrap();
+						let held = seen
+							.hold_clock_once
+							.swap(false, std::sync::atomic::Ordering::SeqCst);
+						if held {
+							seen.pending.notify_one();
+							seen.release_clock.notified().await;
+						}
+						let body = wire::encode_into(&pool, &(local, target, 10_000u64)).unwrap();
+						let header = FrameHeader {
+							msg_type: MsgType::CLOCK_OBSERVE_RESP.0,
+							meta_len: body.len() as u32,
+							..request.header
+						};
+						let sent = write_frame(&mut far, &header, &body, None, None)
+							.await
+							.is_ok();
+						if held {
+							*seen.late_result.lock().unwrap() = Some(sent);
+							seen.late_done.notify_one();
+						}
+						return;
+					}
 					assert_eq!(request.header.msg_type, MsgType::APPEND_ENTRIES_REQ.0);
 					let answer: Result<AppendEntriesResponse<u32>, RaftError<u32>> = if raft_error {
 						Err(RaftError::Fatal(openraft::error::Fatal::Stopped))
@@ -774,7 +827,7 @@ mod session_recovery_tests {
 			TIER
 		}
 		fn is_closed(&self) -> bool {
-			false
+			*self.seen.closed.lock().unwrap() == Some(self.id)
 		}
 	}
 
@@ -990,6 +1043,62 @@ mod session_recovery_tests {
 		}
 		assert_eq!(*seen.dials.lock().unwrap(), 1);
 		assert_eq!(*seen.streams.lock().unwrap(), [0, 0, 0]);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_clock_reply_deadline_preserves_the_shared_session() {
+		use crate::consensus::monitor::{FakeClock, bounds::PeerClient};
+		let (network, seen, factory, _membership) = client(|_| Behaviour::Answers).await;
+		let peer = NodeId {
+			id: PEER,
+			_reserved: 0,
+		};
+		let original = factory.get_connection(peer).await.unwrap();
+		let before = std::time::Instant::now();
+		let mut client = PeerClient::new(network);
+		let clock = FakeClock::new(10_000);
+		let deadline = || tokio::time::Instant::now() + Duration::from_millis(750);
+		seen.hold_clock_once
+			.store(true, std::sync::atomic::Ordering::SeqCst);
+		{
+			let pending = client.probe(1, &clock, deadline());
+			tokio::pin!(pending);
+			tokio::select! {
+				_ = seen.pending.notified() => {}
+				_ = &mut pending => panic!("probe ended before request was received"),
+			}
+			assert!(pending.await.is_none());
+		}
+		assert_eq!(
+			factory.cached_connection_count(),
+			1,
+			"clock reply timeout evicted the shared session"
+		);
+		assert!(Arc::ptr_eq(
+			&original,
+			&factory.get_connection(peer).await.unwrap()
+		));
+		assert!(!client.ready_at(before));
+		assert!(client.ready_at(std::time::Instant::now() + Duration::from_secs(3)));
+		seen.release_clock.notify_one();
+		seen.late_done.notified().await;
+		assert_eq!(*seen.late_result.lock().unwrap(), Some(false));
+		assert!(client.probe(1, &clock, deadline()).await.is_some());
+		assert_eq!(*seen.dials.lock().unwrap(), 1);
+
+		factory.discard(peer, &original);
+		let replacement = factory.get_connection(peer).await.unwrap();
+		assert!(!original.is_closed());
+		assert!(!Arc::ptr_eq(&replacement, &original));
+		assert!(client.probe(1, &clock, deadline()).await.is_some());
+		assert_eq!(*seen.streams.lock().unwrap().last().unwrap(), 1);
+		assert_eq!(*seen.dials.lock().unwrap(), 2);
+
+		*seen.closed.lock().unwrap() = Some(1);
+		assert!(replacement.is_closed());
+		assert!(client.probe(1, &clock, deadline()).await.is_some());
+		assert_eq!(*seen.streams.lock().unwrap().last().unwrap(), 2);
+		assert_eq!(*seen.dials.lock().unwrap(), 3);
 	}
 
 	/// The factory discards only the very session it is given: a stale session leaves a
