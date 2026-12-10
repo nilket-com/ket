@@ -140,16 +140,22 @@ pub fn ingest_svp_file(
 	Ok(root_id)
 }
 
-pub(crate) fn persist_line_index(registry: &UastRegistry, root: NodeId) {
+/// `root`'s index over its fixed-size backing blocks, with its sidecar path. `None` when the
+/// root's current shape cannot be persisted. Pure: it reads registry state and touches no file,
+/// so the render loop can call it and hand the result to its writer (ADR 0014).
+pub(crate) fn line_index_for_root(
+	registry: &UastRegistry,
+	root: NodeId,
+) -> Option<(std::path::PathBuf, SparseLineIndex)> {
 	let Some(first) = registry.get_first_child(root) else {
-		return;
+		return None;
 	};
 	let Some(span) = registry.node_span(first) else {
-		return;
+		return None;
 	};
 	let device_id = span.device_id;
 	let Some(identity) = registry.backing_identity(span.device_id) else {
-		return;
+		return None;
 	};
 	let Some(path) = registry
 		.device_paths
@@ -158,7 +164,7 @@ pub(crate) fn persist_line_index(registry: &UastRegistry, root: NodeId) {
 		.get(&span.device_id)
 		.cloned()
 	else {
-		return;
+		return None;
 	};
 	let mut counts = Vec::new();
 	let mut terminal_newlines = Vec::new();
@@ -166,10 +172,10 @@ pub(crate) fn persist_line_index(registry: &UastRegistry, root: NodeId) {
 	let mut expected_offset = 0u64;
 	while let Some(extent) = child {
 		if registry.get_first_child(extent).is_some() {
-			return;
+			return None;
 		}
 		let Some(extent_span) = registry.node_span(extent) else {
-			return;
+			return None;
 		};
 		let span_offset = extent_span.lba * 512 + u64::from(extent_span.head_trim);
 		let expected_len =
@@ -180,38 +186,40 @@ pub(crate) fn persist_line_index(registry: &UastRegistry, root: NodeId) {
 		{
 			// The persistent format describes immutable fixed-size backing blocks,
 			// not the current edit-shaped leaf topology.
-			return;
+			return None;
 		}
 		let metrics = unsafe { *registry.metrics[extent.index()].get() };
 		let Ok(count) = u32::try_from(metrics.newlines) else {
-			return;
+			return None;
 		};
 		counts.push(count);
 		let Some(ends_with_newline) = registry.terminal_newline(extent) else {
-			return;
+			return None;
 		};
 		terminal_newlines.push(ends_with_newline);
 		expected_offset = expected_offset.saturating_add(u64::from(extent_span.byte_length));
 		child = registry.get_next_sibling(extent);
 	}
 	if expected_offset != identity.length {
-		return;
+		return None;
 	}
-	let Ok(index) = SparseLineIndex::new(
+	let index = SparseLineIndex::new(
 		identity,
 		COLD_INGEST_EXTENT_SIZE as u32,
 		counts,
 		terminal_newlines,
-	) else {
-		return;
-	};
-	let sidecar = cache_path_for_backing(&path);
-	if let Some(parent) = sidecar.parent()
-		&& std::fs::create_dir_all(parent).is_err()
-	{
-		return;
+	)
+	.ok()?;
+	Some((cache_path_for_backing(&path), index))
+}
+
+/// Builds `root`'s index and saves it on the calling thread. Tests only: the render loop hands
+/// its indexes to the engine's line-index writer instead (ADR 0014).
+#[cfg(test)]
+pub(crate) fn persist_line_index(registry: &UastRegistry, root: NodeId) {
+	if let Some((sidecar, index)) = line_index_for_root(registry, root) {
+		let _ = crate::svp::line_index_writer::persist_sidecar(&sidecar, &index);
 	}
-	let _ = index.save_atomic(&sidecar);
 }
 
 #[cfg(test)]

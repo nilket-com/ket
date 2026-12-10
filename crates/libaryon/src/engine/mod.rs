@@ -20,6 +20,8 @@ mod jobs;
 pub mod language;
 mod layout;
 mod layout_checkpoint;
+#[cfg(test)]
+mod line_index_frame_tests;
 mod markdown_image_preview;
 mod minimap;
 pub(crate) mod navigation;

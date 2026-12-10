@@ -17,6 +17,9 @@ pub mod json_highlight;
 pub mod json_parse;
 pub mod json_provider;
 pub mod line_index;
+#[cfg(test)]
+pub(crate) mod line_index_save_gate;
+pub(crate) mod line_index_writer;
 pub mod markdown_blocks;
 pub mod markdown_highlight;
 mod markdown_math;

@@ -2,6 +2,7 @@ use crate::svp::backing_store::BackingIdentity;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"BRYNLIDX";
 // Version 2 adds one terminal-newline byte per block. Newline counts alone
@@ -129,20 +130,7 @@ impl SparseLineIndex {
 		let mut encoded = self.encode()?;
 		let checksum = checksum64(&encoded);
 		encoded.extend_from_slice(&checksum.to_le_bytes());
-		let temp = temporary_sidecar_path(path);
-		let result = (|| {
-			let mut file = OpenOptions::new()
-				.write(true)
-				.create_new(true)
-				.open(&temp)?;
-			file.write_all(&encoded)?;
-			file.sync_all()?;
-			std::fs::rename(&temp, path)
-		})();
-		if result.is_err() {
-			let _ = std::fs::remove_file(&temp);
-		}
-		result
+		write_new_temporary_then_rename(&temporary_sidecar_path(path), path, &encoded)
 	}
 
 	pub fn load_validated(path: &Path, expected: BackingIdentity) -> io::Result<Self> {
@@ -357,9 +345,37 @@ fn checksum64(bytes: &[u8]) -> u64 {
 	})
 }
 
+/// Writes `bytes` to `temp`, which must not exist yet, syncs it and renames it over `path`. On
+/// failure the temporary is removed only if this call created it (ADR 0014 D3): a temporary
+/// that already existed belongs to another save.
+fn write_new_temporary_then_rename(temp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+	let mut file = OpenOptions::new().write(true).create_new(true).open(temp)?;
+	let result = write_sync_rename(&mut file, temp, path, bytes);
+	if result.is_err() {
+		let _ = std::fs::remove_file(temp);
+	}
+	result
+}
+
+fn write_sync_rename(
+	file: &mut std::fs::File,
+	temp: &Path,
+	path: &Path,
+	bytes: &[u8],
+) -> io::Result<()> {
+	file.write_all(bytes)?;
+	file.sync_all()?;
+	std::fs::rename(temp, path)
+}
+
+static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// A temporary unique within the process: two saves of one path, on any threads, never share
+/// one.
 fn temporary_sidecar_path(path: &Path) -> PathBuf {
+	let sequence = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
 	let mut temp = path.as_os_str().to_owned();
-	temp.push(format!(".tmp-{}", std::process::id()));
+	temp.push(format!(".tmp-{}-{sequence}", std::process::id()));
 	PathBuf::from(temp)
 }
 
@@ -411,6 +427,35 @@ mod tests {
 		};
 		assert!(SparseLineIndex::load_validated(&path, stale).is_err());
 		let _ = std::fs::remove_file(path);
+	}
+
+	#[test]
+	fn two_saves_of_one_path_use_different_temporaries() {
+		let path = temp_path("line-index-temporaries");
+		let first = temporary_sidecar_path(&path);
+		let second = temporary_sidecar_path(&path);
+		assert_ne!(first, second);
+		for temp in [first, second] {
+			let name = temp.file_name().unwrap().to_string_lossy().into_owned();
+			let prefix = format!(
+				"{}.tmp-{}-",
+				path.file_name().unwrap().to_string_lossy(),
+				std::process::id()
+			);
+			assert!(name.starts_with(&prefix), "{name}");
+		}
+	}
+
+	#[test]
+	fn a_save_whose_temporary_exists_removes_nothing_it_did_not_create() {
+		let path = temp_path("line-index-owned-temporary");
+		let temp = temp_path("line-index-owned-temporary-other");
+		std::fs::write(&temp, b"another save's bytes").unwrap();
+		let error = write_new_temporary_then_rename(&temp, &path, b"index").unwrap_err();
+		assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+		assert_eq!(std::fs::read(&temp).unwrap(), b"another save's bytes");
+		assert!(!path.exists());
+		let _ = std::fs::remove_file(temp);
 	}
 
 	#[test]

@@ -211,8 +211,12 @@ pub(crate) fn render_frame(params: RenderParams<'_>) -> bool {
 		session,
 	} = params;
 	warn_at_registry_capacity(registry, session);
+	// The loop builds each index, but its writer saves it: a slow cache disk never holds back
+	// this frame (ADR 0014).
 	for root in registry.drain_metric_inflations() {
-		crate::svp::ingest::persist_line_index(registry, root);
+		if let Some((sidecar, index)) = crate::svp::ingest::line_index_for_root(registry, root) {
+			session.line_index_writer.submit(sidecar, index);
+		}
 	}
 	let pane_layouts = session.pane_layouts();
 	if pane_layouts

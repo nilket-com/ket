@@ -4437,6 +4437,8 @@ pub(crate) struct EditorSession {
 	/// `:panediff <REV>` pane was cut from. Drives tab titles and, later,
 	/// history navigation. Entries are removed when the buffer is released.
 	pub(crate) snapshot_partners: HashMap<BufferId, SnapshotProvenance>,
+	/// Saves line-index sidecars off the render loop. It stops when the session is dropped.
+	pub(crate) line_index_writer: crate::svp::line_index_writer::LineIndexWriter,
 }
 
 pub(crate) const DEFAULT_GIT_REFRESH_MODE: super::protocol::GitRefreshMode =
@@ -5185,6 +5187,7 @@ impl EditorSession {
 			git_refresh_mode: DEFAULT_GIT_REFRESH_MODE,
 			snapshot_fetch_job: None,
 			snapshot_partners: HashMap::new(),
+			line_index_writer: Default::default(),
 		}
 	}
 
