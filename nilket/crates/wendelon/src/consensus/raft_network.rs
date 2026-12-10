@@ -87,6 +87,7 @@ pub(crate) mod vote_observation;
 /// The provider is injected rather than constructed here so tests
 /// can hand in an in-process `TransportProvider` without spinning
 /// up a real QUIC endpoint.
+#[derive(Clone)]
 pub struct WendelonRaftNetworkFactory {
 	#[cfg(test)]
 	pub(crate) vote_observer: vote_observation::VoteObserver,
@@ -203,6 +204,71 @@ pub struct WendelonRaftNetwork {
 }
 
 impl WendelonRaftNetwork {
+	/// A fresh bidi stream correlates a clock reply. Connect and authenticate before
+	/// taking the lower endpoint, so reconnecting cannot inflate the clock bracket.
+	pub(crate) async fn observe_clock(
+		&mut self,
+		local: u32,
+		clock: &dyn crate::consensus::monitor::PhysicalClock,
+		dial_slot: &mut Option<NodeId>,
+	) -> std::io::Result<(u32, Option<crate::consensus::monitor::bounds::Observation>)> {
+		let target = self.target;
+		let slot = NodeId {
+			id: self.target_slot().await?,
+			_reserved: 0,
+		};
+		if *dial_slot != Some(slot) {
+			if let Some(old) = *dial_slot {
+				self.discard_clock_session(old);
+			}
+			*dial_slot = Some(slot);
+		}
+		let conn = self.ensure_connection_to(slot).await?;
+		let context = crate::network::server::RequestContext {
+			remote: conn.remote_id(),
+			actor: conn.actor_identity().clone(),
+		};
+		if context.require_authenticated_node("clock reply")? != slot
+			|| context.actor.tenant_id.is_some()
+		{
+			return Err(Error::new(
+				ErrorKind::PermissionDenied,
+				"clock peer identity mismatch",
+			));
+		}
+		use crate::consensus::monitor::bounds::{Observation, Reading};
+		let start = Reading::take(clock);
+		let (sender, responder, stamp): (u32, u32, u64) = self
+			.call_on(
+				&conn,
+				MsgType::CLOCK_OBSERVE_REQ,
+				MsgType::CLOCK_OBSERVE_RESP,
+				&(local, target),
+			)
+			.await?;
+		let end = Reading::take(clock);
+		if (sender, responder) != (local, target) {
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"clock reply instance mismatch",
+			));
+		}
+		Ok((slot.id, Observation::new(start, end, stamp)))
+	}
+
+	pub(crate) fn discard_interrupted_clock_call(&mut self, slot: NodeId) {
+		if self.suspect {
+			self.discard_clock_session(slot);
+		}
+	}
+
+	pub(crate) fn discard_clock_session(&mut self, slot: NodeId) {
+		if let Some(session) = self.connection.take() {
+			self.provider.discard(slot, &session);
+		}
+		self.suspect = false;
+	}
+
 	/// The slot this client dials: Today's target is its own slot; a
 	/// `ParentDecisions` target is mapped through the applied state, and an
 	/// allocated instance with no record yet is unreachable, never guessed.
@@ -237,10 +303,14 @@ impl WendelonRaftNetwork {
 	/// clones are cheap — returning one by value avoids tangling
 	/// the caller in the borrow of `self.connection`.
 	async fn ensure_connection(&mut self) -> std::io::Result<Arc<dyn TransportConnection>> {
-		let target_id = NodeId {
-			id: self.target_slot().await?,
-			_reserved: 0,
-		};
+		let id = self.target_slot().await?;
+		self.ensure_connection_to(NodeId { id, _reserved: 0 }).await
+	}
+
+	async fn ensure_connection_to(
+		&mut self,
+		target_id: NodeId,
+	) -> std::io::Result<Arc<dyn TransportConnection>> {
 		// ADR 0735: a session the last call got no answer on is selected by neither layer.
 		if self.suspect
 			&& let Some(suspect) = self.connection.take()
@@ -276,6 +346,16 @@ impl WendelonRaftNetwork {
 		Resp: DeserializeOwned,
 	{
 		let conn = self.ensure_connection().await?;
+		self.call_on(&conn, msg_type, expected, req).await
+	}
+
+	async fn call_on<Req: Serialize, Resp: DeserializeOwned>(
+		&mut self,
+		conn: &Arc<dyn TransportConnection>,
+		msg_type: MsgType,
+		expected: MsgType,
+		req: &Req,
+	) -> std::io::Result<Resp> {
 		let mut stream = conn.open_bi().await?;
 
 		// ADR 0104 (wendelon): a ParentDecisions request carries its route ahead

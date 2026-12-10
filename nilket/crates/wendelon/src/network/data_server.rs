@@ -6864,6 +6864,14 @@ impl DataRingServer for WendelonDataServer {
 						trailing: None,
 					}));
 				}
+				if let (Some(tracker), Ok(sender)) = (
+					&self.tracker,
+					context.require_authenticated_node("replication receipt"),
+				) {
+					if context.actor.tenant_id.is_none() {
+						tracker.record_receipt(sender);
+					}
+				}
 				self.handle_table_replicate(frame).await.map(Some)
 			}
 			MsgType::READ_REQ => {
@@ -6933,6 +6941,14 @@ impl DataRingServer for WendelonDataServer {
 					return Ok(Some(
 						self.unauthorized_replicate_frame(frame.header.stream_id),
 					));
+				}
+				if let (Some(tracker), Ok(sender)) = (
+					&self.tracker,
+					context.require_authenticated_node("replication receipt"),
+				) {
+					if context.actor.tenant_id.is_none() {
+						tracker.record_receipt(sender);
+					}
 				}
 				self.handle_replicate(frame).await.map(Some)
 			}

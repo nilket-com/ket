@@ -386,7 +386,7 @@ mod tests {
 		));
 		let now = clock.now_ms();
 		for peer in [2, 3] {
-			tracker.record(
+			tracker.record_clock_for_test(
 				NodeId {
 					id: peer,
 					_reserved: 0,

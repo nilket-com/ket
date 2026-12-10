@@ -214,7 +214,7 @@ impl HrftService for MsgRouter {
 				ErrorKind::InvalidData,
 				format!("unexpected response HRFT msg_type=0x{:02x}", msg_type),
 			)),
-			0x20..=0x2F => match &self.raft {
+			0x20..=0x2F | 0x73..=0x74 => match &self.raft {
 				Some(h) => h.handle_raft_frame(context, frame).await,
 				None => Err(unhandled("Raft internal", msg_type)),
 			},

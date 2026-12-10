@@ -58,6 +58,10 @@ fn requests(route: RaftRoute, sender: u32) -> Vec<(MsgType, Vec<u8>)> {
 		};
 	vec![
 		(
+			MsgType::CLOCK_OBSERVE_REQ,
+			routed(route, &(sender, route.target_instance)),
+		),
+		(
 			MsgType::VOTE_REQ,
 			routed(route, &VoteRequest::<u32>::new(vote, None)),
 		),
@@ -204,14 +208,14 @@ async fn only_a_cluster_node_naming_itself_reaches_the_raft_handler() {
 	);
 }
 
-/// A refused AppendEntries has no effect before its refusal: the receiver's drift tracker
-/// records nothing from a Finalize entry it carries. The same request from the node it names
-/// is harvested, which shows the observation would have seen it.
+/// Only an admitted AppendEntries refreshes its authenticated sender. Its marker's
+/// originator is never evidence that the originator is alive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_refused_append_entries_leaves_no_hlc_trace() {
 	let (cluster, leader, _descriptor) = ready().await;
 	let target = *NODES.iter().find(|id| **id != leader).unwrap();
-	let other = *NODES.iter().find(|id| **id != target).unwrap();
+	// A distinct authenticated sender isolates the receipt from periodic heartbeats.
+	let other = 76;
 	let liar = *NODES
 		.iter()
 		.find(|id| **id != target && **id != other)
@@ -248,6 +252,11 @@ async fn a_refused_append_entries_leaves_no_hlc_trace() {
 		_reserved: 0,
 	};
 	let tracker = cluster.node(target).tracker.clone();
+	let sender = crate::schema::NodeId {
+		id: other,
+		_reserved: 0,
+	};
+	assert!(tracker.last_seen(sender).is_none());
 	assert!(tracker.last_seen(marked).is_none());
 	let refused = offer(
 		&cluster,
@@ -263,6 +272,7 @@ async fn a_refused_append_entries_leaves_no_hlc_trace() {
 		tracker.last_seen(marked).is_none(),
 		"the refused request was harvested"
 	);
+	assert!(tracker.last_seen(sender).is_none());
 	let admitted = offer(
 		&cluster,
 		other,
@@ -273,13 +283,8 @@ async fn a_refused_append_entries_leaves_no_hlc_trace() {
 	)
 	.await;
 	assert!(admitted.is_some(), "node {other} naming itself is answered");
-	assert_eq!(
-		tracker
-			.last_seen(marked)
-			.map(|seen| seen.remote_physical_ms),
-		Some(4242),
-		"the admitted request's entry is harvested"
-	);
+	assert!(tracker.last_seen(marked).is_none());
+	assert!(tracker.last_seen(sender).is_some());
 }
 
 /// ADR 0104 (wendelon): a request is applied only by the instance it is addressed to, from
@@ -336,6 +341,185 @@ async fn a_request_reaches_only_its_target_instance_from_the_instance_its_vote_n
 				"{what}: {msg_type:?} took {:?}",
 				started.elapsed()
 			);
+		}
+	}
+}
+
+/// An admitted replacement leader replays the former leader's event and its own.
+/// Use a tracker isolated from background heartbeats, and the production handler and judge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replayed_finalize_cannot_supply_two_clock_peers() {
+	use crate::consensus::monitor::{FakeClock, NodeTracker, RecordingAbort, check_drift_once};
+	use crate::consensus::raft_server::WendelonRaftInternalServer;
+	use crate::consensus::retention::{ControlRetention, RetentionGuard};
+	use crate::network::router::RaftInternalServer;
+	use crate::network::server::RequestContext;
+
+	let (cluster, _, _) = ready().await;
+	let node = cluster.node(NODES[2]);
+	let id = |id| crate::schema::NodeId { id, _reserved: 0 };
+	let sender = id(NODES[1]);
+	let former = id(NODES[0]);
+	let clock = Arc::new(FakeClock::new(1_000));
+	let tracker = Arc::new(NodeTracker::new(node.local_node, clock.clone()));
+	tracker.record(former, 1_000);
+	clock.set(10_000);
+	let server = WendelonRaftInternalServer::new(
+		node.raft.clone(),
+		node.pool.clone(),
+		RetentionGuard::new(ControlRetention::Compacting),
+	)
+	.with_tracker(tracker.clone());
+
+	for (peer, stamp, index) in [(former, 8462, 32), (sender, 9834, 182)] {
+		let mut marker: crate::schema::FinalizationMarker = bytemuck::Zeroable::zeroed();
+		marker.commit_hlc = HybridTimestamp {
+			physical_ms: stamp,
+			logical: 0,
+			node_id: peer.id,
+		};
+		let entry = openraft::Entry::<crate::consensus::WendelonTypeConfig> {
+			log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(0, peer.id), index),
+			payload: openraft::EntryPayload::Normal(crate::consensus::WendelonRequest::Finalize(
+				crate::consensus::TenantFinalization {
+					marker,
+					tenant_id: TenantId::ZERO,
+					key_identity: bytemuck::Zeroable::zeroed(),
+					charged_bytes: 0,
+					record_count: 0,
+				},
+			)),
+		};
+		let req: AppendEntriesRequest<crate::consensus::WendelonTypeConfig> =
+			AppendEntriesRequest {
+				vote: openraft::Vote::new(0, sender.id),
+				prev_log_id: None,
+				entries: vec![entry],
+				leader_commit: None,
+			};
+		let body = crate::network::wire::encode_into(&node.pool, &req).unwrap();
+		let frame = crate::network::core::HrftFrame {
+			header: FrameHeader {
+				magic: HRFT_MAGIC,
+				version: crate::consensus::decision_mode::DecisionMode::Today.raft_frame_version(),
+				msg_type: MsgType::APPEND_ENTRIES_REQ.0,
+				flags: 0,
+				stream_id: 1,
+				meta_len: body.len() as u32,
+				arrow_len: 0,
+				trailing_len: 0,
+			},
+			meta: body,
+			arrow_payload: None,
+			trailing: None,
+		};
+		let context = RequestContext {
+			remote: Some(sender),
+			actor: ActorIdentity::data_node(sender),
+		};
+		assert!(
+			server
+				.handle_raft_frame(context, frame)
+				.await
+				.unwrap()
+				.is_some()
+		);
+	}
+	let abort = RecordingAbort::new();
+	let outcome = check_drift_once(&tracker, &*clock, &abort, 500);
+	assert_eq!(
+		outcome,
+		crate::consensus::monitor::DriftCheck::InsufficientSamples
+	);
+	assert_eq!(tracker.last_seen(former).unwrap().local_receipt_ms, 1_000);
+	assert!(
+		tracker
+			.stale_peers(Duration::from_secs(5), 10_000)
+			.contains(&former)
+	);
+	assert_eq!(tracker.last_seen(sender).unwrap().local_receipt_ms, 10_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_leader_and_followers_observe_clock_bounds_and_real_skew() {
+	use crate::consensus::monitor::{RecordingAbort, check_drift_once};
+	use crate::node::test_time::TestTime;
+	let times: std::collections::BTreeMap<_, _> =
+		NODES.into_iter().map(|id| (id, TestTime::new())).collect();
+	let (cluster, leader, _) = ready_with(Cluster::start_with(|id, cfg| {
+		cfg.test_time = Some(times[&id].clone());
+		// Observe the live sampler and exercise its abort with a recording handle below.
+		cfg.drift_max_offset_ms = u64::MAX;
+		None
+	}))
+	.await;
+	let follower = *NODES.iter().find(|id| **id != leader).unwrap();
+	for id in NODES {
+		let node = cluster.node(id);
+		tokio::time::timeout(BOUND, async {
+			while node
+				.tracker
+				.median_cluster_ms(node.clock.now_ms())
+				.is_none()
+			{
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("two distinct bounded peer observations in every role");
+	}
+	// Phase one: the leader is fast. Phase two: the leader and the third
+	// voter agree, leaving the follower slow. Each phase has one outlier.
+	let third = *NODES
+		.iter()
+		.find(|id| **id != leader && **id != follower)
+		.unwrap();
+	for (advance, outlier, local_ahead) in [(leader, leader, true), (third, follower, false)] {
+		times[&advance].clock.advance(4_000);
+		let after = std::time::Instant::now();
+		for id in NODES {
+			let node = cluster.node(id);
+			let abort = RecordingAbort::new();
+			tokio::time::timeout(BOUND, async {
+				loop {
+					let fresh = {
+						let observations = node.tracker.observations.lock().unwrap();
+						observations.len() == 2 && observations.values().all(|s| s.started >= after)
+					};
+					if fresh {
+						let now = node.clock.now_ms();
+						if let Some(median) = node.tracker.median_cluster_ms(now) {
+							if id == outlier {
+								assert_eq!(median < now, local_ahead);
+								let result =
+									std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+										check_drift_once(&node.tracker, &*node.clock, &abort, 500)
+									}));
+								if result.is_err() {
+									break;
+								}
+							} else {
+								assert!(median.abs_diff(now) <= 500);
+								if let crate::consensus::monitor::DriftCheck::Within { .. } =
+									check_drift_once(&node.tracker, &*node.clock, &abort, 500)
+								{
+									break;
+								}
+							}
+						}
+					}
+					tokio::time::sleep(Duration::from_millis(10)).await;
+				}
+			})
+			.await
+			.expect("fresh post-step round on every voter");
+			let reasons = abort.reasons();
+			if id == outlier {
+				assert_eq!(reasons.len(), 1);
+				assert!(reasons[0].starts_with("clock drift "));
+			} else {
+				assert!(reasons.is_empty());
+			}
 		}
 	}
 }

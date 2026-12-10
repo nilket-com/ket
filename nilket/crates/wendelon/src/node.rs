@@ -251,8 +251,8 @@ use crate::consensus::hlc::HybridLogicalClockDriver;
 use crate::consensus::monitor::{
 	AbortHandle, ClockDriftEvent, DRIFT_CHECK_INTERVAL, EVICTION_CHECK_INTERVAL,
 	FanoutClockDriftSubscriber, LeaderStatus, MembershipAdvancer, NodeTracker, PhysicalClock,
-	ProcessAbort, SystemClock, WatchClockDriftSubscriber, spawn_drift_monitor_with_subscriber,
-	spawn_eviction_watchdog,
+	ProcessAbort, SystemClock, WatchClockDriftSubscriber, spawn_eviction_watchdog,
+	spawn_sampled_drift_monitor,
 };
 use crate::consensus::raft_network::WendelonRaftNetworkFactory;
 use crate::consensus::raft_server::WendelonRaftInternalServer;
@@ -3116,6 +3116,7 @@ impl WendelonNode {
 		let test_automatic_elections = raft_config.enable_elect;
 		#[cfg(test)]
 		let vote_observer = raft_network.vote_observer.clone();
+		let clock_network = raft_network.clone();
 		let raft = WendelonRaft::new(
 			identity.instance,
 			raft_config,
@@ -3152,13 +3153,17 @@ impl WendelonNode {
 		]));
 		scope
 			.handles()
-			.set_drift_monitor(spawn_drift_monitor_with_subscriber(
+			.set_drift_monitor(spawn_sampled_drift_monitor(
 				tracker.clone(),
 				clock.clone(),
 				abort.clone(),
 				drift_subscriber,
 				DRIFT_CHECK_INTERVAL,
 				cfg.drift_max_offset_ms,
+				Some(crate::consensus::monitor::bounds::Sampler::new(
+					raft.clone(),
+					clock_network,
+				)),
 			));
 		#[cfg(test)]
 		scope.checkpoint(&cfg, "set_drift_monitor").await?;
@@ -8124,14 +8129,14 @@ mod tests {
 		// check is hit directly (without the watchdog's ticker) so
 		// the assertion does not race the scheduler.
 		let now = node.clock.now_ms();
-		node.tracker.record(
+		node.tracker.record_clock_for_test(
 			NodeId {
 				id: 100,
 				_reserved: 0,
 			},
 			now,
 		);
-		node.tracker.record(
+		node.tracker.record_clock_for_test(
 			NodeId {
 				id: 101,
 				_reserved: 0,

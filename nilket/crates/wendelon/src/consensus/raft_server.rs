@@ -22,16 +22,18 @@
 
 use crate::consensus::monitor::NodeTracker;
 use crate::consensus::retention::{RetentionGuard, RetentionViolation};
-use crate::consensus::{WendelonRaft, WendelonRequest, WendelonTypeConfig};
+use crate::consensus::{WendelonRaft, WendelonTypeConfig};
 use crate::network::core::{HRFT_MAGIC, HrftFrame};
 use crate::network::pool::BufPool;
 use crate::network::router::RaftInternalServer;
 use crate::network::server::RequestContext;
 use crate::network::tls::ActorRole;
 use crate::network::wire;
-use crate::schema::{FrameHeader, MsgType, NodeId};
+#[cfg(test)]
+use crate::schema::NodeId;
+use crate::schema::{FrameHeader, MsgType};
 use async_trait::async_trait;
-use openraft::EntryPayload;
+
 use openraft::error::{InstallSnapshotError, RaftError};
 use openraft::raft::{
 	AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
@@ -50,11 +52,8 @@ use std::sync::Arc;
 pub struct WendelonRaftInternalServer {
 	raft: WendelonRaft,
 	pool: Arc<BufPool>,
-	/// Optional liveness/drift tracker. When attached, every
-	/// inbound APPEND_ENTRIES_REQ feeds the leader's HLC (pulled
-	/// from any `Finalize` entries it carries) into the tracker —
-	/// so the drift monitor and eviction watchdog pick up
-	/// Raft-layer signal in addition to the data-ring.
+	/// Local liveness receipts for admitted senders and the wall clock sampled
+	/// by the independent clock observation RPC.
 	tracker: Option<Arc<NodeTracker>>,
 	replacement_replay: Option<(
 		Arc<crate::storage::manager::SlabManager>,
@@ -305,22 +304,9 @@ impl RaftInternalServer for WendelonRaftInternalServer {
 					&frame.meta,
 					|req: &AppendEntriesRequest<WendelonTypeConfig>| req.vote.leader_id.node_id,
 				)?;
-				// Harvest peer HLCs from any `Finalize` entries
-				// before the request moves into openraft. Every
-				// FinalizationMarker carries the leader's commit
-				// HLC — exactly what the drift monitor wants.
-				if let Some(tracker) = &self.tracker {
-					for entry in &req.entries {
-						if let EntryPayload::Normal(WendelonRequest::Finalize(finalization)) =
-							&entry.payload
-						{
-							let peer = NodeId {
-								id: finalization.marker.commit_hlc.node_id,
-								_reserved: 0,
-							};
-							tracker.record_hlc(peer, finalization.marker.commit_hlc);
-						}
-					}
+				// Admission checked the transport slot, route and claimed sender.
+				if let (Some(tracker), Some(sender)) = (&self.tracker, context.remote) {
+					tracker.record_receipt(sender);
 				}
 				let confirmed = req.leader_commit.map(|id| id.index);
 				let leader = req.vote.leader_id.node_id;
@@ -332,6 +318,28 @@ impl RaftInternalServer for WendelonRaftInternalServer {
 				(
 					MsgType::APPEND_ENTRIES_RESP,
 					wire::encode_into(&self.pool, &envelope)?,
+				)
+			}
+			MsgType::CLOCK_OBSERVE_REQ => {
+				let (sender, target): (u32, u32) = self.admitted(
+					&context,
+					"clock observation",
+					&frame.meta,
+					|p: &(u32, u32)| p.0,
+				)?;
+				if target != self.local_instance {
+					return Err(Error::new(
+						ErrorKind::InvalidData,
+						"clock probe addressed to another instance",
+					));
+				}
+				let tracker = self
+					.tracker
+					.as_ref()
+					.ok_or_else(|| Error::new(ErrorKind::Unsupported, "clock unavailable"))?;
+				(
+					MsgType::CLOCK_OBSERVE_RESP,
+					wire::encode_into(&self.pool, &(sender, target, tracker.physical_ms()))?,
 				)
 			}
 			MsgType::VOTE_REQ => {

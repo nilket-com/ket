@@ -310,6 +310,8 @@ pub(crate) fn is_raft_frame(msg_type: u8) -> bool {
 		MsgType::INSTALL_SNAPSHOT_RESP,
 		MsgType::VOTE_REQ,
 		MsgType::VOTE_RESP,
+		MsgType::CLOCK_OBSERVE_REQ,
+		MsgType::CLOCK_OBSERVE_RESP,
 	]
 	.iter()
 	.any(|raft| raft.0 == msg_type)

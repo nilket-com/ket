@@ -977,6 +977,7 @@ impl ClockDriftSubscriber for AuditClockDriftSubscriber {
 		.with_outcome(AuditOutcome::Error)
 		.with_parameter("local_physical_ms", event.local_physical_ms)
 		.with_parameter("cluster_median_ms", event.cluster_median_ms)
+		.with_parameter("offset_half_ms", event.half_ms)
 		.with_parameter("offset_ms", event.offset_ms)
 		.with_parameter("max_offset_ms", event.max_offset_ms);
 		if let Err(err) = self.sink.emit(audit) {

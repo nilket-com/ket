@@ -504,17 +504,6 @@ impl WendelonDataServer {
 			}
 			let meta: ReplicaWriteMeta =
 				*bytemuck::from_bytes(&frame.meta[..std::mem::size_of::<ReplicaWriteMeta>()]);
-			// Peer liveness/drift ingestion (ADR 001, ADR 012). The HLC
-			// originator in `commit_hlc.node_id` is another Data Ring
-			// member, so its physical_ms feeds directly into the
-			// NodeTracker without further validation.
-			if let Some(tracker) = &self.tracker {
-				let peer = NodeId {
-					id: meta.commit_hlc.node_id,
-					_reserved: 0,
-				};
-				tracker.record_hlc(peer, meta.commit_hlc);
-			}
 			let arrow = frame.arrow_payload.as_ref().ok_or_else(|| {
 				Error::new(
 					ErrorKind::InvalidData,
@@ -614,13 +603,6 @@ impl WendelonDataServer {
 		}
 		let meta: TableReplicaWriteMeta =
 			*bytemuck::from_bytes(&frame.meta[..std::mem::size_of::<TableReplicaWriteMeta>()]);
-		if let Some(tracker) = &self.tracker {
-			let peer = NodeId {
-				id: meta.commit_hlc.node_id,
-				_reserved: 0,
-			};
-			tracker.record_hlc(peer, meta.commit_hlc);
-		}
 		let arrow = frame.arrow_payload.as_ref().ok_or_else(|| {
 			Error::new(
 				ErrorKind::InvalidData,

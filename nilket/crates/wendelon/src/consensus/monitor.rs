@@ -3,8 +3,8 @@
 //! Two background watchdogs share one [`NodeTracker`]:
 //!
 //! 1. **Clock Drift Monitor (all nodes)** — periodically computes
-//!    the median cluster physical time from peer heartbeats. If the
-//!    local clock deviates from the median by more than
+//!    a bounded median clock offset from authenticated request/reply observations. If
+//!    the nearest endpoint of the median interval is farther from zero than
 //!    [`MAX_OFFSET_MS`], the node invokes the configured
 //!    [`AbortHandle`] — in production a wrapper around
 //!    `std::process::abort()`. A healthy cluster therefore refuses
@@ -77,6 +77,12 @@ pub const DRIFT_MIN_SAMPLES: usize = 2;
 /// backward deterministically; production wires to [`SystemClock`].
 pub trait PhysicalClock: Send + Sync {
 	fn now_ms(&self) -> u64;
+
+	/// Monotonic time paired with physical readings for drift evidence.
+	/// A controllable clock may override this independently of wall-clock steps.
+	fn monotonic_now(&self) -> std::time::Instant {
+		std::time::Instant::now()
+	}
 }
 
 /// Real wall-clock. `SystemTime::now()` can step backward across
@@ -116,7 +122,10 @@ impl AbortHandle for ProcessAbort {
 pub struct ClockDriftEvent {
 	pub local_node: NodeId,
 	pub local_physical_ms: u64,
+	/// Nearest-to-local endpoint of the median interval, rounded toward local time.
 	pub cluster_median_ms: u64,
+	/// The absolute endpoint magnitude is offset_ms plus half a millisecond when true.
+	pub half_ms: bool,
 	pub offset_ms: u64,
 	pub max_offset_ms: u64,
 }
@@ -185,15 +194,17 @@ pub trait MembershipAdvancer: Send + Sync {
 //  NODE TRACKER
 // ============================================================
 
+pub(crate) mod bounds;
+pub use bounds::Reading as ClockReading;
+
 /// Last-seen record for a single peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Heartbeat {
-	/// Peer's reported physical time at the moment the message was
-	/// minted (milliseconds since UNIX epoch).
-	pub remote_physical_ms: u64,
+	/// Optional sender event time retained for explicit record/record_hlc callers.
+	/// Authenticated receipt-only ingress leaves this empty.
+	pub remote_physical_ms: Option<u64>,
 	/// Our local physical time at the moment the message was
-	/// received. Drives both the median calculation (so we account
-	/// for in-flight latency) and the eviction watchdog.
+	/// received. Used by the eviction watchdog.
 	pub local_receipt_ms: u64,
 }
 
@@ -207,6 +218,7 @@ pub struct NodeTracker {
 	local_node: NodeId,
 	clock: Arc<dyn PhysicalClock>,
 	seen: DashMap<NodeId, Heartbeat>,
+	pub(crate) observations: Mutex<std::collections::BTreeMap<u32, bounds::Observation>>,
 }
 
 impl NodeTracker {
@@ -215,6 +227,7 @@ impl NodeTracker {
 			local_node,
 			clock,
 			seen: DashMap::new(),
+			observations: Default::default(),
 		}
 	}
 
@@ -226,6 +239,18 @@ impl NodeTracker {
 	/// Self-pings are ignored — the tracker only compares against
 	/// *other* nodes' clocks.
 	pub fn record(&self, peer: NodeId, remote_physical_ms: u64) {
+		self.record_seen(peer, Some(remote_physical_ms));
+	}
+
+	pub(crate) fn physical_ms(&self) -> u64 {
+		self.clock.now_ms()
+	}
+
+	pub(crate) fn record_receipt(&self, peer: NodeId) {
+		self.record_seen(peer, None);
+	}
+
+	fn record_seen(&self, peer: NodeId, remote_physical_ms: Option<u64>) {
 		if peer.id == self.local_node.id {
 			return;
 		}
@@ -274,6 +299,7 @@ impl NodeTracker {
 	/// again next cycle before its epoch catches up.
 	pub fn forget(&self, peer: NodeId) {
 		self.seen.remove(&peer);
+		self.observations.lock().unwrap().remove(&peer.id);
 		metrics().liveness_tracked_peers.set(self.seen.len() as u64);
 	}
 
@@ -297,42 +323,43 @@ impl NodeTracker {
 		out
 	}
 
-	/// Median estimate of the cluster's physical time at `now_ms`.
-	///
-	/// Each peer's contribution is
-	/// `remote_physical_ms + (now_ms - local_receipt_ms)`, i.e. the
-	/// peer's clock projected forward by however long it has been
-	/// since we last heard from it. Returns `None` when fewer than
-	/// [`DRIFT_MIN_SAMPLES`] peers are tracked — a bootstrapping
-	/// cluster has no cluster time to compare against yet.
+	/// Conservative absolute-time witness, rounded toward local time.
 	pub fn median_cluster_ms(&self, now_ms: u64) -> Option<u64> {
-		let mut samples: Vec<u64> = self
-			.seen
-			.iter()
-			.map(|e| {
-				let h = e.value();
-				let delta = now_ms.saturating_sub(h.local_receipt_ms);
-				h.remote_physical_ms.saturating_add(delta)
-			})
-			.collect();
-		if samples.len() < DRIFT_MIN_SAMPLES {
-			return None;
-		}
-		samples.sort_unstable();
-		Some(median_sorted(&samples))
+		let at = ClockReading::take(self.clock.as_ref());
+		let peers = self.observations.lock().unwrap();
+		let offset = bounds::median(peers.values().copied(), at)?;
+		Some((i128::from(now_ms) + offset / 2).clamp(0, i128::from(u64::MAX)) as u64)
 	}
-}
 
-fn median_sorted(sorted: &[u64]) -> u64 {
-	let n = sorted.len();
-	if n % 2 == 1 {
-		sorted[n / 2]
-	} else {
-		// Average of the two middle elements, computed without
-		// overflow (both samples are `u64` milliseconds).
-		let a = sorted[n / 2 - 1];
-		let b = sorted[n / 2];
-		a / 2 + b / 2 + ((a & 1) + (b & 1)) / 2
+	fn offset_twice(&self, at: bounds::Reading) -> Option<i128> {
+		let mut peers = self.observations.lock().unwrap();
+		peers.retain(|_, sample| sample.current_at(at));
+		bounds::median(peers.values().copied(), at)
+	}
+
+	/// Record a completed exchange from a verified peer. Take both readings on this
+	/// tracker's clock, bracketing the RPC. An invalid replacement clears the old bound.
+	pub fn record_clock_reply(
+		&self,
+		peer: NodeId,
+		start: ClockReading,
+		end: ClockReading,
+		remote: u64,
+	) {
+		if peer == self.local_node {
+			return;
+		}
+		let mut peers = self.observations.lock().unwrap();
+		if let Some(sample) = bounds::Observation::new(start, end, remote) {
+			peers.insert(peer.id, sample);
+		} else {
+			peers.remove(&peer.id);
+		}
+	}
+	#[cfg(test)]
+	pub(crate) fn record_clock_for_test(&self, peer: NodeId, remote: u64) {
+		let at = ClockReading::take(&*self.clock);
+		self.record_clock_reply(peer, at, at, remote);
 	}
 }
 
@@ -366,30 +393,31 @@ pub fn check_drift_once_with_subscriber(
 	max_offset_ms: u64,
 ) -> DriftCheck {
 	metrics().clock_drift_checks_total.inc();
-	let now = clock.now_ms();
-	let Some(median) = tracker.median_cluster_ms(now) else {
+	let at = ClockReading::take(clock);
+	let now = at.wall_ms();
+	let Some(witness) = tracker.offset_twice(at) else {
 		metrics().clock_drift_insufficient_samples_total.inc();
 		return DriftCheck::InsufficientSamples;
 	};
-	let offset = if now >= median {
-		now - median
-	} else {
-		median - now
-	};
+	let offset = (witness.unsigned_abs() / 2) as u64;
+	let half_ms = witness % 2 != 0;
+	let median = (i128::from(now) + witness / 2).clamp(0, i128::from(u64::MAX)) as u64;
 	metrics().clock_drift_offset_ms.set(offset);
-	if offset > max_offset_ms {
+	if witness.unsigned_abs() > u128::from(max_offset_ms) * 2 {
 		let event = ClockDriftEvent {
 			local_node: tracker.local_node(),
 			local_physical_ms: now,
 			cluster_median_ms: median,
+			half_ms,
 			offset_ms: offset,
 			max_offset_ms,
 		};
 		metrics().clock_drift_exceeded_total.inc();
 		subscriber.on_drift_exceeded(&event);
 		let _permit = authorize_autonomous_action(AutonomousActionSurface::ClockDriftAbort);
+		let fraction = if half_ms { ".5" } else { "" };
 		abort.abort(&format!(
-			"clock drift {offset}ms > {max_offset_ms}ms (node={}, local={now}, median={median})",
+			"clock drift {offset}{fraction}ms > {max_offset_ms}ms (node={}, local={now}, median={median})",
 			tracker.local_node().id,
 		));
 	}
@@ -441,6 +469,26 @@ pub fn spawn_drift_monitor_with_subscriber(
 	interval: Duration,
 	max_offset_ms: u64,
 ) -> tokio::task::JoinHandle<()> {
+	spawn_sampled_drift_monitor(
+		tracker,
+		clock,
+		abort,
+		subscriber,
+		interval,
+		max_offset_ms,
+		None,
+	)
+}
+
+pub(crate) fn spawn_sampled_drift_monitor(
+	tracker: Arc<NodeTracker>,
+	clock: Arc<dyn PhysicalClock>,
+	abort: Arc<dyn AbortHandle>,
+	subscriber: Arc<dyn ClockDriftSubscriber>,
+	interval: Duration,
+	max_offset_ms: u64,
+	mut sampler: Option<bounds::Sampler>,
+) -> tokio::task::JoinHandle<()> {
 	tokio::spawn(async move {
 		let mut ticker = tokio::time::interval(interval);
 		// `Skip` means a long pause does not snowball into a burst
@@ -448,6 +496,9 @@ pub fn spawn_drift_monitor_with_subscriber(
 		ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		loop {
 			ticker.tick().await;
+			if let Some(owner) = &mut sampler {
+				owner.refresh(&tracker, clock.clone()).await;
+			}
 			let _ = check_drift_once_with_subscriber(
 				&tracker,
 				&*clock,
@@ -620,26 +671,30 @@ pub fn spawn_eviction_watchdog(
 /// Fixed-value physical clock. `set` is cheap so tests can step
 /// time deterministically without sleeping.
 #[cfg(test)]
-pub struct FakeClock(Mutex<u64>);
+pub struct FakeClock(Mutex<(u64, std::time::Instant)>);
 
 #[cfg(test)]
 impl FakeClock {
 	pub fn new(initial_ms: u64) -> Self {
-		Self(Mutex::new(initial_ms))
+		Self(Mutex::new((initial_ms, std::time::Instant::now())))
 	}
 	pub fn set(&self, ms: u64) {
-		*self.0.lock().unwrap() = ms;
+		self.0.lock().unwrap().0 = ms;
 	}
 	pub fn advance(&self, by_ms: u64) {
 		let mut g = self.0.lock().unwrap();
-		*g = g.saturating_add(by_ms);
+		g.0 = g.0.saturating_add(by_ms);
+		g.1 += Duration::from_millis(by_ms);
 	}
 }
 
 #[cfg(test)]
 impl PhysicalClock for FakeClock {
+	fn monotonic_now(&self) -> std::time::Instant {
+		self.0.lock().unwrap().1
+	}
 	fn now_ms(&self) -> u64 {
-		*self.0.lock().unwrap()
+		self.0.lock().unwrap().0
 	}
 }
 
@@ -822,7 +877,7 @@ mod tests {
 		let tracker = NodeTracker::new(nid(1), clock.clone());
 		tracker.record(nid(2), 900);
 		let hb = tracker.last_seen(nid(2)).unwrap();
-		assert_eq!(hb.remote_physical_ms, 900);
+		assert_eq!(hb.remote_physical_ms, Some(900));
 		assert_eq!(hb.local_receipt_ms, 1_000);
 		clock.set(2_500);
 		tracker.record(nid(2), 2_400);
@@ -842,7 +897,10 @@ mod tests {
 				node_id: 2,
 			},
 		);
-		assert_eq!(tracker.last_seen(nid(2)).unwrap().remote_physical_ms, 55);
+		assert_eq!(
+			tracker.last_seen(nid(2)).unwrap().remote_physical_ms,
+			Some(55)
+		);
 	}
 
 	#[test]
@@ -861,43 +919,51 @@ mod tests {
 	// -------------- median -------------
 
 	#[test]
-	fn median_sorted_odd_and_even() {
-		assert_eq!(median_sorted(&[5]), 5);
-		assert_eq!(median_sorted(&[1, 2, 3]), 2);
-		assert_eq!(median_sorted(&[1, 2, 3, 4]), 2); // (2+3)/2 = 2 (int)
-		assert_eq!(median_sorted(&[2, 4]), 3);
-		assert_eq!(median_sorted(&[u64::MAX, u64::MAX]), u64::MAX);
-	}
-
-	#[test]
 	fn median_needs_min_samples() {
 		let clock = Arc::new(FakeClock::new(100));
 		let tracker = NodeTracker::new(nid(1), clock);
-		tracker.record(nid(2), 100);
+		tracker.record_clock_for_test(nid(2), 100);
 		assert!(tracker.median_cluster_ms(100).is_none());
 	}
 
 	#[test]
-	fn median_projects_heartbeats_forward() {
+	fn aligned_bounded_peer_observations_include_local_time() {
 		let clock = Arc::new(FakeClock::new(1_000));
 		let tracker = NodeTracker::new(nid(1), clock.clone());
 		// Two peers reporting ~1_000 ms.
-		tracker.record(nid(2), 1_000);
-		tracker.record(nid(3), 1_000);
-		// 200 ms later the median should have advanced to ~1_200.
-		let now = 1_200;
+		tracker.record_clock_for_test(nid(2), 1_000);
+		tracker.record_clock_for_test(nid(3), 1_000);
+		// Both request/reply intervals include the local time.
+		let now = 1_000;
 		let median = tracker.median_cluster_ms(now).unwrap();
-		assert_eq!(median, 1_200);
+		assert_eq!(median, 1_000);
 	}
 
 	// -------------- drift monitor --------
 
 	#[test]
+	fn frozen_clock_evidence_survives_real_delay_and_expires_on_fixture_time() {
+		let clock = Arc::new(FakeClock::new(10_000));
+		let tracker = NodeTracker::new(nid(1), clock.clone());
+		for peer in [2, 3] {
+			tracker.record_clock_for_test(nid(peer), 10_000);
+		}
+		std::thread::sleep(Duration::from_millis(5));
+		assert_eq!(tracker.median_cluster_ms(clock.now_ms()), Some(10_000));
+		clock.set(10_010);
+		assert_eq!(tracker.median_cluster_ms(clock.now_ms()), None);
+		clock.set(10_000);
+		assert_eq!(tracker.median_cluster_ms(clock.now_ms()), Some(10_000));
+		clock.advance(1_001);
+		assert_eq!(tracker.median_cluster_ms(clock.now_ms()), None);
+	}
+
+	#[test]
 	fn drift_within_bound_does_not_abort() {
 		let clock = Arc::new(FakeClock::new(1_000));
 		let tracker = NodeTracker::new(nid(1), clock.clone());
-		tracker.record(nid(2), 999);
-		tracker.record(nid(3), 1_001);
+		tracker.record_clock_for_test(nid(2), 999);
+		tracker.record_clock_for_test(nid(3), 1_001);
 		let abort = RecordingAbort::new();
 		let subscriber = RecordingDriftSubscriber::new();
 		match check_drift_once_with_subscriber(
@@ -919,7 +985,7 @@ mod tests {
 		let clock = Arc::new(FakeClock::new(1_000));
 		let tracker = NodeTracker::new(nid(1), clock.clone());
 		// Only one peer — below DRIFT_MIN_SAMPLES.
-		tracker.record(nid(2), 1_000);
+		tracker.record_clock_for_test(nid(2), 1_000);
 		let abort = RecordingAbort::new();
 		let subscriber = RecordingDriftSubscriber::new();
 		assert_eq!(
@@ -938,8 +1004,8 @@ mod tests {
 		let tracker = NodeTracker::new(nid(1), clock.clone());
 		// Peers report ~9_000 ms at receipt 10_000 — median ≈9_000.
 		// Local clock is 10_000 → offset 1_000 ms > 500 MAX.
-		tracker.record(nid(2), 9_000);
-		tracker.record(nid(3), 9_000);
+		tracker.record_clock_for_test(nid(2), 9_000);
+		tracker.record_clock_for_test(nid(3), 9_000);
 		let abort = Arc::new(RecordingAbort::new());
 		let subscriber = Arc::new(RecordingDriftSubscriber::new());
 		let abort_for_check = abort.clone();
@@ -1145,7 +1211,7 @@ mod tests {
 		tracker.seen.insert(
 			nid(1),
 			Heartbeat {
-				remote_physical_ms: 0,
+				remote_physical_ms: None,
 				local_receipt_ms: 0,
 			},
 		);

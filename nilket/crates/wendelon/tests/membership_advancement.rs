@@ -97,22 +97,26 @@ fn build_status_client(
 	support::loopback_factory(local_node, service)
 }
 
-struct FakeClock(Mutex<u64>);
+struct FakeClock(Mutex<(u64, std::time::Instant)>);
 
 impl FakeClock {
 	fn new(now_ms: u64) -> Self {
-		Self(Mutex::new(now_ms))
+		Self(Mutex::new((now_ms, std::time::Instant::now())))
 	}
 
 	fn advance(&self, by_ms: u64) {
 		let mut now = self.0.lock().unwrap();
-		*now = now.saturating_add(by_ms);
+		now.0 = now.0.saturating_add(by_ms);
+		now.1 += std::time::Duration::from_millis(by_ms);
 	}
 }
 
 impl PhysicalClock for FakeClock {
+	fn monotonic_now(&self) -> std::time::Instant {
+		self.0.lock().unwrap().1
+	}
 	fn now_ms(&self) -> u64 {
-		*self.0.lock().unwrap()
+		self.0.lock().unwrap().0
 	}
 }
 
@@ -295,8 +299,9 @@ async fn minority_watchdog_cannot_force_local_only_eviction() {
 fn local_drift_still_aborts() {
 	let clock = Arc::new(FakeClock::new(10_000));
 	let tracker = NodeTracker::new(nid(1), clock.clone());
-	tracker.record(nid(2), 9_000);
-	tracker.record(nid(3), 9_000);
+	let at = wendelon::consensus::monitor::ClockReading::take(&*clock);
+	tracker.record_clock_reply(nid(2), at, at, 9_000);
+	tracker.record_clock_reply(nid(3), at, at, 9_000);
 	let abort = Arc::new(RecordingAbort::default());
 	let abort_for_check = abort.clone();
 

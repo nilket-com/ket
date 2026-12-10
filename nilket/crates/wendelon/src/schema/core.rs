@@ -971,6 +971,8 @@ impl MsgType {
 	pub const INSTALL_SNAPSHOT_RESP: Self = Self(0x23);
 	pub const VOTE_REQ: Self = Self(0x24);
 	pub const VOTE_RESP: Self = Self(0x25);
+	pub const CLOCK_OBSERVE_REQ: Self = Self(0x73);
+	pub const CLOCK_OBSERVE_RESP: Self = Self(0x74);
 
 	/// EVERY Data/Control Ring opcode. New `MsgType` consts MUST be added here —
 	/// the compile-time uniqueness guard below relies on this list to make an
@@ -1091,6 +1093,8 @@ impl MsgType {
 		Self::INSTALL_SNAPSHOT_RESP,
 		Self::VOTE_REQ,
 		Self::VOTE_RESP,
+		Self::CLOCK_OBSERVE_REQ,
+		Self::CLOCK_OBSERVE_RESP,
 	];
 }
 
