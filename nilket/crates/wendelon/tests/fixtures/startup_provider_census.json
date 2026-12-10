@@ -8,6 +8,14 @@
     "withdraw_noop": true
   },
   {
+    "file": "crates/toron/tests/wendelon_storage_execution_test/evidence_counter_boundary.rs",
+    "implementation": "RecordingProvider",
+    "retains_publication": false,
+    "withdrawal": "test-only recording wrapper: publication and withdrawal both delegate to the wrapped provider",
+    "overrides_publish": true,
+    "withdraw_noop": false
+  },
+  {
     "file": "crates/wendelon/crates/wendelon-client/tests/counter_transport/mod.rs",
     "implementation": "WireProvider",
     "retains_publication": false,

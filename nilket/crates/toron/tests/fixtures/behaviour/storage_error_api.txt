@@ -1,0 +1,64 @@
+Arrow.chain	ok	StorageError: storage arrow error: Compute error: fixed arrow failure -> ArrowError: Compute error: fixed arrow failure
+Arrow.class	ok	arrow
+Arrow.display	ok	storage arrow error: Compute error: fixed arrow failure
+BackupHoldActive.chain	ok	StorageError: a backup hold blocks the table drop after it was prepared; the table stays fenced: retry the same DROP after the hold is released to complete it -> ClientError: admin operation rejected: BackupHoldActive { progress: Fenced }
+BackupHoldActive.class	ok	backup_hold_active
+BackupHoldActive.display	ok	a backup hold blocks the table drop after it was prepared; the table stays fenced: retry the same DROP after the hold is released to complete it
+Cancelled.chain	ok	StorageError: storage operation cancelled
+Cancelled.class	ok	cancelled
+Cancelled.display	ok	storage operation cancelled
+Client.chain	ok	StorageError: storage client error -> ClientError: write failed with status WriteStatus(8)
+Client.class	ok	storage_client
+Client.display	ok	storage client error
+DescriptorEvolved.chain	ok	StorageError: descriptor evolved for TableId(1) during query planning/execution
+DescriptorEvolved.class	ok	descriptor_evolved
+DescriptorEvolved.display	ok	descriptor evolved for TableId(1) during query planning/execution
+Internal.chain	ok	StorageError: internal storage error: fixed internal failure
+Internal.class	ok	internal
+Internal.display	ok	internal storage error: fixed internal failure
+InvalidPbcProgram.chain	ok	StorageError: invalid PBC program: fixed invalid program
+InvalidPbcProgram.class	ok	invalid_pbc_program
+InvalidPbcProgram.display	ok	invalid PBC program: fixed invalid program
+PermissionDenied.chain	ok	StorageError: storage permission denied -> ClientError: authorization failed
+PermissionDenied.class	ok	permission_denied
+PermissionDenied.display	ok	storage permission denied
+QueryFailed.chain	ok	StorageError: wendelon query failed: query_budget_exceeded(11) -> ClientError: wendelon query failed: query_budget_exceeded(11)
+QueryFailed.class	ok	query_budget_exceeded
+QueryFailed.display	ok	wendelon query failed: query_budget_exceeded(11)
+ReadBoundUnavailable.chain	ok	StorageError: read bound unavailable -> ClientError: read failed with status ReadStatus(12)
+ReadBoundUnavailable.class	ok	read_bound_unavailable
+ReadBoundUnavailable.display	ok	read bound unavailable
+StorageTableMissing.chain	ok	StorageError: storage holds no table and no drop outcome for TableId(1); the local binding is kept
+StorageTableMissing.class	ok	storage_table_missing
+StorageTableMissing.display	ok	storage holds no table and no drop outcome for TableId(1); the local binding is kept
+TableAlreadyDropped.chain	ok	StorageError: table was already dropped by a different durable operation: TableId(1)
+TableAlreadyDropped.class	ok	table_already_dropped
+TableAlreadyDropped.display	ok	table was already dropped by a different durable operation: TableId(1)
+TableDeleteRejected.chain	ok	StorageError: table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709) -> ClientError: table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)
+TableDeleteRejected.class	ok	table_delete_rejected
+TableDeleteRejected.display	ok	table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)
+TableNotFound.chain	ok	StorageError: table not found: TableId(1)
+TableNotFound.class	ok	table_not_found
+TableNotFound.display	ok	table not found: TableId(1)
+TableReferenceIntegrity.chain	ok	StorageError: storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 } -> ClientError: table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 }
+TableReferenceIntegrity.class	ok	table_reference_integrity
+TableReferenceIntegrity.display	ok	storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 }
+TableWriteRejected.chain	ok	StorageError: table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701) -> ClientError: table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)
+TableWriteRejected.class	ok	table_write_rejected
+TableWriteRejected.display	ok	table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)
+Unavailable.chain	ok	StorageError: storage unavailable -> ClientError: inner transport error -> LeafCause: leaf cause
+Unavailable.class	ok	storage_unavailable
+Unavailable.display	ok	storage unavailable
+UnsupportedUnderParentDecisions.chain	ok	StorageError: unsupported under the ParentDecisions decision authority -> ClientError: admin operation rejected: UnsupportedUnderParentDecisions
+UnsupportedUnderParentDecisions.class	ok	unsupported_under_parent_decisions
+UnsupportedUnderParentDecisions.display	ok	unsupported under the ParentDecisions decision authority
+question_mark.admin_backup_hold_active	refused	Client | storage client error | StorageError: storage client error -> ClientError: admin operation rejected: BackupHoldActive { progress: Fenced }
+question_mark.admin_unsupported_under_parent_decisions	refused	Client | storage client error | StorageError: storage client error -> ClientError: admin operation rejected: UnsupportedUnderParentDecisions
+question_mark.authorization_failed	refused	PermissionDenied | storage permission denied | StorageError: storage permission denied -> ClientError: authorization failed
+question_mark.io_connection_reset	refused	Unavailable | storage unavailable | StorageError: storage unavailable -> ClientError: inner transport error -> LeafCause: leaf cause
+question_mark.query_failed	refused	QueryFailed | wendelon query failed: query_budget_exceeded(11) | StorageError: wendelon query failed: query_budget_exceeded(11) -> ClientError: wendelon query failed: query_budget_exceeded(11)
+question_mark.read_failed	refused	ReadBoundUnavailable | read bound unavailable | StorageError: read bound unavailable -> ClientError: read failed with status ReadStatus(12)
+question_mark.table_delete_rejected	refused	TableDeleteRejected | table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709) | StorageError: table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709) -> ClientError: table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)
+question_mark.table_reference_integrity_failed	refused	TableReferenceIntegrity | storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 } | StorageError: storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 } -> ClientError: table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 }
+question_mark.table_write_rejected	refused	TableWriteRejected | table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701) | StorageError: table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701) -> ClientError: table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)
+question_mark.write_failed	refused	Client | storage client error | StorageError: storage client error -> ClientError: write failed with status WriteStatus(8)

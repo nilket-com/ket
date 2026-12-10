@@ -1,0 +1,30 @@
+arm01.authorization_failed	ok	PermissionDenied | storage permission denied | source kept: authorization failed
+arm02.io_interrupted_query_cancelled	ok	Cancelled | storage operation cancelled | source none
+arm02.io_interrupted_table_query_cancelled	ok	Cancelled | storage operation cancelled | source none
+arm02.miss_io_interrupted_typed_cancelled_status	ok	Unavailable | storage unavailable | source kept: Wendelon query failed: query_cancelled(15)
+arm02.miss_io_interrupted_without_marker	ok	Unavailable | storage unavailable | source kept: read interrupted
+arm02.miss_io_other_kind_query_cancelled	ok	Unavailable | storage unavailable | source kept: QUERY_CANCELLED
+arm03.table_descriptor_evolved	ok	Internal | internal storage error: descriptor evolved without table context | source none
+arm04.table_reference_integrity_failed	ok	TableReferenceIntegrity | storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 } | source kept: table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 }
+arm05.io_table_reference_integrity	ok	TableReferenceIntegrity | storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 } | source kept: Wendelon table reference integrity failure: tenant=7 table=[a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5] reference_kind=1 missing_slab=4 origin=2
+arm06.query_failed	ok	QueryFailed | wendelon query failed: query_budget_exceeded(11) | source kept: wendelon query failed: query_budget_exceeded(11)
+arm07.io_connection_reset	ok	Unavailable | storage unavailable | source kept: fixed transport failure
+arm07.quota_exceeded	ok	Unavailable | storage unavailable | source kept: quota exceeded for tenant TenantId(7)
+arm07.tenant_suspended	ok	Unavailable | storage unavailable | source kept: tenant TenantId(7) is suspended
+arm07.tenant_unavailable	ok	Unavailable | storage unavailable | source kept: tenant TenantId(7) is unavailable
+arm08.admin_transport	ok	Unavailable | storage unavailable | source kept: admin operation rejected: Transport { message: "fixed transport failure" }
+arm09.read_failed	ok	ReadBoundUnavailable | read bound unavailable | source kept: read failed with status ReadStatus(12)
+arm10.table_write_rejected	ok	TableWriteRejected | table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701) | source kept: table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)
+arm11.table_delete_rejected	ok	TableDeleteRejected | table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709) | source kept: table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)
+arm12.admin_backup_hold_fenced	ok	Client | storage client error | source kept: admin operation rejected: BackupHoldActive { progress: Fenced }
+arm12.admin_backup_hold_not_begun	ok	Client | storage client error | source kept: admin operation rejected: BackupHoldActive { progress: NotBegun }
+arm12.admin_dependent_indexes_present	ok	Client | storage client error | source kept: admin operation rejected: DependentIndexesPresent { indexes: [IndexObjectId(0x1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c)] }
+arm12.admin_generation_mismatch	ok	Client | storage client error | source kept: admin operation rejected: GenerationMismatch { expected: SchemaGeneration(2), committed: SchemaGeneration(3) }
+arm12.admin_table_already_dropped	ok	Client | storage client error | source kept: admin operation rejected: TableAlreadyDropped { table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]) }
+arm12.admin_table_already_dropping	ok	Client | storage client error | source kept: admin operation rejected: TableAlreadyDropping { table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), existing_operation_id: DropOperationId { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), schema_generation: SchemaGeneration(2) } }
+arm12.admin_table_missing	ok	Client | storage client error | source kept: admin operation rejected: TableMissing { table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]) }
+arm12.admin_unsupported_under_parent_decisions	ok	Client | storage client error | source kept: admin operation rejected: UnsupportedUnderParentDecisions
+arm12.mutation_answer_inconsistent	ok	Client | storage client error | source kept: mutation ClientWriteId { client_uuid: [17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17], sequence_no: 7, idempotency_ttl_ms: 1000, _pad: 0 } was answered inconsistently (status WriteStatus(0) with durable knowledge MutationCommitKnowledge(0)): its outcome is unknown
+arm12.mutation_stopped	ok	Client | storage client error | source kept: mutation ClientWriteId { client_uuid: [17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17], sequence_no: 7, idempotency_ttl_ms: 1000, _pad: 0 } stopped with status WriteStatus(8), reason MutationStopReason(1), durable knowledge MutationCommitKnowledge(2)
+arm12.schema_update_rejected	ok	Client | storage client error | source kept: schema update rejected with reason 3: fixed schema refusal
+arm12.write_failed	ok	Client | storage client error | source kept: write failed with status WriteStatus(8)

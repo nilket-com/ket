@@ -3642,3 +3642,191 @@ mod resolve_outcome_tests {
 		}
 	}
 }
+
+/// Pins `map_sql_query_error` for every `StorageError` variant under the three wrappings
+/// that carry one, in `behaviour/sql_storage_error_mapping.txt`: the SQL code and message.
+#[cfg(test)]
+mod storage_error_sql_mapping_tests {
+	use arrow::error::ArrowError;
+	use wendelon::schema::{PbcRejectCode, ReadStatus, TableObjectId, TenantId, WriteStatus};
+	use wendelon_client::{
+		ClientError, HeldDropProgress, TableReferenceIntegrityFailure, WendelonAdminError,
+	};
+
+	use crate::error::{CatalogError, ExecutionError, QueryError, StorageError};
+	use crate::fixture_file::{FixtureFile, Outcome};
+	use crate::ir::TableId;
+
+	const WRAPPINGS: [(&str, fn(StorageError) -> QueryError); 3] = [
+		("query", QueryError::Storage),
+		("execution", execution_storage),
+		("catalog", catalog_storage),
+	];
+
+	fn execution_storage(error: StorageError) -> QueryError {
+		QueryError::Execution(ExecutionError::Storage(error))
+	}
+
+	fn catalog_storage(error: StorageError) -> QueryError {
+		QueryError::Catalog(CatalogError::Storage(error))
+	}
+
+	/// One representative of each `StorageError` variant, with fixed ids, strings and codes.
+	fn representative_storage_errors() -> Vec<(&'static str, StorageError)> {
+		let table = TableId(1);
+		let integrity = TableReferenceIntegrityFailure {
+			tenant_id: TenantId::new(7),
+			table_object_id: TableObjectId::new([0xa5; 16]),
+			reference_kind: 1,
+			missing_slab_id: 4,
+			origin: 2,
+		};
+		let errors = vec![
+			("TableNotFound", StorageError::TableNotFound { table }),
+			(
+				"TableAlreadyDropped",
+				StorageError::TableAlreadyDropped { table },
+			),
+			(
+				"StorageTableMissing",
+				StorageError::StorageTableMissing { table },
+			),
+			(
+				"DescriptorEvolved",
+				StorageError::DescriptorEvolved { table_id: table },
+			),
+			("Cancelled", StorageError::Cancelled),
+			(
+				"ReadBoundUnavailable",
+				StorageError::ReadBoundUnavailable {
+					source: ClientError::ReadFailed {
+						status: ReadStatus::RETENTION_EXPIRED,
+					},
+				},
+			),
+			(
+				"TableWriteRejected",
+				StorageError::TableWriteRejected {
+					reject_code: PbcRejectCode::PBC_REJECT_SCHEMA_STALE,
+					source: ClientError::TableWriteRejected {
+						reject_code: PbcRejectCode::PBC_REJECT_SCHEMA_STALE,
+					},
+				},
+			),
+			(
+				"TableDeleteRejected",
+				StorageError::TableDeleteRejected {
+					reject_code: PbcRejectCode::PBC_REJECT_BATCH_TOO_LARGE,
+					source: ClientError::TableDeleteRejected {
+						reject_code: PbcRejectCode::PBC_REJECT_BATCH_TOO_LARGE,
+					},
+				},
+			),
+			(
+				"InvalidPbcProgram",
+				StorageError::InvalidPbcProgram {
+					message: "fixed invalid program".to_string(),
+				},
+			),
+			(
+				"PermissionDenied",
+				// Built in error.rs: the ADR 043 and 044 architecture rules keep the client's
+				// auth-failure variant name out of this file.
+				crate::error::test_errors::permission_denied(),
+			),
+			(
+				"Unavailable",
+				StorageError::Unavailable {
+					source: ClientError::Io(std::io::Error::new(
+						std::io::ErrorKind::ConnectionReset,
+						"fixed transport failure",
+					)),
+				},
+			),
+			(
+				"QueryFailed",
+				StorageError::QueryFailed {
+					status: ReadStatus::QUERY_BUDGET_EXCEEDED,
+					source: ClientError::QueryFailed {
+						status: ReadStatus::QUERY_BUDGET_EXCEEDED,
+					},
+				},
+			),
+			(
+				"TableReferenceIntegrity",
+				StorageError::TableReferenceIntegrity {
+					failure: integrity.clone(),
+					source: ClientError::TableReferenceIntegrityFailed { failure: integrity },
+				},
+			),
+			(
+				"UnsupportedUnderParentDecisions",
+				StorageError::UnsupportedUnderParentDecisions {
+					source: ClientError::Admin(WendelonAdminError::UnsupportedUnderParentDecisions),
+				},
+			),
+			(
+				"BackupHoldActive",
+				StorageError::BackupHoldActive {
+					progress: HeldDropProgress::Fenced,
+					source: ClientError::Admin(WendelonAdminError::BackupHoldActive {
+						progress: HeldDropProgress::Fenced,
+					}),
+				},
+			),
+			(
+				"Client",
+				StorageError::Client {
+					source: ClientError::WriteFailed {
+						status: WriteStatus::INTERNAL_ERROR,
+					},
+				},
+			),
+			(
+				"Arrow",
+				StorageError::Arrow(ArrowError::ComputeError("fixed arrow failure".to_string())),
+			),
+			(
+				"Internal",
+				StorageError::Internal {
+					message: "fixed internal failure".to_string(),
+				},
+			),
+		];
+		for (name, error) in &errors {
+			let variant = format!("{error:?}")
+				.chars()
+				.take_while(char::is_ascii_alphanumeric)
+				.collect::<String>();
+			assert_eq!(variant, *name, "representative names its own variant");
+		}
+		errors
+	}
+
+	#[test]
+	fn storage_errors_map_to_sql_codes() {
+		let mut cases = Vec::new();
+		for (wrapping, wrap) in WRAPPINGS {
+			for (variant, error) in representative_storage_errors() {
+				cases.push((format!("{wrapping}.{variant}"), wrap(error)));
+			}
+		}
+		let mut fixture = {
+			let declared = cases
+				.iter()
+				.map(|(case, _)| (case.as_str(), Outcome::Ok))
+				.collect::<Vec<_>>();
+			FixtureFile::new(
+				env!("CARGO_MANIFEST_DIR"),
+				env!("CARGO_PKG_NAME"),
+				"behaviour/sql_storage_error_mapping.txt",
+				&declared,
+			)
+		};
+		for (case, error) in cases {
+			let (code, message) = super::map_sql_query_error(error);
+			fixture.ok(&case, format!("{code:?} | {message}"));
+		}
+		fixture.finish();
+	}
+}

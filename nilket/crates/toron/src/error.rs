@@ -709,3 +709,300 @@ fn backup_hold_message(progress: wendelon_client::HeldDropProgress) -> &'static 
 		}
 	}
 }
+
+/// Pins every arm of `From<ClientError> for StorageError`, in order, in
+/// `behaviour/storage_error_from_client_error.txt`: the resulting variant, its Display, and
+/// the source it keeps.
+#[cfg(test)]
+mod client_error_conversion_tests {
+	use std::error::Error as _;
+	use std::io::{Error as IoError, ErrorKind};
+
+	use arrow::datatypes::{DataType, Field, Schema};
+	use wendelon::schema::{
+		ClientWriteId, IndexObjectId, LocalityPolicy, MutationCommitKnowledge, MutationStopReason,
+		PbcRejectCode, PhysicalDescriptorFingerprint, PrimaryKeyDescriptor, ReadStatus,
+		RowIdentityPolicy, SchemaEvolutionPolicy, TableObjectId,
+		TableReferenceIntegrityFailureMeta, TableSchemaDescriptor, TenantId, WriteStatus,
+	};
+	use wendelon_client::{
+		ClientError, DropOperationId, HeldDropProgress, SchemaGeneration,
+		TableReferenceIntegrityFailure, WendelonAdminError,
+	};
+
+	use super::StorageError;
+	use crate::fixture_file::{FixtureFile, Outcome};
+
+	fn descriptor_fingerprint() -> PhysicalDescriptorFingerprint {
+		let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+		TableSchemaDescriptor::new(
+			TableObjectId::new([0xee; 16]),
+			1,
+			"local",
+			"errors",
+			&schema,
+			RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+			LocalityPolicy::default_table_spread(),
+			SchemaEvolutionPolicy::AdditiveOnly,
+		)
+		.expect("descriptor")
+		.physical_descriptor_fingerprint
+	}
+
+	fn io(kind: ErrorKind, message: &str) -> ClientError {
+		ClientError::Io(IoError::new(kind, message))
+	}
+
+	/// Every `ClientError` shape, named by the `From` arm it probes. A `miss` case is
+	/// one that arm's guard must let through.
+	fn client_error_cases() -> Vec<(&'static str, ClientError)> {
+		let tenant_id = TenantId::new(7);
+		let table_object_id = TableObjectId::new([0xa5; 16]);
+		let operation_id = ClientWriteId {
+			client_uuid: [0x11; 16],
+			sequence_no: 7,
+			idempotency_ttl_ms: 1_000,
+			_pad: 0,
+		};
+		let integrity_meta = TableReferenceIntegrityFailureMeta {
+			tenant_id,
+			table_object_id: [0xa5; 16],
+			missing_slab_id: 4,
+			reference_kind: 1,
+			origin: 2,
+			_pad: [0; 6],
+		};
+		vec![
+			(
+				"arm01.authorization_failed",
+				ClientError::AuthorizationFailed,
+			),
+			(
+				"arm02.io_interrupted_query_cancelled",
+				io(ErrorKind::Interrupted, "QUERY_CANCELLED"),
+			),
+			(
+				"arm02.io_interrupted_table_query_cancelled",
+				io(ErrorKind::Interrupted, "TABLE_QUERY_CANCELLED"),
+			),
+			(
+				"arm02.miss_io_interrupted_typed_cancelled_status",
+				ClientError::Io(IoError::new(
+					ErrorKind::Interrupted,
+					wendelon::client::QueryStatusError {
+						status: ReadStatus::QUERY_CANCELLED,
+					},
+				)),
+			),
+			(
+				"arm02.miss_io_other_kind_query_cancelled",
+				io(ErrorKind::Other, "QUERY_CANCELLED"),
+			),
+			(
+				"arm02.miss_io_interrupted_without_marker",
+				io(ErrorKind::Interrupted, "read interrupted"),
+			),
+			(
+				"arm03.table_descriptor_evolved",
+				ClientError::TableDescriptorEvolved {
+					expected: descriptor_fingerprint(),
+					observed: None,
+				},
+			),
+			(
+				"arm04.table_reference_integrity_failed",
+				ClientError::TableReferenceIntegrityFailed {
+					failure: TableReferenceIntegrityFailure {
+						tenant_id,
+						table_object_id,
+						reference_kind: 1,
+						missing_slab_id: 4,
+						origin: 2,
+					},
+				},
+			),
+			(
+				"arm05.io_table_reference_integrity",
+				ClientError::Io(IoError::new(
+					ErrorKind::InvalidData,
+					wendelon::client::TableReferenceIntegrityQueryError {
+						failure: integrity_meta,
+					},
+				)),
+			),
+			(
+				"arm06.query_failed",
+				ClientError::QueryFailed {
+					status: ReadStatus::QUERY_BUDGET_EXCEEDED,
+				},
+			),
+			(
+				"arm07.quota_exceeded",
+				ClientError::QuotaExceeded { tenant_id },
+			),
+			(
+				"arm07.tenant_suspended",
+				ClientError::TenantSuspended { tenant_id },
+			),
+			(
+				"arm07.tenant_unavailable",
+				ClientError::TenantUnavailable { tenant_id },
+			),
+			(
+				"arm07.io_connection_reset",
+				io(ErrorKind::ConnectionReset, "fixed transport failure"),
+			),
+			(
+				"arm08.admin_transport",
+				ClientError::Admin(WendelonAdminError::Transport {
+					message: "fixed transport failure".to_string(),
+				}),
+			),
+			(
+				"arm09.read_failed",
+				ClientError::ReadFailed {
+					status: ReadStatus::RETENTION_EXPIRED,
+				},
+			),
+			(
+				"arm10.table_write_rejected",
+				ClientError::TableWriteRejected {
+					reject_code: PbcRejectCode::PBC_REJECT_SCHEMA_STALE,
+				},
+			),
+			(
+				"arm11.table_delete_rejected",
+				ClientError::TableDeleteRejected {
+					reject_code: PbcRejectCode::PBC_REJECT_BATCH_TOO_LARGE,
+				},
+			),
+			(
+				"arm12.write_failed",
+				ClientError::WriteFailed {
+					status: WriteStatus::INTERNAL_ERROR,
+				},
+			),
+			(
+				"arm12.mutation_stopped",
+				ClientError::MutationStopped {
+					operation_id,
+					status: WriteStatus::INTERNAL_ERROR,
+					reason: MutationStopReason::DEADLINE,
+					knowledge: MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
+				},
+			),
+			(
+				"arm12.mutation_answer_inconsistent",
+				ClientError::MutationAnswerInconsistent {
+					operation_id,
+					status: WriteStatus::OK,
+					knowledge: MutationCommitKnowledge::UNSPECIFIED,
+				},
+			),
+			(
+				"arm12.schema_update_rejected",
+				ClientError::SchemaUpdateRejected {
+					reason_code: 3,
+					message: "fixed schema refusal".to_string(),
+				},
+			),
+			(
+				"arm12.admin_table_missing",
+				ClientError::Admin(WendelonAdminError::TableMissing { table_object_id }),
+			),
+			(
+				"arm12.admin_generation_mismatch",
+				ClientError::Admin(WendelonAdminError::GenerationMismatch {
+					expected: SchemaGeneration::new(2),
+					committed: SchemaGeneration::new(3),
+				}),
+			),
+			(
+				"arm12.admin_table_already_dropping",
+				ClientError::Admin(WendelonAdminError::TableAlreadyDropping {
+					table_object_id,
+					existing_operation_id: DropOperationId {
+						tenant_id,
+						table_object_id,
+						schema_generation: SchemaGeneration::new(2),
+					},
+				}),
+			),
+			(
+				"arm12.admin_table_already_dropped",
+				ClientError::Admin(WendelonAdminError::TableAlreadyDropped { table_object_id }),
+			),
+			(
+				"arm12.admin_dependent_indexes_present",
+				ClientError::Admin(WendelonAdminError::DependentIndexesPresent {
+					indexes: vec![IndexObjectId::new([0x1c; 16])],
+				}),
+			),
+			(
+				"arm12.admin_unsupported_under_parent_decisions",
+				ClientError::Admin(WendelonAdminError::UnsupportedUnderParentDecisions),
+			),
+			(
+				"arm12.admin_backup_hold_not_begun",
+				ClientError::Admin(WendelonAdminError::BackupHoldActive {
+					progress: HeldDropProgress::NotBegun,
+				}),
+			),
+			(
+				"arm12.admin_backup_hold_fenced",
+				ClientError::Admin(WendelonAdminError::BackupHoldActive {
+					progress: HeldDropProgress::Fenced,
+				}),
+			),
+		]
+	}
+
+	/// `variant | Display | source`, the variant read from the derived Debug.
+	fn describe(error: &StorageError) -> String {
+		let variant = format!("{error:?}")
+			.chars()
+			.take_while(char::is_ascii_alphanumeric)
+			.collect::<String>();
+		let source = match error.source() {
+			Some(source) => format!("kept: {source}"),
+			None => "none".to_string(),
+		};
+		format!("{variant} | {error} | source {source}")
+	}
+
+	#[test]
+	fn every_from_client_error_arm_is_pinned() {
+		let cases = client_error_cases();
+		let mut fixture = {
+			let declared = cases
+				.iter()
+				.map(|(case, _)| (*case, Outcome::Ok))
+				.collect::<Vec<_>>();
+			FixtureFile::new(
+				env!("CARGO_MANIFEST_DIR"),
+				env!("CARGO_PKG_NAME"),
+				"behaviour/storage_error_from_client_error.txt",
+				&declared,
+			)
+		};
+		for (case, client_error) in cases {
+			fixture.ok(case, describe(&StorageError::from(client_error)));
+		}
+		fixture.finish();
+	}
+}
+
+/// Errors that other modules' tests need but cannot spell: architecture rules keep some identifiers
+/// out of those modules' source text.
+#[cfg(test)]
+pub(crate) mod test_errors {
+	use super::StorageError;
+	use wendelon_client::ClientError;
+
+	/// The permission-denied storage error, with the one client error that maps to it.
+	pub(crate) fn permission_denied() -> StorageError {
+		StorageError::PermissionDenied {
+			source: ClientError::AuthorizationFailed,
+		}
+	}
+}

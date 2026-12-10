@@ -6052,3 +6052,139 @@ mod tests {
 		);
 	}
 }
+
+/// Pins `failure_retryable` for every `TaskFailureKind` (dispatch passes a reported kind
+/// through, so it can produce each) and for `BudgetExhausted` in every `BudgetDimension`,
+/// in `behaviour/task_failure_retryable.txt`.
+#[cfg(test)]
+mod failure_retryable_tests {
+	use crate::distributed::budget::{BudgetDimension, ByteCount};
+	use crate::distributed::identity::{
+		AttemptId, ExchangeId, PartitionId, QueryId, StageId, TaskId, WorkerId,
+	};
+	use crate::distributed::task::PartitionAddress;
+	use crate::error::{EstablishmentFailure, TaskFailureKind};
+	use crate::fixture_file::{FixtureFile, Outcome};
+	use crate::ir::TableId;
+
+	const BUDGET_DIMENSIONS: [BudgetDimension; 7] = [
+		BudgetDimension::Memory,
+		BudgetDimension::ShuffleBytes,
+		BudgetDimension::SpillBytes,
+		BudgetDimension::BroadcastReplication,
+		BudgetDimension::BytesInFlightPerQuery,
+		BudgetDimension::BytesInFlightPerWorkerStream,
+		BudgetDimension::FrameSize,
+	];
+
+	fn task_failure_kinds() -> Vec<(String, TaskFailureKind)> {
+		let worker = WorkerId::from_u128(1);
+		let failure = EstablishmentFailure::DeadlineExpired {
+			deadline_millis: 250,
+		};
+		let mut kinds = vec![
+			(
+				"kind.ProtocolMismatch".to_string(),
+				TaskFailureKind::ProtocolMismatch,
+			),
+			(
+				"kind.DescriptorEvolved".to_string(),
+				TaskFailureKind::DescriptorEvolved {
+					table_id: TableId(1),
+					expected: None,
+					current: None,
+				},
+			),
+			(
+				"kind.WorkerLost".to_string(),
+				TaskFailureKind::WorkerLost { worker_id: worker },
+			),
+			(
+				"kind.TaskFailed.retryable".to_string(),
+				TaskFailureKind::TaskFailed {
+					reason: "fixed task failure".to_string(),
+					retryable: true,
+				},
+			),
+			(
+				"kind.TaskFailed.terminal".to_string(),
+				TaskFailureKind::TaskFailed {
+					reason: "fixed task failure".to_string(),
+					retryable: false,
+				},
+			),
+			("kind.Cancelled".to_string(), TaskFailureKind::Cancelled),
+			(
+				"kind.QueryLeaseMissing".to_string(),
+				TaskFailureKind::QueryLeaseMissing,
+			),
+			(
+				"kind.QueryLeaseExpired".to_string(),
+				TaskFailureKind::QueryLeaseExpired,
+			),
+			(
+				"kind.Internal".to_string(),
+				TaskFailureKind::Internal {
+					reason: "fixed internal failure".to_string(),
+				},
+			),
+			(
+				"kind.ProducerUnreachable".to_string(),
+				TaskFailureKind::ProducerUnreachable {
+					producer_worker: worker,
+					producer_endpoint: "127.0.0.1:7000".to_string(),
+					address: PartitionAddress {
+						query_id: QueryId::from_u128(10),
+						exchange_id: ExchangeId::new(7),
+						producer_stage_id: StageId::new(1),
+						producer_task_id: TaskId::new(0),
+						attempt_id: AttemptId::first(),
+						partition_id: PartitionId::new(0),
+					},
+					failure: failure.clone(),
+					elapsed_micros: 5_000,
+				},
+			),
+			(
+				"kind.PeerRefused".to_string(),
+				TaskFailureKind::PeerRefused {
+					peer_worker: worker,
+					peer_endpoint: "127.0.0.1:7001".to_string(),
+					failure,
+				},
+			),
+		];
+		for dimension in BUDGET_DIMENSIONS {
+			kinds.push((
+				format!("budget.{dimension:?}"),
+				TaskFailureKind::BudgetExhausted {
+					dimension,
+					requested: ByteCount::new(2_048),
+					available: ByteCount::new(1_024),
+				},
+			));
+		}
+		kinds
+	}
+
+	#[test]
+	fn failure_retryable_is_pinned_for_every_kind() {
+		let kinds = task_failure_kinds();
+		let mut fixture = {
+			let declared = kinds
+				.iter()
+				.map(|(case, _)| (case.as_str(), Outcome::Ok))
+				.collect::<Vec<_>>();
+			FixtureFile::new(
+				env!("CARGO_MANIFEST_DIR"),
+				env!("CARGO_PKG_NAME"),
+				"behaviour/task_failure_retryable.txt",
+				&declared,
+			)
+		};
+		for (case, kind) in &kinds {
+			fixture.ok(case, super::failure_retryable(kind).to_string());
+		}
+		fixture.finish();
+	}
+}

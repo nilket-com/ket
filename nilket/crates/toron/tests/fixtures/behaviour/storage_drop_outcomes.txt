@@ -1,0 +1,15 @@
+discard_losing_provisional_storage.Dropped	ok	dropped
+discard_losing_provisional_storage.StorageTableMissing	ok	dropped
+discard_losing_provisional_storage.TableAlreadyDropped	refused	Storage.TableAlreadyDropped | class table_already_dropped
+discard_losing_provisional_storage.TableNotFound	ok	dropped
+discard_losing_provisional_storage.Unavailable	refused	Storage.Unavailable | class storage_unavailable
+drop_ctas_object_storage.Dropped	ok	dropped
+drop_ctas_object_storage.StorageTableMissing	refused	Storage.StorageTableMissing | class storage_table_missing
+drop_ctas_object_storage.TableAlreadyDropped	refused	Storage.TableAlreadyDropped | class table_already_dropped
+drop_ctas_object_storage.TableNotFound	ok	dropped
+drop_ctas_object_storage.Unavailable	refused	Storage.Unavailable | class storage_unavailable
+sql_drop_table.Dropped	ok	dropped true | binding removed
+sql_drop_table.StorageTableMissing	refused	Storage.StorageTableMissing | class storage_table_missing | binding kept
+sql_drop_table.TableAlreadyDropped	refused	Storage.TableAlreadyDropped | class table_already_dropped | binding kept
+sql_drop_table.TableNotFound	ok	dropped true | binding removed
+sql_drop_table.Unavailable	refused	Storage.Unavailable | class storage_unavailable | binding kept

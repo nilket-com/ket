@@ -724,3 +724,459 @@ mod tests {
 		})
 	}
 }
+
+/// Pins `PbcCompiler::compile` bytecode for a fixed predicate set in
+/// `behaviour/pbc_bytecode.txt`: comparisons, AND, OR, NOT, IN, IS NULL, a projection and
+/// each literal type, including the literal types the compiler declines.
+#[cfg(test)]
+mod bytecode_golden_tests {
+	use arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
+
+	use crate::fixture_file::{FixtureFile, Outcome, hex};
+	use crate::ir::{
+		BoundBinaryOp, BoundExprId, BoundExprProgram, BoundExprProgramBuilder, BoundUnaryOp,
+		ColumnName, ColumnOrdinal, ResolvedColumn, ScalarValue,
+	};
+
+	struct Case {
+		name: &'static str,
+		outcome: Outcome,
+		predicate: Option<BoundExprProgram>,
+		projection: Option<Vec<ColumnOrdinal>>,
+	}
+
+	fn predicate(
+		root: impl FnOnce(&mut BoundExprProgramBuilder) -> BoundExprId,
+	) -> Option<BoundExprProgram> {
+		let mut builder = BoundExprProgramBuilder::new();
+		let root = root(&mut builder);
+		builder.push_root(root);
+		Some(builder.build())
+	}
+
+	fn column(
+		builder: &mut BoundExprProgramBuilder,
+		ordinal: u32,
+		data_type: DataType,
+	) -> BoundExprId {
+		builder.append_column(ResolvedColumn {
+			name: ColumnName(format!("c{ordinal}")),
+			ordinal: ColumnOrdinal(ordinal),
+			data_type,
+			nullable: true,
+			pbc_eligible: true,
+		})
+	}
+
+	fn comparison(
+		builder: &mut BoundExprProgramBuilder,
+		op: BoundBinaryOp,
+		ordinal: u32,
+		data_type: DataType,
+		literal: ScalarValue,
+	) -> BoundExprId {
+		let input = column(builder, ordinal, data_type);
+		let literal = builder.append_literal(literal);
+		builder.append_binary(op, input, literal, DataType::Boolean)
+	}
+
+	/// `column <op> literal` as the whole predicate.
+	fn compare(
+		op: BoundBinaryOp,
+		ordinal: u32,
+		data_type: DataType,
+		literal: ScalarValue,
+	) -> Option<BoundExprProgram> {
+		predicate(|builder| comparison(builder, op, ordinal, data_type, literal))
+	}
+
+	fn in_list(
+		builder: &mut BoundExprProgramBuilder,
+		ordinal: u32,
+		data_type: DataType,
+		items: Vec<ScalarValue>,
+		negated: bool,
+	) -> BoundExprId {
+		let input = column(builder, ordinal, data_type);
+		let items = items
+			.into_iter()
+			.map(|item| builder.append_literal(item))
+			.collect::<Vec<_>>();
+		builder.append_in_list(input, items, negated)
+	}
+
+	fn ok(name: &'static str, predicate: Option<BoundExprProgram>) -> Case {
+		Case {
+			name,
+			outcome: Outcome::Ok,
+			predicate,
+			projection: None,
+		}
+	}
+
+	fn refused(name: &'static str, predicate: Option<BoundExprProgram>) -> Case {
+		Case {
+			name,
+			outcome: Outcome::Refused,
+			predicate,
+			projection: None,
+		}
+	}
+
+	fn cases() -> Vec<Case> {
+		vec![
+			ok(
+				"comparison.eq_int32",
+				compare(
+					BoundBinaryOp::Eq,
+					0,
+					DataType::Int32,
+					ScalarValue::Int32(Some(42)),
+				),
+			),
+			ok(
+				"comparison.neq_int64",
+				compare(
+					BoundBinaryOp::Neq,
+					1,
+					DataType::Int64,
+					ScalarValue::Int64(Some(-7)),
+				),
+			),
+			ok(
+				"comparison.lt_float64",
+				compare(
+					BoundBinaryOp::Lt,
+					2,
+					DataType::Float64,
+					ScalarValue::Float64(Some(1.5)),
+				),
+			),
+			ok(
+				"comparison.lte_float32",
+				compare(
+					BoundBinaryOp::Lte,
+					3,
+					DataType::Float32,
+					ScalarValue::Float32(Some(-0.25)),
+				),
+			),
+			ok(
+				"comparison.gt_utf8",
+				compare(
+					BoundBinaryOp::Gt,
+					4,
+					DataType::Utf8,
+					ScalarValue::Utf8(Some("m".to_string())),
+				),
+			),
+			ok(
+				"comparison.gte_int32",
+				compare(
+					BoundBinaryOp::Gte,
+					0,
+					DataType::Int32,
+					ScalarValue::Int32(Some(i32::MIN)),
+				),
+			),
+			ok(
+				"literal.boolean",
+				compare(
+					BoundBinaryOp::Eq,
+					5,
+					DataType::Boolean,
+					ScalarValue::Boolean(Some(true)),
+				),
+			),
+			ok(
+				"literal.int32",
+				compare(
+					BoundBinaryOp::Eq,
+					0,
+					DataType::Int32,
+					ScalarValue::Int32(Some(i32::MAX)),
+				),
+			),
+			ok(
+				"literal.int64",
+				compare(
+					BoundBinaryOp::Eq,
+					1,
+					DataType::Int64,
+					ScalarValue::Int64(Some(i64::MIN)),
+				),
+			),
+			ok(
+				"literal.float32",
+				compare(
+					BoundBinaryOp::Eq,
+					3,
+					DataType::Float32,
+					ScalarValue::Float32(Some(2.5)),
+				),
+			),
+			ok(
+				"literal.float64",
+				compare(
+					BoundBinaryOp::Eq,
+					2,
+					DataType::Float64,
+					ScalarValue::Float64(Some(-6.25)),
+				),
+			),
+			ok(
+				"literal.utf8",
+				compare(
+					BoundBinaryOp::Eq,
+					4,
+					DataType::Utf8,
+					ScalarValue::Utf8(Some("gr\u{fc}\u{df}e".to_string())),
+				),
+			),
+			ok(
+				"literal.utf8_empty",
+				compare(
+					BoundBinaryOp::Eq,
+					4,
+					DataType::Utf8,
+					ScalarValue::Utf8(Some(String::new())),
+				),
+			),
+			refused(
+				"literal.date32",
+				compare(
+					BoundBinaryOp::Eq,
+					6,
+					DataType::Date32,
+					ScalarValue::Date32(Some(19_000)),
+				),
+			),
+			refused(
+				"literal.timestamp",
+				compare(
+					BoundBinaryOp::Eq,
+					7,
+					DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+					ScalarValue::Timestamp {
+						value: Some(1_700_000_000_000),
+						unit: TimeUnit::Millisecond,
+					},
+				),
+			),
+			refused(
+				"literal.interval",
+				compare(
+					BoundBinaryOp::Gt,
+					8,
+					DataType::Duration(TimeUnit::Nanosecond),
+					ScalarValue::Interval(Some(1_000)),
+				),
+			),
+			refused(
+				"literal.calendar_month_interval",
+				compare(
+					BoundBinaryOp::Eq,
+					9,
+					DataType::Interval(IntervalUnit::YearMonth),
+					ScalarValue::CalendarMonthInterval(Some(3)),
+				),
+			),
+			refused(
+				"literal.decimal128",
+				compare(
+					BoundBinaryOp::Eq,
+					10,
+					DataType::Decimal128(10, 2),
+					ScalarValue::Decimal128 {
+						value: Some(12_345),
+						precision: 10,
+						scale: 2,
+					},
+				),
+			),
+			refused(
+				"literal.null_int32",
+				compare(
+					BoundBinaryOp::Eq,
+					0,
+					DataType::Int32,
+					ScalarValue::Int32(None),
+				),
+			),
+			ok(
+				"logical.and",
+				predicate(|builder| {
+					let left = comparison(
+						builder,
+						BoundBinaryOp::Gt,
+						0,
+						DataType::Int32,
+						ScalarValue::Int32(Some(1)),
+					);
+					let right = comparison(
+						builder,
+						BoundBinaryOp::Lt,
+						1,
+						DataType::Int64,
+						ScalarValue::Int64(Some(9)),
+					);
+					builder.append_binary(BoundBinaryOp::And, left, right, DataType::Boolean)
+				}),
+			),
+			ok(
+				"logical.or",
+				predicate(|builder| {
+					let left = comparison(
+						builder,
+						BoundBinaryOp::Eq,
+						4,
+						DataType::Utf8,
+						ScalarValue::Utf8(Some("a".to_string())),
+					);
+					let right = comparison(
+						builder,
+						BoundBinaryOp::Eq,
+						5,
+						DataType::Boolean,
+						ScalarValue::Boolean(Some(false)),
+					);
+					builder.append_binary(BoundBinaryOp::Or, left, right, DataType::Boolean)
+				}),
+			),
+			ok(
+				"logical.not",
+				predicate(|builder| {
+					let inner = comparison(
+						builder,
+						BoundBinaryOp::Eq,
+						0,
+						DataType::Int32,
+						ScalarValue::Int32(Some(42)),
+					);
+					builder.append_unary(BoundUnaryOp::Not, inner, DataType::Boolean)
+				}),
+			),
+			ok(
+				"null_test.is_null",
+				predicate(|builder| {
+					let input = column(builder, 4, DataType::Utf8);
+					builder.append_unary(BoundUnaryOp::IsNull, input, DataType::Boolean)
+				}),
+			),
+			ok(
+				"null_test.is_not_null",
+				predicate(|builder| {
+					let input = column(builder, 1, DataType::Int64);
+					builder.append_unary(BoundUnaryOp::IsNotNull, input, DataType::Boolean)
+				}),
+			),
+			ok(
+				"in_list.int64",
+				predicate(|builder| {
+					in_list(
+						builder,
+						1,
+						DataType::Int64,
+						vec![
+							ScalarValue::Int64(Some(1)),
+							ScalarValue::Int64(Some(2)),
+							ScalarValue::Int64(Some(3)),
+						],
+						false,
+					)
+				}),
+			),
+			ok(
+				"in_list.utf8_negated",
+				predicate(|builder| {
+					in_list(
+						builder,
+						4,
+						DataType::Utf8,
+						vec![
+							ScalarValue::Utf8(Some("x".to_string())),
+							ScalarValue::Utf8(Some("y".to_string())),
+						],
+						true,
+					)
+				}),
+			),
+			Case {
+				name: "projection.only",
+				outcome: Outcome::Ok,
+				predicate: None,
+				projection: Some(vec![ColumnOrdinal(0), ColumnOrdinal(2), ColumnOrdinal(4)]),
+			},
+			Case {
+				name: "projection.with_predicate",
+				outcome: Outcome::Ok,
+				predicate: compare(
+					BoundBinaryOp::Gt,
+					0,
+					DataType::Int32,
+					ScalarValue::Int32(Some(0)),
+				),
+				projection: Some(vec![ColumnOrdinal(4), ColumnOrdinal(0)]),
+			},
+			ok(
+				"nested.and_not_or_in",
+				predicate(|builder| {
+					let equal = comparison(
+						builder,
+						BoundBinaryOp::Eq,
+						0,
+						DataType::Int32,
+						ScalarValue::Int32(Some(42)),
+					);
+					let input = column(builder, 4, DataType::Utf8);
+					let is_null =
+						builder.append_unary(BoundUnaryOp::IsNull, input, DataType::Boolean);
+					let not_null =
+						builder.append_unary(BoundUnaryOp::Not, is_null, DataType::Boolean);
+					let both = builder.append_binary(
+						BoundBinaryOp::And,
+						equal,
+						not_null,
+						DataType::Boolean,
+					);
+					let member = in_list(
+						builder,
+						1,
+						DataType::Int64,
+						vec![ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(2))],
+						false,
+					);
+					builder.append_binary(BoundBinaryOp::Or, both, member, DataType::Boolean)
+				}),
+			),
+		]
+	}
+
+	#[test]
+	fn compiled_bytecode_is_pinned() {
+		let compiler = super::PbcCompiler::new();
+		let cases = cases();
+		let mut fixture = {
+			let declared = cases
+				.iter()
+				.map(|case| (case.name, case.outcome))
+				.collect::<Vec<_>>();
+			FixtureFile::new(
+				env!("CARGO_MANIFEST_DIR"),
+				env!("CARGO_PKG_NAME"),
+				"behaviour/pbc_bytecode.txt",
+				&declared,
+			)
+		};
+		for case in cases {
+			let result = compiler.compile(case.predicate.as_ref(), case.projection.as_deref());
+			fixture.result(
+				case.name,
+				result,
+				|bytecode| hex(&bytecode),
+				|reason| format!("{reason:?}"),
+			);
+		}
+		fixture.finish();
+	}
+}

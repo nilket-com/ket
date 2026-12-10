@@ -2864,4 +2864,95 @@ mod tests {
 			);
 		}
 	}
+
+	/// Pins the complete counter key matrix as strings in `behaviour/counter_key_matrix.txt`:
+	/// `verdict.NNN`, `decision.NNN`, `probe_linearity.NNN` and `window.NNN` (windows 1000
+	/// and 999) in the order the matrix functions give them, and the four prefixes.
+	#[test]
+	fn counter_key_matrix_is_pinned_as_strings() {
+		use crate::fixture_file::{FixtureFile, Outcome};
+
+		const FAMILY_SIZES: [(&str, usize); 4] = [
+			("verdict", 80),
+			("decision", 140),
+			("probe_linearity", 14),
+			("window", 468),
+		];
+		const PREFIXES: [(&str, &str); 4] = [
+			("prefix.verdict", OPTIMIZER_EVIDENCE_KEY_PREFIX),
+			("prefix.decision", OPTIMIZER_DECISION_EVIDENCE_KEY_PREFIX),
+			("prefix.window", OPTIMIZER_EVIDENCE_WINDOW_KEY_PREFIX),
+			(
+				"prefix.probe_linearity",
+				OPTIMIZER_PROBE_LINEARITY_EVIDENCE_KEY_PREFIX,
+			),
+		];
+
+		let text = |key: Vec<u8>| String::from_utf8(key).expect("a counter key is UTF-8");
+		let verdict = all_verdict_counter_keys()
+			.into_iter()
+			.map(|(key, bytes)| {
+				assert_eq!(verdict_counter_key(key), bytes);
+				text(bytes)
+			})
+			.collect::<Vec<_>>();
+		let decision = all_decision_counter_keys()
+			.into_iter()
+			.map(|(key, bytes)| {
+				assert_eq!(decision_counter_key(key), bytes);
+				text(bytes)
+			})
+			.collect::<Vec<_>>();
+		let probe_linearity = all_probe_linearity_counter_keys()
+			.into_iter()
+			.map(|(key, bytes)| {
+				assert_eq!(probe_linearity_counter_key(key), bytes);
+				text(bytes)
+			})
+			.collect::<Vec<_>>();
+		let window = all_window_counter_keys(
+			OptimizerEvidenceWindowId(1000),
+			OptimizerEvidenceWindowId(999),
+		)
+		.into_iter()
+		.map(|(key, bytes)| {
+			assert_eq!(window_counter_key(key), bytes);
+			text(bytes)
+		})
+		.collect::<Vec<_>>();
+
+		let mut fixture = {
+			let mut declared = FAMILY_SIZES
+				.iter()
+				.flat_map(|(family, size)| {
+					(0..*size).map(move |index| format!("{family}.{index:03}"))
+				})
+				.collect::<Vec<_>>();
+			declared.extend(PREFIXES.iter().map(|(case, _)| (*case).to_string()));
+			let declared = declared
+				.iter()
+				.map(|case| (case.as_str(), Outcome::Ok))
+				.collect::<Vec<_>>();
+			FixtureFile::new(
+				env!("CARGO_MANIFEST_DIR"),
+				env!("CARGO_PKG_NAME"),
+				"behaviour/counter_key_matrix.txt",
+				&declared,
+			)
+		};
+		for (family, keys) in [
+			("verdict", verdict),
+			("decision", decision),
+			("probe_linearity", probe_linearity),
+			("window", window),
+		] {
+			for (index, key) in keys.into_iter().enumerate() {
+				fixture.ok(&format!("{family}.{index:03}"), key);
+			}
+		}
+		for (case, prefix) in PREFIXES {
+			fixture.ok(case, prefix);
+		}
+		fixture.finish();
+	}
 }

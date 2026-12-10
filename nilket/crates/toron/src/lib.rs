@@ -38,6 +38,10 @@ pub mod wire;
 mod test_dir;
 
 #[cfg(test)]
+#[path = "../tests/support/fixture_file.rs"]
+pub(crate) mod fixture_file;
+
+#[cfg(test)]
 mod tests {
 	use arrow::array::{Array, Float64Array, Int32Array, Int64Array, StringArray};
 	use arrow::datatypes::{DataType, Field, Schema};

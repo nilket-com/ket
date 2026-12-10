@@ -2766,3 +2766,6 @@ async fn adr0579_projected_limit_returns_exactly_its_limit_of_genuine_rows() {
 #[cfg(feature = "test-support")]
 #[path = "wendelon_storage_execution_test/acceptance8/mod.rs"]
 mod acceptance8;
+
+#[path = "wendelon_storage_execution_test/evidence_counter_boundary.rs"]
+mod evidence_counter_boundary;

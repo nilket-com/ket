@@ -1,0 +1,52 @@
+rune.01.filter_eq	ok	digest=7a0c13a7acfca7296f1abc5cecd123a53467a7871c3580c7176cadd382e9a500 rows=4 schema=id:Int64,customer_id:Int64?,amount:Decimal128(12, 2)?,ordered:Date32,status:Utf8?
+rune.02.filter_project	ok	digest=c51593eb1cee8e646dfce20e281df976837fcf6cb1f2018c57ab8ad933b096fd rows=7 schema=order_id:Int64,line:Int64,quantity:Int64
+rune.03.is_null	ok	digest=90510a858fcc212d03664a5f2f1230f71873b3a37b858611f29cb357eb90bddd rows=1 schema=id:Int64,name:Utf8?,region:Utf8?,signup:Date32?,credit:Decimal128(12, 2)?
+rune.04.in_list	ok	digest=89d1d5936420f26962a21be71e4d4e1188a96cffed18f65566883424d8b38602 rows=6 schema=id:Int64,customer_id:Int64?,amount:Decimal128(12, 2)?,ordered:Date32,status:Utf8?
+rune.05.like	ok	digest=e0aca97b5b762164b9a961c0916c9bc24e3b11368733b5c35bb5aa6d26a81e25 rows=3 schema=id:Int64,name:Utf8,category:Utf8?,price:Float64?
+rune.06.group_aggregate	ok	digest=003a12e23fdfc609d995499b466415d63896b0a9c9fe7c1053eae1cfab06d6eb rows=3 schema=category:Utf8?,sum:Float64?,count:Int64
+rune.07.global_aggregate	ok	digest=ef4c08f69e4297183a1475803f1eea09fe36bab7c85a356ac9c8e557c3d00149 rows=1 schema=sum:Int64?,count:Int64
+rune.08.sort_limit	ok	digest=0401525a7e285b6ab281b3434c16bf68472eef0243d2f4b5f9c38dde2e9853ea rows=3 schema=id:Int64,name:Utf8?,region:Utf8?,signup:Date32?,credit:Decimal128(12, 2)?
+rune.09.join_project	ok	digest=1753ff3c42565221cca60f03e3ce2235ab9ccc93fd15a2b45362ac047da825ef rows=9 schema=order_id:Int64,customer:Utf8?
+rune.10.case	ok	digest=f88782d877e73ae66d3d2d34cf2ac706ec7b94c7852be9d3252ffeac7d905774 rows=16 schema=order_id:Int64,line:Int64,col_2:Utf8
+rune.11.window	ok	digest=555a0f1e09e4ce4af5080fa0f95de8cc7b41604966f76eddc2bbaa8cc1820467 rows=8 schema=id:Int64,name:Utf8?,region:Utf8?,signup:Date32?,credit:Decimal128(12, 2)?,rn:Int64
+rune.12.sql	ok	digest=b6fdf9082937aaa1be0418dfc46c747cd656f7bf83f8e90479cb096586b0f8fa rows=5 schema=region:Utf8?,n:Int64
+sql.01.filter_eq	ok	digest=7b8b7a25588b15514102e7a483a9858b51b8ef820bc34b31229ca4d6b2a97934 rows=3 schema=id:Int64,name:Utf8?,region:Utf8?
+sql.02.filter_null_or	ok	digest=31b40ba2469b2a6f67aff0dcb4c7424f2e1154025d5c9e8661e71af301803957 rows=2 schema=id:Int64,name:Utf8?,region:Utf8?
+sql.03.filter_date	ok	digest=e3082c119a86d780021fcf3ed7010c946adda48293d052cf3bd9d1628194df82 rows=10 schema=id:Int64,ordered:Date32,status:Utf8?
+sql.04.projection_arithmetic	ok	digest=23b6235e8900d8f68760d480c920a37551aea550d86a34e61b84a84c9c5f0531 rows=16 schema=order_id:Int64,line:Int64,weighted:Int64
+sql.05.projection_decimal_date	ok	digest=26ea255ff8317ad3921282c8732a478120546b43760f1b5dfc1f05b095b1840f rows=8 schema=id:Int64,credit:Decimal128(12, 2)?,signup:Date32?
+sql.06.inner_join	ok	digest=d4b115500dd92c3103ca662d0ab2ddb03ea1ce7052d3bb069c5ff6d5827ece27 rows=9 schema=id:Int64,name:Utf8?,amount:Decimal128(12, 2)?
+sql.07.left_join	ok	digest=7003e4eac39babd86119f9f05c45dfc98848546ded891d5925fa44bc1e1dd95f rows=11 schema=id:Int64,name:Utf8?,order_id:Int64?
+sql.08.right_join	ok	digest=81011c1f58189bd39fb78a3b6e2eb67b10f35a472605919b89b54c211c70b870 rows=12 schema=name:Utf8?,order_id:Int64
+sql.09.full_join	ok	digest=1dddbf364ad4a21a817c3f7a16d6b8ba8df48b60d7eeddd03f2af3d08c33861a rows=14 schema=customer_id:Int64?,order_id:Int64?
+sql.10.cross_join	refused	unsupported expression: CROSS JOIN requires a broadcast-eligible build side under the broadcast cap; no eligible side fits and a keyless hash-partition would collapse the cartesian to a single bucket
+sql.11.semi_join	ok	digest=4714234eec2e73d10c1413e63d800730741ebf33ed3e27c39cfdd5577c69c652 rows=6 schema=id:Int64,name:Utf8?,region:Utf8?,signup:Date32?,credit:Decimal128(12, 2)?
+sql.12.anti_join	ok	digest=17efbe082855b59d7412d991d7bfb59ce4c9370f3ce2939d353ce2562a1dfa0d rows=2 schema=id:Int64,name:Utf8?,region:Utf8?,signup:Date32?,credit:Decimal128(12, 2)?
+sql.13.multi_join	ok	digest=a98edddcc419fd43428a8c31bb0c4a0a2f6138c5e183d39799ee8e3d5b2d1795 rows=12 schema=order_id:Int64,line:Int64,name:Utf8?,product:Utf8
+sql.14.group_having	ok	digest=e3f3f4adaa0f25d4b1b0a9a9b0a373df555f626897f928e7bb6befe2323d26a9 rows=3 schema=customer_id:Int64?,order_count:Int64,total:Decimal128(12, 2)?
+sql.15.group_float	ok	digest=24dd500a8e89f4502bca5260a7ae9b022f00ab283440cf21d9879d4447a12327 rows=3 schema=category:Utf8?,n:Int64,low:Float64?,high:Float64?,mean:Float64?
+sql.16.count_distinct	ok	digest=7bab1e89381cdd86f00a73c2aef074f0136d46972d6bf7eb200adda3e6b1fee0 rows=5 schema=region:Utf8?,names:Int64
+sql.17.window_row_number	ok	digest=b367fa3a308620b3aef935cfd247fdf5f773872c89323354cb569a8452c25ab5 rows=8 schema=id:Int64,region:Utf8?,rn:Int64
+sql.18.window_rank	ok	digest=1d4e3043c9dab2c96702856bc7635beb8178381ac87f677e30c5891aa7ae03b4 rows=16 schema=order_id:Int64,line:Int64,r:Int64,dr:Int64
+sql.19.window_running_sum	ok	digest=1b757f7e8e713db4223eb9734615e67135e84cccf1c63acb6df3dd9b13e9064b rows=16 schema=order_id:Int64,line:Int64,running:Int64?
+sql.20.order_limit	ok	digest=ce4c17b7d48e2e3b8172a66bb6609bdc685990ecf4854c39bec11b2febb82b22 rows=5 schema=id:Int64,name:Utf8?,region:Utf8?
+sql.21.order_desc_offset	ok	digest=cef16e87ebaae7f2b6d4e54a147f00ff357065d710ce1d256dc4c5cd80d43803 rows=4 schema=id:Int64,amount:Decimal128(12, 2)?
+sql.22.case_searched	ok	digest=96cc82a0ad7e24621f9a2af1b3abc72f1b12d245b7f4ab3b4e99e845e677384b rows=16 schema=order_id:Int64,line:Int64,size:Utf8
+sql.23.case_simple_coalesce	ok	digest=eb0dee5ebc08e709e998756f2761b506acf2a2bf28b6eab530b2f08b240e277d rows=8 schema=id:Int64,code:Int32,display:Utf8?,trimmed:Utf8?
+sql.24.exists	ok	digest=22758f409ed411e75924439939468f18a691bfb1fd294a258c76be92568d1300 rows=6 schema=id:Int64,name:Utf8?
+sql.25.not_exists	ok	digest=6e2b308144954cf43be8e77d0c38e423fdbf455ae32315b906375e728a4b9a21 rows=1 schema=id:Int64,name:Utf8
+sql.26.in_subquery	ok	digest=c7bb0448dda5b4ac02635ff5c0b241840c87c2b8087dc10fcb10295b28fb6033 rows=5 schema=id:Int64,status:Utf8?
+sql.27.union_all	ok	digest=62148756df473978cfddc5896f348926224ae74e871bb004f8dd7af705af723a rows=22 schema=customer_id:Int64?
+sql.28.union_distinct	ok	digest=6ade8e771d335b3ce4e4218f4782bbc271dcb56fe687991f40326a8a40eed184 rows=6 schema=category:Utf8?
+sql.29.except	ok	digest=a48aef2ccf7c1d9dfeb4449d756b544c21eab27a24160900175e5d9891a3ab81 rows=1 schema=customer_id:Int64?
+sql.30.distinct	ok	digest=319f8017e2d269125eddb89ef4a63ddfd19b14a419c704a4a97c3699cb89101a rows=8 schema=region:Utf8?,name:Utf8?
+sql.31.cte	ok	digest=c5ac26ce48bd214223f986df018a998a0acae19205b64215ebb029b2c1d7cf22 rows=4 schema=order_id:Int64,units:Int64?
+sql.32.ctas	ok	digest=af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262 rows=0 schema=none
+sql.33.ctas_readback	ok	digest=2073a886da149f320ecb5bf02d4af851f4a1743efc177e5f66007a20c01b54c6 rows=4 schema=status:Utf8?,n:Int64
+sql.34.create_decimal_column	refused	unsupported frontend construct: unsupported CREATE TABLE column type: DECIMAL
+sql.35.create_table	ok	digest=af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262 rows=0 schema=none
+sql.36.insert_select	ok	digest=696d52b3572baf4aa287b635745b1662e852113f3b22d150de2dfed48ea6aada rows=1 schema=affected:Int64
+sql.37.insert_readback	ok	digest=9a6ee308b937219663a60536d88bdd547f4ae35c713087866a1c3f65edb062fb rows=6 schema=id:Int64,label:Utf8?,units:Int64?
+sql.38.delete	ok	digest=48ab3c160bb4053f17ad1eb901d04a0dd3e2215ba753508875ae545b487646ca rows=1 schema=deleted:Int64
+sql.39.delete_readback	ok	digest=4579ae9972fc6ea886b3e167c2d7fc85ee1735aad252a671d7d8f7695bba10ba rows=2 schema=status:Utf8?,n:Int64
+sql.40.update	ok	digest=6113552cbc7a427cc92b80ab4d56f125ca2d7b15dfc4f41983fd7575d51d95fe rows=1 schema=affected:Int64

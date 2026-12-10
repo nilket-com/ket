@@ -1,0 +1,6 @@
+ctas_intent_fingerprint.postcard	ok	000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+held_drop_progress.fenced.debug	ok	Fenced
+held_drop_progress.fenced.postcard	ok	01
+held_drop_progress.not_begun.debug	ok	NotBegun
+held_drop_progress.not_begun.postcard	ok	00
+table_reference_integrity_failure.debug	ok	TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([109, 109, 109, 109, 109, 109, 109, 109, 109, 109, 109, 109, 109, 109, 109, 109]), reference_kind: 2, missing_slab_id: 16909060, origin: 1 }

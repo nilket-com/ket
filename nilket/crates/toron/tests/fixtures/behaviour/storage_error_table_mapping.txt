@@ -1,0 +1,60 @@
+admin.admin_backup_hold_fenced	ok	BackupHoldActive | a backup hold blocks the table drop after it was prepared; the table stays fenced: retry the same DROP after the hold is released to complete it | source kept: admin operation rejected: BackupHoldActive { progress: Fenced }
+admin.admin_backup_hold_not_begun	ok	BackupHoldActive | a backup hold blocks the table drop before it began; it had no effect: retry after the hold is released | source kept: admin operation rejected: BackupHoldActive { progress: NotBegun }
+admin.admin_dependent_indexes_present	ok	Client | storage client error | source kept: admin operation rejected: DependentIndexesPresent { indexes: [IndexObjectId(0x1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c)] }
+admin.admin_generation_mismatch	ok	Client | storage client error | source kept: admin operation rejected: GenerationMismatch { expected: SchemaGeneration(2), committed: SchemaGeneration(3) }
+admin.admin_table_already_dropped	ok	TableAlreadyDropped | table was already dropped by a different durable operation: TableId(1) | source none
+admin.admin_table_already_dropping	ok	Client | storage client error | source kept: admin operation rejected: TableAlreadyDropping { table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), existing_operation_id: DropOperationId { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), schema_generation: SchemaGeneration(2) } }
+admin.admin_table_missing	ok	StorageTableMissing | storage holds no table and no drop outcome for TableId(1); the local binding is kept | source none
+admin.admin_transport	ok	Unavailable | storage unavailable | source kept: admin operation rejected: Transport { message: "fixed transport failure" }
+admin.admin_unsupported_under_parent_decisions	ok	UnsupportedUnderParentDecisions | unsupported under the ParentDecisions decision authority | source kept: admin operation rejected: UnsupportedUnderParentDecisions
+admin.authorization_failed	ok	PermissionDenied | storage permission denied | source kept: authorization failed
+admin.io_connection_reset	ok	Unavailable | storage unavailable | source kept: fixed transport failure
+admin.io_interrupted_query_cancelled	ok	Cancelled | storage operation cancelled | source none
+admin.io_interrupted_table_query_cancelled	ok	Cancelled | storage operation cancelled | source none
+admin.io_interrupted_typed_cancelled_status	ok	Unavailable | storage unavailable | source kept: Wendelon query failed: query_cancelled(15)
+admin.io_interrupted_without_marker	ok	Unavailable | storage unavailable | source kept: read interrupted
+admin.io_other_kind_query_cancelled	ok	Unavailable | storage unavailable | source kept: QUERY_CANCELLED
+admin.io_table_reference_integrity	ok	TableReferenceIntegrity | storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 } | source kept: Wendelon table reference integrity failure: tenant=7 table=[a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5] reference_kind=1 missing_slab=4 origin=2
+admin.mutation_answer_inconsistent	ok	Client | storage client error | source kept: mutation ClientWriteId { client_uuid: [17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17], sequence_no: 7, idempotency_ttl_ms: 1000, _pad: 0 } was answered inconsistently (status WriteStatus(0) with durable knowledge MutationCommitKnowledge(0)): its outcome is unknown
+admin.mutation_stopped	ok	Client | storage client error | source kept: mutation ClientWriteId { client_uuid: [17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17], sequence_no: 7, idempotency_ttl_ms: 1000, _pad: 0 } stopped with status WriteStatus(8), reason MutationStopReason(1), durable knowledge MutationCommitKnowledge(2)
+admin.query_failed	ok	QueryFailed | wendelon query failed: query_budget_exceeded(11) | source kept: wendelon query failed: query_budget_exceeded(11)
+admin.quota_exceeded	ok	Unavailable | storage unavailable | source kept: quota exceeded for tenant TenantId(7)
+admin.read_failed	ok	ReadBoundUnavailable | read bound unavailable | source kept: read failed with status ReadStatus(12)
+admin.schema_update_rejected	ok	Client | storage client error | source kept: schema update rejected with reason 3: fixed schema refusal
+admin.table_delete_rejected	ok	TableDeleteRejected | table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709) | source kept: table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)
+admin.table_descriptor_evolved	ok	DescriptorEvolved | descriptor evolved for TableId(1) during query planning/execution | source none
+admin.table_reference_integrity_failed	ok	TableReferenceIntegrity | storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 } | source kept: table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 }
+admin.table_write_rejected	ok	TableWriteRejected | table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701) | source kept: table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)
+admin.tenant_suspended	ok	Unavailable | storage unavailable | source kept: tenant TenantId(7) is suspended
+admin.tenant_unavailable	ok	Unavailable | storage unavailable | source kept: tenant TenantId(7) is unavailable
+admin.write_failed	ok	Client | storage client error | source kept: write failed with status WriteStatus(8)
+client.admin_backup_hold_fenced	ok	Client | storage client error | source kept: admin operation rejected: BackupHoldActive { progress: Fenced }
+client.admin_backup_hold_not_begun	ok	Client | storage client error | source kept: admin operation rejected: BackupHoldActive { progress: NotBegun }
+client.admin_dependent_indexes_present	ok	Client | storage client error | source kept: admin operation rejected: DependentIndexesPresent { indexes: [IndexObjectId(0x1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c)] }
+client.admin_generation_mismatch	ok	Client | storage client error | source kept: admin operation rejected: GenerationMismatch { expected: SchemaGeneration(2), committed: SchemaGeneration(3) }
+client.admin_table_already_dropped	ok	Client | storage client error | source kept: admin operation rejected: TableAlreadyDropped { table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]) }
+client.admin_table_already_dropping	ok	Client | storage client error | source kept: admin operation rejected: TableAlreadyDropping { table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), existing_operation_id: DropOperationId { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), schema_generation: SchemaGeneration(2) } }
+client.admin_table_missing	ok	Client | storage client error | source kept: admin operation rejected: TableMissing { table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]) }
+client.admin_transport	ok	Unavailable | storage unavailable | source kept: admin operation rejected: Transport { message: "fixed transport failure" }
+client.admin_unsupported_under_parent_decisions	ok	Client | storage client error | source kept: admin operation rejected: UnsupportedUnderParentDecisions
+client.authorization_failed	ok	PermissionDenied | storage permission denied | source kept: authorization failed
+client.io_connection_reset	ok	Unavailable | storage unavailable | source kept: fixed transport failure
+client.io_interrupted_query_cancelled	ok	Cancelled | storage operation cancelled | source none
+client.io_interrupted_table_query_cancelled	ok	Cancelled | storage operation cancelled | source none
+client.io_interrupted_typed_cancelled_status	ok	Unavailable | storage unavailable | source kept: Wendelon query failed: query_cancelled(15)
+client.io_interrupted_without_marker	ok	Unavailable | storage unavailable | source kept: read interrupted
+client.io_other_kind_query_cancelled	ok	Unavailable | storage unavailable | source kept: QUERY_CANCELLED
+client.io_table_reference_integrity	ok	TableReferenceIntegrity | storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 } | source kept: Wendelon table reference integrity failure: tenant=7 table=[a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5, a5] reference_kind=1 missing_slab=4 origin=2
+client.mutation_answer_inconsistent	ok	Client | storage client error | source kept: mutation ClientWriteId { client_uuid: [17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17], sequence_no: 7, idempotency_ttl_ms: 1000, _pad: 0 } was answered inconsistently (status WriteStatus(0) with durable knowledge MutationCommitKnowledge(0)): its outcome is unknown
+client.mutation_stopped	ok	Client | storage client error | source kept: mutation ClientWriteId { client_uuid: [17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17], sequence_no: 7, idempotency_ttl_ms: 1000, _pad: 0 } stopped with status WriteStatus(8), reason MutationStopReason(1), durable knowledge MutationCommitKnowledge(2)
+client.query_failed	ok	QueryFailed | wendelon query failed: query_budget_exceeded(11) | source kept: wendelon query failed: query_budget_exceeded(11)
+client.quota_exceeded	ok	Unavailable | storage unavailable | source kept: quota exceeded for tenant TenantId(7)
+client.read_failed	ok	ReadBoundUnavailable | read bound unavailable | source kept: read failed with status ReadStatus(12)
+client.schema_update_rejected	ok	Client | storage client error | source kept: schema update rejected with reason 3: fixed schema refusal
+client.table_delete_rejected	ok	TableDeleteRejected | table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709) | source kept: table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)
+client.table_descriptor_evolved	ok	DescriptorEvolved | descriptor evolved for TableId(1) during query planning/execution | source none
+client.table_reference_integrity_failed	ok	TableReferenceIntegrity | storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 } | source kept: table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 }
+client.table_write_rejected	ok	TableWriteRejected | table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701) | source kept: table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)
+client.tenant_suspended	ok	Unavailable | storage unavailable | source kept: tenant TenantId(7) is suspended
+client.tenant_unavailable	ok	Unavailable | storage unavailable | source kept: tenant TenantId(7) is unavailable
+client.write_failed	ok	Client | storage client error | source kept: write failed with status WriteStatus(8)

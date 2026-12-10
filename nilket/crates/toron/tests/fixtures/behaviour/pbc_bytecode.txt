@@ -1,0 +1,29 @@
+comparison.eq_int32	ok	0100000000022a0000000000000010
+comparison.gt_utf8	ok	01040000000301006d12
+comparison.gte_int32	ok	01000000000200000080ffffffff14
+comparison.lt_float64	ok	010200000005000000000000f83f13
+comparison.lte_float32	ok	010300000005000000000000d0bf15
+comparison.neq_int64	ok	010100000002f9ffffffffffffff11
+in_list.int64	ok	0101000000020100000000000000020200000000000000020300000000000000300300
+in_list.utf8_negated	ok	0104000000030100780301007930020022
+literal.boolean	ok	0105000000040110
+literal.calendar_month_interval	refused	ExpressionShapeUnsupported("calendar interval arithmetic is not PBC-eligible")
+literal.date32	refused	ExpressionShapeUnsupported("Date32 literals require type-preserving PBC support")
+literal.decimal128	refused	NullLiteralUnrepresentable
+literal.float32	ok	010300000005000000000000044010
+literal.float64	ok	01020000000500000000000019c010
+literal.int32	ok	010000000002ffffff7f0000000010
+literal.int64	ok	010100000002000000000000008010
+literal.interval	refused	ExpressionShapeUnsupported("fixed-duration interval arithmetic is not PBC-eligible")
+literal.null_int32	refused	NullLiteralUnrepresentable
+literal.timestamp	refused	ExpressionShapeUnsupported("Timestamp literals require type-preserving PBC support")
+literal.utf8	ok	01040000000307006772c3bcc39f6510
+literal.utf8_empty	ok	010400000003000010
+logical.and	ok	01000000000201000000000000001201010000000209000000000000001320
+logical.not	ok	0100000000022a000000000000001022
+logical.or	ok	01040000000301006110010500000004001021
+nested.and_not_or_in	ok	0100000000022a00000000000000100104000000312220010100000002010000000000000002020000000000000030020021
+null_test.is_not_null	ok	010100000032
+null_test.is_null	ok	010400000031
+projection.only	ok	ff0300000000000200000004000000
+projection.with_predicate	ok	010000000002000000000000000012ff02000400000000000000

@@ -1,0 +1,108 @@
+facts.encode	ok	6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d033398b0bc5040714f63b8efbcd91258020d00634765bbf350524350792b293f9a0901e807020000e70701010ca09c0101000401e70701087ffffffffffffffb0108800000000000004d010004e707904e02087ffffffffffffffb08800000000000001ef40308800000000000001f08800000000000004df30301011101056e6f727468ac02010200010204110102088000000000000001056e6f727468070102000100e607
+float32.error.non_finite	refused	InvalidInput: float32 optimizer fact scalar must be finite
+float32.max.decode	ok	7f7fffff
+float32.max.encode	ok	ff7fffff
+float32.minus_max.decode	ok	ff7fffff
+float32.minus_max.encode	ok	00800000
+float32.minus_one_and_a_half.decode	ok	bfc00000
+float32.minus_one_and_a_half.encode	ok	403fffff
+float32.minus_zero.decode	ok	00000000
+float32.minus_zero.encode	ok	80000000
+float32.one_and_a_half.decode	ok	3fc00000
+float32.one_and_a_half.encode	ok	bfc00000
+float32.smallest_subnormal.decode	ok	00000001
+float32.smallest_subnormal.encode	ok	80000001
+float32.zero.decode	ok	00000000
+float32.zero.encode	ok	80000000
+float64.error.non_finite	refused	InvalidInput: float64 optimizer fact scalar must be finite
+float64.max.decode	ok	7fefffffffffffff
+float64.max.encode	ok	ffefffffffffffff
+float64.minus_max.decode	ok	ffefffffffffffff
+float64.minus_max.encode	ok	0010000000000000
+float64.minus_one_and_a_half.decode	ok	bff8000000000000
+float64.minus_one_and_a_half.encode	ok	4007ffffffffffff
+float64.minus_zero.decode	ok	0000000000000000
+float64.minus_zero.encode	ok	8000000000000000
+float64.one_and_a_half.decode	ok	3ff8000000000000
+float64.one_and_a_half.encode	ok	bff8000000000000
+float64.smallest_subnormal.decode	ok	0000000000000001
+float64.smallest_subnormal.encode	ok	8000000000000001
+float64.zero.decode	ok	0000000000000000
+float64.zero.encode	ok	8000000000000000
+signed.error.bad_width	refused	InvalidInput: signed optimizer fact scalar byte width must be one of 1, 2, 4, 8
+signed.error.exceeds_width	refused	InvalidInput: signed optimizer fact scalar exceeds requested byte width
+signed.width_1.max.decode	ok	127
+signed.width_1.max.encode	ok	ff
+signed.width_1.min.decode	ok	-128
+signed.width_1.min.encode	ok	00
+signed.width_1.minus_one.decode	ok	-1
+signed.width_1.minus_one.encode	ok	7f
+signed.width_1.one.decode	ok	1
+signed.width_1.one.encode	ok	81
+signed.width_1.zero.decode	ok	0
+signed.width_1.zero.encode	ok	80
+signed.width_2.max.decode	ok	32767
+signed.width_2.max.encode	ok	ffff
+signed.width_2.min.decode	ok	-32768
+signed.width_2.min.encode	ok	0000
+signed.width_2.minus_one.decode	ok	-1
+signed.width_2.minus_one.encode	ok	7fff
+signed.width_2.one.decode	ok	1
+signed.width_2.one.encode	ok	8001
+signed.width_2.zero.decode	ok	0
+signed.width_2.zero.encode	ok	8000
+signed.width_4.max.decode	ok	2147483647
+signed.width_4.max.encode	ok	ffffffff
+signed.width_4.min.decode	ok	-2147483648
+signed.width_4.min.encode	ok	00000000
+signed.width_4.minus_one.decode	ok	-1
+signed.width_4.minus_one.encode	ok	7fffffff
+signed.width_4.one.decode	ok	1
+signed.width_4.one.encode	ok	80000001
+signed.width_4.zero.decode	ok	0
+signed.width_4.zero.encode	ok	80000000
+signed.width_8.max.decode	ok	9223372036854775807
+signed.width_8.max.encode	ok	ffffffffffffffff
+signed.width_8.min.decode	ok	-9223372036854775808
+signed.width_8.min.encode	ok	0000000000000000
+signed.width_8.minus_one.decode	ok	-1
+signed.width_8.minus_one.encode	ok	7fffffffffffffff
+signed.width_8.one.decode	ok	1
+signed.width_8.one.encode	ok	8000000000000001
+signed.width_8.zero.decode	ok	0
+signed.width_8.zero.encode	ok	8000000000000000
+tag.binary	ok	12 supported=false
+tag.boolean	ok	40 supported=false
+tag.date32	ok	30 supported=true
+tag.date64	ok	31 supported=true
+tag.float32	ok	09 supported=true
+tag.float64	ok	0a supported=true
+tag.int16	ok	02 supported=true
+tag.int32	ok	03 supported=true
+tag.int64	ok	04 supported=true
+tag.int8	ok	01 supported=true
+tag.large_binary	ok	13 supported=false
+tag.large_utf8	ok	11 supported=false
+tag.opaque_unsupported	ok	0e supported=false
+tag.timestamp_microsecond	ok	21 supported=true
+tag.timestamp_millisecond	ok	20 supported=true
+tag.timestamp_nanosecond	ok	22 supported=true
+tag.uint16	ok	06 supported=true
+tag.uint32	ok	07 supported=true
+tag.uint64	ok	08 supported=true
+tag.uint8	ok	05 supported=true
+tag.utf8	ok	10 supported=false
+unsigned.error.bad_width	refused	InvalidInput: unsigned optimizer fact scalar byte width must be one of 1, 2, 4, 8
+unsigned.error.exceeds_width	refused	InvalidInput: unsigned optimizer fact scalar exceeds requested byte width
+unsigned.width_1.max.encode	ok	ff
+unsigned.width_1.one.encode	ok	01
+unsigned.width_1.zero.encode	ok	00
+unsigned.width_2.max.encode	ok	ffff
+unsigned.width_2.one.encode	ok	0001
+unsigned.width_2.zero.encode	ok	0000
+unsigned.width_4.max.encode	ok	ffffffff
+unsigned.width_4.one.encode	ok	00000001
+unsigned.width_4.zero.encode	ok	00000000
+unsigned.width_8.max.encode	ok	ffffffffffffffff
+unsigned.width_8.one.encode	ok	0000000000000001
+unsigned.width_8.zero.encode	ok	0000000000000000

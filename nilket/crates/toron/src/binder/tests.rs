@@ -28749,3 +28749,74 @@ async fn adr0579_zero_limit_is_not_pushed_through_a_projection() {
 		"a zero limit keeps its own representation rather than riding this arm"
 	);
 }
+
+/// Pins `ctas_intent_fingerprint` bytes in `behaviour/ctas_intent_fingerprint.txt` for
+/// intents that differ in the schema name (an unqualified target fingerprints as
+/// "default"), the request shape, the session time zone and the experimental flag.
+#[test]
+fn ctas_intent_fingerprint_bytes_are_pinned() {
+	use crate::fixture_file::{FixtureFile, Outcome, hex};
+
+	let schema: SchemaRef = Arc::new(Schema::new(vec![
+		Field::new("id", DataType::Int64, false),
+		Field::new("name", DataType::Utf8, true),
+	]));
+	let shape = "SELECT id, name FROM orders";
+	let named = || TableRef::with_schema("analytics", "orders_copy");
+	let intents = [
+		("schema_named", named(), shape, "UTC", false),
+		(
+			"schema_default_fallback",
+			TableRef::new("orders_copy"),
+			shape,
+			"UTC",
+			false,
+		),
+		(
+			"schema_explicit_default",
+			TableRef::with_schema("default", "orders_copy"),
+			shape,
+			"UTC",
+			false,
+		),
+		(
+			"request_shape",
+			named(),
+			"SELECT id FROM orders",
+			"UTC",
+			false,
+		),
+		("time_zone", named(), shape, "America/New_York", false),
+		("experimental_kernels", named(), shape, "UTC", true),
+	];
+	let mut fixture = {
+		let declared = intents
+			.iter()
+			.map(|(case, ..)| (*case, Outcome::Ok))
+			.collect::<Vec<_>>();
+		FixtureFile::new(
+			env!("CARGO_MANIFEST_DIR"),
+			env!("CARGO_PKG_NAME"),
+			"behaviour/ctas_intent_fingerprint.txt",
+			&declared,
+		)
+	};
+	let mut fingerprints = BTreeMap::new();
+	for (case, table, request_shape, time_zone, experimental) in &intents {
+		let bytes =
+			ctas_intent_fingerprint(table, request_shape, &schema, time_zone, *experimental)
+				.into_bytes();
+		fixture.ok(case, hex(&bytes));
+		fingerprints.insert(*case, bytes);
+	}
+	assert_eq!(
+		fingerprints["schema_default_fallback"], fingerprints["schema_explicit_default"],
+		"an unqualified target fingerprints as schema \"default\""
+	);
+	assert_eq!(
+		fingerprints.values().collect::<BTreeSet<_>>().len(),
+		intents.len() - 1,
+		"every other intent field changes the fingerprint"
+	);
+	fixture.finish();
+}

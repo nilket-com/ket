@@ -1,0 +1,14 @@
+information_schema.decisions_flat_star_reordered_native	ok	1
+information_schema.probe_linearity_hash_fallback_non_broadcast_join	ok	recent=1 lifetime=1
+information_schema.verdicts_flat_star	ok	0
+information_schema.verdicts_flat_star_demoted	ok	0
+information_schema.verdicts_flat_star_over_eager	ok	0
+refresh_report	ok	OptimizerEvidenceRefreshReport { refreshed_keys: 0, failed: true }
+result.0.star_query	ok	digest=eb33233ddc975c96c36392959ac3b49918422318995728db55ee5f7136bb2ac0 rows=4
+result.1.probe_linearity_query	ok	digest=3c88f2924b141e194f47447e77cd5d0813626a5d5fd835208f758be701969c3e rows=4
+result.2.demoted_star_query	ok	digest=677314788620cf3c93cc62d4322d28464c48e867fa7df193382fb8c1074fbd32 rows=4
+status.0.after_corpus	ok	refused_frames=3 mode=degraded state=unavailable pending_deltas=11 dropped_deltas=3 ambiguous_deltas=3 refresh_failures=0 last_error=evidence counter frame refused: backend unavailable
+status.1.after_flush_decisions	ok	refused_frames=0 mode=degraded state=unavailable pending_deltas=11 dropped_deltas=3 ambiguous_deltas=3 refresh_failures=0 last_error=evidence counter frame refused: backend unavailable
+status.2.after_flush_probe_linearity	ok	refused_frames=0 mode=degraded state=unavailable pending_deltas=11 dropped_deltas=3 ambiguous_deltas=3 refresh_failures=0 last_error=evidence counter frame refused: backend unavailable
+status.3.after_flush_windows	ok	refused_frames=0 mode=degraded state=unavailable pending_deltas=11 dropped_deltas=3 ambiguous_deltas=3 refresh_failures=0 last_error=evidence counter frame refused: backend unavailable
+status.4.after_refresh	ok	refused_frames=1 mode=degraded state=stale pending_deltas=11 dropped_deltas=3 ambiguous_deltas=3 refresh_failures=1 last_error=evidence counter frame refused: backend unavailable

@@ -1,0 +1,54 @@
+catalog.Arrow	ok	Internal { reason: "storage arrow error: Compute error: fixed arrow failure" }
+catalog.BackupHoldActive	ok	Internal { reason: "a backup hold blocks the table drop after it was prepared; the table stays fenced: retry the same DROP after the hold is released to complete it" }
+catalog.Cancelled	ok	Internal { reason: "storage operation cancelled" }
+catalog.Client	ok	Internal { reason: "storage client error" }
+catalog.DescriptorEvolved	ok	Internal { reason: "descriptor evolved for TableId(1) during query planning/execution" }
+catalog.Internal	ok	Internal { reason: "internal storage error: fixed internal failure" }
+catalog.InvalidPbcProgram	ok	Internal { reason: "invalid PBC program: fixed invalid program" }
+catalog.PermissionDenied	ok	Internal { reason: "storage permission denied" }
+catalog.QueryFailed	ok	Internal { reason: "wendelon query failed: query_budget_exceeded(11)" }
+catalog.ReadBoundUnavailable	ok	Internal { reason: "read bound unavailable" }
+catalog.StorageTableMissing	ok	Internal { reason: "storage holds no table and no drop outcome for TableId(1); the local binding is kept" }
+catalog.TableAlreadyDropped	ok	Internal { reason: "table was already dropped by a different durable operation: TableId(1)" }
+catalog.TableDeleteRejected	ok	Internal { reason: "table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)" }
+catalog.TableNotFound	ok	Internal { reason: "table not found: TableId(1)" }
+catalog.TableReferenceIntegrity	ok	Internal { reason: "storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 }" }
+catalog.TableWriteRejected	ok	Internal { reason: "table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)" }
+catalog.Unavailable	ok	Internal { reason: "storage unavailable" }
+catalog.UnsupportedUnderParentDecisions	ok	Internal { reason: "unsupported under the ParentDecisions decision authority" }
+execution.Arrow	ok	Internal { reason: "storage arrow error: Compute error: fixed arrow failure" }
+execution.BackupHoldActive	ok	Internal { reason: "a backup hold blocks the table drop after it was prepared; the table stays fenced: retry the same DROP after the hold is released to complete it" }
+execution.Cancelled	ok	Cancelled
+execution.Client	ok	Internal { reason: "storage client error" }
+execution.DescriptorEvolved	ok	DescriptorEvolved { table_id: TableId(1), expected: None, current: None }
+execution.Internal	ok	Internal { reason: "internal storage error: fixed internal failure" }
+execution.InvalidPbcProgram	ok	Internal { reason: "invalid PBC program: fixed invalid program" }
+execution.PermissionDenied	ok	Internal { reason: "storage permission denied" }
+execution.QueryFailed	ok	Internal { reason: "wendelon query failed: query_budget_exceeded(11)" }
+execution.ReadBoundUnavailable	ok	Internal { reason: "read bound unavailable" }
+execution.StorageTableMissing	ok	Internal { reason: "storage holds no table and no drop outcome for TableId(1); the local binding is kept" }
+execution.TableAlreadyDropped	ok	Internal { reason: "table was already dropped by a different durable operation: TableId(1)" }
+execution.TableDeleteRejected	ok	Internal { reason: "table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)" }
+execution.TableNotFound	ok	Internal { reason: "table not found: TableId(1)" }
+execution.TableReferenceIntegrity	ok	Internal { reason: "storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 }" }
+execution.TableWriteRejected	ok	Internal { reason: "table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)" }
+execution.Unavailable	ok	Internal { reason: "storage unavailable" }
+execution.UnsupportedUnderParentDecisions	ok	Internal { reason: "unsupported under the ParentDecisions decision authority" }
+query.Arrow	ok	Internal { reason: "storage arrow error: Compute error: fixed arrow failure" }
+query.BackupHoldActive	ok	Internal { reason: "a backup hold blocks the table drop after it was prepared; the table stays fenced: retry the same DROP after the hold is released to complete it" }
+query.Cancelled	ok	Cancelled
+query.Client	ok	Internal { reason: "storage client error" }
+query.DescriptorEvolved	ok	DescriptorEvolved { table_id: TableId(1), expected: None, current: None }
+query.Internal	ok	Internal { reason: "internal storage error: fixed internal failure" }
+query.InvalidPbcProgram	ok	Internal { reason: "invalid PBC program: fixed invalid program" }
+query.PermissionDenied	ok	Internal { reason: "storage permission denied" }
+query.QueryFailed	ok	Internal { reason: "wendelon query failed: query_budget_exceeded(11)" }
+query.ReadBoundUnavailable	ok	Internal { reason: "read bound unavailable" }
+query.StorageTableMissing	ok	Internal { reason: "storage holds no table and no drop outcome for TableId(1); the local binding is kept" }
+query.TableAlreadyDropped	ok	Internal { reason: "table was already dropped by a different durable operation: TableId(1)" }
+query.TableDeleteRejected	ok	Internal { reason: "table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)" }
+query.TableNotFound	ok	Internal { reason: "table not found: TableId(1)" }
+query.TableReferenceIntegrity	ok	Internal { reason: "storage table reference integrity failure: TableReferenceIntegrityFailure { tenant_id: TenantId(7), table_object_id: TableObjectId([165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165]), reference_kind: 1, missing_slab_id: 4, origin: 2 }" }
+query.TableWriteRejected	ok	Internal { reason: "table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)" }
+query.Unavailable	ok	Internal { reason: "storage unavailable" }
+query.UnsupportedUnderParentDecisions	ok	Internal { reason: "unsupported under the ParentDecisions decision authority" }

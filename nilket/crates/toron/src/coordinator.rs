@@ -8131,3 +8131,274 @@ mod tests {
 		.expect("descriptor")
 	}
 }
+
+/// Pins what each storage-drop answer does on the three drop paths, in
+/// `behaviour/storage_drop_outcomes.txt`. SQL DROP TABLE and `drop_ctas_object_storage`
+/// take success and TableNotFound as a completed drop; only
+/// `discard_losing_provisional_storage` also consumes StorageTableMissing.
+#[cfg(test)]
+mod storage_drop_outcome_tests {
+	use arrow::datatypes::{DataType, Field, Schema};
+	use wendelon::schema::{
+		LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, SchemaEvolutionPolicy,
+		TableObjectId, TableSchemaDescriptor,
+	};
+
+	use crate::catalog::{Catalog, MockCatalog, TableBinding, TableRef};
+	use crate::error::{QueryError, StorageError};
+	use crate::fixture_file::{FixtureFile, Outcome};
+	use crate::ir::TableId;
+	use crate::storage::{DropTableStorageOutcome, DropTableStorageRequest, StorageAdmin};
+
+	#[derive(Clone, Copy)]
+	enum DropAnswer {
+		Dropped,
+		TableNotFound,
+		StorageTableMissing,
+		TableAlreadyDropped,
+		Unavailable,
+	}
+
+	impl DropAnswer {
+		fn name(self) -> &'static str {
+			match self {
+				Self::Dropped => "Dropped",
+				Self::TableNotFound => "TableNotFound",
+				Self::StorageTableMissing => "StorageTableMissing",
+				Self::TableAlreadyDropped => "TableAlreadyDropped",
+				Self::Unavailable => "Unavailable",
+			}
+		}
+	}
+
+	#[derive(Clone, Copy)]
+	enum DropPath {
+		SqlDropTable,
+		DropCtasObjectStorage,
+		DiscardLosingProvisionalStorage,
+	}
+
+	impl DropPath {
+		fn name(self) -> &'static str {
+			match self {
+				Self::SqlDropTable => "sql_drop_table",
+				Self::DropCtasObjectStorage => "drop_ctas_object_storage",
+				Self::DiscardLosingProvisionalStorage => "discard_losing_provisional_storage",
+			}
+		}
+	}
+
+	/// Each path with each answer, and the outcome declared for it.
+	const CASES: [(DropPath, DropAnswer, Outcome); 15] = [
+		(DropPath::SqlDropTable, DropAnswer::Dropped, Outcome::Ok),
+		(
+			DropPath::SqlDropTable,
+			DropAnswer::TableNotFound,
+			Outcome::Ok,
+		),
+		(
+			DropPath::SqlDropTable,
+			DropAnswer::StorageTableMissing,
+			Outcome::Refused,
+		),
+		(
+			DropPath::SqlDropTable,
+			DropAnswer::TableAlreadyDropped,
+			Outcome::Refused,
+		),
+		(
+			DropPath::SqlDropTable,
+			DropAnswer::Unavailable,
+			Outcome::Refused,
+		),
+		(
+			DropPath::DropCtasObjectStorage,
+			DropAnswer::Dropped,
+			Outcome::Ok,
+		),
+		(
+			DropPath::DropCtasObjectStorage,
+			DropAnswer::TableNotFound,
+			Outcome::Ok,
+		),
+		(
+			DropPath::DropCtasObjectStorage,
+			DropAnswer::StorageTableMissing,
+			Outcome::Refused,
+		),
+		(
+			DropPath::DropCtasObjectStorage,
+			DropAnswer::TableAlreadyDropped,
+			Outcome::Refused,
+		),
+		(
+			DropPath::DropCtasObjectStorage,
+			DropAnswer::Unavailable,
+			Outcome::Refused,
+		),
+		(
+			DropPath::DiscardLosingProvisionalStorage,
+			DropAnswer::Dropped,
+			Outcome::Ok,
+		),
+		(
+			DropPath::DiscardLosingProvisionalStorage,
+			DropAnswer::TableNotFound,
+			Outcome::Ok,
+		),
+		(
+			DropPath::DiscardLosingProvisionalStorage,
+			DropAnswer::StorageTableMissing,
+			Outcome::Ok,
+		),
+		(
+			DropPath::DiscardLosingProvisionalStorage,
+			DropAnswer::TableAlreadyDropped,
+			Outcome::Refused,
+		),
+		(
+			DropPath::DiscardLosingProvisionalStorage,
+			DropAnswer::Unavailable,
+			Outcome::Refused,
+		),
+	];
+
+	/// A storage admin that gives the same answer to every drop.
+	struct AnsweringStorageAdmin {
+		answer: DropAnswer,
+	}
+
+	#[async_trait::async_trait]
+	impl StorageAdmin for AnsweringStorageAdmin {
+		async fn drop_table_storage(
+			&self,
+			_request: DropTableStorageRequest,
+		) -> Result<DropTableStorageOutcome, StorageError> {
+			let table = TableId(1);
+			match self.answer {
+				DropAnswer::Dropped => Ok(DropTableStorageOutcome::new(1)),
+				DropAnswer::TableNotFound => Err(StorageError::TableNotFound { table }),
+				DropAnswer::StorageTableMissing => Err(StorageError::StorageTableMissing { table }),
+				DropAnswer::TableAlreadyDropped => Err(StorageError::TableAlreadyDropped { table }),
+				DropAnswer::Unavailable => Err(StorageError::Unavailable {
+					source: wendelon_client::ClientError::Io(std::io::Error::new(
+						std::io::ErrorKind::ConnectionReset,
+						"fixed transport failure",
+					)),
+				}),
+			}
+		}
+	}
+
+	fn drop_target_descriptor() -> TableSchemaDescriptor {
+		let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+		TableSchemaDescriptor::new(
+			TableObjectId::new([0x5d; 16]),
+			1,
+			"default",
+			"drop_target",
+			&schema,
+			RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+			LocalityPolicy::default_table_spread(),
+			SchemaEvolutionPolicy::AdditiveOnly,
+		)
+		.expect("drop target descriptor")
+	}
+
+	fn drop_target_binding() -> TableBinding {
+		TableBinding::from_descriptor(TableId(1), &drop_target_descriptor())
+			.expect("drop target binding")
+	}
+
+	/// The propagated error's variant and its audit class.
+	fn render_error(error: &QueryError) -> String {
+		let variant = match error {
+			QueryError::Storage(storage) => {
+				let name = format!("{storage:?}")
+					.chars()
+					.take_while(char::is_ascii_alphanumeric)
+					.collect::<String>();
+				format!("Storage.{name}")
+			}
+			other => format!("unexpected {other:?}"),
+		};
+		format!(
+			"{variant} | class {}",
+			crate::audit::worker_task_error_class(error)
+		)
+	}
+
+	fn render_unit(result: Result<(), QueryError>) -> (Outcome, String) {
+		match result {
+			Ok(()) => (Outcome::Ok, "dropped".to_string()),
+			Err(error) => (Outcome::Refused, render_error(&error)),
+		}
+	}
+
+	async fn observe(path: DropPath, answer: DropAnswer) -> (Outcome, String) {
+		let admin = AnsweringStorageAdmin { answer };
+		let context = super::default_distributed_execution_context();
+		match path {
+			DropPath::SqlDropTable => {
+				let mut catalog = MockCatalog::new();
+				catalog
+					.register_descriptor(TableId(1), drop_target_descriptor())
+					.expect("register drop target");
+				let name = TableRef::new("drop_target");
+				let result = super::drop_existing_table_with_storage_admin(
+					&catalog, &admin, &context, &name, false,
+				)
+				.await;
+				let binding = if catalog.resolve_table_local(&name).await.is_ok() {
+					"kept"
+				} else {
+					"removed"
+				};
+				match result {
+					Ok(dropped) => (
+						Outcome::Ok,
+						format!("dropped {dropped} | binding {binding}"),
+					),
+					Err(error) => (
+						Outcome::Refused,
+						format!("{} | binding {binding}", render_error(&error)),
+					),
+				}
+			}
+			DropPath::DropCtasObjectStorage => render_unit(
+				super::drop_ctas_object_storage(&admin, &context, &drop_target_binding()).await,
+			),
+			DropPath::DiscardLosingProvisionalStorage => render_unit(
+				super::discard_losing_provisional_storage(&admin, &context, &drop_target_binding())
+					.await,
+			),
+		}
+	}
+
+	#[tokio::test]
+	async fn storage_drop_answers_are_pinned_on_every_drop_path() {
+		let case_name =
+			|path: DropPath, answer: DropAnswer| format!("{}.{}", path.name(), answer.name());
+		let mut fixture = {
+			let names = CASES
+				.iter()
+				.map(|(path, answer, outcome)| (case_name(*path, *answer), *outcome))
+				.collect::<Vec<_>>();
+			let declared = names
+				.iter()
+				.map(|(case, outcome)| (case.as_str(), *outcome))
+				.collect::<Vec<_>>();
+			FixtureFile::new(
+				env!("CARGO_MANIFEST_DIR"),
+				env!("CARGO_PKG_NAME"),
+				"behaviour/storage_drop_outcomes.txt",
+				&declared,
+			)
+		};
+		for (path, answer, _) in CASES {
+			let (outcome, value) = observe(path, answer).await;
+			fixture.record(&case_name(path, answer), outcome, value);
+		}
+		fixture.finish();
+	}
+}

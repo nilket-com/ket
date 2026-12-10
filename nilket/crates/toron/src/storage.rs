@@ -2010,3 +2010,294 @@ mod tests {
 			.collect()
 	}
 }
+
+/// Pins every arm of the two table-aware mappers, `map_wendelon_admin_error_to_storage` and
+/// `map_wendelon_client_error_to_storage`, in `behaviour/storage_error_table_mapping.txt`:
+/// each `ClientError` shape through each mapper gives a variant, a Display and a source.
+#[cfg(test)]
+mod table_error_mapping_tests {
+	use std::error::Error as _;
+	use std::io::{Error as IoError, ErrorKind};
+
+	use arrow::datatypes::{DataType, Field, Schema};
+	use wendelon::schema::{
+		ClientWriteId, IndexObjectId, LocalityPolicy, MutationCommitKnowledge, MutationStopReason,
+		PbcRejectCode, PhysicalDescriptorFingerprint, PrimaryKeyDescriptor, ReadStatus,
+		RowIdentityPolicy, SchemaEvolutionPolicy, TableObjectId,
+		TableReferenceIntegrityFailureMeta, TableSchemaDescriptor, TenantId, WriteStatus,
+	};
+	use wendelon_client::{
+		ClientError, DropOperationId, HeldDropProgress, SchemaGeneration,
+		TableReferenceIntegrityFailure, WendelonAdminError,
+	};
+
+	use crate::error::StorageError;
+	use crate::fixture_file::{FixtureFile, Outcome};
+	use crate::ir::TableId;
+
+	const MAPPERS: [(&str, fn(TableId, ClientError) -> StorageError); 2] = [
+		("admin", super::map_wendelon_admin_error_to_storage),
+		("client", super::map_wendelon_client_error_to_storage),
+	];
+
+	fn descriptor_fingerprint() -> PhysicalDescriptorFingerprint {
+		let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+		TableSchemaDescriptor::new(
+			TableObjectId::new([0xee; 16]),
+			1,
+			"local",
+			"errors",
+			&schema,
+			RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+			LocalityPolicy::default_table_spread(),
+			SchemaEvolutionPolicy::AdditiveOnly,
+		)
+		.expect("descriptor")
+		.physical_descriptor_fingerprint
+	}
+
+	fn io(kind: ErrorKind, message: &str) -> ClientError {
+		ClientError::Io(IoError::new(kind, message))
+	}
+
+	/// Every `ClientError` shape, including each `WendelonAdminError` variant.
+	fn client_error_cases() -> Vec<(&'static str, ClientError)> {
+		let tenant_id = TenantId::new(7);
+		let table_object_id = TableObjectId::new([0xa5; 16]);
+		let operation_id = ClientWriteId {
+			client_uuid: [0x11; 16],
+			sequence_no: 7,
+			idempotency_ttl_ms: 1_000,
+			_pad: 0,
+		};
+		let integrity_meta = TableReferenceIntegrityFailureMeta {
+			tenant_id,
+			table_object_id: [0xa5; 16],
+			missing_slab_id: 4,
+			reference_kind: 1,
+			origin: 2,
+			_pad: [0; 6],
+		};
+		vec![
+			("authorization_failed", ClientError::AuthorizationFailed),
+			(
+				"io_interrupted_query_cancelled",
+				io(ErrorKind::Interrupted, "QUERY_CANCELLED"),
+			),
+			(
+				"io_interrupted_table_query_cancelled",
+				io(ErrorKind::Interrupted, "TABLE_QUERY_CANCELLED"),
+			),
+			(
+				"io_interrupted_typed_cancelled_status",
+				ClientError::Io(IoError::new(
+					ErrorKind::Interrupted,
+					wendelon::client::QueryStatusError {
+						status: ReadStatus::QUERY_CANCELLED,
+					},
+				)),
+			),
+			(
+				"io_other_kind_query_cancelled",
+				io(ErrorKind::Other, "QUERY_CANCELLED"),
+			),
+			(
+				"io_interrupted_without_marker",
+				io(ErrorKind::Interrupted, "read interrupted"),
+			),
+			(
+				"table_descriptor_evolved",
+				ClientError::TableDescriptorEvolved {
+					expected: descriptor_fingerprint(),
+					observed: None,
+				},
+			),
+			(
+				"table_reference_integrity_failed",
+				ClientError::TableReferenceIntegrityFailed {
+					failure: TableReferenceIntegrityFailure {
+						tenant_id,
+						table_object_id,
+						reference_kind: 1,
+						missing_slab_id: 4,
+						origin: 2,
+					},
+				},
+			),
+			(
+				"io_table_reference_integrity",
+				ClientError::Io(IoError::new(
+					ErrorKind::InvalidData,
+					wendelon::client::TableReferenceIntegrityQueryError {
+						failure: integrity_meta,
+					},
+				)),
+			),
+			(
+				"query_failed",
+				ClientError::QueryFailed {
+					status: ReadStatus::QUERY_BUDGET_EXCEEDED,
+				},
+			),
+			("quota_exceeded", ClientError::QuotaExceeded { tenant_id }),
+			(
+				"tenant_suspended",
+				ClientError::TenantSuspended { tenant_id },
+			),
+			(
+				"tenant_unavailable",
+				ClientError::TenantUnavailable { tenant_id },
+			),
+			(
+				"io_connection_reset",
+				io(ErrorKind::ConnectionReset, "fixed transport failure"),
+			),
+			(
+				"read_failed",
+				ClientError::ReadFailed {
+					status: ReadStatus::RETENTION_EXPIRED,
+				},
+			),
+			(
+				"table_write_rejected",
+				ClientError::TableWriteRejected {
+					reject_code: PbcRejectCode::PBC_REJECT_SCHEMA_STALE,
+				},
+			),
+			(
+				"table_delete_rejected",
+				ClientError::TableDeleteRejected {
+					reject_code: PbcRejectCode::PBC_REJECT_BATCH_TOO_LARGE,
+				},
+			),
+			(
+				"write_failed",
+				ClientError::WriteFailed {
+					status: WriteStatus::INTERNAL_ERROR,
+				},
+			),
+			(
+				"mutation_stopped",
+				ClientError::MutationStopped {
+					operation_id,
+					status: WriteStatus::INTERNAL_ERROR,
+					reason: MutationStopReason::DEADLINE,
+					knowledge: MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
+				},
+			),
+			(
+				"mutation_answer_inconsistent",
+				ClientError::MutationAnswerInconsistent {
+					operation_id,
+					status: WriteStatus::OK,
+					knowledge: MutationCommitKnowledge::UNSPECIFIED,
+				},
+			),
+			(
+				"schema_update_rejected",
+				ClientError::SchemaUpdateRejected {
+					reason_code: 3,
+					message: "fixed schema refusal".to_string(),
+				},
+			),
+			(
+				"admin_table_missing",
+				ClientError::Admin(WendelonAdminError::TableMissing { table_object_id }),
+			),
+			(
+				"admin_generation_mismatch",
+				ClientError::Admin(WendelonAdminError::GenerationMismatch {
+					expected: SchemaGeneration::new(2),
+					committed: SchemaGeneration::new(3),
+				}),
+			),
+			(
+				"admin_table_already_dropping",
+				ClientError::Admin(WendelonAdminError::TableAlreadyDropping {
+					table_object_id,
+					existing_operation_id: DropOperationId {
+						tenant_id,
+						table_object_id,
+						schema_generation: SchemaGeneration::new(2),
+					},
+				}),
+			),
+			(
+				"admin_table_already_dropped",
+				ClientError::Admin(WendelonAdminError::TableAlreadyDropped { table_object_id }),
+			),
+			(
+				"admin_dependent_indexes_present",
+				ClientError::Admin(WendelonAdminError::DependentIndexesPresent {
+					indexes: vec![IndexObjectId::new([0x1c; 16])],
+				}),
+			),
+			(
+				"admin_transport",
+				ClientError::Admin(WendelonAdminError::Transport {
+					message: "fixed transport failure".to_string(),
+				}),
+			),
+			(
+				"admin_unsupported_under_parent_decisions",
+				ClientError::Admin(WendelonAdminError::UnsupportedUnderParentDecisions),
+			),
+			(
+				"admin_backup_hold_not_begun",
+				ClientError::Admin(WendelonAdminError::BackupHoldActive {
+					progress: HeldDropProgress::NotBegun,
+				}),
+			),
+			(
+				"admin_backup_hold_fenced",
+				ClientError::Admin(WendelonAdminError::BackupHoldActive {
+					progress: HeldDropProgress::Fenced,
+				}),
+			),
+		]
+	}
+
+	/// `variant | Display | source`, the variant read from the derived Debug.
+	fn describe(error: &StorageError) -> String {
+		let variant = format!("{error:?}")
+			.chars()
+			.take_while(char::is_ascii_alphanumeric)
+			.collect::<String>();
+		let source = match error.source() {
+			Some(source) => format!("kept: {source}"),
+			None => "none".to_string(),
+		};
+		format!("{variant} | {error} | source {source}")
+	}
+
+	#[test]
+	fn every_table_aware_mapper_arm_is_pinned() {
+		let mut fixture = {
+			let mut declared = Vec::new();
+			for (mapper, _) in MAPPERS {
+				for (case, _) in client_error_cases() {
+					declared.push(format!("{mapper}.{case}"));
+				}
+			}
+			let declared = declared
+				.iter()
+				.map(|case| (case.as_str(), Outcome::Ok))
+				.collect::<Vec<_>>();
+			FixtureFile::new(
+				env!("CARGO_MANIFEST_DIR"),
+				env!("CARGO_PKG_NAME"),
+				"behaviour/storage_error_table_mapping.txt",
+				&declared,
+			)
+		};
+		for (mapper, map) in MAPPERS {
+			for (case, client_error) in client_error_cases() {
+				fixture.ok(
+					&format!("{mapper}.{case}"),
+					describe(&map(TableId(1), client_error)),
+				);
+			}
+		}
+		fixture.finish();
+	}
+}

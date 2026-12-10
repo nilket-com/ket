@@ -1,0 +1,4 @@
+refresh_report	ok	OptimizerEvidenceRefreshReport { refreshed_keys: 702, failed: false }
+result.0.star_query	ok	digest=eb33233ddc975c96c36392959ac3b49918422318995728db55ee5f7136bb2ac0 rows=4
+result.1.probe_linearity_query	ok	digest=3c88f2924b141e194f47447e77cd5d0813626a5d5fd835208f758be701969c3e rows=4
+result.2.demoted_star_query	ok	digest=677314788620cf3c93cc62d4322d28464c48e867fa7df193382fb8c1074fbd32 rows=4
