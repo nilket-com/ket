@@ -11,8 +11,7 @@ use super::{
 
 #[test]
 pub(crate) fn adr038_wendelon_descriptor_registry_shared_by_all_adapters() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
 		.expect("read catalog source");
 
@@ -62,11 +61,11 @@ pub(crate) fn adr063_descriptor_evolved_invalidates_without_retry() {
 
 #[test]
 pub(crate) fn adr038_drop_does_not_invalidate_bound_plans() {
-	for path in [
+	for path in with_storage_adapter([
 		manifest_dir().join("src/catalog.rs"),
 		manifest_dir().join("src/storage.rs"),
 		manifest_dir().join("src/coordinator.rs"),
-	] {
+	]) {
 		let source = std::fs::read_to_string(&path).expect("read source");
 		for forbidden in ["TaskSpec", "plan_cache", "invalidate_plan"] {
 			assert!(
@@ -97,4 +96,23 @@ pub(crate) fn adr029_select_retry_loop_is_preserved() {
 	assert!(loop_body.contains("bind_explain_analyze_with_statement_timestamp("));
 	assert!(loop_body.contains("None => {"));
 	assert!(loop_body.contains("bind_with_statement_timestamp("));
+}
+
+#[test]
+pub(crate) fn storage_and_adapter_shared_test_helpers_stay_identical() {
+	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
+		.expect("read storage source");
+	let adapter = std::fs::read_to_string(manifest_dir().join("src/wendelon_storage.rs"))
+		.expect("read storage adapter source");
+	for helper in [
+		"fn table_scan_request(",
+		"fn test_request(",
+		"fn fingerprint(",
+	] {
+		let in_storage = brace_blocks_after_marker(&storage, helper);
+		let in_adapter = brace_blocks_after_marker(&adapter, helper);
+		assert_eq!(in_storage.len(), 1, "{helper} in storage.rs");
+		assert_eq!(in_adapter.len(), 1, "{helper} in wendelon_storage.rs");
+		assert_eq!(in_storage[0].1, in_adapter[0].1, "{helper} copies differ");
+	}
 }

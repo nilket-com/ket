@@ -333,8 +333,7 @@ pub(crate) fn adr030_no_blake3_in_toron_insert_path() {
 
 #[test]
 pub(crate) fn adr030_write_options_set_await_finalization_true() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let write_impl =
 		brace_blocks_after_marker(&storage, "impl StorageWrite for WendelonStorageWrite")
 			.into_iter()
@@ -520,8 +519,7 @@ pub(crate) fn adr032_insert_select_no_direct_bound_expr_program() {
 
 #[test]
 pub(crate) fn adr032_storage_write_trait_unchanged() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let write_request = brace_blocks_after_marker(&storage, "pub struct WriteRequest")
 		.into_iter()
 		.next()

@@ -1203,8 +1203,7 @@ pub(crate) fn adr071_no_wendelon_nilket_sql_wire_storage_or_worker_wire_change()
 		.expect("read SQL wire");
 	let worker_wire =
 		std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire");
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let wendelon_source = source_files(&wendelon_manifest_dir().join("src"))
 		.into_iter()
 		.map(|path| std::fs::read_to_string(path).expect("read Wendelon source"))
@@ -1607,8 +1606,7 @@ pub(crate) fn adr072_no_wendelon_storage_sql_wire_worker_wire_or_shared_substrat
 		.expect("read SQL wire");
 	let worker_wire =
 		std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read worker wire");
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let shared = observability_audit_source_text();
 	let wendelon_source = source_files(&wendelon_manifest_dir().join("src"))
 		.into_iter()

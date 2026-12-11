@@ -355,8 +355,7 @@ pub(crate) fn adr067_no_audit_http_sql_wire_worker_or_storage_behavior_change() 
 		.expect("read SQL wire");
 	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read Toron storage");
+	let storage = toron_storage_source();
 	assert!(!sql_wire.contains("Otlp"));
 	assert!(!sql_wire.contains("TraceExport"));
 	assert!(!worker.contains("Otlp"));
@@ -729,8 +728,7 @@ pub(crate) fn adr068_wendelon_table_query_trace_carrier_is_owned_by_wendelon_adr
 
 #[test]
 pub(crate) fn adr069_wendelon_trace_consumer_is_toron_only() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
 		.expect("read telemetry source");
 	assert!(storage.contains("fn wendelon_table_query_trace_context("));
@@ -763,8 +761,7 @@ pub(crate) fn adr069_wendelon_trace_consumer_is_toron_only() {
 
 #[test]
 pub(crate) fn adr069_only_storage_scan_populates_table_query_trace_context() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_production_source();
 	let production = storage.split("#[cfg(test)]").next().unwrap_or(&storage);
 	assert_eq!(
 		production
@@ -788,8 +785,7 @@ pub(crate) fn adr069_only_storage_scan_populates_table_query_trace_context() {
 
 #[test]
 pub(crate) fn adr069_trace_context_set_once_on_shared_options() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	// ADR 541 extracted the options build into the pure `wendelon_table_query_options`
 	// helper so the caller-deadline crossing is unit-testable. The invariant is
 	// unchanged: the trace context is set exactly once, on the one shared options
@@ -829,8 +825,7 @@ pub(crate) fn adr069_trace_context_set_once_on_shared_options() {
 
 #[test]
 pub(crate) fn adr069_disabled_local_telemetry_sends_absent_even_with_context() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let (_, helper) = brace_blocks_after_marker(
 		&storage,
 		"fn wendelon_table_query_trace_context_with_enabled",
@@ -844,8 +839,7 @@ pub(crate) fn adr069_disabled_local_telemetry_sends_absent_even_with_context() {
 
 #[test]
 pub(crate) fn adr069_enabled_unsampled_sends_unsampled_carrier() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let (_, helper) = brace_blocks_after_marker(
 		&storage,
 		"fn wendelon_table_query_trace_context_with_enabled",
@@ -858,8 +852,7 @@ pub(crate) fn adr069_enabled_unsampled_sends_unsampled_carrier() {
 
 #[test]
 pub(crate) fn adr069_enabled_sampled_sends_sampled_carrier() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let (_, helper) = brace_blocks_after_marker(
 		&storage,
 		"fn wendelon_table_query_trace_context_with_enabled",
@@ -874,8 +867,7 @@ pub(crate) fn adr069_enabled_sampled_sends_sampled_carrier() {
 
 #[test]
 pub(crate) fn adr069_parent_span_id_equals_storage_scan_trace_context_span_id() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let (_, helper) = brace_blocks_after_marker(
 		&storage,
 		"fn wendelon_table_query_trace_context_with_enabled",
@@ -889,8 +881,7 @@ pub(crate) fn adr069_parent_span_id_equals_storage_scan_trace_context_span_id() 
 
 #[test]
 pub(crate) fn adr069_parent_span_id_is_not_request_trace_context_span_id() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let (_, helper) = brace_blocks_after_marker(
 		&storage,
 		"fn wendelon_table_query_trace_context_with_enabled",
@@ -915,8 +906,7 @@ pub(crate) fn adr069_storage_scan_span_id_remains_private_to_telemetry() {
 
 #[test]
 pub(crate) fn adr069_storage_rs_does_not_duplicate_storage_scan_hash_recipe() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_production_source();
 	let production = storage.split("#[cfg(test)]").next().unwrap_or(&storage);
 	for forbidden in [
 		"STORAGE_SCAN_SPAN_DOMAIN",
@@ -932,8 +922,7 @@ pub(crate) fn adr069_storage_rs_does_not_duplicate_storage_scan_hash_recipe() {
 
 #[test]
 pub(crate) fn adr069_cancellation_attempt_hook_shape_is_preserved() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let (_, scan_block) =
 		brace_blocks_after_marker(&storage, "impl StorageScan for WendelonStorageScan")
 			.into_iter()
@@ -949,8 +938,7 @@ pub(crate) fn adr069_cancellation_attempt_hook_shape_is_preserved() {
 
 #[test]
 pub(crate) fn adr069_no_toron_derived_wendelon_table_query_span_id() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let (_, helper) = brace_blocks_after_marker(
 		&storage,
 		"fn wendelon_table_query_trace_context_with_enabled",
@@ -973,8 +961,7 @@ pub(crate) fn adr069_no_toron_derived_wendelon_table_query_span_id() {
 
 #[test]
 pub(crate) fn adr069_no_traceparent_compute_trace_context_v1_or_taskspec_trace() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_production_source();
 	let production = storage.split("#[cfg(test)]").next().unwrap_or(&storage);
 	for forbidden in ["traceparent", "ComputeTraceContext", "TaskSpec.trace"] {
 		assert!(
@@ -986,8 +973,7 @@ pub(crate) fn adr069_no_traceparent_compute_trace_context_v1_or_taskspec_trace()
 
 #[test]
 pub(crate) fn adr069_no_sql_tenant_table_descriptor_peer_queryid_attrs() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let (_, helper) = brace_blocks_after_marker(
 		&storage,
 		"fn wendelon_table_query_trace_context_with_enabled",
@@ -1038,8 +1024,7 @@ pub(crate) fn adr069_no_wendelon_production_change() {
 
 #[test]
 pub(crate) fn adr069_only_table_query_read_path_carrier_populated() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_production_source();
 	let production = storage.split("#[cfg(test)]").next().unwrap_or(&storage);
 	assert_eq!(
 		production

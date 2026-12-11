@@ -6930,6 +6930,14 @@ fn read_workspace(path: &str) -> String {
 	})
 }
 
+/// ADR 0754: Toron's storage module followed by the Wendelon storage adapter split out of it.
+fn toron_storage_and_adapter_source() -> String {
+	let mut source = read_workspace("crates/toron/src/storage.rs");
+	source.push('\n');
+	source.push_str(&read_workspace("crates/toron/src/wendelon_storage.rs"));
+	source
+}
+
 /// ADR 077: production data-server source via the workspace root (the
 /// `read_workspace` style). Concatenates `network/data_server.rs` plus every
 /// non-test submodule, so guards that scan handler code keep working after the
@@ -7868,7 +7876,7 @@ fn adr073_no_writes_cdc_admin_agg_or_legacy_query_scope() {
 fn adr073_toron_storage_scan_consumer_claim_is_retargeted_by_adr060() {
 	let adr060 =
 		read_workspace("crates/toron/plans/adr/0060_wendelon_table_query_cancellation_consumer.md");
-	let storage = read_workspace("crates/toron/src/storage.rs");
+	let storage = toron_storage_and_adapter_source();
 	let cancellation = read_workspace("crates/toron/src/distributed/cancellation.rs");
 	assert!(adr060.contains("Toron consumer of Wendelon 073"));
 	assert!(adr060.contains("best-effort"));
@@ -8192,7 +8200,7 @@ fn adr074_absent_context_preserves_wendelon_otlp_behavior_fixtures() {
 
 #[test]
 fn adr074_no_toron_production_change() {
-	let toron_storage = read_workspace("crates/toron/src/storage.rs");
+	let toron_storage = toron_storage_and_adapter_source();
 	let toron_telemetry = read_workspace("crates/toron/src/telemetry.rs");
 	assert!(
 		toron_storage.contains("fn wendelon_table_query_trace_context("),

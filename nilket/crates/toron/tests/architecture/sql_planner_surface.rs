@@ -1343,8 +1343,7 @@ pub(crate) fn adr019_min_max_aggregate_kernels_guards_are_narrow() {
 		"ADR 546 adds an Arc-backed shared quantile state; AggState must not pretend heap ownership is Copy"
 	);
 
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	assert!(!storage.contains("AggregateExpression"));
 	assert!(!storage.contains("AggregateFunctionTag"));
 }
@@ -1382,8 +1381,7 @@ pub(crate) fn adr020_avg_aggregate_kernel_guards_are_narrow() {
 		"ADR 546 adds an Arc-backed shared quantile state; AggState must not pretend heap ownership is Copy"
 	);
 
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	assert!(!storage.contains("AggregateExpression"));
 	assert!(!storage.contains("AggregateFunctionTag"));
 }
@@ -1852,12 +1850,12 @@ pub(crate) fn adr073_sqlparser_ast_is_quarantined_to_sql_planner() {
 
 #[test]
 pub(crate) fn adr073_no_wendelon_wire_storage_or_ir_leakage() {
-	for path in [
+	for path in with_storage_adapter([
 		manifest_dir().join("src/ir.rs"),
 		manifest_dir().join("src/ir/execution.rs"),
 		manifest_dir().join("../toron-client/src/protocol.rs"),
 		manifest_dir().join("src/storage.rs"),
-	] {
+	]) {
 		let source = std::fs::read_to_string(&path).expect("read source");
 		assert!(
 			!source.contains("sqlparser"),
@@ -2329,12 +2327,12 @@ pub(crate) fn adr117_take_is_not_a_sort_barrier() {
 
 #[test]
 pub(crate) fn adr115_no_merge_sort_or_topk_pushdown() {
-	for path in [
+	for path in with_storage_adapter([
 		"src/distributed/fragment.rs",
 		"src/exec.rs",
 		"src/pbc.rs",
 		"src/storage.rs",
-	] {
+	]) {
 		let source =
 			std::fs::read_to_string(manifest_dir().join(path)).unwrap_or_else(|_| panic!("{path}"));
 		let source = source.replace("column_group_top_k", "");
@@ -2371,8 +2369,7 @@ pub(crate) fn adr116_unordered_limit_is_take_not_sort() {
 
 #[test]
 pub(crate) fn adr116_row_limit_pushes_through_scan_request_to_wendelon_meta() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read Toron storage source");
+	let storage = toron_storage_source();
 	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 	let schema = wendelon_source_with_moved_items("src/schema/table.rs");
 	let data_server =

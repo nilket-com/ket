@@ -409,7 +409,7 @@ pub(crate) fn adr230_no_new_system_table_rune_handle_durable_key_or_wendelon_sur
 		"targeted_probe_linearity_fence_relaxation",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/coordinator.rs"),
 		manifest.join("src/network/observability.rs"),
 		manifest.join("src/distributed"),
@@ -417,7 +417,7 @@ pub(crate) fn adr230_no_new_system_table_rune_handle_durable_key_or_wendelon_sur
 		manifest.join("src/storage.rs"),
 		manifest.join("src/wire.rs"),
 		manifest.join("../wendelon/src"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()

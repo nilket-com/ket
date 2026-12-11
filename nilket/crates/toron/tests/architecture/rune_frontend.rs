@@ -286,7 +286,7 @@ pub(crate) fn adr079_no_new_wendelon_wire_storage_pbc_opcode_or_dependency() {
 	assert!(manifest.contains("rune ="));
 	assert!(!manifest.contains("syn ="));
 
-	for source_file in ["src/wire.rs", "src/storage.rs", "src/pbc.rs"] {
+	for source_file in with_storage_adapter(["src/wire.rs", "src/storage.rs", "src/pbc.rs"]) {
 		let source = std::fs::read_to_string(manifest_dir().join(source_file))
 			.unwrap_or_else(|_| panic!("read {source_file}"));
 		assert!(!source.contains("ctx.sql"));
@@ -1316,11 +1316,11 @@ pub(crate) fn adr101_no_cross_ring_surface() {
 			"ADR101 Rune LIKE surface touched cross-ring/storage marker: {forbidden}"
 		);
 	}
-	for source_file in [
+	for source_file in with_storage_adapter([
 		"src/storage.rs",
 		"src/wire.rs",
 		"../toron-client/src/protocol.rs",
-	] {
+	]) {
 		let source = std::fs::read_to_string(manifest_dir.join(source_file))
 			.unwrap_or_else(|_| panic!("read {source_file}"));
 		for marker in ["not_like", "not_ilike", "RuneExpr"] {

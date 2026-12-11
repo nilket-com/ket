@@ -79,7 +79,7 @@ fn wendelon_client_lib_source() -> String {
 }
 
 fn storage_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage source")
+	toron_storage_source()
 }
 
 fn sql_planner_source() -> String {

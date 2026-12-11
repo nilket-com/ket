@@ -198,8 +198,7 @@ pub(crate) fn adr049_create_and_drop_table_use_scoped_tenant() {
 
 #[test]
 pub(crate) fn adr049_storage_descriptor_lookup_uses_request_tenant() {
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 
 	assert_eq!(
 		storage

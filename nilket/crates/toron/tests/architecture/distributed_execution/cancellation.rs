@@ -559,11 +559,7 @@ pub(crate) fn adr060_client_hook_exposes_attempt_without_retry_duplication() {
 	assert!(core.contains("attempt_request.meta.request_id = TableQueryRequestId::random();"));
 	assert!(core.contains("hook(TableQueryAttempt"));
 	assert!(core.contains("table_query_once(target, &attempt_request, attempt_guard, deadline)"));
-	assert!(
-		!std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-			.unwrap()
-			.contains("TableQueryRequestId::random()")
-	);
+	assert!(!toron_storage_source().contains("TableQueryRequestId::random()"));
 }
 
 #[test]
@@ -571,8 +567,7 @@ pub(crate) fn adr060_hook_returns_or_holds_raii_attempt_guard() {
 	let core =
 		std::fs::read_to_string(workspace_root_dir().join("crates/wendelon/src/client/core.rs"))
 			.expect("read wendelon client core");
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let cancellation = cancellation_source_with_downstream();
 
 	assert!(core.contains("pub type TableQueryAttemptGuard"));
@@ -710,8 +705,7 @@ pub(crate) fn adr060_raii_removes_attempt_on_terminal_paths() {
 
 #[test]
 pub(crate) fn adr060_cancel_is_parent_fired_not_scan_watcher_primary() {
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let cancellation =
 		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
 			.expect("read cancellation");
@@ -781,8 +775,7 @@ pub(crate) fn adr060_pre_admission_rejects_emit_no_wendelon_cancel() {
 
 #[test]
 pub(crate) fn adr060_already_cancelled_before_scan_sends_no_table_query_req() {
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let scan = brace_blocks_after_marker(&storage, "impl StorageScan for WendelonStorageScan")
 		.into_iter()
 		.next()
@@ -799,8 +792,7 @@ pub(crate) fn adr060_already_cancelled_before_scan_sends_no_table_query_req() {
 
 #[test]
 pub(crate) fn adr060_wendelon_query_cancelled_maps_to_toron_cancelled() {
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let server =
 		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
 	let daemon =
@@ -828,8 +820,7 @@ pub(crate) fn adr060_downstream_cancel_fanout_is_bounded_and_nonblocking() {
 
 #[test]
 pub(crate) fn adr060_stream_drop_is_fallback_not_primary() {
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let wendelon_router =
 		std::fs::read_to_string(workspace_root_dir().join("crates/wendelon/src/network/router.rs"))
 			.expect("read wendelon router");
@@ -870,8 +861,7 @@ pub(crate) fn adr060_metrics_are_aggregate_only() {
 
 #[test]
 pub(crate) fn adr060_no_writes_cdc_admin_agg_or_legacy_query_scope() {
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let wendelon_core =
 		std::fs::read_to_string(workspace_root_dir().join("crates/wendelon/src/client/core.rs"))
 			.expect("read wendelon core");

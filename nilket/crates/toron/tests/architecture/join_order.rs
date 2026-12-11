@@ -180,13 +180,13 @@ pub(crate) fn adr178_no_executor_fragment_storage_or_wendelon_change() {
 		"join_order::",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
 		manifest.join("src/distributed/fragment.rs"),
 		manifest.join("src/catalog.rs"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -395,11 +395,11 @@ pub(crate) fn adr179_no_fragment_or_wendelon_storage_pbc_change() {
 		"join_order_runtime",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
 		manifest.join("src/catalog.rs"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -559,7 +559,7 @@ pub(crate) fn adr180_no_exec_or_fragment_change() {
 		"OverEager",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/distributed/task.rs"),
 		manifest.join("src/distributed/task_telemetry.rs"),
@@ -569,7 +569,7 @@ pub(crate) fn adr180_no_exec_or_fragment_change() {
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
 		manifest.join("src/catalog.rs"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -705,7 +705,7 @@ pub(crate) fn adr181_hash_star_order_is_binder_only() {
 		"strategy=hash_partitioned",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -713,7 +713,7 @@ pub(crate) fn adr181_hash_star_order_is_binder_only() {
 		manifest.join("src/coordinator.rs"),
 		manifest.join("src/sql_planner.rs"),
 		manifest.join("src/distributed"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -988,7 +988,7 @@ pub(crate) fn adr183_no_executor_fragment_costmodel_or_wendelon_change() {
 		"flatten_snowflake_dimensions",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -996,7 +996,7 @@ pub(crate) fn adr183_no_executor_fragment_costmodel_or_wendelon_change() {
 		manifest.join("src/coordinator.rs"),
 		manifest.join("src/sql_planner.rs"),
 		manifest.join("src/distributed"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1163,7 +1163,7 @@ pub(crate) fn adr184_no_executor_fragment_costmodel_or_wendelon_change() {
 		"MeasuredOrderRerank",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -1171,7 +1171,7 @@ pub(crate) fn adr184_no_executor_fragment_costmodel_or_wendelon_change() {
 		manifest.join("src/coordinator.rs"),
 		manifest.join("src/sql_planner.rs"),
 		manifest.join("src/distributed"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1280,7 +1280,7 @@ pub(crate) fn adr185_no_executor_fragment_costmodel_or_wendelon_change() {
 		"preferred_hash_snowflake",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -1289,7 +1289,7 @@ pub(crate) fn adr185_no_executor_fragment_costmodel_or_wendelon_change() {
 		manifest.join("src/sql_planner.rs"),
 		manifest.join("src/distributed"),
 		manifest.join("src/distributed/fragment.rs"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1408,7 +1408,7 @@ pub(crate) fn adr182_no_executor_fragment_costmodel_or_wendelon_change() {
 		"join_order_snowflake",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -1416,7 +1416,7 @@ pub(crate) fn adr182_no_executor_fragment_costmodel_or_wendelon_change() {
 		manifest.join("src/coordinator.rs"),
 		manifest.join("src/sql_planner.rs"),
 		manifest.join("src/distributed"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1582,11 +1582,11 @@ pub(crate) fn adr192_no_storage_wendelon_or_wire_surface() {
 		"CompositeBuildSnowflakeRoot",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/storage.rs"),
 		manifest.join("src/wire.rs"),
 		manifest.join("../wendelon/src"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1767,12 +1767,12 @@ pub(crate) fn adr194_galaxy_substrate_is_binder_only() {
 		"key_signature_for_join_keys",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/storage.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/wire.rs"),
 		manifest.join("../wendelon/src"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1853,12 +1853,12 @@ pub(crate) fn adr195_galaxy_runtime_is_binder_only() {
 	let manifest = manifest_dir();
 	let markers = ["join_order_galaxy_runtime", "galaxy_analyze_rows"];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/storage.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/wire.rs"),
 		manifest.join("../wendelon/src"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1952,12 +1952,12 @@ pub(crate) fn adr196_no_fragmenter_executor_or_actuation_and_binder_only() {
 
 	let markers = ["BridgeOrderEvidence", "analyze_bridge", "join_order_bridge"];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/storage.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/wire.rs"),
 		manifest.join("../wendelon/src"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -2046,14 +2046,14 @@ pub(crate) fn adr197_graph_order_is_binder_only() {
 		"join_order_graph_verdict",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/distributed/fragment.rs"),
 		manifest.join("src/exec.rs"),
 		manifest.join("src/storage.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/wire.rs"),
 		manifest.join("../wendelon/src"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -2103,14 +2103,14 @@ pub(crate) fn adr202_galaxy_actuation_is_binder_only() {
 	let manifest = manifest_dir();
 	let markers = ["reroot_galaxy_join_tree", "galaxy_leaf_label"];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/distributed/fragment.rs"),
 		manifest.join("src/exec.rs"),
 		manifest.join("src/storage.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/wire.rs"),
 		manifest.join("../wendelon/src"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -2255,14 +2255,14 @@ pub(crate) fn adr205_chain_actuation_is_binder_only() {
 		"set_applied_bridge_chain_root",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/distributed/fragment.rs"),
 		manifest.join("src/exec.rs"),
 		manifest.join("src/storage.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/wire.rs"),
 		manifest.join("../wendelon/src"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -2439,14 +2439,14 @@ pub(crate) fn adr200_graph_actuation_is_binder_only() {
 		"applied_bridge_root",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_storage_adapter([
 		manifest.join("src/distributed/fragment.rs"),
 		manifest.join("src/exec.rs"),
 		manifest.join("src/storage.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/wire.rs"),
 		manifest.join("../wendelon/src"),
-	] {
+	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()

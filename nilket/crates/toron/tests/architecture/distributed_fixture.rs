@@ -100,12 +100,12 @@ pub(crate) fn adr238_fixture_worker_applies_pbc_before_projection() {
 #[test]
 pub(crate) fn adr238_reuses_production_pbc_evaluator() {
 	let worker = source("src/bin/toron_fixture_worker.rs");
-	let storage = source("src/storage.rs");
+	let storage = toron_storage_source();
 
 	// The worker reuses the *production* evaluator (the same call the real in-memory scan makes),
 	// not a fixture-local predicate interpreter.
-	assert!(worker.contains("wendelon::schema::pbc::execute"));
-	assert!(storage.contains("wendelon::schema::pbc::execute"));
+	assert!(worker.contains("nilket_primitives::schema::pbc::execute"));
+	assert!(storage.contains("nilket_primitives::schema::pbc::execute"));
 }
 
 #[test]
@@ -131,7 +131,7 @@ pub(crate) fn adr238_predicate_fidelity_tests_are_value_discriminating_and_asser
 pub(crate) fn adr238_no_new_sql_ir_operator_or_wendelon_production_surface() {
 	// Test-only: the worker reuses the pre-existing `ScanRequest.pbc_predicate` field and the
 	// production PBC evaluator; no new IR/operator/predicate surface is introduced for fidelity.
-	let storage = source("src/storage.rs");
+	let storage = toron_storage_source();
 	assert!(storage.contains("pub pbc_predicate"));
 	assert!(!source("src/ir/execution.rs").contains("PredicateFidelity"));
 }

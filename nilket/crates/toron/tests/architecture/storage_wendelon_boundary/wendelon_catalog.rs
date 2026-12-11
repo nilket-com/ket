@@ -115,8 +115,7 @@ pub(crate) fn adr030_catalog_has_no_insert_method() {
 #[test]
 pub(crate) fn adr030_coordinator_insert_uses_wendelon_client_wrapper() {
 	let manifest_dir = manifest_dir();
-	let storage =
-		std::fs::read_to_string(manifest_dir.join("src/storage.rs")).expect("read storage source");
+	let storage = toron_storage_source();
 	let write_impl =
 		brace_blocks_after_marker(&storage, "impl StorageWrite for WendelonStorageWrite")
 			.into_iter()
@@ -140,8 +139,7 @@ pub(crate) fn adr030_coordinator_insert_uses_wendelon_client_wrapper() {
 
 #[test]
 pub(crate) fn adr030_wendelon_storage_write_mirrors_scan_error_mapping() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let write_impl =
 		brace_blocks_after_marker(&storage, "impl StorageWrite for WendelonStorageWrite")
 			.into_iter()
@@ -275,8 +273,7 @@ pub(crate) fn adr037_ctas_reads_source_before_catalog_create() {
 
 #[test]
 pub(crate) fn adr035_in_memory_identity_layout_is_prefix_suffix() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let body = storage
 		.split("fn in_memory_row_identity")
 		.nth(1)
@@ -289,8 +286,7 @@ pub(crate) fn adr035_in_memory_identity_layout_is_prefix_suffix() {
 
 #[test]
 pub(crate) fn adr035_in_memory_storage_tracks_row_ids_and_tombstones() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let data = storage
 		.split("struct InMemoryTableData")
 		.nth(1)
@@ -304,8 +300,7 @@ pub(crate) fn adr035_in_memory_storage_tracks_row_ids_and_tombstones() {
 
 #[test]
 pub(crate) fn adr035_wendelon_adapter_calls_table_delete() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let adapter = storage
 		.split("impl StorageDeleteRows for WendelonStorageDeleteRows")
 		.nth(1)
@@ -318,8 +313,7 @@ pub(crate) fn adr035_wendelon_adapter_calls_table_delete() {
 
 #[test]
 pub(crate) fn adr038_storage_admin_trait_has_one_method() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let trait_body = storage
 		.split("pub trait StorageAdmin")
 		.nth(1)
@@ -333,8 +327,7 @@ pub(crate) fn adr038_storage_admin_trait_has_one_method() {
 
 #[test]
 pub(crate) fn adr038_in_memory_storage_admin_removes_table_entry() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let body = brace_blocks_after_marker(&storage, "impl StorageAdmin for InMemoryTableStorage")
 		.into_iter()
 		.next()
@@ -422,8 +415,7 @@ pub(crate) fn adr039_wendelon_drop_admin_unavailable_lifted() {
 pub(crate) fn adr039_wendelon_admin_error_mapping_is_structured() {
 	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
 		.expect("read catalog source");
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let catalog_body = brace_blocks_after_marker(&catalog, "fn map_wendelon_admin_error")
 		.into_iter()
 		.next()
@@ -455,8 +447,7 @@ pub(crate) fn adr039_toron_does_not_import_wendelon_internal_stage_types() {
 
 #[test]
 pub(crate) fn adr039_toron_does_not_orchestrate_wendelon_drop_stages() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let body = brace_blocks_after_marker(&storage, "impl StorageAdmin for WendelonStorageAdmin")
 		.into_iter()
 		.next()
@@ -606,8 +597,7 @@ pub(crate) fn adr038_strict_admin_sink_default_is_unsupported_storage_admin() {
 
 #[test]
 pub(crate) fn adr038_in_memory_admin_validates_object_id_and_fingerprint() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let body = brace_blocks_after_marker(&storage, "impl StorageAdmin for InMemoryTableStorage")
 		.into_iter()
 		.next()

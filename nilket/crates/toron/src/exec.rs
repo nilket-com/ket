@@ -6052,7 +6052,7 @@ mod tests {
 			self.requests.lock().unwrap().push(request.clone());
 			let mut batch = self.table_data.clone();
 			if let Some(pbc) = request.pbc_predicate {
-				batch = wendelon::schema::pbc::execute(&pbc, &batch).map_err(|error| {
+				batch = nilket_primitives::schema::pbc::execute(&pbc, &batch).map_err(|error| {
 					StorageError::InvalidPbcProgram {
 						message: format!("{error:?}"),
 					}

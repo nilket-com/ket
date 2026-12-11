@@ -1039,8 +1039,7 @@ pub(crate) fn adr034_operator_label_is_drop_table() {
 
 #[test]
 pub(crate) fn adr034_does_not_add_storage_reclaim_or_plan_arena() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	for forbidden in [
 		"StorageReclaim",
 		"StorageDrop",
@@ -1065,8 +1064,7 @@ pub(crate) fn adr034_does_not_add_storage_reclaim_or_plan_arena() {
 
 #[test]
 pub(crate) fn adr038_drop_table_storage_request_shape_is_context_only() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let request = storage
 		.split("pub struct DropTableStorageRequest")
 		.nth(1)
@@ -1400,8 +1398,7 @@ pub(crate) fn adr061_prior_adr033_to_060_guards_continue_to_pass_except_retarget
 
 #[test]
 pub(crate) fn adr038_no_background_gc_or_scheduler() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
 		.expect("read catalog source");
 	let coordinator =
@@ -1449,8 +1446,7 @@ pub(crate) fn adr038_no_dedicated_create_or_replace_sql_surface() {
 
 #[test]
 pub(crate) fn adr038_no_write_receipt_or_read_your_writes_fields() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let request = storage
 		.split("pub struct DropTableStorageRequest")
 		.nth(1)

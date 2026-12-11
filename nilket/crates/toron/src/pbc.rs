@@ -642,7 +642,8 @@ mod tests {
 		let compiler = PbcCompiler::new();
 		let bytecode = compiler.compile(Some(&expr), None).unwrap();
 
-		let wendelon_result_batch = wendelon::schema::pbc::execute(&bytecode, &batch).unwrap();
+		let wendelon_result_batch =
+			nilket_primitives::schema::pbc::execute(&bytecode, &batch).unwrap();
 
 		// 3. Parity Check
 		assert_eq!(

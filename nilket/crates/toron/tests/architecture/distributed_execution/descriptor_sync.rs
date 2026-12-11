@@ -358,8 +358,7 @@ pub(crate) fn adr053_resolve_table_miss_is_only_sync_trigger() {
 	let resolve_table_id = wendelon_catalog_method_body(&catalog, "async fn resolve_table_id");
 	let create_table = wendelon_catalog_method_body(&catalog, "async fn create_table");
 	let drop_table = wendelon_catalog_method_body(&catalog, "async fn drop_table");
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 
 	assert!(resolve_table.contains("resolve_table_after_local_miss"));
 	assert!(resolve_table.contains("Err(CatalogError::TableNotFound"));
@@ -579,8 +578,7 @@ pub(crate) fn adr053_resolve_table_id_and_storage_do_not_trigger_descriptor_sync
 	let catalog =
 		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
 	let resolve_id = wendelon_catalog_method_body(&catalog, "async fn resolve_table_id");
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 
 	assert!(!resolve_id.contains("get_table_schema_descriptor"));
 	assert!(!resolve_id.contains("resolve_table_after_local_miss"));
@@ -590,8 +588,7 @@ pub(crate) fn adr053_resolve_table_id_and_storage_do_not_trigger_descriptor_sync
 
 #[test]
 pub(crate) fn adr053_descriptor_evolved_does_not_add_direct_sync_path() {
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
 		.expect("read coordinator");
 	let select_loop = brace_blocks_after_marker(&coordinator, "pub async fn execute_query")
@@ -677,8 +674,7 @@ pub(crate) fn adr054_wendelon_evolved_error_mapped_with_request_context() {
 	let client_mapping =
 		std::fs::read_to_string(manifest_dir().join("src/wendelon_storage_error.rs"))
 			.expect("read client error mapping");
-	let storage =
-		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 
 	assert!(
 		!error.contains("ClientError::TableDescriptorEvolved { .. } => Self::DescriptorEvolved")

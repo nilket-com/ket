@@ -258,8 +258,7 @@ pub(crate) async fn pbc_declines_identity_try_cast_filter() {
 
 #[test]
 pub(crate) fn scan_request_requires_descriptor_pin() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let source = toron_storage_source();
 	let scan_request = source
 		.split("pub struct ScanRequest")
 		.nth(1)
@@ -275,8 +274,7 @@ pub(crate) fn scan_request_requires_descriptor_pin() {
 
 #[test]
 pub(crate) fn wendelon_storage_scan_forwards_runtime_filter_to_table_query() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let source = toron_storage_source();
 	let impl_block = source
 		.split("impl StorageScan for WendelonStorageScan")
 		.nth(1)
@@ -290,8 +288,7 @@ pub(crate) fn wendelon_storage_scan_forwards_runtime_filter_to_table_query() {
 
 #[test]
 pub(crate) fn adr118_toron_storage_uses_table_query_stream_api() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let source = toron_storage_source();
 	let impl_block = source
 		.split("impl StorageScan for WendelonStorageScan")
 		.nth(1)
@@ -308,8 +305,7 @@ pub(crate) fn adr118_toron_storage_uses_table_query_stream_api() {
 
 #[test]
 pub(crate) fn adr118_attempt_hook_survives_stream_path() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let source = toron_storage_source();
 	let impl_block = source
 		.split("impl StorageScan for WendelonStorageScan")
 		.nth(1)
@@ -661,8 +657,7 @@ pub(crate) fn adr108_case_is_residual_bound_expression() {
 	let binder = binder_source();
 	let pbc = std::fs::read_to_string(manifest_dir.join("src/pbc.rs")).expect("read pbc");
 	let exec = exec_source();
-	let storage =
-		std::fs::read_to_string(manifest_dir.join("src/storage.rs")).expect("read storage");
+	let storage = toron_storage_source();
 	let wendelon_offenders = source_lines(&wendelon_manifest_dir().join("src"))
 		.into_iter()
 		.filter(|(_, _, line)| {
@@ -1173,7 +1168,7 @@ pub(crate) fn adr094_no_new_ir_sql_pbc_wendelon_surface() {
 			"Wendelon PBC leaked opcode {marker}"
 		);
 	}
-	for relative in [
+	for relative in with_storage_adapter([
 		"src/sql_planner.rs",
 		"../toron-client/src/protocol.rs",
 		"src/storage.rs",
@@ -1181,7 +1176,7 @@ pub(crate) fn adr094_no_new_ir_sql_pbc_wendelon_surface() {
 		"src/coordinator/delete.rs",
 		"src/coordinator/write.rs",
 		"src/exec.rs",
-	] {
+	]) {
 		let source = std::fs::read_to_string(manifest_dir().join(relative)).expect("read source");
 		for marker in [
 			"ResidualMinimization",
@@ -1213,7 +1208,7 @@ pub(crate) fn adr078_no_new_sql_surface_pbc_opcode_wendelon_wire_storage_or_depe
 			"Wendelon PBC leaked opcode {marker}"
 		);
 	}
-	for relative in [
+	for relative in with_storage_adapter([
 		"src/storage.rs",
 		"../toron-client/src/protocol.rs",
 		"src/audit.rs",
@@ -1221,7 +1216,7 @@ pub(crate) fn adr078_no_new_sql_surface_pbc_opcode_wendelon_wire_storage_or_depe
 		"src/distributed/scheduler.rs",
 		"src/distributed/task.rs",
 		"src/distributed/task_telemetry.rs",
-	] {
+	]) {
 		let path = manifest_dir().join(relative);
 		if !path.exists() {
 			continue;
@@ -1303,7 +1298,7 @@ pub(crate) fn adr074_no_wendelon_storage_wire_worker_audit_or_telemetry_change()
 		"OP_IN_LIST",
 		"MAX_IN_LIST_ITEMS",
 	];
-	for relative in [
+	for relative in with_storage_adapter([
 		"src/storage.rs",
 		"../toron-client/src/protocol.rs",
 		"src/audit.rs",
@@ -1311,7 +1306,7 @@ pub(crate) fn adr074_no_wendelon_storage_wire_worker_audit_or_telemetry_change()
 		"src/distributed/scheduler.rs",
 		"src/distributed/task.rs",
 		"src/distributed/task_telemetry.rs",
-	] {
+	]) {
 		let path = manifest_dir().join(relative);
 		if !path.exists() {
 			continue;
@@ -1467,12 +1462,12 @@ pub(crate) fn adr095_plan_walkers_handle_empty_relation_as_leaf() {
 
 #[test]
 pub(crate) fn adr095_no_sql_pbc_wendelon_storage_surface() {
-	for relative in [
+	for relative in with_storage_adapter([
 		"src/ir.rs",
 		"src/sql_planner.rs",
 		"src/pbc.rs",
 		"src/storage.rs",
-	] {
+	]) {
 		let source = source(relative);
 		if relative == "src/ir.rs" {
 			let logical_plan = first_block(&source, "pub enum LogicalPlan");
@@ -1701,7 +1696,7 @@ pub(crate) fn adr098_no_wendelon_pbc_executor_storage_or_wire_change() {
 	let binder = binder_source();
 	let pbc = source("src/pbc.rs");
 	let executor = exec_source();
-	let storage = source("src/storage.rs");
+	let storage = toron_storage_source();
 	let coordinator = source("src/coordinator.rs");
 	let wendelon_offenders = source_lines(&wendelon_manifest_dir().join("src"))
 		.into_iter()
@@ -1898,7 +1893,7 @@ pub(crate) fn adr100_no_ir_exec_pbc_storage_or_wendelon_change() {
 	let binder = binder_source();
 	let pbc = source("src/pbc.rs");
 	let executor = exec_source();
-	let storage = source("src/storage.rs");
+	let storage = toron_storage_source();
 	let coordinator = source("src/coordinator.rs");
 	let wendelon_offenders = source_lines(&wendelon_manifest_dir().join("src"))
 		.into_iter()
@@ -2004,7 +1999,7 @@ pub(crate) fn adr104_no_execution_pbc_storage_wendelon_information_schema_surfac
 	let information_schema = first_block(&binder, "async fn bind_information_schema_relation");
 	let pbc = source("src/pbc.rs");
 	let executor = exec_source();
-	let storage = source("src/storage.rs");
+	let storage = toron_storage_source();
 	let coordinator = source("src/coordinator.rs");
 	let runtime_markers = [
 		"alias_column_names",
@@ -2151,7 +2146,7 @@ pub(crate) fn adr105_no_sql_ir_exec_pbc_storage_wendelon_information_schema_surf
 	let information_schema = first_block(&binder, "async fn bind_information_schema_relation");
 	let pbc = source("src/pbc.rs");
 	let executor = exec_source();
-	let storage = source("src/storage.rs");
+	let storage = toron_storage_source();
 	let coordinator = source("src/coordinator.rs");
 	let markers = [
 		"collapse_adjacent_identity_project",
@@ -2323,7 +2318,7 @@ pub(crate) fn adr106_no_ir_exec_pbc_storage_wendelon_information_schema_surface(
 	let information_schema = first_block(&binder, "async fn bind_information_schema_relation");
 	let pbc = source("src/pbc.rs");
 	let executor = exec_source();
-	let storage = source("src/storage.rs");
+	let storage = toron_storage_source();
 	let coordinator = source("src/coordinator.rs");
 	let rune = source("src/rune_engine.rs");
 	let markers = [
@@ -2396,7 +2391,7 @@ pub(crate) fn adr097_no_wendelon_096_contract_pbc_executor_storage_or_wire_chang
 	let binder = binder_source();
 	let pbc = source("src/pbc.rs");
 	let executor = exec_source();
-	let storage = source("src/storage.rs");
+	let storage = toron_storage_source();
 
 	assert!(binder.contains("fn refinement_static_filter_class"));
 	assert!(!pbc.contains("refinement_static_filter_class"));

@@ -2289,11 +2289,11 @@ pub(crate) fn adr145_no_wendelon_executor_storage_or_chooser_change() {
 	];
 	let mut offenders = Vec::new();
 
-	for path in [
+	for path in with_storage_adapter([
 		manifest_dir.join("src/exec.rs"),
 		manifest_dir.join("src/coordinator.rs"),
 		manifest_dir.join("src/storage.rs"),
-	] {
+	]) {
 		let source = std::fs::read_to_string(&path).expect("read Toron source");
 		offenders.extend(
 			source

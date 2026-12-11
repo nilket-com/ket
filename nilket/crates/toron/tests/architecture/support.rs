@@ -687,3 +687,66 @@ pub(crate) fn batch() -> RecordBatch {
 	)
 	.expect("batch")
 }
+
+/// ADR 0754: Toron's storage module followed by the Wendelon storage adapter
+/// split out of it, so a guard over storage's text sees both halves.
+pub(crate) fn toron_storage_source() -> String {
+	let mut source = toron_storage_file("src/storage.rs");
+	source.push('\n');
+	source.push_str(&toron_storage_file("src/wendelon_storage.rs"));
+	source
+}
+
+/// ADR 0754: the production part of each storage file (its text before the
+/// first `#[cfg(test)]`), concatenated in the same order.
+pub(crate) fn toron_storage_production_source() -> String {
+	let storage = toron_storage_file("src/storage.rs");
+	let adapter = toron_storage_file("src/wendelon_storage.rs");
+	let mut source = production_part(&storage).to_owned();
+	source.push('\n');
+	source.push_str(production_part(&adapter));
+	source
+}
+
+fn toron_storage_file(rel: &str) -> String {
+	let path = manifest_dir().join(rel);
+	std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+}
+
+fn production_part(source: &str) -> &str {
+	source.split("#[cfg(test)]").next().unwrap_or(source)
+}
+
+/// ADR 0754: an entry in a list of Toron source files to scan.
+pub(crate) trait StorageSourceEntry: Sized {
+	/// The Wendelon storage adapter's entry, when this entry is storage.rs.
+	fn adapter_entry(&self) -> Option<Self>;
+}
+
+impl StorageSourceEntry for PathBuf {
+	fn adapter_entry(&self) -> Option<Self> {
+		self.ends_with("src/storage.rs")
+			.then(|| self.with_file_name("wendelon_storage.rs"))
+	}
+}
+
+impl StorageSourceEntry for &'static str {
+	fn adapter_entry(&self) -> Option<Self> {
+		(*self == "src/storage.rs").then_some("src/wendelon_storage.rs")
+	}
+}
+
+/// ADR 0754: the entries in order, with the Wendelon storage adapter inserted
+/// after storage.rs, so a scan over storage.rs also covers the code split out
+/// of it.
+pub(crate) fn with_storage_adapter<E: StorageSourceEntry>(
+	entries: impl IntoIterator<Item = E>,
+) -> Vec<E> {
+	let mut expanded = Vec::new();
+	for entry in entries {
+		let adapter = entry.adapter_entry();
+		expanded.push(entry);
+		expanded.extend(adapter);
+	}
+	expanded
+}

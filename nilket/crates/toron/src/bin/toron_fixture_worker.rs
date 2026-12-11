@@ -827,11 +827,11 @@ impl StorageScan for FixtureStorageScan {
 		}
 		let mut batch = self.table(request.table_id)?;
 		// ADR 238: honor a pushed predicate in the source-column domain (before projection),
-		// reusing the production PBC evaluator — the same `wendelon::schema::pbc::execute` the real
-		// in-memory scan uses (storage.rs). Fail loud on an unevaluable program; never return
-		// silently-unfiltered rows.
+		// reusing the production PBC evaluator — the same `nilket_primitives::schema::pbc::execute`
+		// the real in-memory scan uses (storage.rs). Fail loud on an unevaluable program; never
+		// return silently-unfiltered rows.
 		if let Some(pbc) = &request.pbc_predicate {
-			batch = wendelon::schema::pbc::execute(pbc, &batch).map_err(|error| {
+			batch = nilket_primitives::schema::pbc::execute(pbc, &batch).map_err(|error| {
 				StorageError::InvalidPbcProgram {
 					message: format!("{error:?}"),
 				}

@@ -8,7 +8,7 @@
 //!
 //! These guards prove the door is single and that nothing walks around it.
 
-use super::support::manifest_dir;
+use super::support::{manifest_dir, toron_storage_source};
 
 fn toron_source(relative: &str) -> String {
 	std::fs::read_to_string(manifest_dir().join(relative))
@@ -42,7 +42,7 @@ fn toron_sources() -> Vec<(String, String)> {
 /// appears the single-door property is gone.
 #[test]
 fn the_metered_transition_is_the_only_raw_stream_extractor() {
-	let storage = toron_source("src/storage.rs");
+	let storage = toron_storage_source();
 	assert!(
 		storage.contains("fn into_metered_parts("),
 		"the single consuming transition still exists"

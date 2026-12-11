@@ -494,8 +494,7 @@ pub(crate) fn adr037_functional_fixtures_cover_distributed_write_context() {
 
 #[test]
 pub(crate) fn adr035_scan_request_uses_row_identity_enum() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let scan_request = storage
 		.split("pub struct ScanRequest")
 		.nth(1)
@@ -519,8 +518,7 @@ pub(crate) fn adr035_no_include_row_key_id_bool() {
 
 #[test]
 pub(crate) fn adr035_delete_request_uses_vec_identity() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let request = storage
 		.split("pub struct DeleteRowsRequest")
 		.nth(1)
@@ -532,8 +530,7 @@ pub(crate) fn adr035_delete_request_uses_vec_identity() {
 
 #[test]
 pub(crate) fn adr035_delete_request_has_no_record_batch_payload() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let request = storage
 		.split("pub struct DeleteRowsRequest")
 		.nth(1)
@@ -546,8 +543,7 @@ pub(crate) fn adr035_delete_request_has_no_record_batch_payload() {
 
 #[test]
 pub(crate) fn adr035_delete_outcome_preserves_four_counters() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let outcome = storage
 		.split("pub struct DeleteRowsOutcome")
 		.nth(1)
@@ -566,8 +562,7 @@ pub(crate) fn adr035_delete_outcome_preserves_four_counters() {
 
 #[test]
 pub(crate) fn adr035_storage_delete_rows_trait_is_separate() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let trait_body = storage
 		.split("pub trait StorageDeleteRows")
 		.nth(1)
@@ -581,8 +576,7 @@ pub(crate) fn adr035_storage_delete_rows_trait_is_separate() {
 
 #[test]
 pub(crate) fn adr035_storage_write_trait_unchanged() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 	let write_trait = storage
 		.split("pub trait StorageWrite")
 		.nth(1)
@@ -598,10 +592,10 @@ pub(crate) fn adr035_storage_write_trait_unchanged() {
 #[test]
 pub(crate) fn adr035_no_blake3_or_hash_identity_generation_in_toron() {
 	let manifest_dir = manifest_dir();
-	let sources = [
+	let sources = with_storage_adapter([
 		manifest_dir.join("src/storage.rs"),
 		manifest_dir.join("src/coordinator/delete.rs"),
-	];
+	]);
 
 	for source_path in sources {
 		let source = std::fs::read_to_string(&source_path).expect("read source");
@@ -626,8 +620,7 @@ pub(crate) fn adr035_no_blake3_or_hash_identity_generation_in_toron() {
 
 #[test]
 pub(crate) fn adr035_identity_scan_rejects_user_projection() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
+	let storage = toron_storage_source();
 
 	assert!(storage.contains("request.row_identity == RowIdentityProjection::Append"));
 	assert!(storage.contains("request.projected_columns.is_some()"));

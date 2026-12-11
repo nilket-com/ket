@@ -157,7 +157,7 @@ pub(crate) fn adr173_pbc_compiler_stays_arithmetic_free() {
 
 #[test]
 pub(crate) fn adr173_no_new_storage_or_wendelon_wire_surface() {
-	let toron_storage = source("src/storage.rs");
+	let toron_storage = toron_storage_source();
 	let wendelon_offenders = source_lines(&wendelon_manifest_dir().join("src"))
 		.into_iter()
 		.filter(|(_, _, line)| line.contains("SqlConvert") || line.contains("OP_CONVERT"))

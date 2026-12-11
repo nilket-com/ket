@@ -1,7 +1,8 @@
 //! ADR 0751 moved Toron's task telemetry types to distributed::task_telemetry, the generic
 //! downstream cancellation registry to distributed::downstream_cancellation, and QueryId to the
-//! toron-query-id crate. ADR 0752 moved FragmentError to error.rs. Each moved item is one item at
-//! every path it is reachable by: the same type, the same constant value, the same function item.
+//! toron-query-id crate. ADR 0752 moved FragmentError to error.rs. ADR 0754 moved the Wendelon
+//! storage adapter to wendelon_storage.rs. Each moved item is one item at every path it is
+//! reachable by: the same type, the same constant value, the same function item.
 
 use std::any::TypeId;
 
@@ -125,5 +126,15 @@ fn fragment_error_is_one_type_at_both_paths() {
 	assert_eq!(
 		at_new_path.to_string(),
 		"exchange partition count must be greater than zero"
+	);
+}
+
+#[test]
+fn storage_adapter_types_are_one_type_at_both_paths() {
+	same_type!(
+		toron::storage::WendelonStorageAdmin => toron::wendelon_storage::WendelonStorageAdmin,
+		toron::storage::WendelonStorageDeleteRows => toron::wendelon_storage::WendelonStorageDeleteRows,
+		toron::storage::WendelonStorageScan => toron::wendelon_storage::WendelonStorageScan,
+		toron::storage::WendelonStorageWrite => toron::wendelon_storage::WendelonStorageWrite,
 	);
 }
