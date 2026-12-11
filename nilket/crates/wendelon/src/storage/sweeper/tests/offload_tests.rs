@@ -446,6 +446,16 @@ async fn a_lost_applied_answer_resolves_to_its_record_and_keeps_its_live_object(
 		node.manager.tier_authority_readiness_reason().as_deref(),
 		Some("UnresolvedOpIntent")
 	);
+	// ADR 0154: this fixture drives recovery manually. Lookup already answers
+	// while the simulated reopen fence is up. Only readiness witnesses its release.
+	assert_eq!(
+		node.manager.lookup(tenant(), id(1)).unwrap(),
+		Some(location)
+	);
+	assert_eq!(
+		node.manager.tier_authority_readiness_reason().as_deref(),
+		Some("UnresolvedOpIntent")
+	);
 	node.driver.drive_once().await.unwrap();
 	assert!(node.intents().await.is_empty());
 	assert_eq!(

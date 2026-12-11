@@ -111,6 +111,90 @@ struct TieredRow {
 	row: i64,
 }
 
+/// ADR 0154. Only the initial tiering phase needs first publications in isolation.
+/// Keep the ordinary configuration in Member for all subsequent restarts.
+#[derive(Clone, Copy)]
+enum Start {
+	Ordinary,
+	FirstPublications,
+}
+
+impl Start {
+	fn config(self, original: &NodeBootstrapConfig) -> NodeBootstrapConfig {
+		let mut cfg = original.clone();
+		if matches!(self, Self::FirstPublications) {
+			cfg.lsm_compaction_paused = true;
+			cfg.tiering.max_plaintext_rewrites_per_pass = 0;
+			cfg.tiering.max_dek_rewraps_per_pass = 0;
+			assert!(cfg.lsm_compaction_paused);
+			assert_eq!(cfg.tiering.max_plaintext_rewrites_per_pass, 0);
+			assert_eq!(cfg.tiering.max_dek_rewraps_per_pass, 0);
+		}
+		cfg
+	}
+}
+
+fn isolated(paused: bool, admitted: u64) -> bool {
+	paused && admitted == 0
+}
+
+/// A successful lookup alone cannot show that the startup operation fence cleared.
+/// Keep the continuation behind a fresh readiness observation on the reopened node.
+async fn after_ready<S, L>(
+	node: u32,
+	end: tokio::time::Instant,
+	payload_present: impl Fn() -> bool,
+	mut sample: impl FnMut() -> S,
+	lookup: impl FnOnce() -> L,
+) -> Result<(), String>
+where
+	S: Future<Output = (bool, String)>,
+	L: Future<Output = ()>,
+{
+	use tokio::time::{Instant, sleep_until, timeout_at};
+	let start = Instant::now();
+	let mut last = None;
+	let check = |last: &Option<(bool, String)>| {
+		if payload_present() {
+			return Err(format!("node {node}: the slab payload is on local disk"));
+		}
+		if Instant::now() >= end {
+			return Err(format!(
+				"node {node} readiness deadline after {:?}, last observation {last:?}",
+				start.elapsed()
+			));
+		}
+		Ok(())
+	};
+	loop {
+		check(&last)?;
+		let result = timeout_at(end, sample()).await;
+		if let Ok(observation) = result {
+			if last.as_ref() != Some(&observation) {
+				eprintln!(
+					"workflow: reopened node {node} after {:?}, ready={} {}",
+					start.elapsed(),
+					observation.0,
+					observation.1
+				);
+			}
+			let ready = observation.0;
+			last = Some(observation);
+			check(&last)?;
+			if ready {
+				lookup().await;
+				return Ok(());
+			}
+		} else {
+			check(&last)?;
+			return Err(format!(
+				"node {node} readiness sample timed out, last observation {last:?}"
+			));
+		}
+		sleep_until(end.min(Instant::now() + Duration::from_millis(50))).await;
+	}
+}
+
 /// A query that could not finish: refused for good, or not yet.
 enum ReadFailure {
 	Transient(String),
@@ -844,6 +928,10 @@ impl Cluster {
 		let mut pause = Duration::from_millis(10);
 		loop {
 			assert!(!tiered.local.exists(), "the slab payload is on local disk");
+			assert!(
+				tokio::time::Instant::now() < self.polls_end,
+				"reopened lookup deadline"
+			);
 			let error = match node
 				.slab
 				.lookup(TenantId::ZERO, self.row_identity(tiered.row))
@@ -954,14 +1042,29 @@ impl Cluster {
 			.unwrap();
 	}
 
-	async fn reopen(&mut self, node_id: u32) {
+	fn assert_first_publications_only(&self) {
+		let live = self.live();
+		assert_eq!(live.len(), NODES.len());
+		for node in live {
+			let control = &node.handles.lsm_compaction_control;
+			assert!(
+				isolated(control.is_paused(), control.admitted_ticks()),
+				"node {}: paused={}, admitted={}",
+				node.local_node.id,
+				control.is_paused(),
+				control.admitted_ticks()
+			);
+		}
+	}
+
+	async fn reopen(&mut self, node_id: u32, start: Start) {
 		let member = self
 			.members
 			.iter_mut()
 			.find(|member| member.cfg.node_id == node_id)
 			.unwrap();
 		let node = WendelonNode::bootstrap_with_provider(
-			member.cfg.clone(),
+			start.config(&member.cfg),
 			provider(node_id, self.registry.clone()),
 		)
 		.await
@@ -975,6 +1078,7 @@ async fn formed_cluster(
 	enter: &dyn Fn(&str),
 	l2: &ObjectStoreConfig,
 	keys: DecisionKeys,
+	start: Start,
 ) -> Cluster {
 	let objects = l2.build().unwrap();
 
@@ -993,10 +1097,12 @@ async fn formed_cluster(
 			)
 			.unwrap();
 		}
-		let node =
-			WendelonNode::bootstrap_with_provider(cfg.clone(), provider(node_id, registry.clone()))
-				.await
-				.unwrap();
+		let node = WendelonNode::bootstrap_with_provider(
+			start.config(&cfg),
+			provider(node_id, registry.clone()),
+		)
+		.await
+		.unwrap();
 		members.push(Member {
 			_dir: dir,
 			cfg,
@@ -1052,7 +1158,7 @@ async fn formed_cluster(
 
 async fn workflow(stage: Arc<std::sync::Mutex<String>>, l2: ObjectStoreConfig, keys: DecisionKeys) {
 	let enter = |now: &str| *stage.lock().unwrap() = now.to_owned();
-	let mut cluster = formed_cluster(&enter, &l2, keys).await;
+	let mut cluster = formed_cluster(&enter, &l2, keys, Start::FirstPublications).await;
 
 	enter("first writes and reads");
 	for _ in 0..8 {
@@ -1072,8 +1178,11 @@ async fn workflow(stage: Arc<std::sync::Mutex<String>>, l2: ObjectStoreConfig, k
 
 	enter("tiering node restart");
 	let incarnation = cluster.registered_incarnation(tiered.node_id).await;
+	cluster.assert_first_publications_only();
 	cluster.stop(tiered.node_id).await;
-	cluster.reopen(tiered.node_id).await;
+	cluster
+		.reopen(tiered.node_id, Start::FirstPublications)
+		.await;
 	assert_eq!(
 		cluster.registered_incarnation(tiered.node_id).await,
 		incarnation,
@@ -1082,22 +1191,53 @@ async fn workflow(stage: Arc<std::sync::Mutex<String>>, l2: ObjectStoreConfig, k
 	cluster
 		.wait_for_leader("after the tiering node restart")
 		.await;
-	cluster
-		.wait_while_the_reopened_slab_is_fenced(&tiered)
-		.await;
+	{
+		let reporter = cluster.node(tiered.node_id).readiness_reporter();
+		after_ready(
+			tiered.node_id,
+			cluster.polls_end,
+			|| {
+				tiered
+					.local
+					.try_exists()
+					.expect("check the local slab payload")
+			},
+			|| async {
+				let snapshot = reporter.snapshot().await;
+				(
+					snapshot.is_ready(),
+					format!(
+						"reason={:?} audit_lag={} retention={:?}",
+						snapshot.degraded_reason,
+						snapshot.audit_materialization_lag_entries,
+						snapshot.control_retention.violation
+					),
+				)
+			},
+			|| cluster.wait_while_the_reopened_slab_is_fenced(&tiered),
+		)
+		.await
+		.unwrap_or_else(|error| panic!("{error}"));
+	}
 	cluster.assert_payload_is_only_in_the_object(&tiered).await;
 	cluster.assert_row_served_from_the_object(&tiered).await;
 	cluster
 		.assert_exact_everywhere("after the tiering node restart")
 		.await;
 
+	cluster.assert_first_publications_only();
+	for node in cluster.live() {
+		let control = &node.handles.lsm_compaction_control;
+		control.resume();
+		assert!(!control.is_paused() && !control.is_stopped());
+	}
 	enter("follower restart");
 	let leader = cluster.wait_for_leader("before the follower restart").await;
 	let follower = *NODES.iter().find(|id| **id != leader).unwrap();
 	let incarnation = cluster.registered_incarnation(follower).await;
 	cluster.stop(follower).await;
 	cluster.write_one("follower-down").await;
-	cluster.reopen(follower).await;
+	cluster.reopen(follower, Start::Ordinary).await;
 	assert_eq!(
 		cluster.registered_incarnation(follower).await,
 		incarnation,
@@ -1124,7 +1264,7 @@ async fn workflow(stage: Arc<std::sync::Mutex<String>>, l2: ObjectStoreConfig, k
 		.await;
 
 	enter("old leader back");
-	cluster.reopen(old_leader).await;
+	cluster.reopen(old_leader, Start::Ordinary).await;
 	assert_eq!(
 		cluster.registered_incarnation(old_leader).await,
 		incarnation,
@@ -1186,7 +1326,8 @@ fn table_writes_are_served_within_a_daemons_worker_stack() {
 		let stage = stage.clone();
 		tokio::time::timeout(WORKFLOW_BOUND, async move {
 			let enter = |now: &str| *stage.lock().unwrap() = now.to_owned();
-			let mut cluster = formed_cluster(&enter, &l2, DecisionKeys::Development).await;
+			let mut cluster =
+				formed_cluster(&enter, &l2, DecisionKeys::Development, Start::Ordinary).await;
 			enter("writes on daemon-sized workers");
 			for _ in 0..8 {
 				cluster.write_one("worker stack").await;
@@ -1392,5 +1533,171 @@ async fn the_fixtures_row_placement_is_recorded() {
 	}
 	for node_id in NODES {
 		cluster.stop(node_id).await;
+	}
+}
+
+mod tiering_restart {
+	use super::*;
+	use std::cell::Cell;
+	use tokio::time::{Instant, advance, timeout};
+
+	#[test]
+	fn isolation_is_confined_to_first_publications() {
+		let root = support::tempdir("restart-isolation");
+		let l2 = ObjectStoreConfig::LocalFs {
+			root: root.to_path_buf(),
+		};
+		let (_dir, original) = member_config(NODES[0], &l2, DecisionKeys::Development);
+		let saved = original.clone();
+		let first = Start::FirstPublications.config(&original);
+		let mut expected = saved.clone();
+		expected.lsm_compaction_paused = true;
+		expected.tiering.max_plaintext_rewrites_per_pass = 0;
+		expected.tiering.max_dek_rewraps_per_pass = 0;
+		assert_eq!(first, expected);
+		assert_ne!(first, saved);
+		assert_eq!(Start::Ordinary.config(&original), saved);
+		assert!(isolated(true, 0));
+		assert!(!isolated(false, 0));
+		assert!(!isolated(true, 1));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn lookup_waits_for_the_reopened_member() {
+		fn successful_lookup() -> std::io::Result<Option<u64>> {
+			Ok(Some(17))
+		}
+		let samples = Cell::new(0);
+		let lookups = Cell::new(0);
+		let script = [
+			"UnresolvedOpIntent",
+			"AwaitingLeadership",
+			"AuditLagExceeded",
+			"Ready",
+		];
+		let wait = after_ready(
+			1,
+			Instant::now() + Duration::from_secs(1),
+			|| false,
+			|| {
+				let reason = script[samples.get()];
+				samples.set(samples.get() + 1);
+				std::future::ready((reason == "Ready", reason.to_owned()))
+			},
+			|| async {
+				lookups.set(lookups.get() + 1);
+				let result = successful_lookup();
+				assert_eq!(result.unwrap(), Some(17));
+				assert_eq!(
+					samples.get(),
+					script.len(),
+					"early lookup before reopened member Ready"
+				);
+			},
+		);
+		tokio::pin!(wait);
+		// Poll through the first refusal without advancing the paused clock.
+		tokio::select! {
+			biased;
+			result = &mut wait => panic!("gate returned on first sample: {result:?}"),
+			() = std::future::ready(()) => {}
+		}
+		assert_eq!(samples.get(), 1);
+		assert_eq!(lookups.get(), 0);
+		timeout(Duration::from_secs(2), wait)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(lookups.get(), 1);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn persistent_refusal_and_hung_sample_share_the_deadline() {
+		for hung in [false, true] {
+			let end = Instant::now() + Duration::from_millis(125);
+			let wait = after_ready(
+				1,
+				end,
+				|| false,
+				|| async {
+					if hung {
+						std::future::pending::<()>().await;
+					}
+					(false, "UnresolvedOpIntent".to_owned())
+				},
+				|| async { panic!("lookup despite refusal") },
+			);
+			let error = timeout(Duration::from_secs(1), wait)
+				.await
+				.unwrap()
+				.unwrap_err();
+			assert!(error.contains("readiness deadline"), "{error}");
+			assert!(
+				error.contains(if hung {
+					"last observation None"
+				} else {
+					"UnresolvedOpIntent"
+				}),
+				"{error}"
+			);
+			assert!(Instant::now() >= end);
+			assert!(Instant::now() < end + Duration::from_millis(50));
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_ready_sample_returned_at_the_deadline_is_too_late() {
+		let (release, held) = tokio::sync::oneshot::channel::<()>();
+		let mut held = Some(held);
+		let end = Instant::now() + Duration::from_secs(1);
+		let wait = after_ready(
+			1,
+			end,
+			|| false,
+			|| {
+				let held = held.take().unwrap();
+				async move {
+					held.await.unwrap();
+					(true, "Ready".to_owned())
+				}
+			},
+			|| async { panic!("lookup after deadline") },
+		);
+		tokio::pin!(wait);
+		tokio::select! {
+			biased;
+			result = &mut wait => panic!("gate returned while sample held: {result:?}"),
+			() = std::future::ready(()) => {}
+		}
+		advance(Duration::from_secs(1)).await;
+		release.send(()).unwrap();
+		let error = timeout(Duration::from_secs(1), wait)
+			.await
+			.unwrap()
+			.unwrap_err();
+		assert!(
+			error.contains("readiness deadline") && error.contains("Ready"),
+			"{error}"
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_local_payload_returning_during_the_sample_fails() {
+		let local = Cell::new(false);
+		let wait = after_ready(
+			1,
+			Instant::now() + Duration::from_secs(1),
+			|| local.get(),
+			|| {
+				local.set(true);
+				std::future::ready((true, "Ready".to_owned()))
+			},
+			|| async { panic!("lookup despite local payload") },
+		);
+		let error = timeout(Duration::from_secs(2), wait)
+			.await
+			.unwrap()
+			.unwrap_err();
+		assert!(error.contains("slab payload is on local disk"), "{error}");
 	}
 }
