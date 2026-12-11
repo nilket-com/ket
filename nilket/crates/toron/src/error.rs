@@ -1,7 +1,7 @@
 pub mod distributed;
 
-use crate::distributed::fragment::FragmentError;
-use crate::ir::TableId;
+use crate::distributed::identity::StageId;
+use crate::ir::{JoinKind, TableId};
 use crate::rune_engine::RuneSandboxViolation;
 pub use distributed::{
 	EstablishmentFailure, PartitionMissingReason, RuntimeError, TaskFailureKind,
@@ -32,6 +32,10 @@ impl std::fmt::Display for BudgetExhaustedDetail {
 	}
 }
 
+/// The backend error a storage failure carries as its source (ADR 0748's error boundary):
+/// the adapter boxes its client error here, and `source()` returns it for downcasting.
+pub type BackendError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
 #[derive(Debug, Error)]
 pub enum StorageError {
 	#[error("table not found: {table:?}")]
@@ -50,7 +54,7 @@ pub enum StorageError {
 	#[error("read bound unavailable")]
 	ReadBoundUnavailable {
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	#[error(
 		"table write rejected: {} (0x{:04X})",
@@ -60,7 +64,7 @@ pub enum StorageError {
 	TableWriteRejected {
 		reject_code: PbcRejectCode,
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	/// Wendelon ADR 0112: a delete refusal is reported as a delete.
 	#[error(
@@ -71,37 +75,37 @@ pub enum StorageError {
 	TableDeleteRejected {
 		reject_code: PbcRejectCode,
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	#[error("invalid PBC program: {message}")]
 	InvalidPbcProgram { message: String },
 	#[error("storage permission denied")]
 	PermissionDenied {
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	#[error("storage unavailable")]
 	Unavailable {
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	#[error("wendelon query failed: {}({})", .status.as_str(), .status.0)]
 	QueryFailed {
 		status: wendelon::schema::ReadStatus,
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	#[error("storage table reference integrity failure: {failure:?}")]
 	TableReferenceIntegrity {
 		failure: wendelon_client::TableReferenceIntegrityFailure,
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	/// DC-268: refused under the ParentDecisions decision authority. Not transient.
 	#[error("unsupported under the ParentDecisions decision authority")]
 	UnsupportedUnderParentDecisions {
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	/// Wendelon ADR 0118 D5: a backup hold blocked the table drop. Transient: retry
 	/// after the hold is released. Only NotBegun had no effect; once Fenced, the table
@@ -110,83 +114,17 @@ pub enum StorageError {
 	BackupHoldActive {
 		progress: wendelon_client::HeldDropProgress,
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	#[error("storage client error")]
 	Client {
 		#[source]
-		source: wendelon_client::ClientError,
+		source: BackendError,
 	},
 	#[error("storage arrow error: {0}")]
 	Arrow(#[from] arrow::error::ArrowError),
 	#[error("internal storage error: {message}")]
 	Internal { message: String },
-}
-
-impl From<wendelon_client::ClientError> for StorageError {
-	fn from(source: wendelon_client::ClientError) -> Self {
-		use wendelon_client::ClientError;
-
-		match source {
-			source @ ClientError::AuthorizationFailed => Self::PermissionDenied { source },
-			ClientError::Io(error)
-				if error.kind() == std::io::ErrorKind::Interrupted
-					&& (error.to_string().contains("QUERY_CANCELLED")
-						|| error.to_string().contains("TABLE_QUERY_CANCELLED")) =>
-			{
-				Self::Cancelled
-			}
-			ClientError::TableDescriptorEvolved { .. } => Self::Internal {
-				message: "descriptor evolved without table context".to_string(),
-			},
-			ClientError::TableReferenceIntegrityFailed { failure } => {
-				Self::TableReferenceIntegrity {
-					failure: failure.clone(),
-					source: ClientError::TableReferenceIntegrityFailed { failure },
-				}
-			}
-			ClientError::Io(error)
-				if wendelon_client::table_reference_integrity_failure_from_io(&error).is_some() =>
-			{
-				let failure = wendelon_client::table_reference_integrity_failure_from_io(&error)
-					.expect("integrity failure checked above");
-				Self::TableReferenceIntegrity {
-					failure,
-					source: ClientError::Io(error),
-				}
-			}
-			source @ ClientError::QueryFailed { .. } => {
-				let ClientError::QueryFailed { status } = source else {
-					unreachable!("bound by the arm pattern above");
-				};
-				Self::QueryFailed {
-					status,
-					source: ClientError::QueryFailed { status },
-				}
-			}
-			source @ ClientError::QuotaExceeded { .. }
-			| source @ ClientError::TenantSuspended { .. }
-			| source @ ClientError::TenantUnavailable { .. }
-			| source @ ClientError::Io(_) => Self::Unavailable { source },
-			source @ ClientError::Admin(wendelon_client::WendelonAdminError::Transport {
-				..
-			}) => Self::Unavailable { source },
-			source @ ClientError::ReadFailed { .. } => Self::ReadBoundUnavailable { source },
-			ClientError::TableWriteRejected { reject_code } => Self::TableWriteRejected {
-				reject_code,
-				source: ClientError::TableWriteRejected { reject_code },
-			},
-			ClientError::TableDeleteRejected { reject_code } => Self::TableDeleteRejected {
-				reject_code,
-				source: ClientError::TableDeleteRejected { reject_code },
-			},
-			source @ ClientError::WriteFailed { .. }
-			| source @ ClientError::MutationStopped { .. }
-			| source @ ClientError::MutationAnswerInconsistent { .. }
-			| source @ ClientError::SchemaUpdateRejected { .. }
-			| source @ ClientError::Admin(_) => Self::Client { source },
-		}
-	}
 }
 
 #[derive(Debug, Error)]
@@ -375,6 +313,62 @@ pub enum SpillError {
 	Arrow(#[from] arrow::error::ArrowError),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum FragmentError {
+	#[error("exchange partition count must be greater than zero")]
+	ZeroPartitionCount,
+	#[error("only one exchange boundary is supported in the seed fragmenter; observed {count}")]
+	MultipleExchangeBoundaries { count: usize },
+	#[error("exchange input has no scan metadata to anchor a shuffle-input scan")]
+	MissingScanMetadata,
+	#[error("join input must terminate in an explicit exchange")]
+	JoinInputNotExchanged,
+	#[error(
+		"aggregate above a fragmented join is not partition-decomposable at the join boundary; {group_key_count} group key roots"
+	)]
+	JoinConsumerAggregateNotDecomposable { group_key_count: usize },
+	#[error("global sort barriers inside join inputs are not supported")]
+	SortBarrierInsideJoinInput,
+	#[error("broadcast strategy is only supported for INNER joins; observed {kind:?}")]
+	BroadcastNonInner { kind: JoinKind },
+	#[error("broadcast build input must terminate in a single-partition exchange")]
+	BroadcastBuildNotPublished,
+	#[error("broadcast probe must be scan-linear or a left-deep broadcast star")]
+	BroadcastProbeNotStarLinear,
+	#[error("CREATE TABLE is a coordinator-only catalog operation")]
+	CreateTableNotFragmentable,
+	#[error("DROP TABLE is a coordinator-only catalog operation")]
+	DropTableNotFragmentable,
+	#[error("DELETE is a coordinator-only data-plane operation")]
+	DeleteNotFragmentable,
+	#[error("UPDATE is a coordinator-only data-plane operation")]
+	UpdateNotFragmentable,
+	#[error("INSERT is a coordinator-only data-plane operation")]
+	InsertNotFragmentable,
+	#[error("INSERT INTO ... SELECT is a coordinator-only data-plane operation")]
+	InsertSelectNotFragmentable,
+	#[error("CREATE TABLE AS SELECT is a coordinator-only data-plane operation")]
+	CreateTableAsSelectNotFragmentable,
+	#[error("fragment id namespace {namespace} exceeds the stage/exchange id range")]
+	FragmentIdNamespaceOverflow { namespace: u32 },
+	#[error(
+		"live shuffle producer stage {producer_stage:?} cannot be drained concurrently by consumer stage {consumer_stage:?}"
+	)]
+	UndrainableLiveShuffle {
+		producer_stage: StageId,
+		consumer_stage: Option<StageId>,
+	},
+	#[error(
+		"live shuffle producer stage {producer_stage:?} cannot be drained by consumer stage {consumer_stage:?}: the component needs {residency_requirement} concurrently resident tasks but admission allows {max_in_flight_tasks}"
+	)]
+	LiveComponentExceedsAdmission {
+		producer_stage: StageId,
+		consumer_stage: Option<StageId>,
+		residency_requirement: usize,
+		max_in_flight_tasks: usize,
+	},
+}
+
 #[derive(Debug, Error)]
 pub enum QueryError {
 	#[error(transparent)]
@@ -412,13 +406,7 @@ pub enum QueryError {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use arrow::datatypes::{DataType, Field, Schema};
 	use std::path::{Path, PathBuf};
-	use wendelon::schema::{
-		LocalityPolicy, PbcRejectCode, PrimaryKeyDescriptor, ReadStatus, RowIdentityPolicy,
-		SchemaEvolutionPolicy, TableObjectId, TableSchemaDescriptor, TenantId,
-	};
-	use wendelon_client::ClientError;
 
 	#[test]
 	fn binding_error_experimental_kernel_is_constructible() {
@@ -430,103 +418,6 @@ mod tests {
 		};
 
 		assert!(err.to_string().contains("LinearRegress"));
-	}
-
-	#[test]
-	fn wendelon_client_errors_preserve_origin() {
-		let err = StorageError::from(ClientError::AuthorizationFailed);
-		assert!(matches!(
-			err,
-			StorageError::PermissionDenied {
-				source: ClientError::AuthorizationFailed
-			}
-		));
-
-		let err = StorageError::from(ClientError::TenantUnavailable {
-			tenant_id: TenantId::new(7),
-		});
-		assert!(matches!(
-			err,
-			StorageError::Unavailable {
-				source: ClientError::TenantUnavailable { .. }
-			}
-		));
-
-		let err = StorageError::from(ClientError::ReadFailed {
-			status: ReadStatus::RETENTION_EXPIRED,
-		});
-		match err {
-			StorageError::ReadBoundUnavailable {
-				source: ClientError::ReadFailed { status },
-			} => assert_eq!(status, ReadStatus::RETENTION_EXPIRED),
-			other => panic!("unexpected storage error mapping: {other:?}"),
-		}
-
-		// Wendelon ADR 0112: a delete refusal is reported as a delete.
-		let err = StorageError::from(ClientError::TableDeleteRejected {
-			reject_code: PbcRejectCode::PBC_REJECT_BATCH_TOO_LARGE,
-		});
-		assert_eq!(
-			err.to_string(),
-			"table delete rejected: PBC_REJECT_BATCH_TOO_LARGE (0x3709)"
-		);
-
-		let err = StorageError::from(ClientError::TableWriteRejected {
-			reject_code: PbcRejectCode::PBC_REJECT_SCHEMA_STALE,
-		});
-		assert_eq!(
-			err.to_string(),
-			"table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)"
-		);
-		match err {
-			StorageError::TableWriteRejected {
-				reject_code: stored_code,
-				source: ClientError::TableWriteRejected { reject_code },
-			} => {
-				assert_eq!(stored_code, PbcRejectCode::PBC_REJECT_SCHEMA_STALE);
-				assert_eq!(reject_code, PbcRejectCode::PBC_REJECT_SCHEMA_STALE);
-			}
-			other => panic!("unexpected storage error mapping: {other:?}"),
-		}
-
-		let err = StorageError::from(ClientError::TableDescriptorEvolved {
-			expected: descriptor_fingerprint(),
-			observed: Some(descriptor_fingerprint()),
-		});
-		assert!(matches!(err, StorageError::Internal { .. }));
-
-		let failure = wendelon_client::TableReferenceIntegrityFailure {
-			tenant_id: TenantId::new(7),
-			table_object_id: TableObjectId::new([0xA5; 16]),
-			reference_kind: 1,
-			missing_slab_id: 4,
-			origin: 2,
-		};
-		let err = StorageError::from(ClientError::TableReferenceIntegrityFailed {
-			failure: failure.clone(),
-		});
-		match err {
-			StorageError::TableReferenceIntegrity {
-				failure: actual, ..
-			} => assert_eq!(actual, failure),
-			other => panic!("integrity diagnosis degraded at Toron boundary: {other:?}"),
-		}
-	}
-
-	fn descriptor_fingerprint() -> wendelon::schema::PhysicalDescriptorFingerprint {
-		let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-		TableSchemaDescriptor::new(
-			TableObjectId::new([0xEE; 16]),
-			1,
-			"local",
-			"errors",
-			&schema,
-			RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
-			LocalityPolicy::default_table_spread(),
-			SchemaEvolutionPolicy::AdditiveOnly,
-		)
-		.expect("descriptor")
-		.physical_descriptor_fingerprint
 	}
 
 	#[test]
@@ -664,37 +555,6 @@ mod tests {
 	}
 }
 
-#[cfg(test)]
-mod adr540_query_status_tests {
-	use super::*;
-
-	/// The typed status arm outranks the Unavailable catch-all, the rendering names
-	/// the status with its numeric value, and `storage unavailable` is reserved for
-	/// failures that genuinely carry no server status.
-	#[test]
-	fn named_status_maps_typed_and_unavailable_stays_reserved() {
-		let status = wendelon::schema::ReadStatus::QUERY_BUDGET_EXCEEDED;
-		let mapped = StorageError::from(wendelon_client::ClientError::QueryFailed { status });
-		assert!(matches!(
-			mapped,
-			StorageError::QueryFailed {
-				status: wendelon::schema::ReadStatus::QUERY_BUDGET_EXCEEDED,
-				..
-			}
-		));
-		assert_eq!(
-			mapped.to_string(),
-			"wendelon query failed: query_budget_exceeded(11)"
-		);
-
-		let transport = StorageError::from(wendelon_client::ClientError::Io(std::io::Error::new(
-			std::io::ErrorKind::ConnectionReset,
-			"peer reset",
-		)));
-		assert_eq!(transport.to_string(), "storage unavailable");
-	}
-}
-
 /// Wendelon ADR 0118 D5: a hold-blocked DROP's message, by its progress. Only a
 /// drop that had not begun is described as having had no effect.
 fn backup_hold_message(progress: wendelon_client::HeldDropProgress) -> &'static str {
@@ -710,288 +570,6 @@ fn backup_hold_message(progress: wendelon_client::HeldDropProgress) -> &'static 
 	}
 }
 
-/// Pins every arm of `From<ClientError> for StorageError`, in order, in
-/// `behaviour/storage_error_from_client_error.txt`: the resulting variant, its Display, and
-/// the source it keeps.
-#[cfg(test)]
-mod client_error_conversion_tests {
-	use std::error::Error as _;
-	use std::io::{Error as IoError, ErrorKind};
-
-	use arrow::datatypes::{DataType, Field, Schema};
-	use wendelon::schema::{
-		ClientWriteId, IndexObjectId, LocalityPolicy, MutationCommitKnowledge, MutationStopReason,
-		PbcRejectCode, PhysicalDescriptorFingerprint, PrimaryKeyDescriptor, ReadStatus,
-		RowIdentityPolicy, SchemaEvolutionPolicy, TableObjectId,
-		TableReferenceIntegrityFailureMeta, TableSchemaDescriptor, TenantId, WriteStatus,
-	};
-	use wendelon_client::{
-		ClientError, DropOperationId, HeldDropProgress, SchemaGeneration,
-		TableReferenceIntegrityFailure, WendelonAdminError,
-	};
-
-	use super::StorageError;
-	use crate::fixture_file::{FixtureFile, Outcome};
-
-	fn descriptor_fingerprint() -> PhysicalDescriptorFingerprint {
-		let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-		TableSchemaDescriptor::new(
-			TableObjectId::new([0xee; 16]),
-			1,
-			"local",
-			"errors",
-			&schema,
-			RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
-			LocalityPolicy::default_table_spread(),
-			SchemaEvolutionPolicy::AdditiveOnly,
-		)
-		.expect("descriptor")
-		.physical_descriptor_fingerprint
-	}
-
-	fn io(kind: ErrorKind, message: &str) -> ClientError {
-		ClientError::Io(IoError::new(kind, message))
-	}
-
-	/// Every `ClientError` shape, named by the `From` arm it probes. A `miss` case is
-	/// one that arm's guard must let through.
-	fn client_error_cases() -> Vec<(&'static str, ClientError)> {
-		let tenant_id = TenantId::new(7);
-		let table_object_id = TableObjectId::new([0xa5; 16]);
-		let operation_id = ClientWriteId {
-			client_uuid: [0x11; 16],
-			sequence_no: 7,
-			idempotency_ttl_ms: 1_000,
-			_pad: 0,
-		};
-		let integrity_meta = TableReferenceIntegrityFailureMeta {
-			tenant_id,
-			table_object_id: [0xa5; 16],
-			missing_slab_id: 4,
-			reference_kind: 1,
-			origin: 2,
-			_pad: [0; 6],
-		};
-		vec![
-			(
-				"arm01.authorization_failed",
-				ClientError::AuthorizationFailed,
-			),
-			(
-				"arm02.io_interrupted_query_cancelled",
-				io(ErrorKind::Interrupted, "QUERY_CANCELLED"),
-			),
-			(
-				"arm02.io_interrupted_table_query_cancelled",
-				io(ErrorKind::Interrupted, "TABLE_QUERY_CANCELLED"),
-			),
-			(
-				"arm02.miss_io_interrupted_typed_cancelled_status",
-				ClientError::Io(IoError::new(
-					ErrorKind::Interrupted,
-					wendelon::client::QueryStatusError {
-						status: ReadStatus::QUERY_CANCELLED,
-					},
-				)),
-			),
-			(
-				"arm02.miss_io_other_kind_query_cancelled",
-				io(ErrorKind::Other, "QUERY_CANCELLED"),
-			),
-			(
-				"arm02.miss_io_interrupted_without_marker",
-				io(ErrorKind::Interrupted, "read interrupted"),
-			),
-			(
-				"arm03.table_descriptor_evolved",
-				ClientError::TableDescriptorEvolved {
-					expected: descriptor_fingerprint(),
-					observed: None,
-				},
-			),
-			(
-				"arm04.table_reference_integrity_failed",
-				ClientError::TableReferenceIntegrityFailed {
-					failure: TableReferenceIntegrityFailure {
-						tenant_id,
-						table_object_id,
-						reference_kind: 1,
-						missing_slab_id: 4,
-						origin: 2,
-					},
-				},
-			),
-			(
-				"arm05.io_table_reference_integrity",
-				ClientError::Io(IoError::new(
-					ErrorKind::InvalidData,
-					wendelon::client::TableReferenceIntegrityQueryError {
-						failure: integrity_meta,
-					},
-				)),
-			),
-			(
-				"arm06.query_failed",
-				ClientError::QueryFailed {
-					status: ReadStatus::QUERY_BUDGET_EXCEEDED,
-				},
-			),
-			(
-				"arm07.quota_exceeded",
-				ClientError::QuotaExceeded { tenant_id },
-			),
-			(
-				"arm07.tenant_suspended",
-				ClientError::TenantSuspended { tenant_id },
-			),
-			(
-				"arm07.tenant_unavailable",
-				ClientError::TenantUnavailable { tenant_id },
-			),
-			(
-				"arm07.io_connection_reset",
-				io(ErrorKind::ConnectionReset, "fixed transport failure"),
-			),
-			(
-				"arm08.admin_transport",
-				ClientError::Admin(WendelonAdminError::Transport {
-					message: "fixed transport failure".to_string(),
-				}),
-			),
-			(
-				"arm09.read_failed",
-				ClientError::ReadFailed {
-					status: ReadStatus::RETENTION_EXPIRED,
-				},
-			),
-			(
-				"arm10.table_write_rejected",
-				ClientError::TableWriteRejected {
-					reject_code: PbcRejectCode::PBC_REJECT_SCHEMA_STALE,
-				},
-			),
-			(
-				"arm11.table_delete_rejected",
-				ClientError::TableDeleteRejected {
-					reject_code: PbcRejectCode::PBC_REJECT_BATCH_TOO_LARGE,
-				},
-			),
-			(
-				"arm12.write_failed",
-				ClientError::WriteFailed {
-					status: WriteStatus::INTERNAL_ERROR,
-				},
-			),
-			(
-				"arm12.mutation_stopped",
-				ClientError::MutationStopped {
-					operation_id,
-					status: WriteStatus::INTERNAL_ERROR,
-					reason: MutationStopReason::DEADLINE,
-					knowledge: MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
-				},
-			),
-			(
-				"arm12.mutation_answer_inconsistent",
-				ClientError::MutationAnswerInconsistent {
-					operation_id,
-					status: WriteStatus::OK,
-					knowledge: MutationCommitKnowledge::UNSPECIFIED,
-				},
-			),
-			(
-				"arm12.schema_update_rejected",
-				ClientError::SchemaUpdateRejected {
-					reason_code: 3,
-					message: "fixed schema refusal".to_string(),
-				},
-			),
-			(
-				"arm12.admin_table_missing",
-				ClientError::Admin(WendelonAdminError::TableMissing { table_object_id }),
-			),
-			(
-				"arm12.admin_generation_mismatch",
-				ClientError::Admin(WendelonAdminError::GenerationMismatch {
-					expected: SchemaGeneration::new(2),
-					committed: SchemaGeneration::new(3),
-				}),
-			),
-			(
-				"arm12.admin_table_already_dropping",
-				ClientError::Admin(WendelonAdminError::TableAlreadyDropping {
-					table_object_id,
-					existing_operation_id: DropOperationId {
-						tenant_id,
-						table_object_id,
-						schema_generation: SchemaGeneration::new(2),
-					},
-				}),
-			),
-			(
-				"arm12.admin_table_already_dropped",
-				ClientError::Admin(WendelonAdminError::TableAlreadyDropped { table_object_id }),
-			),
-			(
-				"arm12.admin_dependent_indexes_present",
-				ClientError::Admin(WendelonAdminError::DependentIndexesPresent {
-					indexes: vec![IndexObjectId::new([0x1c; 16])],
-				}),
-			),
-			(
-				"arm12.admin_unsupported_under_parent_decisions",
-				ClientError::Admin(WendelonAdminError::UnsupportedUnderParentDecisions),
-			),
-			(
-				"arm12.admin_backup_hold_not_begun",
-				ClientError::Admin(WendelonAdminError::BackupHoldActive {
-					progress: HeldDropProgress::NotBegun,
-				}),
-			),
-			(
-				"arm12.admin_backup_hold_fenced",
-				ClientError::Admin(WendelonAdminError::BackupHoldActive {
-					progress: HeldDropProgress::Fenced,
-				}),
-			),
-		]
-	}
-
-	/// `variant | Display | source`, the variant read from the derived Debug.
-	fn describe(error: &StorageError) -> String {
-		let variant = format!("{error:?}")
-			.chars()
-			.take_while(char::is_ascii_alphanumeric)
-			.collect::<String>();
-		let source = match error.source() {
-			Some(source) => format!("kept: {source}"),
-			None => "none".to_string(),
-		};
-		format!("{variant} | {error} | source {source}")
-	}
-
-	#[test]
-	fn every_from_client_error_arm_is_pinned() {
-		let cases = client_error_cases();
-		let mut fixture = {
-			let declared = cases
-				.iter()
-				.map(|(case, _)| (*case, Outcome::Ok))
-				.collect::<Vec<_>>();
-			FixtureFile::new(
-				env!("CARGO_MANIFEST_DIR"),
-				env!("CARGO_PKG_NAME"),
-				"behaviour/storage_error_from_client_error.txt",
-				&declared,
-			)
-		};
-		for (case, client_error) in cases {
-			fixture.ok(case, describe(&StorageError::from(client_error)));
-		}
-		fixture.finish();
-	}
-}
-
 /// Errors that other modules' tests need but cannot spell: architecture rules keep some identifiers
 /// out of those modules' source text.
 #[cfg(test)]
@@ -1002,7 +580,7 @@ pub(crate) mod test_errors {
 	/// The permission-denied storage error, with the one client error that maps to it.
 	pub(crate) fn permission_denied() -> StorageError {
 		StorageError::PermissionDenied {
-			source: ClientError::AuthorizationFailed,
+			source: Box::new(ClientError::AuthorizationFailed),
 		}
 	}
 }

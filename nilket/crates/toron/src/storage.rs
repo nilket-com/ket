@@ -6,6 +6,7 @@ use crate::distributed::cancellation::{
 use crate::distributed::downstream_cancellation::DownstreamCancellationContext;
 use crate::error::StorageError;
 use crate::ir::{ColumnOrdinal, MorselId, QueryId, QueryProfileHint, SessionId, TableId};
+use crate::wendelon_storage_error::storage_error_from_client;
 use arrow::array::{Array, ArrayRef, FixedSizeBinaryBuilder, UInt32Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -605,12 +606,12 @@ impl StorageAdmin for WendelonStorageAdmin {
 		self.client
 			.submit_logical_type_definition_create(create_request)
 			.await
-			.map_err(StorageError::from)?;
+			.map_err(storage_error_from_client)?;
 		let definition = self
 			.client
 			.get_logical_type_definition(tenant_id, &request.name)
 			.await
-			.map_err(StorageError::from)?
+			.map_err(storage_error_from_client)?
 			.ok_or_else(|| StorageError::Internal {
 				message: format!(
 					"CREATE LOGICAL TYPE succeeded but definition {:?} was not readable",
@@ -642,14 +643,19 @@ fn map_wendelon_admin_error_to_storage(
 		) => StorageError::TableAlreadyDropped { table: table_id },
 		source @ wendelon_client::ClientError::Admin(
 			wendelon_client::WendelonAdminError::UnsupportedUnderParentDecisions,
-		) => StorageError::UnsupportedUnderParentDecisions { source },
+		) => StorageError::UnsupportedUnderParentDecisions {
+			source: Box::new(source),
+		},
 		source @ wendelon_client::ClientError::Admin(
 			wendelon_client::WendelonAdminError::BackupHoldActive { progress },
-		) => StorageError::BackupHoldActive { progress, source },
+		) => StorageError::BackupHoldActive {
+			progress,
+			source: Box::new(source),
+		},
 		wendelon_client::ClientError::TableDescriptorEvolved { .. } => {
 			StorageError::DescriptorEvolved { table_id }
 		}
-		other => StorageError::from(other),
+		other => storage_error_from_client(other),
 	}
 }
 
@@ -668,7 +674,7 @@ fn map_wendelon_client_error_to_storage(
 		wendelon_client::ClientError::TableDescriptorEvolved { .. } => {
 			StorageError::DescriptorEvolved { table_id }
 		}
-		other => StorageError::from(other),
+		other => storage_error_from_client(other),
 	}
 }
 

@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
 use arrow::datatypes::SchemaRef;
-use thiserror::Error;
 use wendelon::schema::{PhysicalDescriptorFingerprint, TableObjectId};
 
 use crate::distributed::budget::TaskBudget;
@@ -17,6 +16,7 @@ use crate::distributed::task::{
 	JoinRuntimeObservationMode, PartitionCount, RuntimeFilterProbeTarget, ScanShare,
 	ShufflePublishMode, TaskInputBinding, TaskOutputBinding, TaskSpec, shuffle_input_table_id,
 };
+pub use crate::error::FragmentError;
 use crate::exec::runtime_filter::runtime_filter_key_type;
 use crate::ir::{
 	BoundExprProgram, BoundExprProgramBuilder, BroadcastReplayEligibility, ColumnName,
@@ -90,62 +90,6 @@ impl FragmentPlanConfig {
 		self.id_namespace = id_namespace;
 		self
 	}
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum FragmentError {
-	#[error("exchange partition count must be greater than zero")]
-	ZeroPartitionCount,
-	#[error("only one exchange boundary is supported in the seed fragmenter; observed {count}")]
-	MultipleExchangeBoundaries { count: usize },
-	#[error("exchange input has no scan metadata to anchor a shuffle-input scan")]
-	MissingScanMetadata,
-	#[error("join input must terminate in an explicit exchange")]
-	JoinInputNotExchanged,
-	#[error(
-		"aggregate above a fragmented join is not partition-decomposable at the join boundary; {group_key_count} group key roots"
-	)]
-	JoinConsumerAggregateNotDecomposable { group_key_count: usize },
-	#[error("global sort barriers inside join inputs are not supported")]
-	SortBarrierInsideJoinInput,
-	#[error("broadcast strategy is only supported for INNER joins; observed {kind:?}")]
-	BroadcastNonInner { kind: JoinKind },
-	#[error("broadcast build input must terminate in a single-partition exchange")]
-	BroadcastBuildNotPublished,
-	#[error("broadcast probe must be scan-linear or a left-deep broadcast star")]
-	BroadcastProbeNotStarLinear,
-	#[error("CREATE TABLE is a coordinator-only catalog operation")]
-	CreateTableNotFragmentable,
-	#[error("DROP TABLE is a coordinator-only catalog operation")]
-	DropTableNotFragmentable,
-	#[error("DELETE is a coordinator-only data-plane operation")]
-	DeleteNotFragmentable,
-	#[error("UPDATE is a coordinator-only data-plane operation")]
-	UpdateNotFragmentable,
-	#[error("INSERT is a coordinator-only data-plane operation")]
-	InsertNotFragmentable,
-	#[error("INSERT INTO ... SELECT is a coordinator-only data-plane operation")]
-	InsertSelectNotFragmentable,
-	#[error("CREATE TABLE AS SELECT is a coordinator-only data-plane operation")]
-	CreateTableAsSelectNotFragmentable,
-	#[error("fragment id namespace {namespace} exceeds the stage/exchange id range")]
-	FragmentIdNamespaceOverflow { namespace: u32 },
-	#[error(
-		"live shuffle producer stage {producer_stage:?} cannot be drained concurrently by consumer stage {consumer_stage:?}"
-	)]
-	UndrainableLiveShuffle {
-		producer_stage: StageId,
-		consumer_stage: Option<StageId>,
-	},
-	#[error(
-		"live shuffle producer stage {producer_stage:?} cannot be drained by consumer stage {consumer_stage:?}: the component needs {residency_requirement} concurrently resident tasks but admission allows {max_in_flight_tasks}"
-	)]
-	LiveComponentExceedsAdmission {
-		producer_stage: StageId,
-		consumer_stage: Option<StageId>,
-		residency_requirement: usize,
-		max_in_flight_tasks: usize,
-	},
 }
 
 const FRAGMENT_ID_NAMESPACE_STRIDE: u32 = 1_000_000;

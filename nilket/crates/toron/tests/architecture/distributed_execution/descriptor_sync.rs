@@ -674,11 +674,19 @@ pub(crate) fn adr054_descriptor_evolved_carries_local_table_id() {
 #[test]
 pub(crate) fn adr054_wendelon_evolved_error_mapped_with_request_context() {
 	let error = std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error");
+	let client_mapping =
+		std::fs::read_to_string(manifest_dir().join("src/wendelon_storage_error.rs"))
+			.expect("read client error mapping");
 	let storage =
 		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
 
 	assert!(
 		!error.contains("ClientError::TableDescriptorEvolved { .. } => Self::DescriptorEvolved")
+	);
+	assert!(
+		!client_mapping.contains(
+			"ClientError::TableDescriptorEvolved { .. } => StorageError::DescriptorEvolved"
+		)
 	);
 	assert!(storage.contains("fn map_wendelon_client_error_to_storage("));
 	assert!(storage.contains("StorageError::DescriptorEvolved { table_id }"));

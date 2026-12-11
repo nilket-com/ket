@@ -3699,27 +3699,27 @@ mod storage_error_sql_mapping_tests {
 			(
 				"ReadBoundUnavailable",
 				StorageError::ReadBoundUnavailable {
-					source: ClientError::ReadFailed {
+					source: Box::new(ClientError::ReadFailed {
 						status: ReadStatus::RETENTION_EXPIRED,
-					},
+					}),
 				},
 			),
 			(
 				"TableWriteRejected",
 				StorageError::TableWriteRejected {
 					reject_code: PbcRejectCode::PBC_REJECT_SCHEMA_STALE,
-					source: ClientError::TableWriteRejected {
+					source: Box::new(ClientError::TableWriteRejected {
 						reject_code: PbcRejectCode::PBC_REJECT_SCHEMA_STALE,
-					},
+					}),
 				},
 			),
 			(
 				"TableDeleteRejected",
 				StorageError::TableDeleteRejected {
 					reject_code: PbcRejectCode::PBC_REJECT_BATCH_TOO_LARGE,
-					source: ClientError::TableDeleteRejected {
+					source: Box::new(ClientError::TableDeleteRejected {
 						reject_code: PbcRejectCode::PBC_REJECT_BATCH_TOO_LARGE,
-					},
+					}),
 				},
 			),
 			(
@@ -3737,49 +3737,53 @@ mod storage_error_sql_mapping_tests {
 			(
 				"Unavailable",
 				StorageError::Unavailable {
-					source: ClientError::Io(std::io::Error::new(
+					source: Box::new(ClientError::Io(std::io::Error::new(
 						std::io::ErrorKind::ConnectionReset,
 						"fixed transport failure",
-					)),
+					))),
 				},
 			),
 			(
 				"QueryFailed",
 				StorageError::QueryFailed {
 					status: ReadStatus::QUERY_BUDGET_EXCEEDED,
-					source: ClientError::QueryFailed {
+					source: Box::new(ClientError::QueryFailed {
 						status: ReadStatus::QUERY_BUDGET_EXCEEDED,
-					},
+					}),
 				},
 			),
 			(
 				"TableReferenceIntegrity",
 				StorageError::TableReferenceIntegrity {
 					failure: integrity.clone(),
-					source: ClientError::TableReferenceIntegrityFailed { failure: integrity },
+					source: Box::new(ClientError::TableReferenceIntegrityFailed {
+						failure: integrity,
+					}),
 				},
 			),
 			(
 				"UnsupportedUnderParentDecisions",
 				StorageError::UnsupportedUnderParentDecisions {
-					source: ClientError::Admin(WendelonAdminError::UnsupportedUnderParentDecisions),
+					source: Box::new(ClientError::Admin(
+						WendelonAdminError::UnsupportedUnderParentDecisions,
+					)),
 				},
 			),
 			(
 				"BackupHoldActive",
 				StorageError::BackupHoldActive {
 					progress: HeldDropProgress::Fenced,
-					source: ClientError::Admin(WendelonAdminError::BackupHoldActive {
+					source: Box::new(ClientError::Admin(WendelonAdminError::BackupHoldActive {
 						progress: HeldDropProgress::Fenced,
-					}),
+					})),
 				},
 			),
 			(
 				"Client",
 				StorageError::Client {
-					source: ClientError::WriteFailed {
+					source: Box::new(ClientError::WriteFailed {
 						status: WriteStatus::INTERNAL_ERROR,
-					},
+					}),
 				},
 			),
 			(

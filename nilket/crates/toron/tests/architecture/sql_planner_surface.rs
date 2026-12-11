@@ -2247,6 +2247,11 @@ pub(crate) fn adr117_multiple_global_sorts_split_recursively() {
 
 	assert!(!fragment.contains("multiple global sort barriers are not supported in V1"));
 	assert!(!fragment.contains("FragmentError::MultipleGlobalSortBarriers"));
+	// FragmentError is defined in error.rs.
+	let error =
+		std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error source");
+	assert!(!error.contains("multiple global sort barriers are not supported in V1"));
+	assert!(!error.contains("MultipleGlobalSortBarriers"));
 	assert!(recursive_split.contains("if let Some(barrier) = global_sort_barrier(&plan)"));
 	assert!(recursive_split.contains("FragmentTerminalOutput::ShuffleProducer"));
 	assert!(

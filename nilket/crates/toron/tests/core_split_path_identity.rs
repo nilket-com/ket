@@ -1,7 +1,7 @@
 //! ADR 0751 moved Toron's task telemetry types to distributed::task_telemetry, the generic
 //! downstream cancellation registry to distributed::downstream_cancellation, and QueryId to the
-//! toron-query-id crate. Each moved item is one item at every path it is reachable by: the same
-//! type, the same constant value, the same function item.
+//! toron-query-id crate. ADR 0752 moved FragmentError to error.rs. Each moved item is one item at
+//! every path it is reachable by: the same type, the same constant value, the same function item.
 
 use std::any::TypeId;
 
@@ -115,4 +115,15 @@ fn query_id_is_one_type_at_every_path() {
 	let from_leaf: toron_query_id::QueryId = from_client;
 	let from_identity: toron::distributed::identity::QueryId = from_leaf;
 	assert_eq!(from_identity.get().as_u128(), 7);
+}
+
+#[test]
+fn fragment_error_is_one_type_at_both_paths() {
+	same_type!(toron::distributed::fragment::FragmentError => toron::error::FragmentError);
+	let at_old_path = toron::distributed::fragment::FragmentError::ZeroPartitionCount;
+	let at_new_path: toron::error::FragmentError = at_old_path;
+	assert_eq!(
+		at_new_path.to_string(),
+		"exchange partition count must be greater than zero"
+	);
 }

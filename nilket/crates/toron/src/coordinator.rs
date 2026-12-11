@@ -8281,10 +8281,10 @@ mod storage_drop_outcome_tests {
 				DropAnswer::StorageTableMissing => Err(StorageError::StorageTableMissing { table }),
 				DropAnswer::TableAlreadyDropped => Err(StorageError::TableAlreadyDropped { table }),
 				DropAnswer::Unavailable => Err(StorageError::Unavailable {
-					source: wendelon_client::ClientError::Io(std::io::Error::new(
+					source: Box::new(wendelon_client::ClientError::Io(std::io::Error::new(
 						std::io::ErrorKind::ConnectionReset,
 						"fixed transport failure",
-					)),
+					))),
 				}),
 			}
 		}

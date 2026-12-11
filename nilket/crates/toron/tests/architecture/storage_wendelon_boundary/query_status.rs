@@ -42,13 +42,13 @@ pub(crate) fn adr540_query_statuses_cross_the_boundary_typed() {
 		"the typed status downcast must precede the Io fallback"
 	);
 
-	let toron_error =
-		std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read toron error");
+	let toron_error = std::fs::read_to_string(manifest_dir().join("src/wendelon_storage_error.rs"))
+		.expect("read toron client error mapping");
 	let query_failed_at = toron_error
 		.find("ClientError::QueryFailed { .. } =>")
 		.expect("QueryFailed mapping arm");
 	let unavailable_arm_at = toron_error
-		.find("| source @ ClientError::Io(_) => Self::Unavailable { source }")
+		.find("| source @ ClientError::Io(_) => StorageError::Unavailable {")
 		.expect("Unavailable catch-all arm");
 	assert!(
 		query_failed_at < unavailable_arm_at,

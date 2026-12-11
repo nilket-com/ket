@@ -1104,9 +1104,9 @@ impl StorageAdmin for HoldOnceStorageAdmin {
 			let progress = wendelon_client::HeldDropProgress::Fenced;
 			return Err(StorageError::BackupHoldActive {
 				progress,
-				source: wendelon_client::ClientError::Admin(
+				source: Box::new(wendelon_client::ClientError::Admin(
 					wendelon_client::WendelonAdminError::BackupHoldActive { progress },
-				),
+				)),
 			});
 		}
 		Ok(DropTableStorageOutcome::new(1))

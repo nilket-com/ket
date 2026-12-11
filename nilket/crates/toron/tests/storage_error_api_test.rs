@@ -17,6 +17,7 @@ use fixture_file::{FixtureFile, Outcome};
 use toron::audit::worker_task_error_class;
 use toron::error::{QueryError, StorageError};
 use toron::ir::TableId;
+use toron::wendelon_storage_error::ClientResultExt;
 use wendelon::schema::{PbcRejectCode, ReadStatus, TableObjectId, TenantId, WriteStatus};
 use wendelon_client::{
 	ClientError, HeldDropProgress, TableReferenceIntegrityFailure, WendelonAdminError,
@@ -99,25 +100,25 @@ const VARIANTS: [(&str, bool, fn() -> StorageError); 18] = [
 	("Cancelled", false, || StorageError::Cancelled),
 	("ReadBoundUnavailable", true, || {
 		StorageError::ReadBoundUnavailable {
-			source: ClientError::ReadFailed {
+			source: Box::new(ClientError::ReadFailed {
 				status: READ_STATUS,
-			},
+			}),
 		}
 	}),
 	("TableWriteRejected", true, || {
 		StorageError::TableWriteRejected {
 			reject_code: WRITE_REJECT,
-			source: ClientError::TableWriteRejected {
+			source: Box::new(ClientError::TableWriteRejected {
 				reject_code: WRITE_REJECT,
-			},
+			}),
 		}
 	}),
 	("TableDeleteRejected", true, || {
 		StorageError::TableDeleteRejected {
 			reject_code: DELETE_REJECT,
-			source: ClientError::TableDeleteRejected {
+			source: Box::new(ClientError::TableDeleteRejected {
 				reject_code: DELETE_REJECT,
-			},
+			}),
 		}
 	}),
 	("InvalidPbcProgram", false, || {
@@ -127,43 +128,45 @@ const VARIANTS: [(&str, bool, fn() -> StorageError); 18] = [
 	}),
 	("PermissionDenied", true, || {
 		StorageError::PermissionDenied {
-			source: ClientError::AuthorizationFailed,
+			source: Box::new(ClientError::AuthorizationFailed),
 		}
 	}),
 	("Unavailable", true, || StorageError::Unavailable {
-		source: ClientError::Io(transport_io_error()),
+		source: Box::new(ClientError::Io(transport_io_error())),
 	}),
 	("QueryFailed", true, || StorageError::QueryFailed {
 		status: QUERY_STATUS,
-		source: ClientError::QueryFailed {
+		source: Box::new(ClientError::QueryFailed {
 			status: QUERY_STATUS,
-		},
+		}),
 	}),
 	("TableReferenceIntegrity", true, || {
 		StorageError::TableReferenceIntegrity {
 			failure: integrity_failure(),
-			source: ClientError::TableReferenceIntegrityFailed {
+			source: Box::new(ClientError::TableReferenceIntegrityFailed {
 				failure: integrity_failure(),
-			},
+			}),
 		}
 	}),
 	("UnsupportedUnderParentDecisions", true, || {
 		StorageError::UnsupportedUnderParentDecisions {
-			source: ClientError::Admin(WendelonAdminError::UnsupportedUnderParentDecisions),
+			source: Box::new(ClientError::Admin(
+				WendelonAdminError::UnsupportedUnderParentDecisions,
+			)),
 		}
 	}),
 	("BackupHoldActive", true, || {
 		StorageError::BackupHoldActive {
 			progress: HOLD_PROGRESS,
-			source: ClientError::Admin(WendelonAdminError::BackupHoldActive {
+			source: Box::new(ClientError::Admin(WendelonAdminError::BackupHoldActive {
 				progress: HOLD_PROGRESS,
-			}),
+			})),
 		}
 	}),
 	("Client", true, || StorageError::Client {
-		source: ClientError::WriteFailed {
+		source: Box::new(ClientError::WriteFailed {
 			status: WriteStatus::INTERNAL_ERROR,
-		},
+		}),
 	}),
 	("Arrow", false, || {
 		StorageError::Arrow(ArrowError::ComputeError(ARROW_MESSAGE.to_string()))
@@ -235,7 +238,7 @@ fn inspect(error: &StorageError) -> &'static str {
 		StorageError::Cancelled => "Cancelled",
 		StorageError::ReadBoundUnavailable { source } => {
 			assert!(
-				matches!(source, ClientError::ReadFailed { status } if *status == READ_STATUS),
+				matches!(source.downcast_ref::<ClientError>(), Some(ClientError::ReadFailed { status }) if *status == READ_STATUS),
 				"{source:?}"
 			);
 			"ReadBoundUnavailable"
@@ -247,8 +250,8 @@ fn inspect(error: &StorageError) -> &'static str {
 			assert_eq!(*reject_code, WRITE_REJECT);
 			assert!(
 				matches!(
-					source,
-					ClientError::TableWriteRejected { reject_code } if *reject_code == WRITE_REJECT
+					source.downcast_ref::<ClientError>(),
+					Some(ClientError::TableWriteRejected { reject_code }) if *reject_code == WRITE_REJECT
 				),
 				"{source:?}"
 			);
@@ -261,8 +264,8 @@ fn inspect(error: &StorageError) -> &'static str {
 			assert_eq!(*reject_code, DELETE_REJECT);
 			assert!(
 				matches!(
-					source,
-					ClientError::TableDeleteRejected { reject_code } if *reject_code == DELETE_REJECT
+					source.downcast_ref::<ClientError>(),
+					Some(ClientError::TableDeleteRejected { reject_code }) if *reject_code == DELETE_REJECT
 				),
 				"{source:?}"
 			);
@@ -274,13 +277,16 @@ fn inspect(error: &StorageError) -> &'static str {
 		}
 		StorageError::PermissionDenied { source } => {
 			assert!(
-				matches!(source, ClientError::AuthorizationFailed),
+				matches!(
+					source.downcast_ref::<ClientError>(),
+					Some(ClientError::AuthorizationFailed)
+				),
 				"{source:?}"
 			);
 			"PermissionDenied"
 		}
 		StorageError::Unavailable { source } => {
-			let ClientError::Io(io_error) = source else {
+			let Some(ClientError::Io(io_error)) = source.downcast_ref::<ClientError>() else {
 				panic!("Unavailable carries an io error: {source:?}");
 			};
 			assert_eq!(io_error.kind(), std::io::ErrorKind::ConnectionReset);
@@ -293,7 +299,7 @@ fn inspect(error: &StorageError) -> &'static str {
 		StorageError::QueryFailed { status, source } => {
 			assert_eq!(*status, QUERY_STATUS);
 			assert!(
-				matches!(source, ClientError::QueryFailed { status } if *status == QUERY_STATUS),
+				matches!(source.downcast_ref::<ClientError>(), Some(ClientError::QueryFailed { status }) if *status == QUERY_STATUS),
 				"{source:?}"
 			);
 			"QueryFailed"
@@ -302,8 +308,8 @@ fn inspect(error: &StorageError) -> &'static str {
 			assert_eq!(*failure, integrity_failure());
 			assert!(
 				matches!(
-					source,
-					ClientError::TableReferenceIntegrityFailed { failure: carried }
+					source.downcast_ref::<ClientError>(),
+					Some(ClientError::TableReferenceIntegrityFailed { failure: carried })
 						if *carried == integrity_failure()
 				),
 				"{source:?}"
@@ -313,8 +319,10 @@ fn inspect(error: &StorageError) -> &'static str {
 		StorageError::UnsupportedUnderParentDecisions { source } => {
 			assert!(
 				matches!(
-					source,
-					ClientError::Admin(WendelonAdminError::UnsupportedUnderParentDecisions)
+					source.downcast_ref::<ClientError>(),
+					Some(ClientError::Admin(
+						WendelonAdminError::UnsupportedUnderParentDecisions
+					))
 				),
 				"{source:?}"
 			);
@@ -324,8 +332,8 @@ fn inspect(error: &StorageError) -> &'static str {
 			assert_eq!(*progress, HOLD_PROGRESS);
 			assert!(
 				matches!(
-					source,
-					ClientError::Admin(WendelonAdminError::BackupHoldActive { progress })
+					source.downcast_ref::<ClientError>(),
+					Some(ClientError::Admin(WendelonAdminError::BackupHoldActive { progress }))
 						if *progress == HOLD_PROGRESS
 				),
 				"{source:?}"
@@ -335,8 +343,8 @@ fn inspect(error: &StorageError) -> &'static str {
 		StorageError::Client { source } => {
 			assert!(
 				matches!(
-					source,
-					ClientError::WriteFailed { status } if *status == WriteStatus::INTERNAL_ERROR
+					source.downcast_ref::<ClientError>(),
+					Some(ClientError::WriteFailed { status }) if *status == WriteStatus::INTERNAL_ERROR
 				),
 				"{source:?}"
 			);
@@ -356,10 +364,10 @@ fn inspect(error: &StorageError) -> &'static str {
 	}
 }
 
-// `?` conversion: `From<ClientError>` applied by the operator.
+// `?` conversion: the adapter's `map_storage_err` applied before the operator.
 
 fn convert(result: Result<(), ClientError>) -> Result<(), StorageError> {
-	result?;
+	result.map_storage_err()?;
 	Ok(())
 }
 
