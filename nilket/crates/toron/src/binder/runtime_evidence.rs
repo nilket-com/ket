@@ -5,8 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use wendelon::schema::{TenantId, WriteStatus};
-use wendelon_client::{Client, ClientError, WriteOptions};
+
+#[cfg(test)]
+use crate::wendelon_evidence_store::DurableEvidenceBinding;
 
 use super::decision_log::{
 	OptimizerDecisionKind, OptimizerDecisionOutcome, OptimizerDecisionRecorder,
@@ -121,18 +124,47 @@ pub(crate) struct OptimizerEvidenceWindowSnapshot {
 	pub(crate) lifetime_count: u64,
 }
 
+/// The durable counters the optimizer evidence adds to and reads back. A key is one of the
+/// fixed `*_counter_key` byte strings; the store owns the tenant, the write options and
+/// the write identity of each add.
+#[async_trait::async_trait]
+pub trait EvidenceStore: Send + Sync {
+	/// Adds `delta` to the counter at `key` and returns its value after the add.
+	async fn counter_fetch_add(&self, key: &[u8], delta: u64) -> Result<u64, EvidenceStoreError>;
+
+	/// Reads the counter at `key`; `None` when it has never been written.
+	async fn counter_read(&self, key: &[u8]) -> Result<Option<u64>, EvidenceStoreError>;
+}
+
+/// A failed counter call, classified by the store. Each class gets its own handling in
+/// the flushes; `detail` is the text recorded as the last error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EvidenceStoreError {
+	/// The store cannot replicate counters: the evidence latches degraded.
+	#[error("{detail}")]
+	ReplicationUnsupported { detail: String },
+	/// The add conflicted with another write and is known not to have been applied.
+	#[error("{detail}")]
+	WriteKeyConflict { detail: String },
+	/// The add's write operation expired before it completed.
+	#[error("{detail}")]
+	WriteOperationExpired { detail: String },
+	/// Any other failure: the add may or may not have been applied.
+	#[error("{detail}")]
+	Other { detail: String },
+}
+
+/// A durable evidence store and the time each flush waits for one add.
 #[derive(Clone)]
-pub struct DurableEvidenceBinding {
-	client: Arc<Client>,
-	tenant_id: TenantId,
+pub struct EvidenceStoreBinding {
+	store: Arc<dyn EvidenceStore>,
 	flush_timeout: Duration,
 }
 
-impl DurableEvidenceBinding {
-	pub fn new(client: Arc<Client>, tenant_id: TenantId, flush_timeout: Duration) -> Self {
+impl EvidenceStoreBinding {
+	pub fn new(store: Arc<dyn EvidenceStore>, flush_timeout: Duration) -> Self {
 		Self {
-			client,
-			tenant_id,
+			store,
 			flush_timeout,
 		}
 	}
@@ -146,7 +178,7 @@ pub struct OptimizerEvidenceRefreshReport {
 
 pub struct OptimizerRuntimeEvidence {
 	state: Mutex<RuntimeEvidenceState>,
-	binding: Option<DurableEvidenceBinding>,
+	binding: Option<EvidenceStoreBinding>,
 	window_id_source: OptimizerEvidenceWindowIdSource,
 }
 
@@ -264,7 +296,11 @@ impl OptimizerRuntimeEvidence {
 		}
 	}
 
-	pub fn with_wendelon(binding: DurableEvidenceBinding) -> Arc<Self> {
+	pub fn with_wendelon(binding: impl Into<EvidenceStoreBinding>) -> Arc<Self> {
+		Self::with_store(binding.into())
+	}
+
+	pub fn with_store(binding: EvidenceStoreBinding) -> Arc<Self> {
 		Arc::new(Self {
 			state: Mutex::new(RuntimeEvidenceState {
 				mode: OptimizerEvidenceMode::Durable,
@@ -432,42 +468,19 @@ impl OptimizerRuntimeEvidence {
 			let key_bytes = decision_counter_key(key);
 			let result = tokio::time::timeout(
 				binding.flush_timeout,
-				binding.client.counter_fetch_add(
-					binding.tenant_id,
-					&key_bytes,
-					delta,
-					WriteOptions::default(),
-				),
+				binding.store.counter_fetch_add(&key_bytes, delta),
 			)
 			.await;
 			match result {
-				Ok(Ok(receipt)) => self.ack_decision_flush(key, receipt.current_value),
-				Ok(Err(ClientError::WriteFailed { status }))
-					if status == WriteStatus::COUNTER_REPLICATION_UNSUPPORTED =>
-				{
-					self.latch_decision_replication_unsupported(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Ok(current_value)) => self.ack_decision_flush(key, current_value),
+				Ok(Err(error @ EvidenceStoreError::ReplicationUnsupported { .. })) => {
+					self.latch_decision_replication_unsupported(key, delta, error.to_string());
 				}
-				Ok(Err(ClientError::WriteFailed { status }))
-					if status == WriteStatus::WRITE_KEY_CONFLICT =>
-				{
-					self.drop_conflicting_decision_in_flight(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Err(error @ EvidenceStoreError::WriteKeyConflict { .. })) => {
+					self.drop_conflicting_decision_in_flight(key, delta, error.to_string());
 				}
-				Ok(Err(ClientError::MutationStopped { status, .. }))
-					if status == WriteStatus::WRITE_OPERATION_EXPIRED =>
-				{
-					self.drop_expired_decision_in_flight(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Err(error @ EvidenceStoreError::WriteOperationExpired { .. })) => {
+					self.drop_expired_decision_in_flight(key, delta, error.to_string());
 				}
 				Ok(Err(error)) => {
 					self.drop_ambiguous_decision_in_flight(key, delta, error.to_string())
@@ -493,42 +506,23 @@ impl OptimizerRuntimeEvidence {
 			let key_bytes = probe_linearity_counter_key(key);
 			let result = tokio::time::timeout(
 				binding.flush_timeout,
-				binding.client.counter_fetch_add(
-					binding.tenant_id,
-					&key_bytes,
-					delta,
-					WriteOptions::default(),
-				),
+				binding.store.counter_fetch_add(&key_bytes, delta),
 			)
 			.await;
 			match result {
-				Ok(Ok(receipt)) => self.ack_probe_linearity_flush(key, receipt.current_value),
-				Ok(Err(ClientError::WriteFailed { status }))
-					if status == WriteStatus::COUNTER_REPLICATION_UNSUPPORTED =>
-				{
+				Ok(Ok(current_value)) => self.ack_probe_linearity_flush(key, current_value),
+				Ok(Err(error @ EvidenceStoreError::ReplicationUnsupported { .. })) => {
 					self.latch_probe_linearity_replication_unsupported(
 						key,
 						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
+						error.to_string(),
 					);
 				}
-				Ok(Err(ClientError::WriteFailed { status }))
-					if status == WriteStatus::WRITE_KEY_CONFLICT =>
-				{
-					self.drop_conflicting_probe_linearity_in_flight(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Err(error @ EvidenceStoreError::WriteKeyConflict { .. })) => {
+					self.drop_conflicting_probe_linearity_in_flight(key, delta, error.to_string());
 				}
-				Ok(Err(ClientError::MutationStopped { status, .. }))
-					if status == WriteStatus::WRITE_OPERATION_EXPIRED =>
-				{
-					self.drop_expired_probe_linearity_in_flight(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Err(error @ EvidenceStoreError::WriteOperationExpired { .. })) => {
+					self.drop_expired_probe_linearity_in_flight(key, delta, error.to_string());
 				}
 				Ok(Err(error)) => {
 					self.drop_ambiguous_probe_linearity_in_flight(key, delta, error.to_string())
@@ -554,42 +548,19 @@ impl OptimizerRuntimeEvidence {
 			let key_bytes = window_counter_key(key);
 			let result = tokio::time::timeout(
 				binding.flush_timeout,
-				binding.client.counter_fetch_add(
-					binding.tenant_id,
-					&key_bytes,
-					delta,
-					WriteOptions::default(),
-				),
+				binding.store.counter_fetch_add(&key_bytes, delta),
 			)
 			.await;
 			match result {
-				Ok(Ok(receipt)) => self.ack_window_flush(key, receipt.current_value),
-				Ok(Err(ClientError::WriteFailed { status }))
-					if status == WriteStatus::COUNTER_REPLICATION_UNSUPPORTED =>
-				{
-					self.latch_window_replication_unsupported(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Ok(current_value)) => self.ack_window_flush(key, current_value),
+				Ok(Err(error @ EvidenceStoreError::ReplicationUnsupported { .. })) => {
+					self.latch_window_replication_unsupported(key, delta, error.to_string());
 				}
-				Ok(Err(ClientError::WriteFailed { status }))
-					if status == WriteStatus::WRITE_KEY_CONFLICT =>
-				{
-					self.drop_conflicting_window_in_flight(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Err(error @ EvidenceStoreError::WriteKeyConflict { .. })) => {
+					self.drop_conflicting_window_in_flight(key, delta, error.to_string());
 				}
-				Ok(Err(ClientError::MutationStopped { status, .. }))
-					if status == WriteStatus::WRITE_OPERATION_EXPIRED =>
-				{
-					self.drop_expired_window_in_flight(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Err(error @ EvidenceStoreError::WriteOperationExpired { .. })) => {
+					self.drop_expired_window_in_flight(key, delta, error.to_string());
 				}
 				Ok(Err(error)) => {
 					self.drop_ambiguous_window_in_flight(key, delta, error.to_string())
@@ -618,42 +589,19 @@ impl OptimizerRuntimeEvidence {
 			let key_bytes = verdict_counter_key(key);
 			let result = tokio::time::timeout(
 				binding.flush_timeout,
-				binding.client.counter_fetch_add(
-					binding.tenant_id,
-					&key_bytes,
-					delta,
-					WriteOptions::default(),
-				),
+				binding.store.counter_fetch_add(&key_bytes, delta),
 			)
 			.await;
 			match result {
-				Ok(Ok(receipt)) => self.ack_flush(key, receipt.current_value),
-				Ok(Err(ClientError::WriteFailed { status }))
-					if status == WriteStatus::COUNTER_REPLICATION_UNSUPPORTED =>
-				{
-					self.latch_replication_unsupported(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Ok(current_value)) => self.ack_flush(key, current_value),
+				Ok(Err(error @ EvidenceStoreError::ReplicationUnsupported { .. })) => {
+					self.latch_replication_unsupported(key, delta, error.to_string());
 				}
-				Ok(Err(ClientError::WriteFailed { status }))
-					if status == WriteStatus::WRITE_KEY_CONFLICT =>
-				{
-					self.drop_conflicting_in_flight(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Err(error @ EvidenceStoreError::WriteKeyConflict { .. })) => {
+					self.drop_conflicting_in_flight(key, delta, error.to_string());
 				}
-				Ok(Err(ClientError::MutationStopped { status, .. }))
-					if status == WriteStatus::WRITE_OPERATION_EXPIRED =>
-				{
-					self.drop_expired_in_flight(
-						key,
-						delta,
-						format!("counter fetch-add failed with status {}", status.as_str()),
-					);
+				Ok(Err(error @ EvidenceStoreError::WriteOperationExpired { .. })) => {
+					self.drop_expired_in_flight(key, delta, error.to_string());
 				}
 				Ok(Err(error)) => self.drop_ambiguous_in_flight(key, delta, error.to_string()),
 				Err(_) => self.drop_ambiguous_in_flight(
@@ -680,11 +628,7 @@ impl OptimizerRuntimeEvidence {
 		}
 		let mut refreshed = BTreeMap::new();
 		for (key, key_bytes) in all_verdict_counter_keys() {
-			match binding
-				.client
-				.counter_read(binding.tenant_id, &key_bytes)
-				.await
-			{
+			match binding.store.counter_read(&key_bytes).await {
 				Ok(value) => {
 					refreshed.insert(key, value.unwrap_or(0));
 				}
@@ -699,11 +643,7 @@ impl OptimizerRuntimeEvidence {
 		}
 		let mut refreshed_decisions = BTreeMap::new();
 		for (key, key_bytes) in all_decision_counter_keys() {
-			match binding
-				.client
-				.counter_read(binding.tenant_id, &key_bytes)
-				.await
-			{
+			match binding.store.counter_read(&key_bytes).await {
 				Ok(value) => {
 					refreshed_decisions.insert(key, value.unwrap_or(0));
 				}
@@ -718,11 +658,7 @@ impl OptimizerRuntimeEvidence {
 		}
 		let mut refreshed_probe_linearity = BTreeMap::new();
 		for (key, key_bytes) in all_probe_linearity_counter_keys() {
-			match binding
-				.client
-				.counter_read(binding.tenant_id, &key_bytes)
-				.await
-			{
+			match binding.store.counter_read(&key_bytes).await {
 				Ok(value) => {
 					refreshed_probe_linearity.insert(key, value.unwrap_or(0));
 				}
@@ -742,11 +678,7 @@ impl OptimizerRuntimeEvidence {
 		let previous_window = current_window.previous();
 		let mut refreshed_windows = BTreeMap::new();
 		for (key, key_bytes) in all_window_counter_keys(current_window, previous_window) {
-			match binding
-				.client
-				.counter_read(binding.tenant_id, &key_bytes)
-				.await
-			{
+			match binding.store.counter_read(&key_bytes).await {
 				Ok(value) => {
 					refreshed_windows.insert(key, value.unwrap_or(0));
 				}

@@ -1161,3 +1161,319 @@ async fn evidence_counters_with_an_unavailable_backend() {
 	}
 	fixture.finish();
 }
+
+// ---------------------------------------------------------------------------
+// The evidence store seam
+// ---------------------------------------------------------------------------
+//
+// The same corpus, segments and window discipline, with the evidence bound to a recording
+// in-memory `EvidenceStore` instead of the Wendelon client. Its logical calls must equal
+// the committed transport trace case by case (the `retries` case is transport-only), its
+// final counters the committed readback, and its refresh and results the committed
+// refresh file. The committed files are read straight from the source tree and nothing
+// is written, so the capture command that runs this module keeps one writer.
+
+#[derive(Clone, Debug)]
+enum StoreCall {
+	Add { key: Vec<u8>, delta: u64 },
+	Read { key: Vec<u8> },
+}
+
+#[derive(Default)]
+struct RecordingStoreState {
+	tracing: bool,
+	trace: Vec<StoreCall>,
+	counters: BTreeMap<Vec<u8>, u64>,
+}
+
+/// Counters in memory: an add returns the value after it, and a counter never added to
+/// reads as absent, as a fresh Wendelon node answers.
+#[derive(Default)]
+struct RecordingStore {
+	state: Mutex<RecordingStoreState>,
+}
+
+impl RecordingStore {
+	fn start_trace(&self) {
+		self.state.lock().expect("recording store").tracing = true;
+	}
+
+	fn take_trace(&self) -> Vec<StoreCall> {
+		std::mem::take(&mut self.state.lock().expect("recording store").trace)
+	}
+
+	fn counter(&self, key: &[u8]) -> Option<u64> {
+		self.state
+			.lock()
+			.expect("recording store")
+			.counters
+			.get(key)
+			.copied()
+	}
+}
+
+#[async_trait::async_trait]
+impl toron::binder::EvidenceStore for RecordingStore {
+	async fn counter_fetch_add(
+		&self,
+		key: &[u8],
+		delta: u64,
+	) -> Result<u64, toron::binder::EvidenceStoreError> {
+		let mut state = self.state.lock().expect("recording store");
+		let counter = state.counters.entry(key.to_vec()).or_insert(0);
+		*counter += delta;
+		let value = *counter;
+		if state.tracing {
+			state.trace.push(StoreCall::Add {
+				key: key.to_vec(),
+				delta,
+			});
+		}
+		Ok(value)
+	}
+
+	async fn counter_read(
+		&self,
+		key: &[u8],
+	) -> Result<Option<u64>, toron::binder::EvidenceStoreError> {
+		let mut state = self.state.lock().expect("recording store");
+		if state.tracing {
+			state.trace.push(StoreCall::Read { key: key.to_vec() });
+		}
+		Ok(state.counters.get(key).copied())
+	}
+}
+
+fn store_key_name<'a>(keys: &'a CounterKeys, key: &[u8]) -> &'a str {
+	let Some(name) = keys.names_by_key.get(key) else {
+		let key = String::from_utf8_lossy(key);
+		panic!("an evidence store call on {key:?} is outside the key matrix");
+	};
+	name
+}
+
+/// The calls as the transport trace renders them.
+fn render_store_calls(keys: &CounterKeys, calls: &[StoreCall]) -> String {
+	if calls.is_empty() {
+		return "none".to_string();
+	}
+	calls
+		.iter()
+		.map(|call| match call {
+			StoreCall::Add { key, delta } => format!("add {} {delta}", store_key_name(keys, key)),
+			StoreCall::Read { key } => format!("read {}", store_key_name(keys, key)),
+		})
+		.collect::<Vec<_>>()
+		.join("; ")
+}
+
+/// A committed fixture file's `(case, outcome, value)` lines, read from the source tree
+/// whatever `NILKET_FIXTURE_CAPTURE_DIR` says.
+fn committed_fixture(relative: &str) -> Vec<(String, String, String)> {
+	let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+		.join("tests/fixtures")
+		.join(relative);
+	let text = std::fs::read_to_string(&file)
+		.unwrap_or_else(|error| panic!("read committed fixture {file:?}: {error}"));
+	text.lines()
+		.map(|line| {
+			let mut fields = line.splitn(3, '\t');
+			let case = fields.next().expect("case field").to_string();
+			let outcome = fields
+				.next()
+				.unwrap_or_else(|| panic!("outcome in {line:?}"));
+			let value = fields.next().unwrap_or_else(|| panic!("value in {line:?}"));
+			(case, outcome.to_string(), committed_unescape(value))
+		})
+		.collect()
+}
+
+/// The fixture files' value escaping, undone as `read_fixture` undoes it.
+fn committed_unescape(value: &str) -> String {
+	let mut out = String::with_capacity(value.len());
+	let mut chars = value.chars();
+	while let Some(ch) = chars.next() {
+		if ch != '\\' {
+			out.push(ch);
+			continue;
+		}
+		match chars.next() {
+			Some('\\') => out.push('\\'),
+			Some('t') => out.push('\t'),
+			Some('n') => out.push('\n'),
+			Some('r') => out.push('\r'),
+			other => panic!("bad escape \\{other:?} in {value:?}"),
+		}
+	}
+	out
+}
+
+/// `case -> value`, requiring every case to be `ok`.
+fn committed_ok_values(relative: &str) -> BTreeMap<String, String> {
+	committed_fixture(relative)
+		.into_iter()
+		.map(|(case, outcome, value)| {
+			assert_eq!(outcome, "ok", "{relative} case {case} is not ok");
+			(case, value)
+		})
+		.collect()
+}
+
+struct StoreRun {
+	/// One entry per `SEGMENTS` entry, in order.
+	segments: Vec<Vec<StoreCall>>,
+	/// `(name, value)` for every matrix key, in the order of `CounterKeys::keys`.
+	readback: Vec<(String, Option<u64>)>,
+	refresh_report: String,
+	/// One digest per `QUERIES` entry, in order.
+	results: Vec<String>,
+}
+
+/// One run through the recording store in `window`, or `None` when the window rolled over
+/// during it.
+async fn store_run(keys: &CounterKeys, window: u64) -> Option<StoreRun> {
+	let store = Arc::new(RecordingStore::default());
+	let (catalog, storage) = durable_star_fixture().await;
+	let runtime_evidence =
+		OptimizerRuntimeEvidence::with_store(toron::binder::EvidenceStoreBinding::new(
+			Arc::clone(&store) as Arc<dyn toron::binder::EvidenceStore>,
+			Duration::from_secs(1),
+		));
+	// The setup refresh is recorded apart from the corpus segments: once the window is known
+	// to hold, its reads must name every matrix key once.
+	store.start_trace();
+	let report = runtime_evidence.refresh_durable_cache().await;
+	assert!(
+		!report.failed && report.refreshed_keys == matrix_key_count(),
+		"the setup refresh must read all {} matrix keys: {report:?}; {runtime_evidence:?}",
+		matrix_key_count()
+	);
+	let setup = store.take_trace();
+	let coordinator = durable_star_coordinator(catalog, storage, Arc::clone(&runtime_evidence), 1);
+
+	let mut segments = Vec::new();
+	let star = execute_star_query(&coordinator).await;
+	segments.push(store.take_trace());
+	let probe = execute_single_coordinator_batch(
+		&coordinator,
+		&durable_probe_linearity_hash_fallback_plan(),
+	)
+	.await;
+	segments.push(store.take_trace());
+	let demoted = execute_demoted_star_query(&coordinator).await;
+	segments.push(store.take_trace());
+	let results = vec![
+		result_digest(&star),
+		result_digest(&probe),
+		result_digest(&demoted),
+	];
+
+	// The daemon loop's order.
+	runtime_evidence.flush_decision_deltas().await;
+	segments.push(store.take_trace());
+	runtime_evidence.flush_probe_linearity_deltas().await;
+	segments.push(store.take_trace());
+	runtime_evidence.flush_window_deltas().await;
+	segments.push(store.take_trace());
+	let report = runtime_evidence.refresh_durable_cache().await;
+	segments.push(store.take_trace());
+
+	let readback = keys
+		.keys
+		.iter()
+		.map(|(name, key)| (name.clone(), store.counter(key)))
+		.collect();
+	if current_window() != window {
+		return None;
+	}
+	assert_eq!(
+		segments.len(),
+		SEGMENTS.len(),
+		"one trace entry per segment"
+	);
+	let setup_reads: Vec<&str> = setup
+		.iter()
+		.map(|call| match call {
+			StoreCall::Read { key } => store_key_name(keys, key),
+			StoreCall::Add { key, .. } => {
+				panic!("the setup refresh adds to {}", store_key_name(keys, key))
+			}
+		})
+		.collect();
+	assert_covers_matrix("the setup refresh's reads", keys, &setup_reads);
+	Some(StoreRun {
+		segments,
+		readback,
+		refresh_report: format!("{report:?}"),
+		results,
+	})
+}
+
+#[tokio::test]
+async fn evidence_store_sequence() {
+	let matrix = committed_fixture(KEY_MATRIX);
+	let trace = committed_ok_values("behaviour/counter_trace.txt");
+	let readback = committed_ok_values("behaviour/counter_readback.txt");
+	let refresh = committed_ok_values("behaviour/counter_refresh.txt");
+	let trace_cases: Vec<&str> = trace.keys().map(String::as_str).collect();
+	let mut declared: Vec<&str> = TRACE_CASES.to_vec();
+	declared.sort();
+	assert_eq!(trace_cases, declared, "the committed trace's cases");
+	let refresh_cases: Vec<&str> = refresh.keys().map(String::as_str).collect();
+	let mut declared: Vec<&str> = REFRESH_CASES.to_vec();
+	declared.sort();
+	assert_eq!(refresh_cases, declared, "the committed refresh's cases");
+
+	let mut attempt = 0;
+	let (keys, run) = loop {
+		let window = current_window();
+		let keys = CounterKeys::for_window(&matrix, window);
+		if let Some(run) = store_run(&keys, window).await {
+			break (keys, run);
+		}
+		assert!(
+			attempt < ROLLOVER_RETRIES,
+			"the evidence window rolled over in every one of {} attempts",
+			attempt + 1
+		);
+		attempt += 1;
+	};
+
+	// The `retries` case (TRACE_CASES[0]) counts transport resends: not compared here.
+	for (position, calls) in run.segments.iter().enumerate() {
+		let case = TRACE_CASES[position + 1];
+		assert_eq!(
+			render_store_calls(&keys, calls),
+			trace[case],
+			"the evidence store's calls in {case}"
+		);
+	}
+
+	let names: Vec<&str> = run.readback.iter().map(|(name, _)| name.as_str()).collect();
+	assert_covers_matrix("the recording store's readback", &keys, &names);
+	assert_eq!(
+		readback.len(),
+		run.readback.len(),
+		"the committed readback names every matrix key"
+	);
+	for (name, value) in &run.readback {
+		let value = match value {
+			Some(value) => format!("some({value})"),
+			None => "none".to_string(),
+		};
+		assert_eq!(
+			Some(&value),
+			readback.get(name),
+			"the recording store's final value of {name}"
+		);
+	}
+
+	assert_eq!(
+		run.refresh_report, refresh[REFRESH_CASES[0]],
+		"the refresh report"
+	);
+	for (position, digest) in run.results.iter().enumerate() {
+		let case = REFRESH_CASES[position + 1];
+		assert_eq!(digest, &refresh[case], "{case}");
+	}
+}

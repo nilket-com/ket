@@ -31,6 +31,7 @@ pub mod storage;
 pub mod telemetry;
 mod temporal_format;
 mod timestamp;
+mod wendelon_evidence_store;
 pub mod wire;
 
 #[cfg(test)]

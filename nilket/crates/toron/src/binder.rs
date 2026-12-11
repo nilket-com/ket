@@ -80,6 +80,11 @@ use self::aggregate_exchange::*;
 use self::arithmetic::*;
 pub use self::decision_log::OptimizerDecisionLog;
 use self::decision_log::*;
+#[cfg(test)]
+pub(crate) use self::decision_log::{
+	OptimizerDecisionKind, OptimizerDecisionOutcome, OptimizerProbeLinearityConsumer,
+	OptimizerRuntimeVerdictClass, OptimizerRuntimeVerdictKey, OptimizerRuntimeVerdictProvenance,
+};
 pub use self::explain::bind_with_explain_summary;
 pub use self::explain::bind_with_local_join_admissions;
 use self::explain::*;
@@ -89,6 +94,8 @@ pub(crate) use self::generated::bind_generated_relation_for_authoring;
 use self::generated::require_certificate_describes_bound_source;
 pub(crate) use self::join::JoinStrategyDecisionReason;
 pub use self::join::LocalHashJoinAdmission;
+#[cfg(test)]
+pub(crate) use self::join::ProbeLinearityFence;
 pub use self::join::join_schema;
 use self::join::*;
 pub use self::join_order::SoftMarginLadderStep;
@@ -96,7 +103,11 @@ use self::join_order::*;
 use self::outer_count_preaggregation::*;
 use self::outer_join_demotion::*;
 use self::pushdown::*;
-pub use self::runtime_evidence::{DurableEvidenceBinding, OptimizerRuntimeEvidence};
+pub use self::runtime_evidence::{
+	EvidenceStore, EvidenceStoreBinding, EvidenceStoreError, OptimizerRuntimeEvidence,
+};
+#[cfg(test)]
+pub(crate) use self::runtime_evidence::{OptimizerEvidenceMode, OptimizerEvidenceState};
 pub(crate) use self::runtime_evidence::{
 	OptimizerEvidenceStatusSnapshot, OptimizerReceiptGateSnapshot, OptimizerRuntimeDecisionRecorder,
 };
@@ -106,6 +117,7 @@ use self::set_ops::{
 	all_output_columns_program, bind_union, distinct_input_unsupported_message,
 	normalize_set_op_arm, repeat_count_column, repeat_output_schema, set_op_output_schema,
 };
+pub use crate::wendelon_evidence_store::DurableEvidenceBinding;
 
 pub const TABLE_WRITE_MAX_ROWS: usize = 65_536;
 const DEFAULT_AUTO_JOIN_PARTITION_COUNT: u32 = 4;

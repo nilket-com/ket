@@ -1922,7 +1922,8 @@ pub(crate) fn adr207_uses_counter_facade_and_never_retries_ambiguous_delta() {
 	assert!(runtime_evidence.contains(".counter_fetch_add("));
 	assert!(runtime_evidence.contains(".counter_read("));
 	assert_eq!(flush.matches("counter_fetch_add").count(), 1);
-	assert!(flush.contains("COUNTER_REPLICATION_UNSUPPORTED"));
+	assert!(flush.contains("EvidenceStoreError::ReplicationUnsupported"));
+	assert_adapter_selects_replication_unsupported_by_status();
 	assert!(flush.contains("drop_ambiguous_in_flight"));
 	assert!(!drop_ambiguous.contains("counter_fetch_add"));
 	assert!(unsupported.contains("ReplicationUnsupported"));
@@ -2359,11 +2360,28 @@ pub(crate) fn adr207_replication_unsupported_latches_degraded() {
 	let flush = first_block(&runtime_evidence, "pub(crate) async fn flush_keys");
 	let unsupported = first_block(&runtime_evidence, "fn latch_replication_unsupported");
 
-	assert!(flush.contains("COUNTER_REPLICATION_UNSUPPORTED"));
+	assert!(flush.contains("EvidenceStoreError::ReplicationUnsupported"));
+	assert_adapter_selects_replication_unsupported_by_status();
 	assert!(unsupported.contains("replication_unsupported = true"));
 	assert!(unsupported.contains("circuit_open = true"));
 	assert!(unsupported.contains("OptimizerEvidenceMode::Degraded"));
 	assert!(unsupported.contains("OptimizerEvidenceState::ReplicationUnsupported"));
+}
+
+/// The Wendelon status that selects the replication-unsupported latch is matched in the
+/// evidence store adapter, which classifies it for the flushes.
+fn assert_adapter_selects_replication_unsupported_by_status() {
+	let adapter = source("src/wendelon_evidence_store.rs");
+	let classify = first_block(&adapter, "fn classify_counter_add_error");
+	let classify = classify.split_whitespace().collect::<Vec<_>>().join(" ");
+	assert!(
+		classify.contains(
+			"ClientError::WriteFailed { status } if status == \
+			 WriteStatus::COUNTER_REPLICATION_UNSUPPORTED => { \
+			 EvidenceStoreError::ReplicationUnsupported {"
+		),
+		"the adapter must classify COUNTER_REPLICATION_UNSUPPORTED as ReplicationUnsupported:\n{classify}"
+	);
 }
 
 #[test]

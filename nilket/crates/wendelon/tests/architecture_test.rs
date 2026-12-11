@@ -9172,9 +9172,14 @@ fn adr075_counter_surface_is_brand_clean_no_v1_suffix() {
 fn adr075_no_toron_production_change() {
 	// Retargeted after Toron ADR 207: runtime evidence is the one promoted
 	// consumer of the counter-add surface. ADR 075 still forbids incidental Toron
-	// production drift outside that named later-ADR integration.
+	// production drift outside that named later-ADR integration. Toron ADR 0750
+	// moves the client call behind EvidenceStore into Toron's Wendelon adapter;
+	// runtime_evidence.rs keeps the name as the store's method.
 	let toron_src = workspace_root().join("crates/toron/src");
-	let allowed = ["crates/toron/src/binder/runtime_evidence.rs"];
+	let allowed = [
+		"crates/toron/src/binder/runtime_evidence.rs",
+		"crates/toron/src/wendelon_evidence_store.rs",
+	];
 	let mut offenders = Vec::new();
 	walk_dir(&toron_src, &mut |path| {
 		if path.extension().and_then(|e| e.to_str()) == Some("rs") {
