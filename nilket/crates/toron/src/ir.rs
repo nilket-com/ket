@@ -4,11 +4,11 @@ use std::fmt;
 use crate::catalog::TableRef;
 pub use crate::distributed::identity::{QueryId, StageId};
 use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
-use serde::{Deserialize, Serialize};
-use wendelon_client::{
+use nilket_primitives::integration::compute::{
 	LOGICAL_TYPE_RESERVED_STATIC_MAX_ID, LogicalTypeDefinition, LogicalTypePhysical,
 	LogicalTypeRefinementPredicate, LogicalTypeUnit,
 };
+use serde::{Deserialize, Serialize};
 
 #[path = "ir/execution.rs"]
 pub mod execution;

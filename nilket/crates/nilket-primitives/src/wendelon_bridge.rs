@@ -93,3 +93,8 @@ pub fn pad_to_alignment(alignment: usize, len: usize) -> usize {
 pub fn hll_register_count(precision: u8) -> std::io::Result<usize> {
 	crate::storage::stats::hll_register_count(precision)
 }
+
+/// The contract-name check SchemaUpdateEnvelope's validation applies.
+pub fn validate_contract_name(label: &str, value: &str) -> std::io::Result<()> {
+	crate::integration::compute::validate_contract_name(label, value)
+}

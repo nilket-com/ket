@@ -19,7 +19,8 @@ const BORROW_SINGLE_UTF8_GROUP_KEY_ENV: &str = "TORON_TPCH_BORROW_SINGLE_UTF8_GR
 const PRIMITIVE_INT64_COUNT_ENV: &str = "TORON_EXEC_PRIMITIVE_INT64_COUNT";
 const GROUPED_FOLD_RECEIPT_PATH_ENV: &str = "TORON_GROUPED_FOLD_RECEIPT_PATH";
 pub(in crate::exec) const MAX_QUANTILE_STATES_PER_EXECUTION: usize = 1_024;
-pub(in crate::exec) const QUANTILE_K: wendelon::schema::KllK = wendelon::schema::KllK::new(800);
+pub(in crate::exec) const QUANTILE_K: nilket_primitives::schema::KllK =
+	nilket_primitives::schema::KllK::new(800);
 
 #[derive(Default)]
 struct GroupedFoldReceipt {
@@ -3108,7 +3109,7 @@ impl QuantileInputType {
 	}
 
 	fn type_tag(self) -> u8 {
-		use wendelon::schema::optimizer_facts::{
+		use nilket_primitives::schema::optimizer_facts::{
 			ARROW_STATS_TAG_FLOAT32, ARROW_STATS_TAG_FLOAT64, ARROW_STATS_TAG_INT32,
 			ARROW_STATS_TAG_INT64,
 		};
@@ -3622,7 +3623,7 @@ fn update_quantile_state(
 	if !quantile.owner || array.is_null(row) {
 		return Ok(());
 	}
-	use wendelon::schema::optimizer_facts::{
+	use nilket_primitives::schema::optimizer_facts::{
 		encode_float32_optimizer_fact_scalar, encode_float64_optimizer_fact_scalar,
 		encode_signed_optimizer_fact_scalar,
 	};
@@ -3700,7 +3701,7 @@ fn finalize_quantile_state(state: &AggState) -> Result<Option<f64>, ExecutionErr
 	let Some(encoded) = encoded else {
 		return Ok(None);
 	};
-	use wendelon::schema::optimizer_facts::{
+	use nilket_primitives::schema::optimizer_facts::{
 		decode_float32_optimizer_fact_scalar, decode_float64_optimizer_fact_scalar,
 		decode_signed_optimizer_fact_scalar,
 	};
@@ -5305,7 +5306,7 @@ mod tests {
 		let AggState::Quantile(quantile) = &states[0] else {
 			panic!("global quantile must use the canonical sketch state");
 		};
-		let wendelon::schema::aggregate::AggregateState::Kll {
+		let nilket_primitives::schema::aggregate::AggregateState::Kll {
 			seed: state_seed, ..
 		} = quantile
 			.sketch

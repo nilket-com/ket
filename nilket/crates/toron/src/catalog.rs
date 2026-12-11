@@ -17,18 +17,19 @@ use crate::ir::{
 	LogicalTypeSpec, ScalarLiteralKey, TableId, decode_column_logical_type_with_resolver,
 };
 use crate::storage::TenantId;
-use wendelon::integration::compute::SchemaIntentId;
-use wendelon::schema::{
-	LocalityPolicy, MultiRowLayoutDescriptor, PhysicalDescriptorFingerprint, PrimaryKeyDescriptor,
-	RecordLayoutPolicy, RowIdentityPolicy, SchemaEvolutionPolicy, TableObjectId,
+use nilket_primitives::integration::compute::{
+	DropOperationId, LogicalTypeDefinition, SchemaGeneration, SchemaIntentId,
+};
+use nilket_primitives::schema::{
+	LocalityPolicy, MultiRowLayoutDescriptor, NdvFact as StorageNdvFact,
+	PhysicalDescriptorFingerprint, PrimaryKeyDescriptor, RecordLayoutPolicy, RowIdentityPolicy,
+	SchemaEvolutionPolicy, TableObjectId, TableOptimizerFacts as StorageTableOptimizerFacts,
 	TableSchemaDescriptor, TenantId as WendelonTenantId,
 };
 use wendelon_client::{
 	Client, ClientError, CtasExpectedBinding, CtasIntentFingerprint, CtasOperationId,
 	CtasSagaEntry, CtasSagaMutation, CtasSagaPhase, CtasSagaResponse, CtasTerminalCause,
-	DropOperationId, LogicalTypeDefinition, NdvFact as StorageNdvFact, SchemaGeneration,
-	SchemaUpdateReceipt, TableOptimizerFacts as StorageTableOptimizerFacts,
-	TableSchemaUpdateRequest,
+	SchemaUpdateReceipt, TableSchemaUpdateRequest,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -245,7 +246,7 @@ pub struct DescriptorOptimizerFacts {
 impl DescriptorOptimizerFacts {
 	pub fn for_descriptor(
 		self,
-		descriptor: &wendelon_client::TableSchemaDescriptor,
+		descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 	) -> TableOptimizerFacts {
 		if self.schema_generation != descriptor.schema_generation
 			|| self.physical_descriptor_fingerprint != descriptor.physical_descriptor_fingerprint
@@ -281,7 +282,7 @@ impl DescriptorOptimizerFacts {
 
 pub(crate) fn descriptor_optimizer_facts_from_storage(
 	facts: StorageTableOptimizerFacts,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> Option<DescriptorOptimizerFacts> {
 	if facts.table_object_id != descriptor.table_object_id {
 		return None;
@@ -358,8 +359,8 @@ fn distinct_count_from_storage(distinct: StorageNdvFact) -> DistinctCountFact {
 }
 
 fn descriptor_column_range_distributions_from_storage(
-	column_range_distributions: Vec<wendelon_client::ColumnRangeDistributionFact>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	column_range_distributions: Vec<nilket_primitives::schema::ColumnRangeDistributionFact>,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> Vec<DescriptorColumnRangeDistributionFact> {
 	let Ok(schema) = descriptor.arrow_schema() else {
 		return Vec::new();
@@ -397,9 +398,9 @@ fn descriptor_column_range_distributions_from_storage(
 }
 
 fn descriptor_column_heavy_hitters_from_storage(
-	column_heavy_hitters: Vec<wendelon_client::ColumnHeavyHitterFact>,
+	column_heavy_hitters: Vec<nilket_primitives::schema::ColumnHeavyHitterFact>,
 	row_upper_bound: Option<u64>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> Vec<DescriptorColumnHeavyHitterFact> {
 	let column_count = descriptor
 		.arrow_schema()
@@ -442,9 +443,9 @@ fn descriptor_column_heavy_hitters_from_storage(
 }
 
 fn descriptor_column_group_top_k_from_storage(
-	column_group_top_k: Vec<wendelon_client::ColumnGroupTopKFact>,
+	column_group_top_k: Vec<nilket_primitives::schema::ColumnGroupTopKFact>,
 	row_upper_bound: Option<u64>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> Vec<DescriptorColumnGroupTopKFact> {
 	let Ok(schema) = descriptor.arrow_schema() else {
 		return Vec::new();
@@ -515,8 +516,8 @@ fn descriptor_column_group_top_k_from_storage(
 }
 
 fn descriptor_column_group_ndv_from_storage(
-	column_group_ndv: Vec<wendelon_client::ColumnGroupNdvFact>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	column_group_ndv: Vec<nilket_primitives::schema::ColumnGroupNdvFact>,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> Vec<DescriptorColumnGroupNdvFact> {
 	let Ok(schema) = descriptor.arrow_schema() else {
 		return Vec::new();
@@ -551,55 +552,57 @@ fn descriptor_column_group_ndv_from_storage(
 
 fn scalar_literal_key_from_storage_fact(tag: u8, bytes: &[u8]) -> Option<ScalarLiteralKey> {
 	match tag {
-		wendelon_client::ARROW_STATS_TAG_BOOLEAN => match bytes {
+		nilket_primitives::schema::ARROW_STATS_TAG_BOOLEAN => match bytes {
 			[0] => Some(ScalarLiteralKey::Boolean(false)),
 			[1] => Some(ScalarLiteralKey::Boolean(true)),
 			_ => None,
 		},
-		wendelon_client::ARROW_STATS_TAG_INT32 => {
-			let value = wendelon_client::decode_signed_optimizer_fact_scalar(bytes)?;
+		nilket_primitives::schema::ARROW_STATS_TAG_INT32 => {
+			let value = nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)?;
 			Some(ScalarLiteralKey::Int32(i32::try_from(value).ok()?))
 		}
-		wendelon_client::ARROW_STATS_TAG_INT64 => Some(ScalarLiteralKey::Int64(
-			wendelon_client::decode_signed_optimizer_fact_scalar(bytes)?,
+		nilket_primitives::schema::ARROW_STATS_TAG_INT64 => Some(ScalarLiteralKey::Int64(
+			nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)?,
 		)),
-		wendelon_client::ARROW_STATS_TAG_DATE32 => {
-			let value = wendelon_client::decode_signed_optimizer_fact_scalar(bytes)?;
+		nilket_primitives::schema::ARROW_STATS_TAG_DATE32 => {
+			let value = nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)?;
 			Some(ScalarLiteralKey::Date32(i32::try_from(value).ok()?))
 		}
-		wendelon_client::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND => {
+		nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND => {
 			Some(ScalarLiteralKey::Timestamp(
 				TimeUnit::Millisecond,
-				wendelon_client::decode_signed_optimizer_fact_scalar(bytes)?,
+				nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)?,
 			))
 		}
-		wendelon_client::ARROW_STATS_TAG_TIMESTAMP_MICROSECOND => {
+		nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_MICROSECOND => {
 			Some(ScalarLiteralKey::Timestamp(
 				TimeUnit::Microsecond,
-				wendelon_client::decode_signed_optimizer_fact_scalar(bytes)?,
+				nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)?,
 			))
 		}
-		wendelon_client::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND => Some(ScalarLiteralKey::Timestamp(
-			TimeUnit::Nanosecond,
-			wendelon_client::decode_signed_optimizer_fact_scalar(bytes)?,
-		)),
-		wendelon_client::ARROW_STATS_TAG_FLOAT32 => {
-			let value = wendelon_client::decode_float32_optimizer_fact_scalar(bytes)?;
+		nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND => {
+			Some(ScalarLiteralKey::Timestamp(
+				TimeUnit::Nanosecond,
+				nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)?,
+			))
+		}
+		nilket_primitives::schema::ARROW_STATS_TAG_FLOAT32 => {
+			let value = nilket_primitives::schema::decode_float32_optimizer_fact_scalar(bytes)?;
 			if !value.is_finite() {
 				return None;
 			}
 			let value = if value == 0.0 { 0.0 } else { value };
 			Some(ScalarLiteralKey::Float32(value.to_bits()))
 		}
-		wendelon_client::ARROW_STATS_TAG_FLOAT64 => {
-			let value = wendelon_client::decode_float64_optimizer_fact_scalar(bytes)?;
+		nilket_primitives::schema::ARROW_STATS_TAG_FLOAT64 => {
+			let value = nilket_primitives::schema::decode_float64_optimizer_fact_scalar(bytes)?;
 			if !value.is_finite() {
 				return None;
 			}
 			let value = if value == 0.0 { 0.0 } else { value };
 			Some(ScalarLiteralKey::Float64(value.to_bits()))
 		}
-		wendelon_client::ARROW_STATS_TAG_UTF8 => Some(ScalarLiteralKey::Utf8(
+		nilket_primitives::schema::ARROW_STATS_TAG_UTF8 => Some(ScalarLiteralKey::Utf8(
 			String::from_utf8(bytes.to_vec()).ok()?,
 		)),
 		_ => None,
@@ -608,23 +611,23 @@ fn scalar_literal_key_from_storage_fact(tag: u8, bytes: &[u8]) -> Option<ScalarL
 
 fn storage_fact_tag_matches_data_type(tag: u8, data_type: &DataType) -> bool {
 	match (tag, data_type) {
-		(wendelon_client::ARROW_STATS_TAG_BOOLEAN, DataType::Boolean)
-		| (wendelon_client::ARROW_STATS_TAG_INT32, DataType::Int32)
-		| (wendelon_client::ARROW_STATS_TAG_INT64, DataType::Int64)
-		| (wendelon_client::ARROW_STATS_TAG_DATE32, DataType::Date32)
-		| (wendelon_client::ARROW_STATS_TAG_FLOAT32, DataType::Float32)
-		| (wendelon_client::ARROW_STATS_TAG_FLOAT64, DataType::Float64)
-		| (wendelon_client::ARROW_STATS_TAG_UTF8, DataType::Utf8) => true,
+		(nilket_primitives::schema::ARROW_STATS_TAG_BOOLEAN, DataType::Boolean)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_INT32, DataType::Int32)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_INT64, DataType::Int64)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_DATE32, DataType::Date32)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_FLOAT32, DataType::Float32)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_FLOAT64, DataType::Float64)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_UTF8, DataType::Utf8) => true,
 		(
-			wendelon_client::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND,
+			nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND,
 			DataType::Timestamp(TimeUnit::Millisecond, Some(timezone)),
 		)
 		| (
-			wendelon_client::ARROW_STATS_TAG_TIMESTAMP_MICROSECOND,
+			nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_MICROSECOND,
 			DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
 		)
 		| (
-			wendelon_client::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND,
+			nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND,
 			DataType::Timestamp(TimeUnit::Nanosecond, Some(timezone)),
 		) => timezone.as_ref() == "UTC",
 		_ => false,
@@ -649,7 +652,7 @@ fn scalar_literal_key_matches_data_type(key: &ScalarLiteralKey, data_type: &Data
 
 fn descriptor_column_ndv(
 	column_ndv: Vec<DescriptorColumnNdvFact>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> BTreeMap<ColumnOrdinal, DistinctCountFact> {
 	let column_count = descriptor
 		.arrow_schema()
@@ -665,7 +668,7 @@ fn descriptor_column_ndv(
 
 fn descriptor_column_range(
 	column_range: Vec<DescriptorColumnRangeFact>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> BTreeMap<ColumnOrdinal, RangeFact> {
 	let column_count = descriptor
 		.arrow_schema()
@@ -680,7 +683,7 @@ fn descriptor_column_range(
 
 fn descriptor_column_range_distributions(
 	column_range_distributions: Vec<DescriptorColumnRangeDistributionFact>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> BTreeMap<ColumnOrdinal, ColumnRangeDistributionFact> {
 	let Ok(schema) = descriptor.arrow_schema() else {
 		return BTreeMap::new();
@@ -702,21 +705,21 @@ fn descriptor_column_range_distributions(
 
 fn range_distribution_tag_matches_data_type(tag: u8, data_type: &DataType) -> bool {
 	match (tag, data_type) {
-		(wendelon_client::ARROW_STATS_TAG_INT32, DataType::Int32)
-		| (wendelon_client::ARROW_STATS_TAG_INT64, DataType::Int64)
-		| (wendelon_client::ARROW_STATS_TAG_DATE32, DataType::Date32)
-		| (wendelon_client::ARROW_STATS_TAG_FLOAT32, DataType::Float32)
-		| (wendelon_client::ARROW_STATS_TAG_FLOAT64, DataType::Float64) => true,
+		(nilket_primitives::schema::ARROW_STATS_TAG_INT32, DataType::Int32)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_INT64, DataType::Int64)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_DATE32, DataType::Date32)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_FLOAT32, DataType::Float32)
+		| (nilket_primitives::schema::ARROW_STATS_TAG_FLOAT64, DataType::Float64) => true,
 		(
-			wendelon_client::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND,
+			nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND,
 			DataType::Timestamp(TimeUnit::Millisecond, Some(timezone)),
 		)
 		| (
-			wendelon_client::ARROW_STATS_TAG_TIMESTAMP_MICROSECOND,
+			nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_MICROSECOND,
 			DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
 		)
 		| (
-			wendelon_client::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND,
+			nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND,
 			DataType::Timestamp(TimeUnit::Nanosecond, Some(timezone)),
 		) => timezone.as_ref() == "UTC",
 		_ => false,
@@ -764,38 +767,38 @@ enum RangeDistributionScalar {
 
 fn decode_range_distribution_scalar(tag: u8, bytes: &[u8]) -> Option<RangeDistributionScalar> {
 	match tag {
-		wendelon_client::ARROW_STATS_TAG_INT32 if bytes.len() == 4 => {
-			wendelon_client::decode_signed_optimizer_fact_scalar(bytes)
+		nilket_primitives::schema::ARROW_STATS_TAG_INT32 if bytes.len() == 4 => {
+			nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)
 				.map(i128::from)
 				.map(RangeDistributionScalar::Integral)
 		}
-		wendelon_client::ARROW_STATS_TAG_INT64 if bytes.len() == 8 => {
-			wendelon_client::decode_signed_optimizer_fact_scalar(bytes)
+		nilket_primitives::schema::ARROW_STATS_TAG_INT64 if bytes.len() == 8 => {
+			nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)
 				.map(i128::from)
 				.map(RangeDistributionScalar::Integral)
 		}
-		wendelon_client::ARROW_STATS_TAG_DATE32 if bytes.len() == 4 => {
-			wendelon_client::decode_signed_optimizer_fact_scalar(bytes)
+		nilket_primitives::schema::ARROW_STATS_TAG_DATE32 if bytes.len() == 4 => {
+			nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)
 				.map(i128::from)
 				.map(RangeDistributionScalar::Integral)
 		}
-		wendelon_client::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND
-		| wendelon_client::ARROW_STATS_TAG_TIMESTAMP_MICROSECOND
-		| wendelon_client::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND
+		nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND
+		| nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_MICROSECOND
+		| nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND
 			if bytes.len() == 8 =>
 		{
-			wendelon_client::decode_signed_optimizer_fact_scalar(bytes)
+			nilket_primitives::schema::decode_signed_optimizer_fact_scalar(bytes)
 				.map(i128::from)
 				.map(RangeDistributionScalar::Integral)
 		}
-		wendelon_client::ARROW_STATS_TAG_FLOAT32 if bytes.len() == 4 => {
-			let value = wendelon_client::decode_float32_optimizer_fact_scalar(bytes)?;
+		nilket_primitives::schema::ARROW_STATS_TAG_FLOAT32 if bytes.len() == 4 => {
+			let value = nilket_primitives::schema::decode_float32_optimizer_fact_scalar(bytes)?;
 			value
 				.is_finite()
 				.then_some(RangeDistributionScalar::Real(f64::from(value)))
 		}
-		wendelon_client::ARROW_STATS_TAG_FLOAT64 if bytes.len() == 8 => {
-			let value = wendelon_client::decode_float64_optimizer_fact_scalar(bytes)?;
+		nilket_primitives::schema::ARROW_STATS_TAG_FLOAT64 if bytes.len() == 8 => {
+			let value = nilket_primitives::schema::decode_float64_optimizer_fact_scalar(bytes)?;
 			value
 				.is_finite()
 				.then_some(RangeDistributionScalar::Real(value))
@@ -806,7 +809,7 @@ fn decode_range_distribution_scalar(tag: u8, bytes: &[u8]) -> Option<RangeDistri
 
 fn descriptor_column_heavy_hitters(
 	column_heavy_hitters: Vec<DescriptorColumnHeavyHitterFact>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> BTreeMap<ColumnOrdinal, ColumnHeavyHitterFact> {
 	let column_count = descriptor
 		.arrow_schema()
@@ -821,7 +824,7 @@ fn descriptor_column_heavy_hitters(
 
 fn descriptor_column_group_top_k(
 	column_group_top_k: Vec<DescriptorColumnGroupTopKFact>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> BTreeMap<Vec<ColumnOrdinal>, ColumnGroupTopKFact> {
 	let Ok(schema) = descriptor.arrow_schema() else {
 		return BTreeMap::new();
@@ -866,7 +869,7 @@ fn descriptor_column_group_top_k(
 
 fn descriptor_column_group_ndv(
 	column_group_ndv: Vec<DescriptorColumnGroupNdvFact>,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> BTreeMap<Vec<ColumnOrdinal>, DistinctCountFact> {
 	let column_count = descriptor
 		.arrow_schema()
@@ -914,14 +917,14 @@ pub struct TableBinding {
 impl TableBinding {
 	pub fn from_descriptor(
 		local_table_id: TableId,
-		descriptor: &wendelon_client::TableSchemaDescriptor,
+		descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 	) -> Result<Self, CatalogError> {
 		Self::from_descriptor_with_optimizer_facts(local_table_id, descriptor, None)
 	}
 
 	pub fn from_descriptor_with_optimizer_facts(
 		local_table_id: TableId,
-		descriptor: &wendelon_client::TableSchemaDescriptor,
+		descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 		optimizer_facts: Option<DescriptorOptimizerFacts>,
 	) -> Result<Self, CatalogError> {
 		Self::from_descriptor_with_logical_types_and_optimizer_facts(
@@ -934,7 +937,7 @@ impl TableBinding {
 
 	pub fn from_descriptor_with_logical_types(
 		local_table_id: TableId,
-		descriptor: &wendelon_client::TableSchemaDescriptor,
+		descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 		logical_types: LogicalTypeResolver<'_>,
 	) -> Result<Self, CatalogError> {
 		Self::from_descriptor_with_logical_types_and_optimizer_facts(
@@ -947,7 +950,7 @@ impl TableBinding {
 
 	pub fn from_descriptor_with_logical_types_and_optimizer_facts(
 		local_table_id: TableId,
-		descriptor: &wendelon_client::TableSchemaDescriptor,
+		descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 		logical_types: LogicalTypeResolver<'_>,
 		optimizer_facts: Option<DescriptorOptimizerFacts>,
 	) -> Result<Self, CatalogError> {
@@ -1153,8 +1156,8 @@ pub struct CtasProvisionRequest {
 	pub schema: SchemaRef,
 	pub row_identity: CreateTableRowIdentity,
 	pub expected_binding: CtasExpectedBinding,
-	pub prior_descriptor: Option<wendelon_client::TableSchemaDescriptor>,
-	pub row_write_id: wendelon::schema::ClientWriteId,
+	pub prior_descriptor: Option<nilket_primitives::schema::TableSchemaDescriptor>,
+	pub row_write_id: nilket_primitives::schema::ClientWriteId,
 	pub owner_epoch: u64,
 	pub observed_now_ms: u64,
 	pub owner_lease_expires_at_ms: u64,
@@ -1198,7 +1201,7 @@ pub trait Catalog: Send + Sync {
 
 	async fn refreshed_table_schema_descriptors(
 		&self,
-	) -> Result<Vec<wendelon_client::TableSchemaDescriptor>, CatalogError> {
+	) -> Result<Vec<nilket_primitives::schema::TableSchemaDescriptor>, CatalogError> {
 		Ok(Vec::new())
 	}
 
@@ -1265,7 +1268,7 @@ pub trait Catalog: Send + Sync {
 	fn descriptor_for_ctas_binding(
 		&self,
 		_binding: &TableBinding,
-	) -> Result<wendelon_client::TableSchemaDescriptor, CatalogError> {
+	) -> Result<nilket_primitives::schema::TableSchemaDescriptor, CatalogError> {
 		Err(CatalogError::AdminFailed {
 			message: "CTAS descriptor capture requires a saga-capable catalog".to_string(),
 		})
@@ -1420,20 +1423,20 @@ trait DescriptorSyncClient: Send + Sync {
 		tenant_id: WendelonTenantId,
 		namespace: &str,
 		table_name: &str,
-	) -> Result<Option<wendelon_client::TableSchemaDescriptor>, ClientError>;
+	) -> Result<Option<nilket_primitives::schema::TableSchemaDescriptor>, ClientError>;
 
 	async fn get_table_optimizer_facts(
 		&self,
 		tenant_id: WendelonTenantId,
 		namespace: &str,
 		table_name: &str,
-		descriptor: &wendelon_client::TableSchemaDescriptor,
-	) -> Result<Option<wendelon_client::TableOptimizerFacts>, ClientError>;
+		descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
+	) -> Result<Option<nilket_primitives::schema::TableOptimizerFacts>, ClientError>;
 
 	async fn list_table_schema_descriptors(
 		&self,
 		tenant_id: WendelonTenantId,
-	) -> Result<Vec<wendelon_client::TableSchemaDescriptor>, ClientError>;
+	) -> Result<Vec<nilket_primitives::schema::TableSchemaDescriptor>, ClientError>;
 }
 
 #[async_trait::async_trait]
@@ -1450,7 +1453,7 @@ impl DescriptorSyncClient for Client {
 		tenant_id: WendelonTenantId,
 		namespace: &str,
 		table_name: &str,
-	) -> Result<Option<wendelon_client::TableSchemaDescriptor>, ClientError> {
+	) -> Result<Option<nilket_primitives::schema::TableSchemaDescriptor>, ClientError> {
 		Client::get_table_schema_descriptor(self, tenant_id, namespace, table_name).await
 	}
 
@@ -1459,15 +1462,15 @@ impl DescriptorSyncClient for Client {
 		tenant_id: WendelonTenantId,
 		namespace: &str,
 		table_name: &str,
-		descriptor: &wendelon_client::TableSchemaDescriptor,
-	) -> Result<Option<wendelon_client::TableOptimizerFacts>, ClientError> {
+		descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
+	) -> Result<Option<nilket_primitives::schema::TableOptimizerFacts>, ClientError> {
 		Client::get_table_optimizer_facts(self, tenant_id, namespace, table_name, descriptor).await
 	}
 
 	async fn list_table_schema_descriptors(
 		&self,
 		tenant_id: WendelonTenantId,
-	) -> Result<Vec<wendelon_client::TableSchemaDescriptor>, ClientError> {
+	) -> Result<Vec<nilket_primitives::schema::TableSchemaDescriptor>, ClientError> {
 		self.inner()
 			.list_table_schema_descriptors(tenant_id)
 			.await
@@ -1563,11 +1566,17 @@ pub struct MockCatalog {
 struct MockCatalogInner {
 	by_ref: HashMap<(TenantId, TableRef), TableId>,
 	by_id: HashMap<(TenantId, TableId), TableBinding>,
-	descriptors: HashMap<(TenantId, TableId), wendelon_client::TableSchemaDescriptor>,
-	provisional:
-		HashMap<(TenantId, TableId), (TableBinding, wendelon_client::TableSchemaDescriptor)>,
+	descriptors: HashMap<(TenantId, TableId), nilket_primitives::schema::TableSchemaDescriptor>,
+	provisional: HashMap<
+		(TenantId, TableId),
+		(
+			TableBinding,
+			nilket_primitives::schema::TableSchemaDescriptor,
+		),
+	>,
 	ctas_sagas: HashMap<(TenantId, CtasOperationId), CtasSagaEntry>,
-	materialization_certificates: HashMap<(TenantId, wendelon_client::TableObjectId), Vec<u8>>,
+	materialization_certificates:
+		HashMap<(TenantId, nilket_primitives::schema::TableObjectId), Vec<u8>>,
 	logical_types: HashMap<TenantId, LogicalTypeRegistry>,
 	next_table_id: u64,
 }
@@ -1616,7 +1625,7 @@ impl MockCatalog {
 	pub fn register_descriptor(
 		&mut self,
 		local_table_id: TableId,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 	) -> Result<(), CatalogError> {
 		self.register_descriptor_for_tenant(self.tenant_id, local_table_id, descriptor)
 	}
@@ -1625,7 +1634,7 @@ impl MockCatalog {
 		&mut self,
 		tenant_id: TenantId,
 		local_table_id: TableId,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 	) -> Result<(), CatalogError> {
 		let table_ref = TableRef::with_schema(&descriptor.namespace, &descriptor.table_name);
 		let unqualified_ref = TableRef::new(&descriptor.table_name);
@@ -1740,7 +1749,7 @@ impl MockCatalog {
 	pub fn register_logical_type_for_tenant(
 		&self,
 		tenant_id: TenantId,
-		definition: wendelon_client::LogicalTypeDefinition,
+		definition: nilket_primitives::integration::compute::LogicalTypeDefinition,
 	) -> Result<(), CatalogError> {
 		let mut inner = self.inner.write().expect("MockCatalog lock poisoned");
 		inner
@@ -1826,7 +1835,7 @@ impl Catalog for MockCatalog {
 
 	async fn refreshed_table_schema_descriptors(
 		&self,
-	) -> Result<Vec<wendelon_client::TableSchemaDescriptor>, CatalogError> {
+	) -> Result<Vec<nilket_primitives::schema::TableSchemaDescriptor>, CatalogError> {
 		let inner = self.inner.read().expect("MockCatalog lock poisoned");
 		Ok(sorted_descriptors_for_tenant(
 			inner
@@ -2218,7 +2227,7 @@ impl Catalog for MockCatalog {
 	fn descriptor_for_ctas_binding(
 		&self,
 		binding: &TableBinding,
-	) -> Result<wendelon_client::TableSchemaDescriptor, CatalogError> {
+	) -> Result<nilket_primitives::schema::TableSchemaDescriptor, CatalogError> {
 		self.inner
 			.read()
 			.expect("MockCatalog lock poisoned")
@@ -2563,9 +2572,14 @@ pub enum FinalizedDropCompletion {
 struct WendelonDescriptorState {
 	by_ref: HashMap<(TenantId, TableRef), TableId>,
 	by_id: HashMap<(TenantId, TableId), TableBinding>,
-	descriptors: HashMap<(TenantId, TableId), wendelon_client::TableSchemaDescriptor>,
-	provisional:
-		HashMap<(TenantId, TableId), (TableBinding, wendelon_client::TableSchemaDescriptor)>,
+	descriptors: HashMap<(TenantId, TableId), nilket_primitives::schema::TableSchemaDescriptor>,
+	provisional: HashMap<
+		(TenantId, TableId),
+		(
+			TableBinding,
+			nilket_primitives::schema::TableSchemaDescriptor,
+		),
+	>,
 	logical_types: HashMap<TenantId, LogicalTypeRegistry>,
 	next_table_id: u64,
 }
@@ -2585,14 +2599,18 @@ impl Default for WendelonDescriptorState {
 
 impl WendelonDescriptorRegistry {
 	pub fn from_descriptors(
-		descriptors: impl IntoIterator<Item = (TableId, wendelon_client::TableSchemaDescriptor)>,
+		descriptors: impl IntoIterator<
+			Item = (TableId, nilket_primitives::schema::TableSchemaDescriptor),
+		>,
 	) -> Result<Self, CatalogError> {
 		Self::from_descriptors_for_tenant(TenantId(1), descriptors)
 	}
 
 	pub fn from_descriptors_for_tenant(
 		tenant_id: TenantId,
-		descriptors: impl IntoIterator<Item = (TableId, wendelon_client::TableSchemaDescriptor)>,
+		descriptors: impl IntoIterator<
+			Item = (TableId, nilket_primitives::schema::TableSchemaDescriptor),
+		>,
 	) -> Result<Self, CatalogError> {
 		Self::from_descriptors_for_tenant_with_facts(
 			tenant_id,
@@ -2607,7 +2625,7 @@ impl WendelonDescriptorRegistry {
 		descriptors: impl IntoIterator<
 			Item = (
 				TableId,
-				wendelon_client::TableSchemaDescriptor,
+				nilket_primitives::schema::TableSchemaDescriptor,
 				Option<DescriptorOptimizerFacts>,
 			),
 		>,
@@ -2626,7 +2644,11 @@ impl WendelonDescriptorRegistry {
 
 	pub fn from_tenant_descriptors(
 		descriptors: impl IntoIterator<
-			Item = (TenantId, TableId, wendelon_client::TableSchemaDescriptor),
+			Item = (
+				TenantId,
+				TableId,
+				nilket_primitives::schema::TableSchemaDescriptor,
+			),
 		>,
 	) -> Result<Self, CatalogError> {
 		Self::from_tenant_descriptors_with_facts(
@@ -2641,7 +2663,7 @@ impl WendelonDescriptorRegistry {
 			Item = (
 				TenantId,
 				TableId,
-				wendelon_client::TableSchemaDescriptor,
+				nilket_primitives::schema::TableSchemaDescriptor,
 				Option<DescriptorOptimizerFacts>,
 			),
 		>,
@@ -2709,7 +2731,7 @@ impl WendelonDescriptorRegistry {
 		&self,
 		tenant_id: TenantId,
 		table_id: TableId,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 	) -> Result<(), CatalogError> {
 		self.register_descriptor_for_tenant_with_facts(tenant_id, table_id, descriptor, None)
 	}
@@ -2718,7 +2740,7 @@ impl WendelonDescriptorRegistry {
 		&self,
 		tenant_id: TenantId,
 		table_id: TableId,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 		optimizer_facts: Option<DescriptorOptimizerFacts>,
 	) -> Result<(), CatalogError> {
 		let table_ref = TableRef::with_schema(&descriptor.namespace, &descriptor.table_name);
@@ -2753,7 +2775,7 @@ impl WendelonDescriptorRegistry {
 		&self,
 		tenant_id: TenantId,
 		requested: &TableRef,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 	) -> Result<TableBinding, CatalogError> {
 		self.sync_descriptor_for_tenant_with_facts(tenant_id, requested, descriptor, None)
 	}
@@ -2762,7 +2784,7 @@ impl WendelonDescriptorRegistry {
 		&self,
 		tenant_id: TenantId,
 		requested: &TableRef,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 		optimizer_facts: Option<DescriptorOptimizerFacts>,
 	) -> Result<TableBinding, CatalogError> {
 		let table_ref = canonical_table_ref(requested);
@@ -2854,7 +2876,7 @@ impl WendelonDescriptorRegistry {
 	pub fn sync_latest_descriptor_for_tenant(
 		&self,
 		tenant_id: TenantId,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 	) -> Result<TableBinding, CatalogError> {
 		self.sync_latest_descriptor_for_tenant_with_facts(tenant_id, descriptor, None)
 	}
@@ -2862,7 +2884,7 @@ impl WendelonDescriptorRegistry {
 	pub fn sync_latest_descriptor_for_tenant_with_facts(
 		&self,
 		tenant_id: TenantId,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 		optimizer_facts: Option<DescriptorOptimizerFacts>,
 	) -> Result<TableBinding, CatalogError> {
 		let table_ref = TableRef::with_schema(&descriptor.namespace, &descriptor.table_name);
@@ -3080,7 +3102,7 @@ impl WendelonDescriptorRegistry {
 		&self,
 		tenant_id: TenantId,
 		table: TableId,
-	) -> Result<wendelon_client::TableSchemaDescriptor, StorageError> {
+	) -> Result<nilket_primitives::schema::TableSchemaDescriptor, StorageError> {
 		let state = self
 			.inner
 			.read()
@@ -3101,7 +3123,7 @@ impl WendelonDescriptorRegistry {
 	pub fn descriptor_snapshot_for_tenant(
 		&self,
 		tenant_id: TenantId,
-	) -> Vec<wendelon_client::TableSchemaDescriptor> {
+	) -> Vec<nilket_primitives::schema::TableSchemaDescriptor> {
 		let state = self
 			.inner
 			.read()
@@ -3149,7 +3171,7 @@ impl WendelonDescriptorRegistry {
 	fn install_ctas_provisional(
 		&self,
 		tenant_id: TenantId,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 	) -> Result<TableBinding, CatalogError> {
 		if let Ok(binding) = self.resolve_ctas_object(tenant_id, descriptor.table_object_id) {
 			return Ok(binding);
@@ -3228,7 +3250,7 @@ impl WendelonDescriptorRegistry {
 	fn install_ctas_retired(
 		&self,
 		tenant_id: TenantId,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 	) -> Result<TableBinding, CatalogError> {
 		if let Ok(binding) = self.resolve_ctas_object(tenant_id, descriptor.table_object_id) {
 			return Ok(binding);
@@ -3291,7 +3313,7 @@ impl WendelonDescriptorRegistry {
 		tenant_id: TenantId,
 		name: TableRef,
 		binding: TableBinding,
-		descriptor: wendelon_client::TableSchemaDescriptor,
+		descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 	) -> Result<(), CatalogError> {
 		let mut state = self
 			.inner
@@ -3415,7 +3437,7 @@ fn insert_wendelon_descriptor_locked(
 	unqualified_ref: Option<TableRef>,
 	table_id: TableId,
 	binding: TableBinding,
-	descriptor: wendelon_client::TableSchemaDescriptor,
+	descriptor: nilket_primitives::schema::TableSchemaDescriptor,
 ) -> Result<(), CatalogError> {
 	if state.by_ref.contains_key(&(tenant_id, table_ref.clone()))
 		|| state.by_id.contains_key(&(tenant_id, table_id))
@@ -3476,7 +3498,9 @@ fn default_descriptor_sync_flights() -> Arc<DescriptorSyncFlights> {
 
 impl WendelonCatalog {
 	pub fn from_descriptors(
-		descriptors: impl IntoIterator<Item = (TableId, wendelon_client::TableSchemaDescriptor)>,
+		descriptors: impl IntoIterator<
+			Item = (TableId, nilket_primitives::schema::TableSchemaDescriptor),
+		>,
 	) -> Result<Self, CatalogError> {
 		Ok(Self {
 			registry: Arc::new(WendelonDescriptorRegistry::from_descriptors(descriptors)?),
@@ -3488,7 +3512,7 @@ impl WendelonCatalog {
 		descriptors: impl IntoIterator<
 			Item = (
 				TableId,
-				wendelon_client::TableSchemaDescriptor,
+				nilket_primitives::schema::TableSchemaDescriptor,
 				Option<DescriptorOptimizerFacts>,
 			),
 		>,
@@ -3507,7 +3531,9 @@ impl WendelonCatalog {
 	pub fn with_client(
 		client: Arc<Client>,
 		tenant_id: impl Into<TenantId>,
-		descriptors: impl IntoIterator<Item = (TableId, wendelon_client::TableSchemaDescriptor)>,
+		descriptors: impl IntoIterator<
+			Item = (TableId, nilket_primitives::schema::TableSchemaDescriptor),
+		>,
 	) -> Result<Self, CatalogError> {
 		let tenant_id = tenant_id.into();
 		let schema_update_client: Arc<dyn SchemaUpdateClient> = client.clone();
@@ -3788,7 +3814,7 @@ impl Catalog for WendelonCatalog {
 
 	async fn refreshed_table_schema_descriptors(
 		&self,
-	) -> Result<Vec<wendelon_client::TableSchemaDescriptor>, CatalogError> {
+	) -> Result<Vec<nilket_primitives::schema::TableSchemaDescriptor>, CatalogError> {
 		let Some(client) = self.descriptor_sync_client.as_ref() else {
 			return Ok(self.registry.descriptor_snapshot_for_tenant(self.tenant_id));
 		};
@@ -3972,7 +3998,7 @@ impl Catalog for WendelonCatalog {
 			let options = wendelon_client::WriteOptions {
 				await_finalization: true,
 				deadline,
-				operation_id: Some(wendelon::schema::ClientWriteId {
+				operation_id: Some(nilket_primitives::schema::ClientWriteId {
 					client_uuid: op,
 					sequence_no: decl.sequence_no,
 					idempotency_ttl_ms: 300_000,
@@ -4262,7 +4288,7 @@ impl Catalog for WendelonCatalog {
 	fn descriptor_for_ctas_binding(
 		&self,
 		binding: &TableBinding,
-	) -> Result<wendelon_client::TableSchemaDescriptor, CatalogError> {
+	) -> Result<nilket_primitives::schema::TableSchemaDescriptor, CatalogError> {
 		self.registry
 			.descriptor(self.tenant_id, binding.local_table_id)
 			.map_err(CatalogError::Storage)
@@ -4419,8 +4445,8 @@ fn wendelon_tenant_id(tenant_id: TenantId) -> WendelonTenantId {
 }
 
 fn sorted_descriptors_for_tenant(
-	descriptors: impl IntoIterator<Item = wendelon_client::TableSchemaDescriptor>,
-) -> Vec<wendelon_client::TableSchemaDescriptor> {
+	descriptors: impl IntoIterator<Item = nilket_primitives::schema::TableSchemaDescriptor>,
+) -> Vec<nilket_primitives::schema::TableSchemaDescriptor> {
 	let mut descriptors = descriptors.into_iter().collect::<Vec<_>>();
 	descriptors.sort_by(|left, right| {
 		left.namespace
@@ -4615,7 +4641,7 @@ fn pd_chunk_refused(error: &ClientError) -> bool {
 			*knowledge == wendelon::schema::MutationCommitKnowledge::KNOWN_NOT_COMMITTED
 		}
 		ClientError::WriteFailed { status } => {
-			*status == wendelon::schema::WriteStatus::WRITE_KEY_CONFLICT
+			*status == nilket_primitives::schema::WriteStatus::WRITE_KEY_CONFLICT
 		}
 		_ => false,
 	}
@@ -4751,7 +4777,7 @@ fn create_table_row_identity_policy(
 
 fn table_row_identity(
 	schema: &Schema,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> Result<TableRowIdentity, CatalogError> {
 	match &descriptor.row_identity_policy {
 		RowIdentityPolicy::AppendOnly => Ok(TableRowIdentity::AppendOnly),
@@ -4805,7 +4831,7 @@ fn validate_logical_column_metadata(
 
 fn primary_key_columns(
 	schema: &Schema,
-	descriptor: &wendelon_client::TableSchemaDescriptor,
+	descriptor: &nilket_primitives::schema::TableSchemaDescriptor,
 ) -> Result<HashSet<ColumnOrdinal>, CatalogError> {
 	descriptor
 		.primary_key_descriptor()
@@ -4853,16 +4879,16 @@ mod tests {
 	};
 	use crate::sql_planner::SqlPlanner;
 	use arrow::datatypes::{DataType, Field, Schema};
+	use nilket_primitives::integration::compute::LogicalTypePhysical;
+	use nilket_primitives::schema::{
+		LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, SchemaEvolutionPolicy,
+		TableObjectId, TableSchemaDescriptor,
+	};
 	use std::collections::VecDeque;
 	use std::num::NonZeroU32;
 	use std::sync::atomic::Ordering;
 	use std::time::Duration;
 	use tokio::time::{sleep, timeout};
-	use wendelon::schema::{
-		LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, SchemaEvolutionPolicy,
-		TableObjectId, TableSchemaDescriptor,
-	};
-	use wendelon_client::LogicalTypePhysical;
 
 	#[test]
 	fn adr548_saga_capacity_rejection_reaches_the_typed_resource_exhausted_surface() {
@@ -5149,7 +5175,7 @@ mod tests {
 					}
 					decided(wendelon_client::DecisionResult::CtasBegun {
 						tenant,
-						object: wendelon_client::TableObjectId::new([3; 16]),
+						object: nilket_primitives::schema::TableObjectId::new([3; 16]),
 						replayed: self.winner.is_some(),
 					})
 				}
@@ -5165,7 +5191,7 @@ mod tests {
 					};
 					wendelon_client::ProposalResponse::CtasResolved {
 						chain: Some(Box::new(wendelon_client::CtasChain {
-							object: wendelon_client::TableObjectId::new([3; 16]),
+							object: nilket_primitives::schema::TableObjectId::new([3; 16]),
 							fingerprint: [1; 32],
 							chunks: Vec::new(),
 							row_count: 0,
@@ -5196,7 +5222,7 @@ mod tests {
 				wendelon_client::CtasProposal::Publish { .. } => {
 					decided(wendelon_client::DecisionResult::CtasPublished {
 						tenant,
-						object: wendelon_client::TableObjectId::new([3; 16]),
+						object: nilket_primitives::schema::TableObjectId::new([3; 16]),
 						visible_from: 11,
 						replayed: false,
 					})
@@ -5220,13 +5246,13 @@ mod tests {
 			if self.chunk_refused {
 				return Err(ClientError::MutationStopped {
 					operation_id,
-					status: wendelon::schema::WriteStatus::WRITE_REFUSED,
+					status: nilket_primitives::schema::WriteStatus::WRITE_REFUSED,
 					reason: wendelon::schema::MutationStopReason::NONE,
 					knowledge: wendelon::schema::MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 				});
 			}
 			Ok(wendelon_client::TableWriteReceipt {
-				table_object_id: wendelon_client::TableObjectId::new([3; 16]),
+				table_object_id: nilket_primitives::schema::TableObjectId::new([3; 16]),
 				schema_generation: 1,
 				rows: payload.num_rows(),
 				duplicate: false,
@@ -5234,7 +5260,7 @@ mod tests {
 				log_index: 10,
 				term: 1,
 				epoch: 1,
-				commit_hlc: wendelon::schema::HybridTimestamp {
+				commit_hlc: nilket_primitives::schema::HybridTimestamp {
 					physical_ms: 1,
 					logical: 0,
 					node_id: 1,
@@ -5780,7 +5806,7 @@ mod tests {
 			physical_descriptor_fingerprint: descriptor.physical_descriptor_fingerprint,
 			producer_epoch: 17,
 			row_upper_bound: None,
-			column_ndv: vec![wendelon_client::ColumnNdvFact {
+			column_ndv: vec![nilket_primitives::schema::ColumnNdvFact {
 				column_ordinal: 1,
 				distinct: StorageNdvFact::Approx {
 					estimate: 100,
@@ -5830,13 +5856,17 @@ mod tests {
 			producer_epoch: 17,
 			row_upper_bound: None,
 			column_ndv: Vec::new(),
-			column_range: vec![wendelon_client::ColumnRangeFact {
+			column_range: vec![nilket_primitives::schema::ColumnRangeFact {
 				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
 				null_count: 2,
 				non_null_count: 10,
-				min: Some(wendelon_client::encode_signed_optimizer_fact_scalar(0, 4).unwrap()),
-				max: Some(wendelon_client::encode_signed_optimizer_fact_scalar(99, 4).unwrap()),
+				min: Some(
+					nilket_primitives::schema::encode_signed_optimizer_fact_scalar(0, 4).unwrap(),
+				),
+				max: Some(
+					nilket_primitives::schema::encode_signed_optimizer_fact_scalar(99, 4).unwrap(),
+				),
 			}],
 			column_range_distributions: Vec::new(),
 			column_heavy_hitters: Vec::new(),
@@ -5864,7 +5894,10 @@ mod tests {
 			.column_range
 			.get(&ColumnOrdinal(1))
 			.expect("amount range fact");
-		assert_eq!(range.arrow_type_tag, wendelon_client::ARROW_STATS_TAG_INT32);
+		assert_eq!(
+			range.arrow_type_tag,
+			nilket_primitives::schema::ARROW_STATS_TAG_INT32
+		);
 		assert_eq!(range.null_count, 2);
 		assert_eq!(range.non_null_count, 10);
 		assert_eq!(resolved.optimizer_facts.row_upper_bound, None);
@@ -5883,11 +5916,14 @@ mod tests {
 			column_ndv: Vec::new(),
 			column_range: Vec::new(),
 			column_range_distributions: Vec::new(),
-			column_heavy_hitters: vec![wendelon_client::ColumnHeavyHitterFact {
+			column_heavy_hitters: vec![nilket_primitives::schema::ColumnHeavyHitterFact {
 				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
-				entries: vec![wendelon_client::ColumnHeavyHitterEntry {
-					value_key: wendelon_client::encode_signed_optimizer_fact_scalar(42, 4).unwrap(),
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
+				entries: vec![nilket_primitives::schema::ColumnHeavyHitterEntry {
+					value_key: nilket_primitives::schema::encode_signed_optimizer_fact_scalar(
+						42, 4,
+					)
+					.unwrap(),
 					frequency: 5,
 				}],
 			}],
@@ -5922,7 +5958,7 @@ mod tests {
 	async fn descriptor_sync_maps_supported_column_group_top_k_storage_facts() {
 		let descriptor = descriptor();
 		let tuple = vec![
-			wendelon_client::encode_signed_optimizer_fact_scalar(42, 4).unwrap(),
+			nilket_primitives::schema::encode_signed_optimizer_fact_scalar(42, 4).unwrap(),
 			"north".as_bytes().to_vec(),
 		];
 		let facts = StorageTableOptimizerFacts {
@@ -5935,13 +5971,13 @@ mod tests {
 			column_range: Vec::new(),
 			column_range_distributions: Vec::new(),
 			column_heavy_hitters: Vec::new(),
-			column_group_top_k: vec![wendelon_client::ColumnGroupTopKFact {
+			column_group_top_k: vec![nilket_primitives::schema::ColumnGroupTopKFact {
 				column_ordinals: vec![1, 2],
 				arrow_type_tags: vec![
-					wendelon_client::ARROW_STATS_TAG_INT32,
-					wendelon_client::ARROW_STATS_TAG_UTF8,
+					nilket_primitives::schema::ARROW_STATS_TAG_INT32,
+					nilket_primitives::schema::ARROW_STATS_TAG_UTF8,
 				],
-				entries: vec![wendelon_client::ColumnGroupTopKEntry {
+				entries: vec![nilket_primitives::schema::ColumnGroupTopKEntry {
 					value_keys: tuple,
 					frequency: 5,
 				}],
@@ -5992,7 +6028,7 @@ mod tests {
 			column_range_distributions: Vec::new(),
 			column_heavy_hitters: Vec::new(),
 			column_group_top_k: Default::default(),
-			column_group_ndv: vec![wendelon_client::ColumnGroupNdvFact {
+			column_group_ndv: vec![nilket_primitives::schema::ColumnGroupNdvFact {
 				column_ordinals: vec![1, 2],
 				distinct: StorageNdvFact::Exact { count: 7 },
 			}],
@@ -6025,8 +6061,8 @@ mod tests {
 	#[tokio::test]
 	async fn descriptor_sync_maps_supported_range_distribution_storage_facts() {
 		let descriptor = descriptor();
-		let lower = wendelon_client::encode_signed_optimizer_fact_scalar(0, 4).unwrap();
-		let upper = wendelon_client::encode_signed_optimizer_fact_scalar(100, 4).unwrap();
+		let lower = nilket_primitives::schema::encode_signed_optimizer_fact_scalar(0, 4).unwrap();
+		let upper = nilket_primitives::schema::encode_signed_optimizer_fact_scalar(100, 4).unwrap();
 		let facts = StorageTableOptimizerFacts {
 			table_object_id: descriptor.table_object_id,
 			schema_generation: descriptor.schema_generation,
@@ -6035,17 +6071,19 @@ mod tests {
 			row_upper_bound: Some(12),
 			column_ndv: Vec::new(),
 			column_range: Vec::new(),
-			column_range_distributions: vec![wendelon_client::ColumnRangeDistributionFact {
-				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
-				non_null_count: 10,
-				rank_error_ppm: 10_000,
-				buckets: vec![wendelon_client::RangeDistributionBucket {
-					lower: lower.clone(),
-					upper: upper.clone(),
-					count: 10,
-				}],
-			}],
+			column_range_distributions: vec![
+				nilket_primitives::schema::ColumnRangeDistributionFact {
+					column_ordinal: 1,
+					arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
+					non_null_count: 10,
+					rank_error_ppm: 10_000,
+					buckets: vec![nilket_primitives::schema::RangeDistributionBucket {
+						lower: lower.clone(),
+						upper: upper.clone(),
+						count: 10,
+					}],
+				},
+			],
 			column_heavy_hitters: Vec::new(),
 			column_group_top_k: Default::default(),
 			column_group_ndv: Default::default(),
@@ -6071,7 +6109,10 @@ mod tests {
 			.column_range_distributions
 			.get(&ColumnOrdinal(1))
 			.expect("amount range-distribution fact");
-		assert_eq!(fact.arrow_type_tag, wendelon_client::ARROW_STATS_TAG_INT32);
+		assert_eq!(
+			fact.arrow_type_tag,
+			nilket_primitives::schema::ARROW_STATS_TAG_INT32
+		);
 		assert_eq!(fact.non_null_count, 10);
 		assert_eq!(fact.rank_error_ppm, 10_000);
 		assert_eq!(
@@ -6087,48 +6128,48 @@ mod tests {
 	#[test]
 	fn descriptor_sync_drops_invalid_range_distribution_storage_facts() {
 		let descriptor = descriptor();
-		let lower = wendelon_client::encode_signed_optimizer_fact_scalar(0, 4).unwrap();
-		let upper = wendelon_client::encode_signed_optimizer_fact_scalar(100, 4).unwrap();
+		let lower = nilket_primitives::schema::encode_signed_optimizer_fact_scalar(0, 4).unwrap();
+		let upper = nilket_primitives::schema::encode_signed_optimizer_fact_scalar(100, 4).unwrap();
 		let invalid_facts = vec![
-			wendelon_client::ColumnRangeDistributionFact {
+			nilket_primitives::schema::ColumnRangeDistributionFact {
 				column_ordinal: 99,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
 				non_null_count: 10,
 				rank_error_ppm: 10_000,
-				buckets: vec![wendelon_client::RangeDistributionBucket {
+				buckets: vec![nilket_primitives::schema::RangeDistributionBucket {
 					lower: lower.clone(),
 					upper: upper.clone(),
 					count: 10,
 				}],
 			},
-			wendelon_client::ColumnRangeDistributionFact {
+			nilket_primitives::schema::ColumnRangeDistributionFact {
 				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT64,
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT64,
 				non_null_count: 10,
 				rank_error_ppm: 10_000,
-				buckets: vec![wendelon_client::RangeDistributionBucket {
+				buckets: vec![nilket_primitives::schema::RangeDistributionBucket {
 					lower: vec![0; 8],
 					upper: vec![1; 8],
 					count: 10,
 				}],
 			},
-			wendelon_client::ColumnRangeDistributionFact {
+			nilket_primitives::schema::ColumnRangeDistributionFact {
 				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
 				non_null_count: 10,
 				rank_error_ppm: 10_000,
-				buckets: vec![wendelon_client::RangeDistributionBucket {
+				buckets: vec![nilket_primitives::schema::RangeDistributionBucket {
 					lower: upper.clone(),
 					upper: lower.clone(),
 					count: 10,
 				}],
 			},
-			wendelon_client::ColumnRangeDistributionFact {
+			nilket_primitives::schema::ColumnRangeDistributionFact {
 				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
 				non_null_count: 10,
 				rank_error_ppm: 10_000,
-				buckets: vec![wendelon_client::RangeDistributionBucket {
+				buckets: vec![nilket_primitives::schema::RangeDistributionBucket {
 					lower: lower.clone(),
 					upper: upper.clone(),
 					count: 11,
@@ -6165,50 +6206,51 @@ mod tests {
 	#[test]
 	fn descriptor_sync_drops_invalid_zero_duplicate_or_over_base_heavy_hitter_fact() {
 		let descriptor = descriptor();
-		let valid_key = wendelon_client::encode_signed_optimizer_fact_scalar(42, 4).unwrap();
+		let valid_key =
+			nilket_primitives::schema::encode_signed_optimizer_fact_scalar(42, 4).unwrap();
 		let invalid_facts = vec![
-			wendelon_client::ColumnHeavyHitterFact {
+			nilket_primitives::schema::ColumnHeavyHitterFact {
 				column_ordinal: 99,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
-				entries: vec![wendelon_client::ColumnHeavyHitterEntry {
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
+				entries: vec![nilket_primitives::schema::ColumnHeavyHitterEntry {
 					value_key: valid_key.clone(),
 					frequency: 1,
 				}],
 			},
-			wendelon_client::ColumnHeavyHitterFact {
+			nilket_primitives::schema::ColumnHeavyHitterFact {
 				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_UINT32,
-				entries: vec![wendelon_client::ColumnHeavyHitterEntry {
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_UINT32,
+				entries: vec![nilket_primitives::schema::ColumnHeavyHitterEntry {
 					value_key: vec![0, 0, 0, 1],
 					frequency: 1,
 				}],
 			},
-			wendelon_client::ColumnHeavyHitterFact {
+			nilket_primitives::schema::ColumnHeavyHitterFact {
 				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
-				entries: vec![wendelon_client::ColumnHeavyHitterEntry {
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
+				entries: vec![nilket_primitives::schema::ColumnHeavyHitterEntry {
 					value_key: valid_key.clone(),
 					frequency: 0,
 				}],
 			},
-			wendelon_client::ColumnHeavyHitterFact {
+			nilket_primitives::schema::ColumnHeavyHitterFact {
 				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
 				entries: vec![
-					wendelon_client::ColumnHeavyHitterEntry {
+					nilket_primitives::schema::ColumnHeavyHitterEntry {
 						value_key: valid_key.clone(),
 						frequency: 1,
 					},
-					wendelon_client::ColumnHeavyHitterEntry {
+					nilket_primitives::schema::ColumnHeavyHitterEntry {
 						value_key: valid_key.clone(),
 						frequency: 1,
 					},
 				],
 			},
-			wendelon_client::ColumnHeavyHitterFact {
+			nilket_primitives::schema::ColumnHeavyHitterFact {
 				column_ordinal: 1,
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
-				entries: vec![wendelon_client::ColumnHeavyHitterEntry {
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
+				entries: vec![nilket_primitives::schema::ColumnHeavyHitterEntry {
 					value_key: valid_key,
 					frequency: 13,
 				}],
@@ -6245,19 +6287,19 @@ mod tests {
 	fn descriptor_sync_drops_invalid_column_group_ndv_storage_facts() {
 		let descriptor = descriptor();
 		let invalid_facts = vec![
-			wendelon_client::ColumnGroupNdvFact {
+			nilket_primitives::schema::ColumnGroupNdvFact {
 				column_ordinals: vec![1],
 				distinct: StorageNdvFact::Exact { count: 1 },
 			},
-			wendelon_client::ColumnGroupNdvFact {
+			nilket_primitives::schema::ColumnGroupNdvFact {
 				column_ordinals: vec![1, 99],
 				distinct: StorageNdvFact::Exact { count: 1 },
 			},
-			wendelon_client::ColumnGroupNdvFact {
+			nilket_primitives::schema::ColumnGroupNdvFact {
 				column_ordinals: vec![1, 1],
 				distinct: StorageNdvFact::Exact { count: 1 },
 			},
-			wendelon_client::ColumnGroupNdvFact {
+			nilket_primitives::schema::ColumnGroupNdvFact {
 				column_ordinals: vec![1, 2],
 				distinct: StorageNdvFact::Exact { count: 0 },
 			},
@@ -6299,7 +6341,7 @@ mod tests {
 				physical_descriptor_fingerprint: descriptor.physical_descriptor_fingerprint,
 				producer_epoch: 17,
 				row_upper_bound: None,
-				column_ndv: vec![wendelon_client::ColumnNdvFact {
+				column_ndv: vec![nilket_primitives::schema::ColumnNdvFact {
 					column_ordinal: 1,
 					distinct: StorageNdvFact::Exact { count: 4 },
 				}],
@@ -6390,7 +6432,7 @@ mod tests {
 			physical_descriptor_fingerprint: descriptor.physical_descriptor_fingerprint,
 			producer_epoch: 17,
 			row_upper_bound: Some(12),
-			column_ndv: vec![wendelon_client::ColumnNdvFact {
+			column_ndv: vec![nilket_primitives::schema::ColumnNdvFact {
 				column_ordinal: 1,
 				distinct: StorageNdvFact::Exact { count: 4 },
 			}],
@@ -6411,7 +6453,7 @@ mod tests {
 			physical_descriptor_fingerprint: stale_descriptor.physical_descriptor_fingerprint,
 			producer_epoch: 17,
 			row_upper_bound: Some(12),
-			column_ndv: vec![wendelon_client::ColumnNdvFact {
+			column_ndv: vec![nilket_primitives::schema::ColumnNdvFact {
 				column_ordinal: 1,
 				distinct: StorageNdvFact::Exact { count: 4 },
 			}],

@@ -11,7 +11,7 @@ fn source(relative: &str) -> String {
 /// after its own `#[cfg(test)]` line.
 const RUNTIME_EVIDENCE_TEST_ONLY_IMPORTS: [&str; 2] = [
 	"use crate::wendelon_evidence_store::DurableEvidenceBinding;",
-	"use wendelon::schema::{TenantId, WriteStatus};",
+	"use nilket_primitives::schema::{TenantId, WriteStatus};",
 ];
 
 /// Names that belong to the Wendelon client side of the evidence store seam.

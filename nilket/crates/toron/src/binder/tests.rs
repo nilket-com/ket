@@ -15,14 +15,14 @@ use arrow::array::{
 	LargeStringArray, StringArray, TimestampMillisecondArray,
 };
 use arrow::datatypes::{DataType, Field, Schema};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hasher;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use wendelon::schema::{
+use nilket_primitives::integration::compute::{LogicalTypeDefinition, LogicalTypePhysical};
+use nilket_primitives::schema::{
 	LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, SchemaEvolutionPolicy, TableObjectId,
 	TableSchemaDescriptor,
 };
-use wendelon_client::{LogicalTypeDefinition, LogicalTypePhysical};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hasher;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 const DAY_NANOS: i64 = 86_400_000_000_000;
 
@@ -5496,7 +5496,7 @@ async fn malformed_or_mismatched_range_distribution_fails_open() {
 	let uniform = Some(RowCount::new(101));
 	for fact in [
 		ColumnRangeDistributionFact {
-			arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT64,
+			arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT64,
 			non_null_count: 10_000,
 			rank_error_ppm: 17,
 			buckets: Vec::new(),
@@ -7402,11 +7402,13 @@ fn timestamp_range_fact_requires_timestamp_column_and_matching_unit() {
 fn date32_stays_civil_not_timestamp_day_boundary_and_date64_fact_remains_dark() {
 	let date32_range = range_fact_date32(19_723, 19_724, 2);
 	let date64_range = RangeFact {
-		arrow_type_tag: wendelon_client::ARROW_STATS_TAG_DATE64,
+		arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_DATE64,
 		null_count: 0,
 		non_null_count: 2,
-		min: Some(wendelon_client::encode_signed_optimizer_fact_scalar(0, 8).unwrap()),
-		max: Some(wendelon_client::encode_signed_optimizer_fact_scalar(86_400_000, 8).unwrap()),
+		min: Some(nilket_primitives::schema::encode_signed_optimizer_fact_scalar(0, 8).unwrap()),
+		max: Some(
+			nilket_primitives::schema::encode_signed_optimizer_fact_scalar(86_400_000, 8).unwrap(),
+		),
 	};
 	let timestamp = ScalarValue::Timestamp {
 		value: Some(timestamp_ms("2024-01-01T00:00:00Z")),
@@ -7577,7 +7579,7 @@ async fn utf8_range_facts_still_fail_open() {
 		vec![(
 			ColumnOrdinal(1),
 			RangeFact {
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_UTF8,
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_UTF8,
 				null_count: 0,
 				non_null_count: 100,
 				min: Some(b"a".to_vec()),
@@ -7612,7 +7614,7 @@ async fn opaque_float_range_facts_still_fail_open() {
 		vec![(
 			ColumnOrdinal(1),
 			RangeFact {
-				arrow_type_tag: wendelon_client::ARROW_STATS_TAG_OPAQUE_UNSUPPORTED,
+				arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_OPAQUE_UNSUPPORTED,
 				null_count: 0,
 				non_null_count: 100,
 				min: None,
@@ -21283,8 +21285,8 @@ fn int64_heavy_hitter_fact(entries: &[(i64, u64)]) -> ColumnHeavyHitterFact {
 fn int64_group_top_k_fact(entries: &[([i64; 2], u64)]) -> ColumnGroupTopKFact {
 	ColumnGroupTopKFact {
 		arrow_type_tags: vec![
-			wendelon_client::ARROW_STATS_TAG_INT64,
-			wendelon_client::ARROW_STATS_TAG_INT64,
+			nilket_primitives::schema::ARROW_STATS_TAG_INT64,
+			nilket_primitives::schema::ARROW_STATS_TAG_INT64,
 		],
 		entries: entries
 			.iter()
@@ -21303,17 +21305,17 @@ fn int64_group_top_k_fact(entries: &[([i64; 2], u64)]) -> ColumnGroupTopKFact {
 
 fn range_fact_i64(min: i64, max: i64, non_null_count: u64) -> RangeFact {
 	RangeFact {
-		arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT64,
+		arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT64,
 		null_count: 0,
 		non_null_count,
-		min: Some(wendelon_client::encode_signed_optimizer_fact_scalar(min, 8).unwrap()),
-		max: Some(wendelon_client::encode_signed_optimizer_fact_scalar(max, 8).unwrap()),
+		min: Some(nilket_primitives::schema::encode_signed_optimizer_fact_scalar(min, 8).unwrap()),
+		max: Some(nilket_primitives::schema::encode_signed_optimizer_fact_scalar(max, 8).unwrap()),
 	}
 }
 
 fn range_distribution_fact_i64(rank_error_ppm: u32) -> ColumnRangeDistributionFact {
 	ColumnRangeDistributionFact {
-		arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT64,
+		arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT64,
 		non_null_count: 10_000,
 		rank_error_ppm,
 		buckets: vec![
@@ -21325,7 +21327,7 @@ fn range_distribution_fact_i64(rank_error_ppm: u32) -> ColumnRangeDistributionFa
 
 fn range_distribution_fact_i32(rank_error_ppm: u32) -> ColumnRangeDistributionFact {
 	ColumnRangeDistributionFact {
-		arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
+		arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
 		non_null_count: 10_000,
 		rank_error_ppm,
 		buckets: vec![
@@ -21337,57 +21339,71 @@ fn range_distribution_fact_i32(rank_error_ppm: u32) -> ColumnRangeDistributionFa
 
 fn range_distribution_bucket_i64(lower: i64, upper: i64, count: u64) -> RangeDistributionBucket {
 	RangeDistributionBucket {
-		lower: wendelon_client::encode_signed_optimizer_fact_scalar(lower, 8).unwrap(),
-		upper: wendelon_client::encode_signed_optimizer_fact_scalar(upper, 8).unwrap(),
+		lower: nilket_primitives::schema::encode_signed_optimizer_fact_scalar(lower, 8).unwrap(),
+		upper: nilket_primitives::schema::encode_signed_optimizer_fact_scalar(upper, 8).unwrap(),
 		count,
 	}
 }
 
 fn range_distribution_bucket_i32(lower: i32, upper: i32, count: u64) -> RangeDistributionBucket {
 	RangeDistributionBucket {
-		lower: wendelon_client::encode_signed_optimizer_fact_scalar(i64::from(lower), 4).unwrap(),
-		upper: wendelon_client::encode_signed_optimizer_fact_scalar(i64::from(upper), 4).unwrap(),
+		lower: nilket_primitives::schema::encode_signed_optimizer_fact_scalar(i64::from(lower), 4)
+			.unwrap(),
+		upper: nilket_primitives::schema::encode_signed_optimizer_fact_scalar(i64::from(upper), 4)
+			.unwrap(),
 		count,
 	}
 }
 
 fn range_fact_i32(min: i32, max: i32, non_null_count: u64) -> RangeFact {
 	RangeFact {
-		arrow_type_tag: wendelon_client::ARROW_STATS_TAG_INT32,
+		arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_INT32,
 		null_count: 0,
 		non_null_count,
-		min: Some(wendelon_client::encode_signed_optimizer_fact_scalar(i64::from(min), 4).unwrap()),
-		max: Some(wendelon_client::encode_signed_optimizer_fact_scalar(i64::from(max), 4).unwrap()),
+		min: Some(
+			nilket_primitives::schema::encode_signed_optimizer_fact_scalar(i64::from(min), 4)
+				.unwrap(),
+		),
+		max: Some(
+			nilket_primitives::schema::encode_signed_optimizer_fact_scalar(i64::from(max), 4)
+				.unwrap(),
+		),
 	}
 }
 
 fn range_fact_date32(min: i32, max: i32, non_null_count: u64) -> RangeFact {
 	RangeFact {
-		arrow_type_tag: wendelon_client::ARROW_STATS_TAG_DATE32,
+		arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_DATE32,
 		null_count: 0,
 		non_null_count,
-		min: Some(wendelon_client::encode_signed_optimizer_fact_scalar(i64::from(min), 4).unwrap()),
-		max: Some(wendelon_client::encode_signed_optimizer_fact_scalar(i64::from(max), 4).unwrap()),
+		min: Some(
+			nilket_primitives::schema::encode_signed_optimizer_fact_scalar(i64::from(min), 4)
+				.unwrap(),
+		),
+		max: Some(
+			nilket_primitives::schema::encode_signed_optimizer_fact_scalar(i64::from(max), 4)
+				.unwrap(),
+		),
 	}
 }
 
 fn range_fact_timestamp_ms(min: i64, max: i64, non_null_count: u64) -> RangeFact {
 	RangeFact {
-		arrow_type_tag: wendelon_client::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND,
+		arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_MILLISECOND,
 		null_count: 0,
 		non_null_count,
-		min: Some(wendelon_client::encode_signed_optimizer_fact_scalar(min, 8).unwrap()),
-		max: Some(wendelon_client::encode_signed_optimizer_fact_scalar(max, 8).unwrap()),
+		min: Some(nilket_primitives::schema::encode_signed_optimizer_fact_scalar(min, 8).unwrap()),
+		max: Some(nilket_primitives::schema::encode_signed_optimizer_fact_scalar(max, 8).unwrap()),
 	}
 }
 
 fn range_fact_timestamp_ns(min: i64, max: i64, non_null_count: u64) -> RangeFact {
 	RangeFact {
-		arrow_type_tag: wendelon_client::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND,
+		arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_TIMESTAMP_NANOSECOND,
 		null_count: 0,
 		non_null_count,
-		min: Some(wendelon_client::encode_signed_optimizer_fact_scalar(min, 8).unwrap()),
-		max: Some(wendelon_client::encode_signed_optimizer_fact_scalar(max, 8).unwrap()),
+		min: Some(nilket_primitives::schema::encode_signed_optimizer_fact_scalar(min, 8).unwrap()),
+		max: Some(nilket_primitives::schema::encode_signed_optimizer_fact_scalar(max, 8).unwrap()),
 	}
 }
 
@@ -22232,11 +22248,11 @@ fn substring_bind_rejects_non_utf8_input() {
 
 fn range_fact_f64(min: f64, max: f64, non_null_count: u64) -> RangeFact {
 	RangeFact {
-		arrow_type_tag: wendelon_client::ARROW_STATS_TAG_FLOAT64,
+		arrow_type_tag: nilket_primitives::schema::ARROW_STATS_TAG_FLOAT64,
 		null_count: 0,
 		non_null_count,
-		min: Some(wendelon_client::encode_float64_optimizer_fact_scalar(min).unwrap()),
-		max: Some(wendelon_client::encode_float64_optimizer_fact_scalar(max).unwrap()),
+		min: Some(nilket_primitives::schema::encode_float64_optimizer_fact_scalar(min).unwrap()),
+		max: Some(nilket_primitives::schema::encode_float64_optimizer_fact_scalar(max).unwrap()),
 	}
 }
 

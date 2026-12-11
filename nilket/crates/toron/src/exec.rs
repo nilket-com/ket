@@ -47,6 +47,11 @@ use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, LessSafeKey, Nonce, UnboundKey};
 use futures::StreamExt;
+use nilket_primitives::schema::{
+	LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, RuntimeFilterDescriptor,
+	SchemaEvolutionPolicy, TableObjectId, TableSchemaDescriptor,
+};
+use nilket_primitives::storage::sketch::KllSketch;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -57,11 +62,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use twox_hash::XxHash3_64;
-use wendelon::schema::{
-	LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, RuntimeFilterDescriptor,
-	SchemaEvolutionPolicy, TableObjectId, TableSchemaDescriptor,
-};
-use wendelon::storage::sketch::KllSketch;
 use wendelon::storage::{AsyncFileOps, BlockingFileOps, FileHandle, OpenFlags};
 
 /// ADR 255: the safety cap on recursive-CTE fixpoint iterations. Termination is normally delta-empty
@@ -3271,13 +3271,13 @@ mod tests {
 		UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 	};
 	use arrow::datatypes::{DataType, Field, Schema};
-	use std::hash::{DefaultHasher, Hash, Hasher};
-	use std::sync::{Arc, Mutex};
-	use wendelon::schema::{
+	use nilket_primitives::schema::{
 		LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, RuntimeFilterBloom,
 		RuntimeFilterDescriptor, RuntimeFilterKeyType, RuntimeFilterKind, SchemaEvolutionPolicy,
 		TableObjectId, TableSchemaDescriptor,
 	};
+	use std::hash::{DefaultHasher, Hash, Hasher};
+	use std::sync::{Arc, Mutex};
 
 	// ADR 271: the scalar Decimal `/` output type — grounded Arrow shape, validated explicitly.
 	// ADR 271: the scalar Decimal `/` kernel — half-away-from-zero rounding (discriminated from truncation),

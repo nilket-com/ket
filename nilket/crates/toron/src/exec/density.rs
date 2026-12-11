@@ -4,12 +4,12 @@ use crate::ir::{
 	ScalarLiteralKey, ScalarLiteralKeyClassification, ScalarValue, scalar_literal_key,
 };
 use arrow::array::Array;
-use std::collections::BTreeMap;
-use wendelon::schema::optimizer_facts::{
+use nilket_primitives::schema::optimizer_facts::{
 	ARROW_STATS_TAG_FLOAT64, decode_float64_optimizer_fact_scalar,
 	encode_float64_optimizer_fact_scalar,
 };
-use wendelon::storage::sketch::KllSketch;
+use nilket_primitives::storage::sketch::KllSketch;
+use std::collections::BTreeMap;
 
 const IQR_GAUSSIAN_SCALE: f64 = 1.349;
 const P90_P10_GAUSSIAN_SCALE: f64 = 2.563;

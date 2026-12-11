@@ -171,7 +171,7 @@ pub(crate) fn adr049_descriptor_registry_keys_refs_and_descriptors_by_tenant() {
 	for required in [
 		"by_ref: HashMap<(TenantId, TableRef), TableId>",
 		"by_id: HashMap<(TenantId, TableId), TableBinding>",
-		"descriptors: HashMap<(TenantId, TableId), wendelon_client::TableSchemaDescriptor>",
+		"descriptors: HashMap<(TenantId, TableId), nilket_primitives::schema::TableSchemaDescriptor>",
 		"register_descriptor_for_tenant",
 	] {
 		assert!(

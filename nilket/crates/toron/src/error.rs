@@ -7,8 +7,8 @@ pub use distributed::{
 	EstablishmentFailure, PartitionMissingReason, RuntimeError, TaskFailureKind,
 };
 
+use nilket_primitives::schema::PbcRejectCode;
 use thiserror::Error;
-use wendelon::schema::PbcRejectCode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum BudgetExhaustedDetail {
@@ -91,13 +91,13 @@ pub enum StorageError {
 	},
 	#[error("wendelon query failed: {}({})", .status.as_str(), .status.0)]
 	QueryFailed {
-		status: wendelon::schema::ReadStatus,
+		status: nilket_primitives::schema::ReadStatus,
 		#[source]
 		source: BackendError,
 	},
 	#[error("storage table reference integrity failure: {failure:?}")]
 	TableReferenceIntegrity {
-		failure: wendelon_client::TableReferenceIntegrityFailure,
+		failure: nilket_primitives::client::TableReferenceIntegrityFailure,
 		#[source]
 		source: BackendError,
 	},
@@ -112,7 +112,7 @@ pub enum StorageError {
 	/// stays fenced and the same DROP completes on retry.
 	#[error("{}", backup_hold_message(*progress))]
 	BackupHoldActive {
-		progress: wendelon_client::HeldDropProgress,
+		progress: nilket_primitives::integration::compute::HeldDropProgress,
 		#[source]
 		source: BackendError,
 	},
@@ -557,13 +557,15 @@ mod tests {
 
 /// Wendelon ADR 0118 D5: a hold-blocked DROP's message, by its progress. Only a
 /// drop that had not begun is described as having had no effect.
-fn backup_hold_message(progress: wendelon_client::HeldDropProgress) -> &'static str {
+fn backup_hold_message(
+	progress: nilket_primitives::integration::compute::HeldDropProgress,
+) -> &'static str {
 	match progress {
-		wendelon_client::HeldDropProgress::NotBegun => {
+		nilket_primitives::integration::compute::HeldDropProgress::NotBegun => {
 			"a backup hold blocks the table drop before it began; it had no effect: retry after the \
 			 hold is released"
 		}
-		wendelon_client::HeldDropProgress::Fenced => {
+		nilket_primitives::integration::compute::HeldDropProgress::Fenced => {
 			"a backup hold blocks the table drop after it was prepared; the table stays fenced: retry \
 			 the same DROP after the hold is released to complete it"
 		}

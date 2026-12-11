@@ -5,7 +5,7 @@ use crate::ir::{
 use arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 
 // Import OP codes from Wendelon.
-use wendelon::schema::pbc::{
+use nilket_primitives::schema::pbc::{
 	OP_AND, OP_EQ, OP_GT, OP_GTE, OP_IN_LIST, OP_IS_NOT_NULL, OP_IS_NULL, OP_LT, OP_LTE, OP_NEQ,
 	OP_NOT, OP_OR, OP_PROJECT, OP_PUSH_BOOL, OP_PUSH_COL, OP_PUSH_FLOAT, OP_PUSH_INT, OP_PUSH_STR,
 };
@@ -444,7 +444,7 @@ mod tests {
 		expected.extend_from_slice(&2u16.to_le_bytes());
 
 		assert_eq!(bytecode, expected);
-		assert!(wendelon::schema::pbc::Program::compile(&bytecode).is_ok());
+		assert!(nilket_primitives::schema::pbc::Program::compile(&bytecode).is_ok());
 	}
 
 	#[test]
@@ -460,7 +460,7 @@ mod tests {
 
 		assert_eq!(*bytecode.last().expect("not opcode"), OP_NOT);
 		assert!(bytecode.contains(&OP_IN_LIST));
-		assert!(wendelon::schema::pbc::Program::compile(&bytecode).is_ok());
+		assert!(nilket_primitives::schema::pbc::Program::compile(&bytecode).is_ok());
 	}
 
 	#[test]
@@ -477,7 +477,7 @@ mod tests {
 		let bytecode = compiler.compile(Some(&expr), None).unwrap();
 
 		assert!(bytecode.contains(&OP_IN_LIST));
-		wendelon::schema::pbc::Program::compile(&bytecode)
+		nilket_primitives::schema::pbc::Program::compile(&bytecode)
 			.expect("32-item IN_LIST must be stack-safe for Wendelon PBC");
 	}
 

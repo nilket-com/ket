@@ -1900,6 +1900,318 @@ mod values_cross_paths {
 		let new: nilket_primitives::integration::compute::HeldDropProgress = old;
 		takes_old_wendelon_client_helddropprogress(new)
 	}
+	fn takes_old_wendelon_integration_compute_schemageneration(
+		value: wendelon::integration::compute::SchemaGeneration,
+	) -> wendelon::integration::compute::SchemaGeneration {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_schemageneration(
+		value: nilket_primitives::integration::compute::SchemaGeneration,
+	) -> wendelon::integration::compute::SchemaGeneration {
+		let old: wendelon::integration::compute::SchemaGeneration = value;
+		let new: nilket_primitives::integration::compute::SchemaGeneration = old;
+		takes_old_wendelon_integration_compute_schemageneration(new)
+	}
+	fn takes_old_wendelon_client_schemageneration(
+		value: wendelon_client::SchemaGeneration,
+	) -> wendelon_client::SchemaGeneration {
+		value
+	}
+	fn new_to_old_wendelon_client_schemageneration(
+		value: nilket_primitives::integration::compute::SchemaGeneration,
+	) -> wendelon_client::SchemaGeneration {
+		let old: wendelon_client::SchemaGeneration = value;
+		let new: nilket_primitives::integration::compute::SchemaGeneration = old;
+		takes_old_wendelon_client_schemageneration(new)
+	}
+	fn takes_old_wendelon_integration_compute_dropoperationid(
+		value: wendelon::integration::compute::DropOperationId,
+	) -> wendelon::integration::compute::DropOperationId {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_dropoperationid(
+		value: nilket_primitives::integration::compute::DropOperationId,
+	) -> wendelon::integration::compute::DropOperationId {
+		let old: wendelon::integration::compute::DropOperationId = value;
+		let new: nilket_primitives::integration::compute::DropOperationId = old;
+		takes_old_wendelon_integration_compute_dropoperationid(new)
+	}
+	fn takes_old_wendelon_client_dropoperationid(
+		value: wendelon_client::DropOperationId,
+	) -> wendelon_client::DropOperationId {
+		value
+	}
+	fn new_to_old_wendelon_client_dropoperationid(
+		value: nilket_primitives::integration::compute::DropOperationId,
+	) -> wendelon_client::DropOperationId {
+		let old: wendelon_client::DropOperationId = value;
+		let new: nilket_primitives::integration::compute::DropOperationId = old;
+		takes_old_wendelon_client_dropoperationid(new)
+	}
+	fn takes_old_wendelon_integration_compute_schemaintentid(
+		value: wendelon::integration::compute::SchemaIntentId,
+	) -> wendelon::integration::compute::SchemaIntentId {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_schemaintentid(
+		value: nilket_primitives::integration::compute::SchemaIntentId,
+	) -> wendelon::integration::compute::SchemaIntentId {
+		let old: wendelon::integration::compute::SchemaIntentId = value;
+		let new: nilket_primitives::integration::compute::SchemaIntentId = old;
+		takes_old_wendelon_integration_compute_schemaintentid(new)
+	}
+	fn takes_old_wendelon_client_schemaintentid(
+		value: wendelon_client::SchemaIntentId,
+	) -> wendelon_client::SchemaIntentId {
+		value
+	}
+	fn new_to_old_wendelon_client_schemaintentid(
+		value: nilket_primitives::integration::compute::SchemaIntentId,
+	) -> wendelon_client::SchemaIntentId {
+		let old: wendelon_client::SchemaIntentId = value;
+		let new: nilket_primitives::integration::compute::SchemaIntentId = old;
+		takes_old_wendelon_client_schemaintentid(new)
+	}
+	fn takes_old_wendelon_integration_compute_logicaltypephysical(
+		value: wendelon::integration::compute::LogicalTypePhysical,
+	) -> wendelon::integration::compute::LogicalTypePhysical {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_logicaltypephysical(
+		value: nilket_primitives::integration::compute::LogicalTypePhysical,
+	) -> wendelon::integration::compute::LogicalTypePhysical {
+		let old: wendelon::integration::compute::LogicalTypePhysical = value;
+		let new: nilket_primitives::integration::compute::LogicalTypePhysical = old;
+		takes_old_wendelon_integration_compute_logicaltypephysical(new)
+	}
+	fn takes_old_wendelon_client_logicaltypephysical(
+		value: wendelon_client::LogicalTypePhysical,
+	) -> wendelon_client::LogicalTypePhysical {
+		value
+	}
+	fn new_to_old_wendelon_client_logicaltypephysical(
+		value: nilket_primitives::integration::compute::LogicalTypePhysical,
+	) -> wendelon_client::LogicalTypePhysical {
+		let old: wendelon_client::LogicalTypePhysical = value;
+		let new: nilket_primitives::integration::compute::LogicalTypePhysical = old;
+		takes_old_wendelon_client_logicaltypephysical(new)
+	}
+	fn takes_old_wendelon_integration_compute_unitscale(
+		value: wendelon::integration::compute::UnitScale,
+	) -> wendelon::integration::compute::UnitScale {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_unitscale(
+		value: nilket_primitives::integration::compute::UnitScale,
+	) -> wendelon::integration::compute::UnitScale {
+		let old: wendelon::integration::compute::UnitScale = value;
+		let new: nilket_primitives::integration::compute::UnitScale = old;
+		takes_old_wendelon_integration_compute_unitscale(new)
+	}
+	fn takes_old_wendelon_client_unitscale(
+		value: wendelon_client::UnitScale,
+	) -> wendelon_client::UnitScale {
+		value
+	}
+	fn new_to_old_wendelon_client_unitscale(
+		value: nilket_primitives::integration::compute::UnitScale,
+	) -> wendelon_client::UnitScale {
+		let old: wendelon_client::UnitScale = value;
+		let new: nilket_primitives::integration::compute::UnitScale = old;
+		takes_old_wendelon_client_unitscale(new)
+	}
+	fn takes_old_wendelon_integration_compute_unitquantitykind(
+		value: wendelon::integration::compute::UnitQuantityKind,
+	) -> wendelon::integration::compute::UnitQuantityKind {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_unitquantitykind(
+		value: nilket_primitives::integration::compute::UnitQuantityKind,
+	) -> wendelon::integration::compute::UnitQuantityKind {
+		let old: wendelon::integration::compute::UnitQuantityKind = value;
+		let new: nilket_primitives::integration::compute::UnitQuantityKind = old;
+		takes_old_wendelon_integration_compute_unitquantitykind(new)
+	}
+	fn takes_old_wendelon_client_unitquantitykind(
+		value: wendelon_client::UnitQuantityKind,
+	) -> wendelon_client::UnitQuantityKind {
+		value
+	}
+	fn new_to_old_wendelon_client_unitquantitykind(
+		value: nilket_primitives::integration::compute::UnitQuantityKind,
+	) -> wendelon_client::UnitQuantityKind {
+		let old: wendelon_client::UnitQuantityKind = value;
+		let new: nilket_primitives::integration::compute::UnitQuantityKind = old;
+		takes_old_wendelon_client_unitquantitykind(new)
+	}
+	fn takes_old_wendelon_integration_compute_unitoffset(
+		value: wendelon::integration::compute::UnitOffset,
+	) -> wendelon::integration::compute::UnitOffset {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_unitoffset(
+		value: nilket_primitives::integration::compute::UnitOffset,
+	) -> wendelon::integration::compute::UnitOffset {
+		let old: wendelon::integration::compute::UnitOffset = value;
+		let new: nilket_primitives::integration::compute::UnitOffset = old;
+		takes_old_wendelon_integration_compute_unitoffset(new)
+	}
+	fn takes_old_wendelon_client_unitoffset(
+		value: wendelon_client::UnitOffset,
+	) -> wendelon_client::UnitOffset {
+		value
+	}
+	fn new_to_old_wendelon_client_unitoffset(
+		value: nilket_primitives::integration::compute::UnitOffset,
+	) -> wendelon_client::UnitOffset {
+		let old: wendelon_client::UnitOffset = value;
+		let new: nilket_primitives::integration::compute::UnitOffset = old;
+		takes_old_wendelon_client_unitoffset(new)
+	}
+	fn takes_old_wendelon_integration_compute_logicaltypeunit(
+		value: wendelon::integration::compute::LogicalTypeUnit,
+	) -> wendelon::integration::compute::LogicalTypeUnit {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_logicaltypeunit(
+		value: nilket_primitives::integration::compute::LogicalTypeUnit,
+	) -> wendelon::integration::compute::LogicalTypeUnit {
+		let old: wendelon::integration::compute::LogicalTypeUnit = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeUnit = old;
+		takes_old_wendelon_integration_compute_logicaltypeunit(new)
+	}
+	fn takes_old_wendelon_client_logicaltypeunit(
+		value: wendelon_client::LogicalTypeUnit,
+	) -> wendelon_client::LogicalTypeUnit {
+		value
+	}
+	fn new_to_old_wendelon_client_logicaltypeunit(
+		value: nilket_primitives::integration::compute::LogicalTypeUnit,
+	) -> wendelon_client::LogicalTypeUnit {
+		let old: wendelon_client::LogicalTypeUnit = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeUnit = old;
+		takes_old_wendelon_client_logicaltypeunit(new)
+	}
+	fn takes_old_wendelon_integration_compute_logicaltyperefinementpredicate(
+		value: wendelon::integration::compute::LogicalTypeRefinementPredicate,
+	) -> wendelon::integration::compute::LogicalTypeRefinementPredicate {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_logicaltyperefinementpredicate(
+		value: nilket_primitives::integration::compute::LogicalTypeRefinementPredicate,
+	) -> wendelon::integration::compute::LogicalTypeRefinementPredicate {
+		let old: wendelon::integration::compute::LogicalTypeRefinementPredicate = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeRefinementPredicate = old;
+		takes_old_wendelon_integration_compute_logicaltyperefinementpredicate(new)
+	}
+	fn takes_old_wendelon_client_logicaltyperefinementpredicate(
+		value: wendelon_client::LogicalTypeRefinementPredicate,
+	) -> wendelon_client::LogicalTypeRefinementPredicate {
+		value
+	}
+	fn new_to_old_wendelon_client_logicaltyperefinementpredicate(
+		value: nilket_primitives::integration::compute::LogicalTypeRefinementPredicate,
+	) -> wendelon_client::LogicalTypeRefinementPredicate {
+		let old: wendelon_client::LogicalTypeRefinementPredicate = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeRefinementPredicate = old;
+		takes_old_wendelon_client_logicaltyperefinementpredicate(new)
+	}
+	fn takes_old_wendelon_integration_compute_logicaltyperefinementvalue(
+		value: wendelon::integration::compute::LogicalTypeRefinementValue,
+	) -> wendelon::integration::compute::LogicalTypeRefinementValue {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_logicaltyperefinementvalue(
+		value: nilket_primitives::integration::compute::LogicalTypeRefinementValue,
+	) -> wendelon::integration::compute::LogicalTypeRefinementValue {
+		let old: wendelon::integration::compute::LogicalTypeRefinementValue = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeRefinementValue = old;
+		takes_old_wendelon_integration_compute_logicaltyperefinementvalue(new)
+	}
+	fn takes_old_wendelon_client_logicaltyperefinementvalue(
+		value: wendelon_client::LogicalTypeRefinementValue,
+	) -> wendelon_client::LogicalTypeRefinementValue {
+		value
+	}
+	fn new_to_old_wendelon_client_logicaltyperefinementvalue(
+		value: nilket_primitives::integration::compute::LogicalTypeRefinementValue,
+	) -> wendelon_client::LogicalTypeRefinementValue {
+		let old: wendelon_client::LogicalTypeRefinementValue = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeRefinementValue = old;
+		takes_old_wendelon_client_logicaltyperefinementvalue(new)
+	}
+	fn takes_old_wendelon_integration_compute_logicaltyperefinementcomparisonop(
+		value: wendelon::integration::compute::LogicalTypeRefinementComparisonOp,
+	) -> wendelon::integration::compute::LogicalTypeRefinementComparisonOp {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_logicaltyperefinementcomparisonop(
+		value: nilket_primitives::integration::compute::LogicalTypeRefinementComparisonOp,
+	) -> wendelon::integration::compute::LogicalTypeRefinementComparisonOp {
+		let old: wendelon::integration::compute::LogicalTypeRefinementComparisonOp = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeRefinementComparisonOp = old;
+		takes_old_wendelon_integration_compute_logicaltyperefinementcomparisonop(new)
+	}
+	fn takes_old_wendelon_client_logicaltyperefinementcomparisonop(
+		value: wendelon_client::LogicalTypeRefinementComparisonOp,
+	) -> wendelon_client::LogicalTypeRefinementComparisonOp {
+		value
+	}
+	fn new_to_old_wendelon_client_logicaltyperefinementcomparisonop(
+		value: nilket_primitives::integration::compute::LogicalTypeRefinementComparisonOp,
+	) -> wendelon_client::LogicalTypeRefinementComparisonOp {
+		let old: wendelon_client::LogicalTypeRefinementComparisonOp = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeRefinementComparisonOp = old;
+		takes_old_wendelon_client_logicaltyperefinementcomparisonop(new)
+	}
+	fn takes_old_wendelon_integration_compute_logicaltypedefinitioncreate(
+		value: wendelon::integration::compute::LogicalTypeDefinitionCreate,
+	) -> wendelon::integration::compute::LogicalTypeDefinitionCreate {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_logicaltypedefinitioncreate(
+		value: nilket_primitives::integration::compute::LogicalTypeDefinitionCreate,
+	) -> wendelon::integration::compute::LogicalTypeDefinitionCreate {
+		let old: wendelon::integration::compute::LogicalTypeDefinitionCreate = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeDefinitionCreate = old;
+		takes_old_wendelon_integration_compute_logicaltypedefinitioncreate(new)
+	}
+	fn takes_old_wendelon_client_logicaltypedefinitioncreate(
+		value: wendelon_client::LogicalTypeDefinitionCreate,
+	) -> wendelon_client::LogicalTypeDefinitionCreate {
+		value
+	}
+	fn new_to_old_wendelon_client_logicaltypedefinitioncreate(
+		value: nilket_primitives::integration::compute::LogicalTypeDefinitionCreate,
+	) -> wendelon_client::LogicalTypeDefinitionCreate {
+		let old: wendelon_client::LogicalTypeDefinitionCreate = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeDefinitionCreate = old;
+		takes_old_wendelon_client_logicaltypedefinitioncreate(new)
+	}
+	fn takes_old_wendelon_integration_compute_logicaltypedefinition(
+		value: wendelon::integration::compute::LogicalTypeDefinition,
+	) -> wendelon::integration::compute::LogicalTypeDefinition {
+		value
+	}
+	fn new_to_old_wendelon_integration_compute_logicaltypedefinition(
+		value: nilket_primitives::integration::compute::LogicalTypeDefinition,
+	) -> wendelon::integration::compute::LogicalTypeDefinition {
+		let old: wendelon::integration::compute::LogicalTypeDefinition = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeDefinition = old;
+		takes_old_wendelon_integration_compute_logicaltypedefinition(new)
+	}
+	fn takes_old_wendelon_client_logicaltypedefinition(
+		value: wendelon_client::LogicalTypeDefinition,
+	) -> wendelon_client::LogicalTypeDefinition {
+		value
+	}
+	fn new_to_old_wendelon_client_logicaltypedefinition(
+		value: nilket_primitives::integration::compute::LogicalTypeDefinition,
+	) -> wendelon_client::LogicalTypeDefinition {
+		let old: wendelon_client::LogicalTypeDefinition = value;
+		let new: nilket_primitives::integration::compute::LogicalTypeDefinition = old;
+		takes_old_wendelon_client_logicaltypedefinition(new)
+	}
 	fn takes_old_wendelon_client_tablereferenceintegrityfailure(
 		value: wendelon::client::TableReferenceIntegrityFailure,
 	) -> wendelon::client::TableReferenceIntegrityFailure {
@@ -3183,6 +3495,136 @@ fn every_moved_type_is_one_type_at_each_old_path() {
 		TypeId::of::<wendelon_client::HeldDropProgress>(),
 		TypeId::of::<nilket_primitives::integration::compute::HeldDropProgress>(),
 		"wendelon_client::HeldDropProgress"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::SchemaGeneration>(),
+		TypeId::of::<nilket_primitives::integration::compute::SchemaGeneration>(),
+		"wendelon::integration::compute::SchemaGeneration"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::SchemaGeneration>(),
+		TypeId::of::<nilket_primitives::integration::compute::SchemaGeneration>(),
+		"wendelon_client::SchemaGeneration"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::DropOperationId>(),
+		TypeId::of::<nilket_primitives::integration::compute::DropOperationId>(),
+		"wendelon::integration::compute::DropOperationId"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::DropOperationId>(),
+		TypeId::of::<nilket_primitives::integration::compute::DropOperationId>(),
+		"wendelon_client::DropOperationId"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::SchemaIntentId>(),
+		TypeId::of::<nilket_primitives::integration::compute::SchemaIntentId>(),
+		"wendelon::integration::compute::SchemaIntentId"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::SchemaIntentId>(),
+		TypeId::of::<nilket_primitives::integration::compute::SchemaIntentId>(),
+		"wendelon_client::SchemaIntentId"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::LogicalTypePhysical>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypePhysical>(),
+		"wendelon::integration::compute::LogicalTypePhysical"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::LogicalTypePhysical>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypePhysical>(),
+		"wendelon_client::LogicalTypePhysical"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::UnitScale>(),
+		TypeId::of::<nilket_primitives::integration::compute::UnitScale>(),
+		"wendelon::integration::compute::UnitScale"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::UnitScale>(),
+		TypeId::of::<nilket_primitives::integration::compute::UnitScale>(),
+		"wendelon_client::UnitScale"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::UnitQuantityKind>(),
+		TypeId::of::<nilket_primitives::integration::compute::UnitQuantityKind>(),
+		"wendelon::integration::compute::UnitQuantityKind"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::UnitQuantityKind>(),
+		TypeId::of::<nilket_primitives::integration::compute::UnitQuantityKind>(),
+		"wendelon_client::UnitQuantityKind"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::UnitOffset>(),
+		TypeId::of::<nilket_primitives::integration::compute::UnitOffset>(),
+		"wendelon::integration::compute::UnitOffset"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::UnitOffset>(),
+		TypeId::of::<nilket_primitives::integration::compute::UnitOffset>(),
+		"wendelon_client::UnitOffset"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::LogicalTypeUnit>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeUnit>(),
+		"wendelon::integration::compute::LogicalTypeUnit"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::LogicalTypeUnit>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeUnit>(),
+		"wendelon_client::LogicalTypeUnit"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::LogicalTypeRefinementPredicate>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeRefinementPredicate>(),
+		"wendelon::integration::compute::LogicalTypeRefinementPredicate"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::LogicalTypeRefinementPredicate>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeRefinementPredicate>(),
+		"wendelon_client::LogicalTypeRefinementPredicate"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::LogicalTypeRefinementValue>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeRefinementValue>(),
+		"wendelon::integration::compute::LogicalTypeRefinementValue"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::LogicalTypeRefinementValue>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeRefinementValue>(),
+		"wendelon_client::LogicalTypeRefinementValue"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::LogicalTypeRefinementComparisonOp>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeRefinementComparisonOp>(),
+		"wendelon::integration::compute::LogicalTypeRefinementComparisonOp"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::LogicalTypeRefinementComparisonOp>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeRefinementComparisonOp>(),
+		"wendelon_client::LogicalTypeRefinementComparisonOp"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::LogicalTypeDefinitionCreate>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeDefinitionCreate>(),
+		"wendelon::integration::compute::LogicalTypeDefinitionCreate"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::LogicalTypeDefinitionCreate>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeDefinitionCreate>(),
+		"wendelon_client::LogicalTypeDefinitionCreate"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::integration::compute::LogicalTypeDefinition>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeDefinition>(),
+		"wendelon::integration::compute::LogicalTypeDefinition"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::LogicalTypeDefinition>(),
+		TypeId::of::<nilket_primitives::integration::compute::LogicalTypeDefinition>(),
+		"wendelon_client::LogicalTypeDefinition"
 	);
 	assert_eq!(
 		TypeId::of::<wendelon::client::TableReferenceIntegrityFailure>(),
@@ -4594,6 +5036,16 @@ fn every_moved_constant_has_its_value_at_each_old_path() {
 		wendelon::hash::descriptor_fingerprint::PHYSICAL_DESCRIPTOR_DOMAIN,
 		nilket_primitives::hash::descriptor_fingerprint::PHYSICAL_DESCRIPTOR_DOMAIN,
 		"wendelon::hash::descriptor_fingerprint::PHYSICAL_DESCRIPTOR_DOMAIN"
+	);
+	assert_eq!(
+		wendelon::integration::compute::LOGICAL_TYPE_RESERVED_STATIC_MAX_ID,
+		nilket_primitives::integration::compute::LOGICAL_TYPE_RESERVED_STATIC_MAX_ID,
+		"wendelon::integration::compute::LOGICAL_TYPE_RESERVED_STATIC_MAX_ID"
+	);
+	assert_eq!(
+		wendelon_client::LOGICAL_TYPE_RESERVED_STATIC_MAX_ID,
+		nilket_primitives::integration::compute::LOGICAL_TYPE_RESERVED_STATIC_MAX_ID,
+		"wendelon_client::LOGICAL_TYPE_RESERVED_STATIC_MAX_ID"
 	);
 	assert_eq!(
 		wendelon::schema::pbc::OP_PUSH_COL,

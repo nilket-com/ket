@@ -27845,7 +27845,7 @@ mod tests {
 
 	use std::sync::{Arc, Mutex};
 
-	use wendelon::schema::{
+	use nilket_primitives::schema::{
 		LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, SchemaEvolutionPolicy,
 		TableObjectId, TableSchemaDescriptor,
 	};

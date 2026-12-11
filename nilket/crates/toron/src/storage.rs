@@ -12,15 +12,15 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use nilket_primitives::schema::pbc::OP_PROJECT;
+use nilket_primitives::schema::{
+	Identity, PhysicalDescriptorFingerprint, RuntimeFilterDescriptor, STORAGE_ROW_KEY_ID_COLUMN,
+	TableObjectId, build_runtime_filter_mask_for_batch, validate_runtime_filter_descriptor,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use wendelon::schema::pbc::OP_PROJECT;
-use wendelon::schema::{
-	Identity, PhysicalDescriptorFingerprint, RuntimeFilterDescriptor, STORAGE_ROW_KEY_ID_COLUMN,
-	TableObjectId, build_runtime_filter_mask_for_batch, validate_runtime_filter_descriptor,
-};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TenantId(pub u64);
@@ -84,7 +84,7 @@ pub struct WriteRequest {
 	/// ADR 542: caller-minted identity for this logical mutation. Every retry carries
 	/// the same value; `None` is reserved for the explicitly-excluded CTAS path and
 	/// compatibility callers outside Toron's statement boundary.
-	pub operation_id: Option<wendelon::schema::ClientWriteId>,
+	pub operation_id: Option<nilket_primitives::schema::ClientWriteId>,
 	/// ADR 542: the caller's absolute end-to-end deadline. Wendelon receives the
 	/// remaining duration on each attempt, so retries consume rather than renew it.
 	pub deadline: Option<std::time::Instant>,
@@ -102,7 +102,7 @@ pub struct DeleteRowsRequest {
 	pub profile_hint: Option<QueryProfileHint>,
 	pub trace_context: Option<TraceContext>,
 	/// ADR 542: stable caller-minted identity for the whole delete batch.
-	pub operation_id: wendelon::schema::ClientWriteId,
+	pub operation_id: nilket_primitives::schema::ClientWriteId,
 	/// ADR 542: absolute end-to-end deadline shared by candidate scan and mutation.
 	pub deadline: Option<std::time::Instant>,
 }
@@ -143,14 +143,14 @@ pub struct DropTableStorageRequest {
 pub struct CreateLogicalTypeRequest {
 	pub tenant_id: TenantId,
 	pub name: String,
-	pub physical: wendelon_client::LogicalTypePhysical,
-	pub refinement: Option<wendelon_client::LogicalTypeRefinementPredicate>,
-	pub unit: Option<wendelon_client::LogicalTypeUnit>,
+	pub physical: nilket_primitives::integration::compute::LogicalTypePhysical,
+	pub refinement: Option<nilket_primitives::integration::compute::LogicalTypeRefinementPredicate>,
+	pub unit: Option<nilket_primitives::integration::compute::LogicalTypeUnit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateLogicalTypeOutcome {
-	pub definition: wendelon_client::LogicalTypeDefinition,
+	pub definition: nilket_primitives::integration::compute::LogicalTypeDefinition,
 }
 
 #[non_exhaustive]
@@ -287,7 +287,7 @@ pub trait StorageWrite: Send + Sync {
 	async fn pin_mutation_outcome(
 		&self,
 		_tenant_id: TenantId,
-		_operation_id: wendelon::schema::ClientWriteId,
+		_operation_id: nilket_primitives::schema::ClientWriteId,
 	) -> Result<(), StorageError> {
 		Ok(())
 	}
@@ -295,7 +295,7 @@ pub trait StorageWrite: Send + Sync {
 	async fn acknowledge_mutation_outcome(
 		&self,
 		_tenant_id: TenantId,
-		_operation_id: wendelon::schema::ClientWriteId,
+		_operation_id: nilket_primitives::schema::ClientWriteId,
 	) -> Result<(), StorageError> {
 		Ok(())
 	}
@@ -303,7 +303,7 @@ pub trait StorageWrite: Send + Sync {
 	async fn resolve_mutation(
 		&self,
 		_tenant_id: TenantId,
-		_operation_id: wendelon::schema::ClientWriteId,
+		_operation_id: nilket_primitives::schema::ClientWriteId,
 	) -> Result<ResolvedMutationOutcome, StorageError> {
 		Err(StorageError::Internal {
 			message: "mutation outcome resolution requires Wendelon storage".to_owned(),
@@ -565,20 +565,23 @@ impl StorageAdmin for WendelonStorageAdmin {
 		&self,
 		request: DropTableStorageRequest,
 	) -> Result<DropTableStorageOutcome, StorageError> {
-		let tenant_id = wendelon::schema::TenantId::new(request.tenant_id.0);
-		let operation_id = wendelon_client::DropOperationId {
+		let tenant_id = nilket_primitives::schema::TenantId::new(request.tenant_id.0);
+		let operation_id = nilket_primitives::integration::compute::DropOperationId {
 			tenant_id,
 			table_object_id: request.table_object_id,
-			schema_generation: wendelon_client::SchemaGeneration::new(request.schema_generation),
+			schema_generation: nilket_primitives::integration::compute::SchemaGeneration::new(
+				request.schema_generation,
+			),
 		};
 		self.client
 			.drop_table_schema(wendelon_client::TableSchemaDropRequest::current(
 				wendelon_client::TableSchemaDropFields {
 					tenant_id,
 					table_object_id: request.table_object_id,
-					expected_generation: wendelon_client::SchemaGeneration::new(
-						request.schema_generation,
-					),
+					expected_generation:
+						nilket_primitives::integration::compute::SchemaGeneration::new(
+							request.schema_generation,
+						),
 					operation_id,
 				},
 			))
@@ -593,7 +596,7 @@ impl StorageAdmin for WendelonStorageAdmin {
 		&self,
 		request: CreateLogicalTypeRequest,
 	) -> Result<CreateLogicalTypeOutcome, StorageError> {
-		let tenant_id = wendelon::schema::TenantId::new(request.tenant_id.0);
+		let tenant_id = nilket_primitives::schema::TenantId::new(request.tenant_id.0);
 		let create_request =
 			wendelon_client::LogicalTypeDefinitionCreateRequest::create_with_metadata(
 				tenant_id,
@@ -601,7 +604,9 @@ impl StorageAdmin for WendelonStorageAdmin {
 				request.physical,
 				request.refinement.clone(),
 				request.unit.clone(),
-				wendelon_client::SchemaIntentId::new(*uuid::Uuid::new_v4().as_bytes()),
+				nilket_primitives::integration::compute::SchemaIntentId::new(
+					*uuid::Uuid::new_v4().as_bytes(),
+				),
 			);
 		self.client
 			.submit_logical_type_definition_create(create_request)
@@ -768,16 +773,17 @@ fn scan_in_memory_batch(
 
 	if let Some(pbc) = request.pbc_predicate {
 		if request.row_identity == RowIdentityProjection::Append {
-			let program = wendelon::schema::pbc::Program::compile(&pbc).map_err(|error| {
-				StorageError::InvalidPbcProgram {
+			let program =
+				nilket_primitives::schema::pbc::Program::compile(&pbc).map_err(|error| {
+					StorageError::InvalidPbcProgram {
+						message: format!("{error:?}"),
+					}
+				})?;
+			let mask = nilket_primitives::schema::pbc::survival_mask(&program, &batch).map_err(
+				|error| StorageError::InvalidPbcProgram {
 					message: format!("{error:?}"),
-				}
-			})?;
-			let mask = wendelon::schema::pbc::survival_mask(&program, &batch).map_err(|error| {
-				StorageError::InvalidPbcProgram {
-					message: format!("{error:?}"),
-				}
-			})?;
+				},
+			)?;
 			if let Some(context) = &mut identity_context {
 				context.row_key_ids = filter_row_key_ids(&context.row_key_ids, &mask);
 			}
@@ -932,7 +938,7 @@ pub struct WendelonStorageScan {
 impl WendelonStorageScan {
 	pub fn new(
 		client: Arc<wendelon_client::Client>,
-		descriptors: HashMap<TableId, wendelon_client::TableSchemaDescriptor>,
+		descriptors: HashMap<TableId, nilket_primitives::schema::TableSchemaDescriptor>,
 	) -> Self {
 		let descriptor_registry = Arc::new(
 			WendelonDescriptorRegistry::from_descriptors(descriptors)
@@ -984,7 +990,7 @@ fn wendelon_table_query_options(request: &ScanRequest) -> wendelon_client::Table
 		..wendelon_client::TableQueryOptions::default()
 	};
 	if request.read_bound.0 > 0 {
-		options.as_of_hlc = Some(wendelon::schema::HybridTimestamp {
+		options.as_of_hlc = Some(nilket_primitives::schema::HybridTimestamp {
 			physical_ms: request.read_bound.0,
 			logical: 0,
 			node_id: 0,
@@ -1033,7 +1039,7 @@ impl StorageScan for WendelonStorageScan {
 			append_projection(&mut pbc, projected_columns)?;
 		}
 
-		let tenant_id = wendelon::schema::TenantId::new(request.tenant_id.0);
+		let tenant_id = nilket_primitives::schema::TenantId::new(request.tenant_id.0);
 		if request
 			.downstream_cancellation
 			.as_ref()
@@ -1143,7 +1149,7 @@ pub struct WendelonStorageWrite {
 impl WendelonStorageWrite {
 	pub fn new(
 		client: Arc<wendelon_client::Client>,
-		descriptors: HashMap<TableId, wendelon_client::TableSchemaDescriptor>,
+		descriptors: HashMap<TableId, nilket_primitives::schema::TableSchemaDescriptor>,
 	) -> Self {
 		let descriptor_registry = Arc::new(
 			WendelonDescriptorRegistry::from_descriptors(descriptors)
@@ -1192,7 +1198,7 @@ impl StorageWrite for WendelonStorageWrite {
 			});
 		}
 
-		let tenant_id = wendelon::schema::TenantId::new(request.tenant_id.0);
+		let tenant_id = nilket_primitives::schema::TenantId::new(request.tenant_id.0);
 		let receipt = self
 			.client
 			.table_write(
@@ -1215,11 +1221,14 @@ impl StorageWrite for WendelonStorageWrite {
 	async fn resolve_mutation(
 		&self,
 		tenant_id: TenantId,
-		operation_id: wendelon::schema::ClientWriteId,
+		operation_id: nilket_primitives::schema::ClientWriteId,
 	) -> Result<ResolvedMutationOutcome, StorageError> {
 		let outcome = self
 			.client
-			.resolve_table_mutation(wendelon::schema::TenantId::new(tenant_id.0), operation_id)
+			.resolve_table_mutation(
+				nilket_primitives::schema::TenantId::new(tenant_id.0),
+				operation_id,
+			)
 			.await
 			.map_err(|error| StorageError::Internal {
 				message: format!("resolve mutation outcome: {error}"),
@@ -1240,14 +1249,14 @@ impl StorageWrite for WendelonStorageWrite {
 			},
 			wendelon_client::ResolvedMutationOutcome::Expired { .. } => ResolvedMutationOutcome {
 				resolution: MutationResolution::Expired,
-				write_status: wendelon::schema::WriteStatus::WRITE_OPERATION_EXPIRED.0,
+				write_status: nilket_primitives::schema::WriteStatus::WRITE_OPERATION_EXPIRED.0,
 				stop_reason: wendelon::schema::MutationStopReason::NONE.0,
 				commit_knowledge: wendelon::schema::MutationCommitKnowledge::UNSPECIFIED.0,
 				delete_counts: None,
 			},
 			wendelon_client::ResolvedMutationOutcome::Unknown { .. } => ResolvedMutationOutcome {
 				resolution: MutationResolution::Unknown,
-				write_status: wendelon::schema::WriteStatus::WRITE_OPERATION_UNKNOWN.0,
+				write_status: nilket_primitives::schema::WriteStatus::WRITE_OPERATION_UNKNOWN.0,
 				stop_reason: wendelon::schema::MutationStopReason::NONE.0,
 				commit_knowledge: wendelon::schema::MutationCommitKnowledge::UNSPECIFIED.0,
 				delete_counts: None,
@@ -1258,10 +1267,13 @@ impl StorageWrite for WendelonStorageWrite {
 	async fn pin_mutation_outcome(
 		&self,
 		tenant_id: TenantId,
-		operation_id: wendelon::schema::ClientWriteId,
+		operation_id: nilket_primitives::schema::ClientWriteId,
 	) -> Result<(), StorageError> {
 		self.client
-			.pin_table_mutation_outcome(wendelon::schema::TenantId::new(tenant_id.0), operation_id)
+			.pin_table_mutation_outcome(
+				nilket_primitives::schema::TenantId::new(tenant_id.0),
+				operation_id,
+			)
 			.await
 			.map_err(|error| StorageError::Internal {
 				message: format!("pin mutation outcome: {error}"),
@@ -1271,11 +1283,11 @@ impl StorageWrite for WendelonStorageWrite {
 	async fn acknowledge_mutation_outcome(
 		&self,
 		tenant_id: TenantId,
-		operation_id: wendelon::schema::ClientWriteId,
+		operation_id: nilket_primitives::schema::ClientWriteId,
 	) -> Result<(), StorageError> {
 		self.client
 			.acknowledge_table_mutation_outcome(
-				wendelon::schema::TenantId::new(tenant_id.0),
+				nilket_primitives::schema::TenantId::new(tenant_id.0),
 				operation_id,
 			)
 			.await
@@ -1293,7 +1305,7 @@ pub struct WendelonStorageDeleteRows {
 impl WendelonStorageDeleteRows {
 	pub fn new(
 		client: Arc<wendelon_client::Client>,
-		descriptors: HashMap<TableId, wendelon_client::TableSchemaDescriptor>,
+		descriptors: HashMap<TableId, nilket_primitives::schema::TableSchemaDescriptor>,
 	) -> Self {
 		let descriptor_registry = Arc::new(
 			WendelonDescriptorRegistry::from_descriptors(descriptors).expect(
@@ -1334,7 +1346,7 @@ impl StorageDeleteRows for WendelonStorageDeleteRows {
 			});
 		}
 
-		let tenant_id = wendelon::schema::TenantId::new(request.tenant_id.0);
+		let tenant_id = nilket_primitives::schema::TenantId::new(request.tenant_id.0);
 		let receipt = self
 			.client
 			.table_delete(
@@ -1425,7 +1437,7 @@ mod tests {
 	};
 	use arrow::array::{ArrayRef, Int32Array};
 	use arrow::datatypes::{DataType, Field, Schema};
-	use wendelon::schema::{
+	use nilket_primitives::schema::{
 		RUNTIME_FILTER_HASH_SEED, RUNTIME_FILTER_KEY_ENCODING_VERSION, RuntimeFilterBloom,
 		RuntimeFilterKeyType, RuntimeFilterKind, encode_runtime_filter_key,
 		insert_runtime_filter_encoded_key,
@@ -1562,7 +1574,7 @@ mod tests {
 	#[test]
 	fn adr0093_already_dropped_never_collapses_into_table_not_found() {
 		let table_id = TableId(93);
-		let object = wendelon::schema::TableObjectId::new([0x93; 16]);
+		let object = nilket_primitives::schema::TableObjectId::new([0x93; 16]);
 		let already_dropped = map_wendelon_admin_error_to_storage(
 			table_id,
 			wendelon_client::ClientError::Admin(
@@ -1717,7 +1729,7 @@ mod tests {
 				row_key_ids: deleted_ids.clone(),
 				profile_hint: None,
 				trace_context: None,
-				operation_id: wendelon::schema::ClientWriteId {
+				operation_id: nilket_primitives::schema::ClientWriteId {
 					client_uuid: [0; 16],
 					sequence_no: 0,
 					idempotency_ttl_ms: 60_000,
@@ -1901,7 +1913,7 @@ mod tests {
 				row_key_ids,
 				profile_hint: None,
 				trace_context: None,
-				operation_id: wendelon::schema::ClientWriteId {
+				operation_id: nilket_primitives::schema::ClientWriteId {
 					client_uuid: [0; 16],
 					sequence_no: 0,
 					idempotency_ttl_ms: 60_000,
@@ -2028,16 +2040,20 @@ mod table_error_mapping_tests {
 	use std::io::{Error as IoError, ErrorKind};
 
 	use arrow::datatypes::{DataType, Field, Schema};
+	use nilket_primitives::client::TableReferenceIntegrityFailure;
+	use nilket_primitives::integration::compute::{
+		DropOperationId, HeldDropProgress, SchemaGeneration,
+	};
+	use nilket_primitives::schema::{
+		ClientWriteId, LocalityPolicy, PbcRejectCode, PhysicalDescriptorFingerprint,
+		PrimaryKeyDescriptor, ReadStatus, RowIdentityPolicy, SchemaEvolutionPolicy, TableObjectId,
+		TableSchemaDescriptor, TenantId, WriteStatus,
+	};
 	use wendelon::schema::{
-		ClientWriteId, IndexObjectId, LocalityPolicy, MutationCommitKnowledge, MutationStopReason,
-		PbcRejectCode, PhysicalDescriptorFingerprint, PrimaryKeyDescriptor, ReadStatus,
-		RowIdentityPolicy, SchemaEvolutionPolicy, TableObjectId,
-		TableReferenceIntegrityFailureMeta, TableSchemaDescriptor, TenantId, WriteStatus,
+		IndexObjectId, MutationCommitKnowledge, MutationStopReason,
+		TableReferenceIntegrityFailureMeta,
 	};
-	use wendelon_client::{
-		ClientError, DropOperationId, HeldDropProgress, SchemaGeneration,
-		TableReferenceIntegrityFailure, WendelonAdminError,
-	};
+	use wendelon_client::{ClientError, WendelonAdminError};
 
 	use crate::error::StorageError;
 	use crate::fixture_file::{FixtureFile, Outcome};

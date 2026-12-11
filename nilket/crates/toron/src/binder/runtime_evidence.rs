@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
-use wendelon::schema::{TenantId, WriteStatus};
+use nilket_primitives::schema::{TenantId, WriteStatus};
 
 #[cfg(test)]
 use crate::wendelon_evidence_store::DurableEvidenceBinding;
@@ -2341,6 +2341,7 @@ mod tests {
 		use std::sync::atomic::{AtomicUsize, Ordering};
 		use std::task::{Context, Poll};
 
+		use nilket_primitives::schema::WriteStatus;
 		use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 		use wendelon::client::{
 			ClusterPeerWire, ClusterStatusWire, StaticTopologySource, WendelonClient,
@@ -2354,7 +2355,7 @@ mod tests {
 		};
 		use wendelon::schema::{
 			CounterAddResponseMeta, FrameHeader, MsgType, MutationCommitKnowledge,
-			MutationStopReason, NodeId, WriteStatus,
+			MutationStopReason, NodeId,
 		};
 		use wendelon_client::Client;
 

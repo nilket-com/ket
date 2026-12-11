@@ -1486,8 +1486,14 @@ pub(crate) fn adr167_units_are_durable_logical_type_metadata_not_arrow_sidecar()
 	let field_writer = source_block(&ir, "pub fn field_with_logical_type_metadata");
 
 	assert!(spec.contains("pub unit: Option<LogicalTypeUnit>"));
-	assert!(create_plan.contains("unit: Option<wendelon_client::LogicalTypeUnit>"));
-	assert!(create_request.contains("pub unit: Option<wendelon_client::LogicalTypeUnit>"));
+	assert!(
+		create_plan
+			.contains("unit: Option<nilket_primitives::integration::compute::LogicalTypeUnit>")
+	);
+	assert!(
+		create_request
+			.contains("pub unit: Option<nilket_primitives::integration::compute::LogicalTypeUnit>")
+	);
 	assert!(wendelon.contains("pub struct LogicalTypeUnit"));
 	assert!(wendelon.contains("pub unit: Option<LogicalTypeUnit>"));
 	assert!(field_writer.contains("LOGICAL_TYPE_ID_METADATA_KEY"));

@@ -1778,9 +1778,10 @@ pub(crate) fn adr144_range_scalar_tags_are_schema_owned() {
 	assert!(client.contains("ARROW_STATS_TAG_INT64"));
 	assert!(client.contains("ARROW_STATS_TAG_UTF8"));
 	assert!(client.contains("decode_signed_optimizer_fact_scalar"));
-	assert!(binder.contains("wendelon_client::{"));
+	assert!(binder.contains("nilket_primitives::schema::{"));
 	assert!(binder.contains("decode_signed_optimizer_fact_scalar"));
 	assert!(!binder.contains("wendelon::storage::stats"));
+	assert!(!binder.contains("nilket_primitives::storage::stats"));
 }
 
 #[test]

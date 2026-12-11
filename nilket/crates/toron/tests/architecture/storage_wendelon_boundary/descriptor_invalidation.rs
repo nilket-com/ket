@@ -18,7 +18,7 @@ pub(crate) fn adr038_wendelon_descriptor_registry_shared_by_all_adapters() {
 
 	assert!(catalog.contains("pub struct WendelonDescriptorRegistry"));
 	assert!(catalog.contains(
-		"descriptors: HashMap<(TenantId, TableId), wendelon_client::TableSchemaDescriptor>"
+		"descriptors: HashMap<(TenantId, TableId), nilket_primitives::schema::TableSchemaDescriptor>"
 	));
 	for adapter in [
 		"pub struct WendelonStorageScan",
@@ -33,6 +33,9 @@ pub(crate) fn adr038_wendelon_descriptor_registry_shared_by_all_adapters() {
 			.1;
 		assert!(body.contains("WendelonDescriptorRegistry"));
 		assert!(!body.contains("HashMap<TableId, wendelon_client::TableSchemaDescriptor>"));
+		assert!(
+			!body.contains("HashMap<TableId, nilket_primitives::schema::TableSchemaDescriptor>")
+		);
 	}
 }
 

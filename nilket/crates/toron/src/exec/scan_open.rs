@@ -94,7 +94,7 @@ mod tests {
 	use crate::ir::{ColumnOrdinal, TableId};
 	use crate::scan_metering::{Clock, ManualClock, ScanAcquisitionLedger, ScanMeter};
 	use crate::storage::{ScanOrigin, ScanStream, StorageScan};
-	use wendelon::schema::TableObjectId;
+	use nilket_primitives::schema::TableObjectId;
 
 	/// Micros the scripted storage charges for the whole read.
 	const READ_COST: u64 = 40;
@@ -139,7 +139,7 @@ mod tests {
 	}
 
 	fn scan_plan() -> ExecutionPlan {
-		use wendelon::schema::{
+		use nilket_primitives::schema::{
 			LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, SchemaEvolutionPolicy,
 			TableSchemaDescriptor,
 		};

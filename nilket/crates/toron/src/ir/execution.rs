@@ -15,8 +15,10 @@ use crate::ir::{
 };
 use crate::ir::{QueryProfileHint, TableId};
 use crate::storage::RowIdentityProjection;
-use wendelon::schema::{PhysicalDescriptorFingerprint, STORAGE_ROW_KEY_ID_COLUMN, TableObjectId};
-use wendelon_client::LogicalTypeRefinementPredicate;
+use nilket_primitives::integration::compute::LogicalTypeRefinementPredicate;
+use nilket_primitives::schema::{
+	PhysicalDescriptorFingerprint, STORAGE_ROW_KEY_ID_COLUMN, TableObjectId,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ColumnOrdinal(pub u32);
@@ -362,7 +364,7 @@ pub enum ExecutionPlan {
 		name: String,
 		physical: DataType,
 		refinement: Option<LogicalTypeRefinementPredicate>,
-		unit: Option<wendelon_client::LogicalTypeUnit>,
+		unit: Option<nilket_primitives::integration::compute::LogicalTypeUnit>,
 	},
 	CreateTableAsSelect {
 		table: TableRef,

@@ -4,8 +4,8 @@ use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 #[cfg(test)]
-use wendelon::schema::runtime_filter_might_contain as schema_runtime_filter_might_contain;
-use wendelon::schema::{
+use nilket_primitives::schema::runtime_filter_might_contain as schema_runtime_filter_might_contain;
+use nilket_primitives::schema::{
 	PhysicalDescriptorFingerprint, RUNTIME_FILTER_HASH_SEED, RUNTIME_FILTER_KEY_ENCODING_VERSION,
 	RuntimeFilterBloom, RuntimeFilterDescriptor, RuntimeFilterDropReason, RuntimeFilterKeyType,
 	RuntimeFilterKind, encode_runtime_filter_key, insert_runtime_filter_encoded_key,
@@ -482,11 +482,11 @@ mod tests {
 	use super::*;
 	use arrow::array::{Float64Array, Int32Array, Int64Array};
 	use arrow::datatypes::{Field, Schema, TimeUnit};
-	use std::sync::Arc;
-	use wendelon::schema::{
+	use nilket_primitives::schema::{
 		LocalityPolicy, PrimaryKeyDescriptor, RowIdentityPolicy, SchemaEvolutionPolicy,
 		TableObjectId, TableSchemaDescriptor,
 	};
+	use std::sync::Arc;
 
 	#[test]
 	fn adr461_bloom_cap_covers_measured_key_counts_without_small_filter_drift() {

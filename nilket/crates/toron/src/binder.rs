@@ -41,17 +41,17 @@ use crate::ir::{
 	logical_type_name, nanos_per_timestamp_unit, scalar_literal_key, schema_for_exprs,
 };
 use crate::pbc::PbcCompiler;
-use wendelon::schema::{
-	STORAGE_ROW_HLC_COLUMN, STORAGE_ROW_KEY_ID_COLUMN, STORAGE_ROW_ROUTING_LOCALITY_COLUMN,
-	STORAGE_ROW_TABLE_OBJECT_ID_COLUMN, STORAGE_ROW_TOMBSTONE_COLUMN,
+use nilket_primitives::integration::compute::{
+	LogicalTypeRefinementComparisonOp, LogicalTypeRefinementPredicate, LogicalTypeRefinementValue,
+	LogicalTypeUnit, UnitOffset, UnitQuantityKind, UnitScale,
 };
-use wendelon_client::{
+use nilket_primitives::schema::{
 	ARROW_STATS_TAG_BOOLEAN, ARROW_STATS_TAG_DATE32, ARROW_STATS_TAG_FLOAT32,
 	ARROW_STATS_TAG_FLOAT64, ARROW_STATS_TAG_INT32, ARROW_STATS_TAG_INT64,
 	ARROW_STATS_TAG_TIMESTAMP_MICROSECOND, ARROW_STATS_TAG_TIMESTAMP_MILLISECOND,
-	ARROW_STATS_TAG_TIMESTAMP_NANOSECOND, ARROW_STATS_TAG_UTF8, LogicalTypeRefinementComparisonOp,
-	LogicalTypeRefinementPredicate, LogicalTypeRefinementValue, LogicalTypeUnit,
-	TableSchemaDescriptor, UnitOffset, UnitQuantityKind, UnitScale,
+	ARROW_STATS_TAG_TIMESTAMP_NANOSECOND, ARROW_STATS_TAG_UTF8, STORAGE_ROW_HLC_COLUMN,
+	STORAGE_ROW_KEY_ID_COLUMN, STORAGE_ROW_ROUTING_LOCALITY_COLUMN,
+	STORAGE_ROW_TABLE_OBJECT_ID_COLUMN, STORAGE_ROW_TOMBSTONE_COLUMN, TableSchemaDescriptor,
 	decode_float32_optimizer_fact_scalar, decode_float64_optimizer_fact_scalar,
 	decode_signed_optimizer_fact_scalar,
 };

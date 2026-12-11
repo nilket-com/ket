@@ -16,6 +16,14 @@ use crate::ir::{
 };
 use crate::timestamp::{parse_explicit_timestamptz, utc_timestamp_data_type};
 use arrow::datatypes::{DataType, TimeUnit};
+use nilket_primitives::integration::compute::{
+	LogicalTypePhysical, LogicalTypeRefinementComparisonOp, LogicalTypeRefinementPredicate,
+	LogicalTypeRefinementValue, LogicalTypeUnit, UnitOffset, UnitQuantityKind, UnitScale,
+};
+use nilket_primitives::schema::{
+	STORAGE_ROW_HLC_COLUMN, STORAGE_ROW_KEY_ID_COLUMN, STORAGE_ROW_ROUTING_LOCALITY_COLUMN,
+	STORAGE_ROW_TABLE_OBJECT_ID_COLUMN, STORAGE_ROW_TOMBSTONE_COLUMN,
+};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
 	Assignment, AssignmentTarget, BinaryOperator, CaseWhen, CastKind, ColumnDef, ColumnOption,
@@ -35,14 +43,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use toron_client::TemporalInterval as LoweredIntervalLiteral;
-use wendelon::schema::{
-	STORAGE_ROW_HLC_COLUMN, STORAGE_ROW_KEY_ID_COLUMN, STORAGE_ROW_ROUTING_LOCALITY_COLUMN,
-	STORAGE_ROW_TABLE_OBJECT_ID_COLUMN, STORAGE_ROW_TOMBSTONE_COLUMN,
-};
-use wendelon_client::{
-	LogicalTypePhysical, LogicalTypeRefinementComparisonOp, LogicalTypeRefinementPredicate,
-	LogicalTypeRefinementValue, LogicalTypeUnit, UnitOffset, UnitQuantityKind, UnitScale,
-};
 
 fn unsupported(message: impl Into<String>) -> FrontendError {
 	FrontendError::Unsupported {
