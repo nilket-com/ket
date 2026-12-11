@@ -18489,6 +18489,12 @@ mod tenant_cache;
 #[path = "tests/pending_tenant/tests.rs"]
 mod pending_tenant;
 
+#[path = "tests/late_finalizer/tests.rs"]
+mod late_finalizer;
+
+#[path = "tests/late_finalizer_identity/tests.rs"]
+mod late_finalizer_identity;
+
 #[path = "tests/tenant_policy_miss/tests.rs"]
 mod tenant_policy_miss;
 
@@ -21160,7 +21166,14 @@ mod lease_wait {
 			MutationCommitKnowledge::INDETERMINATE,
 		);
 		node.data_server
-			.record_mutation_outcome(meta.parent_write_id, meta.tenant_id, unresolved, None, None)
+			.record_mutation_outcome(
+				meta.parent_write_id,
+				meta.tenant_id,
+				unresolved,
+				None,
+				None,
+				None,
+			)
 			.await
 			.unwrap();
 		let routing = routing_as_it_was(&node);
@@ -21260,6 +21273,7 @@ mod lease_wait {
 					meta.parent_write_id,
 					meta.tenant_id,
 					unresolved,
+					None,
 					None,
 					None,
 				)
@@ -22256,6 +22270,7 @@ mod lease_wait {
 				sticky,
 				None,
 				Some([1, 0, 0]),
+				None,
 			)
 			.await
 			.unwrap();

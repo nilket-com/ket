@@ -93,14 +93,23 @@ impl WendelonDataServer {
 					expiry,
 					MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 				);
-				self.record_mutation_outcome(
-					meta.parent_write_id,
-					meta.tenant_id,
-					write,
-					None,
-					None,
-				)
-				.await?;
+				if let Some(kept) = self
+					.record_mutation_outcome(
+						meta.parent_write_id,
+						meta.tenant_id,
+						write,
+						None,
+						None,
+						None,
+					)
+					.await?
+				{
+					let (write, trailing) = self.prior_write_answer(meta, kept)?;
+					return Ok(Err((
+						table_write_response(write, PbcRejectCode::NONE),
+						trailing,
+					)));
+				}
 				Ok(Err((
 					table_write_response(write, PbcRejectCode::NONE),
 					None,
@@ -125,14 +134,19 @@ impl WendelonDataServer {
 					expiry,
 					MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 				);
-				self.record_mutation_outcome(
-					meta.parent_write_id,
-					meta.tenant_id,
-					write,
-					None,
-					Some([0; 3]),
-				)
-				.await?;
+				if let Some(kept) = self
+					.record_mutation_outcome(
+						meta.parent_write_id,
+						meta.tenant_id,
+						write,
+						None,
+						Some([0; 3]),
+						None,
+					)
+					.await?
+				{
+					return Ok(Err(self.prior_delete_answer(meta, kept)?));
+				}
 				Ok(Err((
 					table_delete_rows_response(write, 0, 0, 0, PbcRejectCode::NONE),
 					None,
@@ -176,14 +190,22 @@ impl WendelonDataServer {
 		response.write = response
 			.write
 			.with_mutation_outcome(knowledge, MutationStopReason::ATTEMPT_EXHAUSTION);
-		self.record_mutation_outcome(
-			meta.parent_write_id,
-			meta.tenant_id,
-			response.write,
-			None,
-			None,
-		)
-		.await?;
+		if let Some(kept) = self
+			.record_mutation_outcome(
+				meta.parent_write_id,
+				meta.tenant_id,
+				response.write,
+				None,
+				None,
+				None,
+			)
+			.await?
+		{
+			return Ok(table_write_response(
+				self.prior_write_answer(&meta, kept)?.0,
+				PbcRejectCode::NONE,
+			));
+		}
 		Ok(response)
 	}
 
@@ -211,18 +233,23 @@ impl WendelonDataServer {
 		response.write = response
 			.write
 			.with_mutation_outcome(knowledge, MutationStopReason::ATTEMPT_EXHAUSTION);
-		self.record_mutation_outcome(
-			meta.parent_write_id,
-			meta.tenant_id,
-			response.write,
-			None,
-			Some([
-				response.deleted_count,
-				response.already_deleted_count,
-				response.not_found_count,
-			]),
-		)
-		.await?;
+		if let Some(kept) = self
+			.record_mutation_outcome(
+				meta.parent_write_id,
+				meta.tenant_id,
+				response.write,
+				None,
+				Some([
+					response.deleted_count,
+					response.already_deleted_count,
+					response.not_found_count,
+				]),
+				None,
+			)
+			.await?
+		{
+			return Ok(self.prior_delete_answer(&meta, kept)?.0);
+		}
 		Ok(response)
 	}
 
@@ -249,12 +276,13 @@ impl WendelonDataServer {
 		};
 		// Persist the terminal outcome before deleting the pending witness. A crash
 		// can therefore leave both records, never a window containing neither.
-		self.record_mutation_outcome(
+		self.record_completed_outcome(
 			record.write_id,
 			record.finalization.tenant_id,
 			response,
 			trailing,
 			delete_counts,
+			FinalizationIdentity::of(&record.finalization),
 		)
 		.await?;
 		let outcome = WriteOutcome::FinalizationCommitted { response, trailing };
@@ -262,6 +290,13 @@ impl WendelonDataServer {
 			Self::idempotency_key_for(record.finalization.tenant_id, record.write_id),
 			CachedWriteOutcome::new(outcome),
 		);
+		self.retire_pending_witness(record).await;
+		Ok((response, trailing))
+	}
+
+	/// Remove a pending witness whose terminal outcome is durable: the cleanup that
+	/// ends a completion, and that a consumer applies to a witness it proves final.
+	pub(super) async fn retire_pending_witness(&self, record: &PendingFinalizationRecord) {
 		self.cdc_release_pending_finalization(record.id).await;
 		if let Err(err) = self.pending_finalizations.remove(record.id).await {
 			tracing::warn!(
@@ -272,9 +307,21 @@ impl WendelonDataServer {
 		} else {
 			self.refresh_pending_finalization_backlog_metric();
 		}
-		Ok((response, trailing))
 	}
 
+	/// Record the operation's terminal outcome. `identity` is the finalization this
+	/// outcome completed (ADR 0153): every writer states it. A completion, or a writer
+	/// that records again what a completion in the same attempt recorded, passes it;
+	/// a writer with no finalization behind its outcome passes `None`, which also
+	/// clears any identity a replaced outcome carried.
+	/// Record an attempt's own outcome of the operation (ADR 0153 D8), only where the
+	/// operation is still open: the key is classified as `resolve` classifies it, in the
+	/// same transaction. A committed outcome another attempt (or this attempt's own
+	/// completion) recorded first is kept, with its counts and identity; an expired
+	/// operation stays expired. Either is returned for the caller to answer with, through
+	/// `prior_write_answer` or `prior_delete_answer`. `identity` is `Some` only where the
+	/// attempt's own completion recorded it; a writer with no finalization behind its
+	/// outcome passes `None`.
 	pub(super) async fn record_mutation_outcome(
 		&self,
 		write_id: crate::schema::ClientWriteId,
@@ -282,16 +329,103 @@ impl WendelonDataServer {
 		response: WriteResponseMeta,
 		finalization: Option<FinalizationMarker>,
 		delete_counts: Option<[u32; 3]>,
+		identity: Option<FinalizationIdentity>,
+	) -> std::io::Result<Option<PriorOutcome>> {
+		self.mutation_outcomes
+			.upsert_attempt_outcome(
+				DurableMutationOutcome::new(
+					write_id,
+					tenant_id,
+					response,
+					finalization,
+					delete_counts,
+				),
+				identity,
+			)
+			.await
+	}
+
+	/// Record a completion: the outcome of the finalization `identity` names. It replaces
+	/// whatever the key holds. D2 and D3a keep a stale completion from reaching here.
+	pub(super) async fn record_completed_outcome(
+		&self,
+		write_id: crate::schema::ClientWriteId,
+		tenant_id: TenantId,
+		response: WriteResponseMeta,
+		finalization: Option<FinalizationMarker>,
+		delete_counts: Option<[u32; 3]>,
+		identity: FinalizationIdentity,
 	) -> std::io::Result<()> {
 		self.mutation_outcomes
-			.upsert(DurableMutationOutcome::new(
-				write_id,
-				tenant_id,
-				response,
-				finalization,
-				delete_counts,
-			))
+			.upsert(
+				DurableMutationOutcome::new(
+					write_id,
+					tenant_id,
+					response,
+					finalization,
+					delete_counts,
+				),
+				Some(identity),
+			)
 			.await
+	}
+
+	/// A write's answer when its own outcome yielded to `prior` (D8): what the durable
+	/// replay answers for it now.
+	pub(super) fn prior_write_answer(
+		&self,
+		meta: &TableWriteRequestMeta,
+		prior: PriorOutcome,
+	) -> std::io::Result<(WriteResponseMeta, Option<FinalizationMarker>)> {
+		match prior {
+			PriorOutcome::Committed(outcome) => stored_write_replay(&outcome),
+			PriorOutcome::Expired => Ok((self.expired_write_response(meta), None)),
+		}
+	}
+
+	/// A delete's answer when its own outcome yielded to `prior` (D8): what the durable
+	/// replay answers for it now.
+	pub(super) fn prior_delete_answer(
+		&self,
+		meta: &TableDeleteRowsRequestMeta,
+		prior: PriorOutcome,
+	) -> std::io::Result<(TableDeleteRowsResponseMeta, Option<FinalizationMarker>)> {
+		match prior {
+			PriorOutcome::Committed(outcome) => stored_delete_replay(&outcome),
+			PriorOutcome::Expired => Ok((self.expired_delete_response(meta), None)),
+		}
+	}
+
+	/// The answer for an operation whose outcome has expired.
+	fn expired_write_response(&self, meta: &TableWriteRequestMeta) -> WriteResponseMeta {
+		let synthetic = table_write_synthetic_meta(meta, Identity::ZERO, 0);
+		error_response(
+			&synthetic,
+			WriteStatus::WRITE_OPERATION_EXPIRED,
+			self.local_node,
+		)
+		.with_mutation_outcome(
+			MutationCommitKnowledge::INDETERMINATE,
+			MutationStopReason::NONE,
+		)
+	}
+
+	/// The answer for a delete whose outcome has expired.
+	fn expired_delete_response(
+		&self,
+		meta: &TableDeleteRowsRequestMeta,
+	) -> TableDeleteRowsResponseMeta {
+		let synthetic = table_delete_synthetic_write_meta(meta, Identity::ZERO, 0);
+		let write = error_response(
+			&synthetic,
+			WriteStatus::WRITE_OPERATION_EXPIRED,
+			self.local_node,
+		)
+		.with_mutation_outcome(
+			MutationCommitKnowledge::INDETERMINATE,
+			MutationStopReason::NONE,
+		);
+		table_delete_rows_response(write, 0, 0, 0, PbcRejectCode::NONE)
 	}
 
 	pub(super) async fn durable_mutation_replay(
@@ -303,26 +437,8 @@ impl WendelonDataServer {
 			.resolve(meta.parent_write_id, meta.tenant_id)
 			.await?
 		{
-			MutationResolution::Present(outcome) => {
-				let mut response = outcome.response()?;
-				if response.mutation_commit_knowledge() == MutationCommitKnowledge::COMMITTED {
-					response.status = WriteStatus::DUPLICATE;
-				}
-				Ok(Some((response, outcome.finalization()?)))
-			}
-			MutationResolution::Expired => {
-				let synthetic = table_write_synthetic_meta(meta, Identity::ZERO, 0);
-				let response = error_response(
-					&synthetic,
-					WriteStatus::WRITE_OPERATION_EXPIRED,
-					self.local_node,
-				)
-				.with_mutation_outcome(
-					MutationCommitKnowledge::INDETERMINATE,
-					MutationStopReason::NONE,
-				);
-				Ok(Some((response, None)))
-			}
+			MutationResolution::Present(outcome, _) => Ok(Some(stored_write_replay(&outcome)?)),
+			MutationResolution::Expired => Ok(Some((self.expired_write_response(meta), None))),
 			MutationResolution::Unknown => Ok(None),
 		}
 	}
@@ -336,39 +452,8 @@ impl WendelonDataServer {
 			.resolve(meta.parent_write_id, meta.tenant_id)
 			.await?
 		{
-			MutationResolution::Present(outcome) => {
-				let mut write = outcome.response()?;
-				if write.mutation_commit_knowledge() == MutationCommitKnowledge::COMMITTED {
-					write.status = WriteStatus::DUPLICATE;
-				}
-				let [deleted, already_deleted, not_found] = outcome.delete_counts.unwrap_or([0; 3]);
-				Ok(Some((
-					table_delete_rows_response(
-						write,
-						deleted,
-						already_deleted,
-						not_found,
-						PbcRejectCode::NONE,
-					),
-					outcome.finalization()?,
-				)))
-			}
-			MutationResolution::Expired => {
-				let synthetic = table_delete_synthetic_write_meta(meta, Identity::ZERO, 0);
-				let write = error_response(
-					&synthetic,
-					WriteStatus::WRITE_OPERATION_EXPIRED,
-					self.local_node,
-				)
-				.with_mutation_outcome(
-					MutationCommitKnowledge::INDETERMINATE,
-					MutationStopReason::NONE,
-				);
-				Ok(Some((
-					table_delete_rows_response(write, 0, 0, 0, PbcRejectCode::NONE),
-					None,
-				)))
-			}
+			MutationResolution::Present(outcome, _) => Ok(Some(stored_delete_replay(&outcome)?)),
+			MutationResolution::Expired => Ok(Some((self.expired_delete_response(meta), None))),
 			MutationResolution::Unknown => Ok(None),
 		}
 	}
@@ -385,7 +470,7 @@ impl WendelonDataServer {
 			.resolve(meta.operation_id, meta.tenant_id)
 			.await?
 		{
-			MutationResolution::Present(outcome) => {
+			MutationResolution::Present(outcome, _) => {
 				let counts = outcome.delete_counts.unwrap_or([0; 3]);
 				Ok(MutationOutcomeResponseMeta {
 					write: outcome.response()?,
@@ -967,4 +1052,33 @@ impl WendelonDataServer {
 			.get(&Self::idempotency_key_for(tenant_id, write_id))
 			.map(|cached| cached.response)
 	}
+}
+
+/// A stored outcome as a write's replay answers it: `DUPLICATE` once committed.
+fn stored_write_replay(
+	outcome: &DurableMutationOutcome,
+) -> std::io::Result<(WriteResponseMeta, Option<FinalizationMarker>)> {
+	let mut response = outcome.response()?;
+	if response.mutation_commit_knowledge() == MutationCommitKnowledge::COMMITTED {
+		response.status = WriteStatus::DUPLICATE;
+	}
+	Ok((response, outcome.finalization()?))
+}
+
+/// A stored outcome as a delete's replay answers it, with the counts it recorded.
+fn stored_delete_replay(
+	outcome: &DurableMutationOutcome,
+) -> std::io::Result<(TableDeleteRowsResponseMeta, Option<FinalizationMarker>)> {
+	let (write, trailing) = stored_write_replay(outcome)?;
+	let [deleted, already_deleted, not_found] = outcome.delete_counts.unwrap_or([0; 3]);
+	Ok((
+		table_delete_rows_response(
+			write,
+			deleted,
+			already_deleted,
+			not_found,
+			PbcRejectCode::NONE,
+		),
+		trailing,
+	))
 }

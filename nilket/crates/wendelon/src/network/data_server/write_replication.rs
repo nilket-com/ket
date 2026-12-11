@@ -1051,6 +1051,7 @@ mod table_attempt {
 	use crate::network::data_server::{
 		BifurcatedTableChildWrite, TableReplicaGroup, WendelonDataServer, error_response,
 	};
+	use crate::network::mutation_outcomes::FinalizationIdentity;
 	use crate::schema::{
 		FinalizationMarker, NodeId, WriteRequestMeta, WriteResponseMeta, WriteStatus,
 	};
@@ -1148,6 +1149,12 @@ mod table_attempt {
 		response: WriteResponseMeta,
 		trailing: Option<FinalizationMarker>,
 		retention: AttemptRetention,
+		/// The finalization this answer's stored outcome recorded (ADR 0153), so a caller
+		/// that records the outcome again keeps it instead of clearing it.
+		finalization_identity: Option<FinalizationIdentity>,
+		/// The answer replays the operation's stored outcome or its pending finalization
+		/// rather than answering for this attempt (ADR 0153).
+		replayed: bool,
 	}
 
 	impl TableAttemptAnswer {
@@ -1162,18 +1169,56 @@ mod table_attempt {
 				response: error_response(synthetic, status, leader_hint),
 				trailing: None,
 				retention: AttemptRetention::RefusedBeforeSubmission,
+				finalization_identity: None,
+				replayed: false,
 			}
 		}
 
-		/// Any other answer, as it stands.
+		/// Any other answer, as it stands. Its outcome recorded no finalization.
 		pub(in crate::network::data_server) fn preserving(
+			answer: (WriteResponseMeta, Option<FinalizationMarker>),
+		) -> Self {
+			Self::preserving_finalization(answer, None)
+		}
+
+		/// An answer whose stored outcome recorded `identity`: this attempt completed that
+		/// finalization.
+		pub(in crate::network::data_server) fn preserving_finalization(
+			(response, trailing): (WriteResponseMeta, Option<FinalizationMarker>),
+			identity: Option<FinalizationIdentity>,
+		) -> Self {
+			Self {
+				response,
+				trailing,
+				retention: AttemptRetention::PreserveExistingRetention,
+				finalization_identity: identity,
+				replayed: false,
+			}
+		}
+
+		/// A replay of the operation's stored outcome or of its pending finalization, which
+		/// another attempt may have recorded after this one began. It stands as it is: a
+		/// caller that keeps outcomes of its own records nothing over it (ADR 0153).
+		pub(in crate::network::data_server) fn replaying(
 			(response, trailing): (WriteResponseMeta, Option<FinalizationMarker>),
 		) -> Self {
 			Self {
 				response,
 				trailing,
 				retention: AttemptRetention::PreserveExistingRetention,
+				finalization_identity: None,
+				replayed: true,
 			}
+		}
+
+		pub(in crate::network::data_server) fn replayed(&self) -> bool {
+			self.replayed
+		}
+
+		pub(in crate::network::data_server) fn finalization_identity(
+			&self,
+		) -> Option<FinalizationIdentity> {
+			self.finalization_identity
 		}
 
 		pub(in crate::network::data_server) fn into_parts(
@@ -1341,14 +1386,23 @@ impl WendelonDataServer {
 			expiry,
 			MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 		);
-		self.record_mutation_outcome(
-			meta.parent_write_id,
-			meta.tenant_id,
-			response,
-			None,
-			delete_counts,
-		)
-		.await?;
+		if let Some(kept) = self
+			.record_mutation_outcome(
+				meta.parent_write_id,
+				meta.tenant_id,
+				response,
+				None,
+				delete_counts,
+				None,
+			)
+			.await?
+		{
+			// Another attempt committed the operation first, or it has expired: that stands
+			// (ADR 0153).
+			return Ok(TableAttemptAnswer::replaying(
+				self.prior_write_answer(meta, kept)?,
+			));
+		}
 		// A recorded outcome of the operation, not a refusal of this attempt.
 		Ok(TableAttemptAnswer::preserving((response, None)))
 	}
@@ -1372,7 +1426,7 @@ impl WendelonDataServer {
 		);
 		self.replay_write_outcome(meta.tenant_id, outcome)
 			.await
-			.map(|replayed| Some(TableAttemptAnswer::preserving(replayed)))
+			.map(|replayed| Some(TableAttemptAnswer::replaying(replayed)))
 	}
 
 	/// The one exit of every write that waited at the lease gate and is not admitted. `status` and
@@ -1401,7 +1455,7 @@ impl WendelonDataServer {
 		if let Some(replayed) = self.durable_mutation_replay(meta).await? {
 			return Ok((
 				LeaseGateWaitOutcome::Replayed,
-				Some(TableAttemptAnswer::preserving(replayed)),
+				Some(TableAttemptAnswer::replaying(replayed)),
 			));
 		}
 		if let Some(replayed) = self.lease_gate_pending_replay(meta).await? {
@@ -1568,7 +1622,7 @@ impl WendelonDataServer {
 		if let Some(replayed) = self.durable_mutation_replay(meta).await? {
 			return Ok((
 				LeaseGateWaitOutcome::Replayed,
-				Some(TableAttemptAnswer::preserving(replayed)),
+				Some(TableAttemptAnswer::replaying(replayed)),
 			));
 		}
 		if meta.expected_epoch < self.admission_snapshot().current_epoch {

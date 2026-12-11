@@ -9597,6 +9597,10 @@ fn adr077_data_server_source_concatenates_submodules() {
 			// Data-directory ownership plumbing (store binding to the node's owner
 			// and the server's owner-admitted direct writes) stays out of the root.
 			"ownership.rs",
+			// Wendelon ADR 0153: the consumers of pending-finalization witnesses (the
+			// reconciler's sweep, the duplicate replay, the late import) and the checks
+			// they share, carved out of the bounded root.
+			"pending_reconcile.rs",
 			// ADR 541's two clocks and its bounded encode quanta: self-contained
 			// mechanisms with their own invariants, carved so the bounded root
 			// keeps ratcheting down rather than absorbing each new one.
@@ -9782,14 +9786,18 @@ fn adr077_dispatch_and_struct_stay_in_root() {
 /// counter-leader factory into `counter.rs`, and the cap ratchets down to
 /// the size that left (16_287). Wendelon ADR 0129 carved the tenant admission
 /// policy into `tenant_policy.rs`, and the cap ratchets down again (16_120).
+/// Wendelon ADR 0153 added the late-finalizer checks to the pending-finalization
+/// consumers, then carved that family (resolution, the reconciler's
+/// sweep, the duplicate replay, the late import, and their checks) into
+/// `pending_reconcile.rs`; the cap ratchets down to the size that left (15_907).
 #[test]
 fn adr077_root_is_bounded() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let root = fs::read_to_string(manifest_dir.join("src/network/data_server.rs")).unwrap();
 	let lines = root.lines().count();
 	assert!(
-		lines <= 16_120,
-		"data_server.rs root is {lines} lines (cap 16_120); carve more or justify a deliberate cap bump"
+		lines <= 15_907,
+		"data_server.rs root is {lines} lines (cap 15_907); carve more or justify a deliberate cap bump"
 	);
 }
 

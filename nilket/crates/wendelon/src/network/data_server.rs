@@ -70,7 +70,8 @@ use crate::network::ipc::{
 };
 use crate::network::lease_signing::LeaseAuthority;
 use crate::network::mutation_outcomes::{
-	DurableMutationOutcome, MutationOutcomeStore, MutationResolution, mutation_outcomes_path,
+	DurableMutationOutcome, FinalizationIdentity, MutationOutcomeStore, MutationResolution,
+	PriorOutcome, mutation_outcomes_path,
 };
 use crate::network::pending_finalizations::{
 	PendingFinalizationId, PendingFinalizationRecord, PendingFinalizationStore,
@@ -213,6 +214,10 @@ pub(crate) mod repair;
 mod table_query;
 // Wendelon ADR 0129: the tenant admission policy, its cache and its lookups.
 mod tenant_policy;
+// The consumers of pending-finalization witnesses and their shared checks (ADR 0153).
+mod pending_reconcile;
+#[cfg(test)]
+use pending_reconcile::{DeleteAttemptGate, DeleteAttemptPoint, PendingConsumerGate};
 use table_query::{
 	QueryProjectedExecution, RowGroupFetchAuditCounters, TableQueryResponseStreamWriter,
 };
@@ -825,6 +830,10 @@ pub struct WendelonDataServer {
 	#[cfg(test)]
 	orphan_witness_recovery_leadership_override: Arc<StdMutex<Option<bool>>>,
 	#[cfg(test)]
+	pending_consumer_gate: Arc<StdMutex<Option<PendingConsumerGate>>>,
+	#[cfg(test)]
+	delete_attempt_gate: Arc<StdMutex<Option<DeleteAttemptGate>>>,
+	#[cfg(test)]
 	lease_gate_wait_hooks: Arc<write_replication::LeaseGateWaitHooks>,
 	/// Shared node-wide HLC driver. The leader merges client HLCs
 	/// into this monotonic authority before stamping writes.
@@ -1238,6 +1247,10 @@ impl Clone for WendelonDataServer {
 			orphan_witness_recovery_leadership_override: self
 				.orphan_witness_recovery_leadership_override
 				.clone(),
+			#[cfg(test)]
+			pending_consumer_gate: self.pending_consumer_gate.clone(),
+			#[cfg(test)]
+			delete_attempt_gate: self.delete_attempt_gate.clone(),
 			#[cfg(test)]
 			lease_gate_wait_hooks: self.lease_gate_wait_hooks.clone(),
 			hlc: self.hlc.clone(),
@@ -2324,6 +2337,10 @@ impl WendelonDataServer {
 			#[cfg(test)]
 			orphan_witness_recovery_leadership_override: Arc::new(StdMutex::new(None)),
 			#[cfg(test)]
+			pending_consumer_gate: Arc::new(StdMutex::new(None)),
+			#[cfg(test)]
+			delete_attempt_gate: Arc::new(StdMutex::new(None)),
+			#[cfg(test)]
 			lease_gate_wait_hooks: Default::default(),
 			hlc,
 			tracker: None,
@@ -2816,324 +2833,6 @@ impl WendelonDataServer {
 		(response, trailing)
 	}
 
-	async fn find_applied_pending_finalization(
-		&self,
-		record: &PendingFinalizationRecord,
-	) -> std::io::Result<Option<FinalizationMarker>> {
-		let Some(applied_upto) = self.state_machine.last_applied_log_index().await else {
-			return Ok(None);
-		};
-		self.log_store
-			.find_applied_finalization(&record.finalization, applied_upto)
-			.await
-	}
-
-	async fn resolve_pending_finalization(
-		&self,
-		record: &PendingFinalizationRecord,
-	) -> std::io::Result<PendingFinalizationResolution> {
-		if let Some(marker) = self.find_applied_pending_finalization(record).await? {
-			return Ok(PendingFinalizationResolution::ObservedApplied(marker));
-		}
-
-		// ADR 0700: ParentDecisions refuses today's writes, so a legacy pending
-		// finalization here is unexpected; it is never executed as a mode write.
-		if self.parent_decisions() {
-			return Err(Error::other(
-				"a legacy pending finalization is not executed under ParentDecisions",
-			));
-		}
-		if self.leader_slot().await != Some(self.local_node.id) {
-			return Err(Error::new(
-				ErrorKind::WouldBlock,
-				"pending finalization is waiting for local leadership",
-			));
-		}
-
-		match self
-			.raft
-			.client_write(WendelonRequest::Finalize(record.finalization.clone()))
-			.await
-		{
-			Ok(resp) => {
-				let mut marker = record.finalization.marker;
-				marker.log_index = resp.log_id.index;
-				marker.term = resp.log_id.leader_id.term;
-				marker.e_safe_index = resp.log_id.index;
-				Ok(PendingFinalizationResolution::CommittedNow(marker))
-			}
-			Err(err) => {
-				if let Some(marker) = self.find_applied_pending_finalization(record).await? {
-					return Ok(PendingFinalizationResolution::ObservedApplied(marker));
-				}
-				Err(Error::other(format!("finalize commit failed: {err}")))
-			}
-		}
-	}
-
-	fn recoverable_pending_outcome_for_record(
-		&self,
-		record: &PendingFinalizationRecord,
-	) -> WriteOutcome {
-		WriteOutcome::FinalizationRecoverablePending {
-			response: self.recoverable_pending_response(
-				record.write_id,
-				record.finalization.marker.epoch,
-				record.finalization.marker.commit_hlc,
-			),
-			pending_finalization_id: record.id,
-		}
-	}
-
-	fn duplicate_response_for_outcome(
-		&self,
-		outcome: WriteOutcome,
-	) -> (WriteResponseMeta, Option<FinalizationMarker>) {
-		match outcome {
-			WriteOutcome::FinalizationCommitted {
-				mut response,
-				trailing,
-			} => {
-				response.status = WriteStatus::DUPLICATE;
-				(response, trailing)
-			}
-			WriteOutcome::FinalizationTerminalFailure { mut response } => {
-				response.status = WriteStatus::DUPLICATE;
-				(response, None)
-			}
-			WriteOutcome::NoopCommitted { mut response } => {
-				response.status = WriteStatus::DUPLICATE;
-				(response, None)
-			}
-			WriteOutcome::FinalizationRecoverablePending { response, .. } => (response, None),
-			WriteOutcome::DataBranchPending | WriteOutcome::DurableQuorumReached => {
-				debug_assert!(
-					false,
-					"non-terminal write outcome must not be replayed to duplicate callers"
-				);
-				(
-					WriteResponseMeta {
-						status: WriteStatus::INTERNAL_ERROR,
-						_pad1: [0; 7],
-						log_index: 0,
-						term: 0,
-						epoch: 0,
-						commit_hlc: bytemuck::Zeroable::zeroed(),
-						leader_hint: self.local_node,
-						echoed_write_id: bytemuck::Zeroable::zeroed(),
-						has_finalization: 0,
-						_pad2: [0; 7],
-					},
-					None,
-				)
-			}
-		}
-	}
-
-	fn redirected_pending_response(
-		&self,
-		mut response: WriteResponseMeta,
-		leader_hint: NodeId,
-	) -> (WriteResponseMeta, Option<FinalizationMarker>) {
-		response.status = WriteStatus::NOT_LEADER;
-		response.leader_hint = leader_hint;
-		(response, None)
-	}
-
-	async fn try_reconcile_pending_record_once(
-		&self,
-		record: &PendingFinalizationRecord,
-		path: PendingFinalizationReplayPath,
-	) -> std::io::Result<Option<(WriteResponseMeta, Option<FinalizationMarker>)>> {
-		let Some(_claim) = self.try_claim_pending_finalization(record.id) else {
-			return Ok(None);
-		};
-		let started = Instant::now();
-		let span = tracing::info_span!(
-			"data_ring.pending_finalization.reconcile",
-			node_id = self.local_node.id,
-			tenant_id = record.finalization.tenant_id.get(),
-			epoch = record.finalization.marker.epoch,
-			path = match path {
-				PendingFinalizationReplayPath::DuplicateReplay => "duplicate_replay",
-				PendingFinalizationReplayPath::Reconciler => "reconciler",
-				PendingFinalizationReplayPath::OrphanWitnessImport => "orphan_witness_import",
-			},
-			pending_id = %format_bytes_hex(record.id.as_bytes()),
-		);
-		let result = async {
-			match self.resolve_pending_finalization(record).await {
-				Ok(resolution) => self
-					.complete_pending_finalization(record, resolution, None)
-					.await
-					.map(Some),
-				Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
-				Err(err) => Err(err),
-			}
-		}
-		.instrument(span)
-		.await;
-		metrics().observe_pending_finalization_replay(path, started.elapsed());
-		result
-	}
-
-	async fn replay_write_outcome(
-		&self,
-		tenant_id: TenantId,
-		outcome: WriteOutcome,
-	) -> std::io::Result<(WriteResponseMeta, Option<FinalizationMarker>)> {
-		if let WriteOutcome::FinalizationRecoverablePending {
-			response,
-			pending_finalization_id,
-		} = outcome
-		{
-			if let Some(record) = self
-				.pending_finalizations
-				.get(pending_finalization_id)
-				.await?
-			{
-				if record.finalization.tenant_id != tenant_id {
-					return Err(Error::other("pending replay tenant invariant violated"));
-				}
-				if let Some(leader_hint) = self
-					.leader_slot()
-					.await
-					.map(|id| NodeId { id, _reserved: 0 })
-				{
-					if leader_hint.id != self.local_node.id {
-						return Ok(self.redirected_pending_response(response, leader_hint));
-					}
-				}
-				match self
-					.try_reconcile_pending_record_once(
-						&record,
-						PendingFinalizationReplayPath::DuplicateReplay,
-					)
-					.await
-				{
-					Ok(Some((mut committed_response, trailing))) => {
-						committed_response.status = WriteStatus::DUPLICATE;
-						return Ok(self.counted_write_result(committed_response, trailing));
-					}
-					Ok(None) => {}
-					Err(err) => {
-						tracing::warn!(
-							pending_id = %format_bytes_hex(record.id.as_bytes()),
-							error = %err,
-							"duplicate replay failed to reconcile pending finalization; returning retryable pending status"
-						);
-						if let Some(leader_hint) = self
-							.leader_slot()
-							.await
-							.map(|id| NodeId { id, _reserved: 0 })
-						{
-							if leader_hint.id != self.local_node.id {
-								let (redirected, trailing) =
-									self.redirected_pending_response(response, leader_hint);
-								return Ok(self.counted_write_result(redirected, trailing));
-							}
-						}
-					}
-				}
-			} else if let Some(cached) = self
-				.idempotency
-				.get(&Self::idempotency_key_for(
-					tenant_id,
-					response.echoed_write_id,
-				))
-				.map(|entry| *entry.value())
-			{
-				match cached.outcome() {
-					WriteOutcome::FinalizationRecoverablePending {
-						pending_finalization_id: cached_id,
-						..
-					} if cached_id == pending_finalization_id => {}
-					newer_outcome => {
-						let (response, trailing) =
-							self.duplicate_response_for_outcome(newer_outcome);
-						return Ok(self.counted_write_result(response, trailing));
-					}
-				}
-			}
-		}
-		let (response, trailing) = self.duplicate_response_for_outcome(outcome);
-		Ok(self.counted_write_result(response, trailing))
-	}
-
-	fn try_claim_pending_finalization(
-		&self,
-		id: PendingFinalizationId,
-	) -> Option<PendingFinalizationClaim> {
-		self.pending_finalization_claims.try_claim(id)
-	}
-
-	async fn reconcile_pending_finalizations_once(&self) -> std::io::Result<usize> {
-		match self
-			.ensure_orphan_witnesses_recovered_for_leadership()
-			.await
-		{
-			Ok(true) => {}
-			// Leadership is unavailable, so reconciliation is deferred; zero here
-			// does not mean that the pending-finalization backlog was drained.
-			Ok(false) => return Ok(0),
-			Err(err) => {
-				tracing::warn!(
-					node_id = self.local_node.id,
-					error = %err,
-					"orphan-witness recovery sweep failed before pending-finalization reconciliation"
-				);
-			}
-		}
-		let mut records = self.pending_finalizations.load_all().await?;
-		records.sort_by_key(|record| {
-			(
-				record.finalization.marker.epoch,
-				record.finalization.marker.commit_hlc.physical_ms,
-				record.finalization.marker.commit_hlc.logical,
-				record.finalization.marker.commit_hlc.node_id,
-			)
-		});
-
-		let mut reconciled = 0usize;
-		for record in records {
-			match self
-				.try_reconcile_pending_record_once(
-					&record,
-					PendingFinalizationReplayPath::Reconciler,
-				)
-				.await
-			{
-				Ok(Some((_response, _trailing))) => {
-					reconciled += 1;
-				}
-				Ok(None) => continue,
-				Err(err) => {
-					tracing::warn!(
-						pending_id = %format_bytes_hex(record.id.as_bytes()),
-						error = %err,
-						"pending finalization replay failed; will retry"
-					);
-				}
-			}
-		}
-		Ok(reconciled)
-	}
-	pub fn spawn_pending_finalization_reconciler(
-		self: Arc<Self>,
-		tick: Duration,
-	) -> JoinHandle<()> {
-		tokio::spawn(async move {
-			let mut ticker = tokio::time::interval(tick);
-			ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-			loop {
-				let _ = self.reconcile_pending_finalizations_once().await;
-				tokio::select! {
-					_ = ticker.tick() => {}
-					_ = self.pending_finalization_wakeup.notified() => {}
-				}
-			}
-		})
-	}
 	async fn submit_drop_reclaim_control_request(
 		&self,
 		request: WendelonRequest,
@@ -8688,7 +8387,7 @@ impl WendelonDataServer {
 		);
 		let key = Self::idempotency_key_for(meta.tenant_id, meta.parent_write_id);
 		if let Some(replayed) = self.durable_mutation_replay(&meta).await? {
-			return Ok(TableAttemptAnswer::preserving(replayed));
+			return Ok(TableAttemptAnswer::replaying(replayed));
 		}
 		let mut mutation_permit = Some(permit);
 		// Admission and batch construction happen before this helper. They are finite but
@@ -8701,14 +8400,19 @@ impl WendelonDataServer {
 				expiry,
 				MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 			);
-			self.record_mutation_outcome(
-				meta.parent_write_id,
-				meta.tenant_id,
-				response,
-				None,
-				delete_counts,
-			)
-			.await?;
+			if let Some(kept) = self
+				.record_mutation_outcome(
+					meta.parent_write_id,
+					meta.tenant_id,
+					response,
+					None,
+					delete_counts,
+					None,
+				)
+				.await?
+			{
+				return Ok(TableAttemptAnswer::replaying(self.prior_write_answer(&meta, kept)?));
+			}
 			return Ok(TableAttemptAnswer::preserving((response, None)));
 		}
 
@@ -8744,7 +8448,7 @@ impl WendelonDataServer {
 			return self
 				.replay_write_outcome(meta.tenant_id, outcome)
 				.await
-				.map(TableAttemptAnswer::preserving);
+				.map(TableAttemptAnswer::replaying);
 		}
 
 		if self.lease_gate_enabled
@@ -8910,14 +8614,19 @@ impl WendelonDataServer {
 						expiry,
 						MutationCommitKnowledge::INDETERMINATE,
 					);
-					self.record_mutation_outcome(
-						meta.parent_write_id,
-						meta.tenant_id,
-						response,
-						None,
-						delete_counts,
-					)
-						.await?;
+					if let Some(kept) = self
+						.record_mutation_outcome(
+							meta.parent_write_id,
+							meta.tenant_id,
+							response,
+							None,
+							delete_counts,
+							None,
+						)
+						.await?
+					{
+						return Ok(TableAttemptAnswer::replaying(self.prior_write_answer(&meta, kept)?));
+					}
 					return Ok(TableAttemptAnswer::preserving((response, None)));
 				}
 				local_progress = async {
@@ -9043,7 +8752,10 @@ impl WendelonDataServer {
 						"table pending finalization intent persistence failed after durable quorum: {err}"
 					))
 					.await;
-					return committed.map(TableAttemptAnswer::preserving);
+					let identity = FinalizationIdentity::of(&pending.finalization);
+					return committed.map(|answer| {
+						TableAttemptAnswer::preserving_finalization(answer, Some(identity))
+					});
 				}
 				Err(finalize_err) => {
 					self.cdc_evict_pending_finalization(pending.id).await;
@@ -9081,10 +8793,18 @@ impl WendelonDataServer {
 		}
 
 		let finalized = match self.resolve_pending_finalization(&pending).await {
-			Ok(resolution) => self
-				.complete_pending_finalization(&pending, resolution, delete_counts)
-				.await
-				.map(|(response, trailing)| self.counted_write_result(response, trailing)),
+			Ok(resolution) => {
+				let identity = FinalizationIdentity::of(&pending.finalization);
+				return self
+					.complete_pending_finalization(&pending, resolution, delete_counts)
+					.await
+					.map(|(response, trailing)| {
+						TableAttemptAnswer::preserving_finalization(
+							self.counted_write_result(response, trailing),
+							Some(identity),
+						)
+					});
+			}
 			Err(err) => {
 				tracing::warn!(
 					pending_id = %format_bytes_hex(pending.id.as_bytes()),
@@ -9178,14 +8898,20 @@ impl WendelonDataServer {
 					expiry,
 					MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 				);
-				self.record_mutation_outcome(
-					meta.parent_write_id,
-					meta.tenant_id,
-					write,
-					None,
-					None,
-				)
-				.await?;
+				if let Some(kept) = self
+					.record_mutation_outcome(
+						meta.parent_write_id,
+						meta.tenant_id,
+						write,
+						None,
+						None,
+						None,
+					)
+					.await?
+				{
+					let (write, trailing) = self.prior_write_answer(&meta, kept)?;
+					return Ok((table_write_response(write, PbcRejectCode::NONE), trailing));
+				}
 				return Ok((table_write_response(write, PbcRejectCode::NONE), None));
 			}
 			// Bound the entire admitted mutation, including synchronous bifurcation and
@@ -9395,18 +9121,26 @@ impl WendelonDataServer {
 					commit_hlc,
 					self.local_node,
 				));
+				if let Some(kept) = self
+					.record_mutation_outcome(
+						meta.parent_write_id,
+						meta.tenant_id,
+						write,
+						None,
+						None,
+						None,
+					)
+					.await?
+				{
+					// Another attempt committed the operation first, or it has expired: that
+					// stands, and a duplicate finds it through the durable replay (ADR 0153).
+					let (write, trailing) = self.prior_write_answer(&meta, kept)?;
+					return Ok((table_write_response(write, PbcRejectCode::NONE), trailing));
+				}
 				self.idempotency.insert(
 					key,
 					CachedWriteOutcome::new(WriteOutcome::NoopCommitted { response: write }),
 				);
-				self.record_mutation_outcome(
-					meta.parent_write_id,
-					meta.tenant_id,
-					write,
-					None,
-					None,
-				)
-				.await?;
 				return Ok((table_write_response(write, PbcRejectCode::NONE), None));
 			};
 			let migrations_snapshot = self.state_machine.state_snapshot().await.migrations.clone();
@@ -9696,6 +9430,12 @@ impl WendelonDataServer {
 			if let Some(replayed) = self.durable_delete_replay(&meta).await? {
 				return Ok(replayed);
 			}
+			#[cfg(test)]
+			self.pass_delete_attempt_gate(
+				meta.parent_write_id,
+				DeleteAttemptPoint::AfterReplayCheck,
+			)
+			.await;
 			let clocks = WriteClocks::from_remaining_millis(meta.deadline_remaining_millis);
 			if let Some(expiry) = clocks.expired() {
 				let synthetic = table_delete_synthetic_write_meta(&meta, Identity::ZERO, 0);
@@ -9704,14 +9444,19 @@ impl WendelonDataServer {
 					expiry,
 					MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 				);
-				self.record_mutation_outcome(
-					meta.parent_write_id,
-					meta.tenant_id,
-					write,
-					None,
-					Some([0; 3]),
-				)
-				.await?;
+				if let Some(kept) = self
+					.record_mutation_outcome(
+						meta.parent_write_id,
+						meta.tenant_id,
+						write,
+						None,
+						Some([0; 3]),
+						None,
+					)
+					.await?
+				{
+					return self.prior_delete_answer(&meta, kept);
+				}
 				return Ok((
 					table_delete_rows_response(write, 0, 0, 0, PbcRejectCode::NONE),
 					None,
@@ -9918,6 +9663,29 @@ impl WendelonDataServer {
 					not_found_count,
 					PbcRejectCode::NONE,
 				);
+				// Nothing to tombstone can mean another attempt of this operation deleted the rows
+				// after the replay check above. Its committed outcome stands: it is answered and
+				// cached, with its counts, and this attempt's no-op is not recorded. If the operation
+				// has expired since, it is answered as expired and nothing is cached (ADR 0153).
+				if let Some(kept) = self
+					.record_mutation_outcome(
+						meta.parent_write_id,
+						meta.tenant_id,
+						write,
+						None,
+						Some([deleted_count, already_deleted_count, not_found_count]),
+						None,
+					)
+					.await?
+				{
+					let committed = matches!(kept, PriorOutcome::Committed(_));
+					let (response, trailing) = self.prior_delete_answer(&meta, kept)?;
+					if committed {
+						self.table_delete_idempotency
+							.insert(key, CachedTableDeleteOutcome { response, trailing });
+					}
+					return Ok((response, trailing));
+				}
 				if is_primary_key_table {
 					metrics().observe_storage_pk_delete_outcomes(
 						meta.tenant_id,
@@ -9934,14 +9702,6 @@ impl WendelonDataServer {
 						trailing: None,
 					},
 				);
-				self.record_mutation_outcome(
-					meta.parent_write_id,
-					meta.tenant_id,
-					write,
-					None,
-					Some([deleted_count, already_deleted_count, not_found_count]),
-				)
-				.await?;
 				return Ok((response, None));
 			}
 
@@ -10000,7 +9760,7 @@ impl WendelonDataServer {
 					None,
 				));
 			};
-			let (write, trailing, retention) = self
+			let answer = self
 				.write_table_bifurcated(
 					synthetic_meta,
 					bifurcated,
@@ -10014,8 +9774,40 @@ impl WendelonDataServer {
 					mutation_permit,
 					mutation_drain,
 				)
-				.await?
-				.into_parts();
+				.await?;
+			if answer.replayed() {
+				// The attempt replayed the operation's stored outcome or its pending finalization,
+				// which another attempt recorded after the replay check above (ADR 0153). That
+				// outcome stands: it is answered with the counts it recorded, and nothing of this
+				// attempt is recorded over it.
+				if let Some(replayed) = self.durable_delete_replay(&meta).await? {
+					return Ok(replayed);
+				}
+				let counts = match self
+					.pending_finalizations
+					.find_by_write_id(meta.tenant_id, meta.parent_write_id)
+					.await?
+				{
+					Some(record) => self.pending_finalizations.delete_counts(record.id).await?,
+					None => None,
+				};
+				let [deleted, already_deleted, not_found] = counts.unwrap_or([0; 3]);
+				let (write, trailing, _) = answer.into_parts();
+				return Ok((
+					table_delete_rows_response(
+						write,
+						deleted,
+						already_deleted,
+						not_found,
+						PbcRejectCode::NONE,
+					),
+					trailing,
+				));
+			}
+			// The finalization the attempt's own outcome recorded: recording the outcome again
+			// below must keep it, or a late witness of this delete could never be proved final.
+			let identity = answer.finalization_identity();
+			let (write, trailing, retention) = answer.into_parts();
 			let response = table_delete_rows_response(
 				write,
 				deleted_count,
@@ -10037,14 +9829,27 @@ impl WendelonDataServer {
 				// clocks and gates again and plans its counts again.
 				AttemptRetention::RefusedBeforeSubmission => {}
 				AttemptRetention::PreserveExistingRetention => {
+					#[cfg(test)]
+					self.pass_delete_attempt_gate(
+						meta.parent_write_id,
+						DeleteAttemptPoint::BeforeOutcomeRecord,
+					)
+					.await;
 					self.table_delete_idempotency
 						.insert(key, CachedTableDeleteOutcome { response, trailing });
+					// A committed outcome already stored is terminal and is kept: this attempt's
+					// own completion recorded it, or another attempt's did (for example the
+					// reconciler, woken by a pending answer, before this record) (ADR 0153).
+					// The attempt's own answer still goes out: when the kept outcome is its own
+					// completion, that answer is the same outcome. An operation `resolve` would
+					// answer as expired stays expired, and the answer is unchanged.
 					self.record_mutation_outcome(
 						meta.parent_write_id,
 						meta.tenant_id,
 						write,
 						trailing,
 						Some([deleted_count, already_deleted_count, not_found_count]),
+						identity,
 					)
 					.await?;
 				}

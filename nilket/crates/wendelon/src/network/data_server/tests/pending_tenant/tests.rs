@@ -649,7 +649,7 @@ async fn other_tenant_pending_preserves_ordinary_first_error_order() {
 		server.table_delete_idempotency.remove(&key);
 		// Table/delete A3 also wins, without creating any warm entries.
 		server
-			.record_mutation_outcome(id, requester, owned, None, Some([4, 3, 2]))
+			.record_mutation_outcome(id, requester, owned, None, Some([4, 3, 2]), None)
 			.await
 			.unwrap();
 		assert_eq!(
@@ -847,7 +847,7 @@ async fn other_tenant_terminal_outcome_does_not_suppress_own_fresh_write() {
 		a.commit_hlc = hlc(888, 7, 91);
 		a = a.with_mutation_outcome(MutationCommitKnowledge::COMMITTED, MutationStopReason::NONE);
 		server
-			.record_mutation_outcome(id, TenantId::new(owner), a, None, Some([9, 8, 7]))
+			.record_mutation_outcome(id, TenantId::new(owner), a, None, Some([9, 8, 7]), None)
 			.await
 			.unwrap();
 		let key = WendelonDataServer::idempotency_key_for(TenantId::new(owner), id);
