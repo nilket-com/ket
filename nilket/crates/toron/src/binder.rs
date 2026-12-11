@@ -21,7 +21,7 @@ use crate::catalog::{
 	DistinctCountFact, RangeFact, TableBinding, TableOptimizerFacts, TableRef, TableRowIdentity,
 };
 use crate::distributed::budget::{ByteCount, QueryBudget};
-use crate::distributed::task::{JoinRuntimeObservation, RowCount};
+use crate::distributed::task_telemetry::{JoinRuntimeObservation, RowCount};
 use crate::error::BindingError;
 use crate::exec::Executor;
 use crate::ir::{

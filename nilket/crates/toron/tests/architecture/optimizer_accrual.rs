@@ -443,7 +443,7 @@ pub(crate) fn adr188_measured_accrual_reuses_capture_and_verdict() {
 	let binder = binder_root_source();
 	let coordinator = source("src/coordinator.rs");
 	let explain = source("src/binder/explain.rs");
-	let task = source("src/distributed/task.rs");
+	let task = task_source_with_telemetry();
 	let sampled = first_block(&coordinator, "async fn run_streaming_read_driver");
 	let measured = first_block(&explain, "pub(crate) fn measured_verdicts");
 
@@ -464,7 +464,7 @@ pub(crate) fn adr188_measured_accrual_reuses_capture_and_verdict() {
 pub(crate) fn adr188_no_executor_capture_change() {
 	let exec = source("src/exec.rs");
 	let fragment = source("src/distributed/fragment.rs");
-	let task = source("src/distributed/task.rs");
+	let task = task_source_with_telemetry();
 	let mode = first_block(&task, "pub enum JoinRuntimeObservationMode");
 
 	assert!(mode.contains("Disabled"));

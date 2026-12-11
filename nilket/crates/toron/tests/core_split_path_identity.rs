@@ -1,0 +1,118 @@
+//! ADR 0751 moved Toron's task telemetry types to distributed::task_telemetry, the generic
+//! downstream cancellation registry to distributed::downstream_cancellation, and QueryId to the
+//! toron-query-id crate. Each moved item is one item at every path it is reachable by: the same
+//! type, the same constant value, the same function item.
+
+use std::any::TypeId;
+
+use toron::distributed::{cancellation, downstream_cancellation, task, task_telemetry};
+
+fn item_type_id<T: 'static>(_: &T) -> TypeId {
+	TypeId::of::<T>()
+}
+
+macro_rules! same_type {
+	($($old:ty => $new:ty),+ $(,)?) => {
+		$(assert_eq!(
+			TypeId::of::<$old>(),
+			TypeId::of::<$new>(),
+			"{} and {} are different types",
+			stringify!($old),
+			stringify!($new)
+		);)+
+	};
+}
+
+#[test]
+fn moved_task_telemetry_types_are_one_type_at_both_paths() {
+	same_type!(
+		task::ArrowIpcDigest => task_telemetry::ArrowIpcDigest,
+		task::RowCount => task_telemetry::RowCount,
+		task::PartitionCount => task_telemetry::PartitionCount,
+		task::AttemptLimit => task_telemetry::AttemptLimit,
+		task::TraceContext => task_telemetry::TraceContext,
+		task::TaskTelemetry => task_telemetry::TaskTelemetry,
+		task::JoinSelectionLocality => task_telemetry::JoinSelectionLocality,
+		task::JoinSelectionLocalitySides => task_telemetry::JoinSelectionLocalitySides,
+		task::JoinInputShape => task_telemetry::JoinInputShape,
+		task::JoinInputShapeSides => task_telemetry::JoinInputShapeSides,
+		task::JoinInputReplaySideLedger => task_telemetry::JoinInputReplaySideLedger,
+		task::JoinInputReplayLedger => task_telemetry::JoinInputReplayLedger,
+		task::TaskPhaseReceipt => task_telemetry::TaskPhaseReceipt,
+		task::RuntimeFilterProbeTarget => task_telemetry::RuntimeFilterProbeTarget,
+		task::ShuffleRoutingObservationMode => task_telemetry::ShuffleRoutingObservationMode,
+		task::ShuffleRoutingRole => task_telemetry::ShuffleRoutingRole,
+		task::ShuffleRoutingObservation => task_telemetry::ShuffleRoutingObservation,
+		task::JoinSpillPath => task_telemetry::JoinSpillPath,
+		task::JoinSpillObservation => task_telemetry::JoinSpillObservation,
+		task::PartitionWorkConcurrencyPath => task_telemetry::PartitionWorkConcurrencyPath,
+		task::PartitionWorkConcurrencyObservation => task_telemetry::PartitionWorkConcurrencyObservation,
+		task::JoinRuntimeObservation => task_telemetry::JoinRuntimeObservation,
+		task::JoinBuildProfile => task_telemetry::JoinBuildProfile,
+		task::ExistenceSummaryProfile => task_telemetry::ExistenceSummaryProfile,
+		task::JoinRuntimeObservationMode => task_telemetry::JoinRuntimeObservationMode,
+		task::TaskTelemetryLabels => task_telemetry::TaskTelemetryLabels,
+		task::TaskTelemetryCounters => task_telemetry::TaskTelemetryCounters,
+		task::TaskTelemetryPhases => task_telemetry::TaskTelemetryPhases,
+		task::RuntimeFilterFragment => task_telemetry::RuntimeFilterFragment,
+	);
+}
+
+#[test]
+fn moved_task_telemetry_constants_keep_their_values() {
+	assert_eq!(task::RUN_LENGTH_BUCKETS, task_telemetry::RUN_LENGTH_BUCKETS);
+	assert_eq!(
+		task::RUN_LENGTH_BUCKET_MINIMUMS,
+		task_telemetry::RUN_LENGTH_BUCKET_MINIMUMS
+	);
+	assert_eq!(
+		task::INPUT_BATCH_COUNT_BUCKETS,
+		task_telemetry::INPUT_BATCH_COUNT_BUCKETS
+	);
+	assert_eq!(
+		task::INPUT_BATCH_COUNT_BUCKET_MINIMUMS,
+		task_telemetry::INPUT_BATCH_COUNT_BUCKET_MINIMUMS
+	);
+	assert_eq!(
+		task::MAX_TASK_ROUTE_LABELS,
+		task_telemetry::MAX_TASK_ROUTE_LABELS
+	);
+}
+
+#[test]
+fn record_bounded_route_is_one_function_item_at_both_paths() {
+	assert_eq!(
+		item_type_id(&task::record_bounded_route),
+		item_type_id(&task_telemetry::record_bounded_route)
+	);
+}
+
+#[test]
+fn moved_downstream_cancellation_types_are_one_type_at_both_paths() {
+	same_type!(
+		cancellation::DownstreamCancellationTrigger => downstream_cancellation::DownstreamCancellationTrigger,
+		cancellation::DownstreamCancellationOutcome => downstream_cancellation::DownstreamCancellationOutcome,
+		cancellation::DownstreamCancellationMetrics => downstream_cancellation::DownstreamCancellationMetrics,
+		cancellation::DownstreamRegistrationError => downstream_cancellation::DownstreamRegistrationError,
+		cancellation::DownstreamCancellationContext => downstream_cancellation::DownstreamCancellationContext,
+		cancellation::DownstreamAttemptRegistry => downstream_cancellation::DownstreamAttemptRegistry,
+		cancellation::DownstreamAttemptGuard => downstream_cancellation::DownstreamAttemptGuard,
+	);
+	let at_old_path: cancellation::DownstreamCancellationContext =
+		downstream_cancellation::DownstreamAttemptRegistry::with_default_limits(None).context();
+	let at_new_path: downstream_cancellation::DownstreamCancellationContext = at_old_path;
+	assert!(!at_new_path.is_cancelled());
+}
+
+#[test]
+fn query_id_is_one_type_at_every_path() {
+	same_type!(
+		toron_query_id::QueryId => toron_client::QueryId,
+		toron_query_id::QueryId => toron::distributed::identity::QueryId,
+		toron_query_id::QueryId => toron::ir::QueryId,
+	);
+	let from_client: toron_client::QueryId = toron::ir::QueryId::from_u128(7);
+	let from_leaf: toron_query_id::QueryId = from_client;
+	let from_identity: toron::distributed::identity::QueryId = from_leaf;
+	assert_eq!(from_identity.get().as_u128(), 7);
+}

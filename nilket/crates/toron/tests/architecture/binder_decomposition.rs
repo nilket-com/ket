@@ -275,6 +275,7 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				"crates/toron/src/distributed/partition_store.rs",
 				"crates/toron/src/distributed/scheduler.rs",
 				"crates/toron/src/distributed/task.rs",
+				"crates/toron/src/distributed/task_telemetry.rs",
 				// ADR 340: BudgetExhausted carries a producer label so scale wall-movers can be
 				// verified from retained diagnostics.
 				"crates/toron/src/error.rs",
@@ -405,6 +406,7 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				// ADR 543: query-scoped shuffle leases and typed retirement widen the
 				// worker runtime after the binder-only decomposition record.
 				"crates/toron/src/distributed/cancellation.rs",
+				"crates/toron/src/distributed/downstream_cancellation.rs",
 				"crates/toron/src/distributed/mod.rs",
 				"crates/toron/src/distributed/namespace_lifecycle.rs",
 				"crates/toron/src/distributed/worker_registry.rs",

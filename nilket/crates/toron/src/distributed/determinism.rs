@@ -10,7 +10,7 @@ use arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::distributed::task::ArrowIpcDigest;
+use crate::distributed::task_telemetry::ArrowIpcDigest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortPolicy {
@@ -53,7 +53,9 @@ pub fn canonical_arrow_ipc_digest(
 	sort_policy: SortPolicy,
 ) -> Result<ArrowIpcDigest, ArrowError> {
 	let bytes = canonical_arrow_ipc_bytes(batches, sort_policy)?;
-	Ok(ArrowIpcDigest::new(wendelon::hash::blake3::digest(&bytes)))
+	Ok(ArrowIpcDigest::new(
+		nilket_primitives::hash::blake3::digest(&bytes),
+	))
 }
 
 pub(crate) fn canonical_normalize_with_batch_rows(

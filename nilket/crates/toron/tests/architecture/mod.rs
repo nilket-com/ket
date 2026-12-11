@@ -5,6 +5,7 @@ pub(crate) mod build_harness;
 pub(crate) mod canonical_expression;
 pub(crate) mod cockpit;
 pub(crate) mod converted_predicate_pushdown;
+pub(crate) mod core_boundary;
 pub(crate) mod core_invariants;
 pub(crate) mod cross_join;
 pub(crate) mod cte;

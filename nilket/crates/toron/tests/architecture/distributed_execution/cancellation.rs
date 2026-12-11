@@ -573,9 +573,7 @@ pub(crate) fn adr060_hook_returns_or_holds_raii_attempt_guard() {
 			.expect("read wendelon client core");
 	let storage =
 		std::fs::read_to_string(manifest_dir().join("src/storage.rs")).expect("read storage");
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
+	let cancellation = cancellation_source_with_downstream();
 
 	assert!(core.contains("pub type TableQueryAttemptGuard"));
 	assert!(core.contains("_table_query_attempt_guard: Option<TableQueryAttemptGuard>"));
@@ -623,15 +621,29 @@ pub(crate) fn adr060_no_toron_identity_crosses_wendelon_cancel_wire() {
 	let cancellation =
 		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
 			.expect("read cancellation");
-	let fanout = brace_blocks_after_marker(&cancellation, "tokio::spawn(async move")
+	let downstream =
+		std::fs::read_to_string(manifest_dir().join("src/distributed/downstream_cancellation.rs"))
+			.expect("read downstream cancellation");
+	// ADR 0751: the Wendelon cancel call is the concrete sender's DownstreamAttemptCancel impl;
+	// the generic fan-out moved to core and holds only the trait object.
+	let wendelon_cancel = brace_blocks_after_marker(
+		&cancellation,
+		"impl DownstreamAttemptCancel for WendelonTableQueryCancel",
+	)
+	.into_iter()
+	.find(|(_, block)| block.contains("cancel_table_query_attempt"))
+	.expect("Wendelon cancel call")
+	.1;
+	let fanout = brace_blocks_after_marker(&downstream, "tokio::spawn(async move")
 		.into_iter()
-		.find(|(_, block)| block.contains("cancel_table_query_attempt"))
+		.find(|(_, block)| block.contains("registered.cancel.cancel()"))
 		.expect("downstream fanout")
 		.1;
 
-	assert!(fanout.contains("registered.attempt.target"));
-	assert!(fanout.contains("registered.attempt.tenant_id"));
-	assert!(fanout.contains("registered.attempt.request_id"));
+	assert!(wendelon_cancel.contains("self.attempt.target"));
+	assert!(wendelon_cancel.contains("self.attempt.tenant_id"));
+	assert!(wendelon_cancel.contains("self.attempt.request_id"));
+	assert!(!fanout.contains("cancel_table_query_attempt"));
 	for forbidden in [
 		"query_id",
 		"TaskIdentity",
@@ -640,6 +652,10 @@ pub(crate) fn adr060_no_toron_identity_crosses_wendelon_cancel_wire() {
 		"fingerprint",
 		"endpoint",
 	] {
+		assert!(
+			!wendelon_cancel.contains(forbidden),
+			"{forbidden} crossed the Wendelon cancel call"
+		);
 		assert!(
 			!fanout.contains(forbidden),
 			"{forbidden} crossed cancel fanout"
@@ -683,9 +699,7 @@ pub(crate) fn adr060_retry_redirect_replaces_attempt_registration() {
 
 #[test]
 pub(crate) fn adr060_raii_removes_attempt_on_terminal_paths() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
+	let cancellation = cancellation_source_with_downstream();
 
 	assert!(cancellation.contains("registration_id"));
 	assert!(cancellation.contains("inner.attempts.remove(&self.registration_id)"));
@@ -800,9 +814,7 @@ pub(crate) fn adr060_wendelon_query_cancelled_maps_to_toron_cancelled() {
 
 #[test]
 pub(crate) fn adr060_downstream_cancel_fanout_is_bounded_and_nonblocking() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
+	let cancellation = cancellation_source_with_downstream();
 
 	assert!(cancellation.contains("MAX_DOWNSTREAM_CANCEL_FANOUTS"));
 	assert!(cancellation.contains("DOWNSTREAM_CANCEL_ACK_TIMEOUT"));

@@ -1,7 +1,7 @@
 //! ADR 551 task-phase receipt publication.
 
 use super::*;
-use crate::distributed::task::TaskPhaseReceipt;
+use crate::distributed::task_telemetry::TaskPhaseReceipt;
 use crate::phase_ledger::{LedgerFaults, SealOutcome};
 
 impl Executor {

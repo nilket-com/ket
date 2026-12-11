@@ -1,4 +1,4 @@
-use crate::distributed::task::TaskTelemetry;
+use crate::distributed::task_telemetry::TaskTelemetry;
 use crate::error::ExecutionError;
 use crate::exec::node_attribution;
 use crate::ir::JoinReplayId;

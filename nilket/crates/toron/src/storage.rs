@@ -1,7 +1,9 @@
 use crate::catalog::WendelonDescriptorRegistry;
 use crate::distributed::cancellation::{
-	DownstreamCancellationContext, WendelonTableQueryAttempt, WendelonTableQueryCancelSender,
+	WendelonTableQueryAttempt, WendelonTableQueryAttemptRegistration,
+	WendelonTableQueryCancelSender,
 };
+use crate::distributed::downstream_cancellation::DownstreamCancellationContext;
 use crate::error::StorageError;
 use crate::ir::{ColumnOrdinal, MorselId, QueryId, QueryProfileHint, SessionId, TableId};
 use arrow::array::{Array, ArrayRef, FixedSizeBinaryBuilder, UInt32Array};
@@ -1412,7 +1414,7 @@ mod tests {
 		assert!(matches!(io, StorageError::Unavailable { .. }), "{io:?}");
 	}
 
-	use crate::distributed::cancellation::{
+	use crate::distributed::downstream_cancellation::{
 		DownstreamAttemptRegistry, DownstreamCancellationTrigger,
 	};
 	use arrow::array::{ArrayRef, Int32Array};

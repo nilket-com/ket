@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::distributed::budget::{
 	ByteCount, QueryBudget, TenantBudgetPolicy, TenantDescriptorSyncAccountant,
 };
-use crate::distributed::task::RowCount;
+use crate::distributed::task_telemetry::RowCount;
 use crate::error::{CatalogError, StorageError};
 use crate::ir::{
 	ColumnOrdinal, CreateTableRowIdentity, LogicalTypeRegistry, LogicalTypeResolver,

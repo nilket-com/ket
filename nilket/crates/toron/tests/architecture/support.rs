@@ -290,6 +290,23 @@ pub(crate) fn assert_bounded_resource_tenant_labels_only(observability: &str) {
 	assert!(observability.contains("configured_tenant_ids"));
 }
 
+/// ADR 0751 split distributed/task.rs: its telemetry half moved to task_telemetry.rs. A test
+/// that read task.rs reads both halves, in the parent's order, so no assertion's surface shrinks.
+pub(crate) fn task_source_with_telemetry() -> String {
+	let read =
+		|rel: &str| std::fs::read_to_string(manifest_dir().join(rel)).expect("read task source");
+	read("src/distributed/task_telemetry.rs") + "\n" + &read("src/distributed/task.rs")
+}
+
+/// ADR 0751 moved the generic downstream registry from distributed/cancellation.rs to
+/// downstream_cancellation.rs. A test that read cancellation.rs for it reads both, in that order.
+pub(crate) fn cancellation_source_with_downstream() -> String {
+	let read =
+		|rel: &str| std::fs::read_to_string(manifest_dir().join(rel)).expect("read cancellation");
+	read("src/distributed/cancellation.rs")
+		+ "\n" + &read("src/distributed/downstream_cancellation.rs")
+}
+
 pub(crate) fn source_files(root: &Path) -> Vec<PathBuf> {
 	let mut files = Vec::new();
 	collect_rs_files(root, &mut files);

@@ -706,7 +706,7 @@ mod slice_fast_path_tests {
 #[cfg(test)]
 mod index_deferral_tests {
 	use super::*;
-	use crate::distributed::task::TaskTelemetry;
+	use crate::distributed::task_telemetry::TaskTelemetry;
 	use arrow::array::Int64Array;
 	use arrow::datatypes::{DataType, Field, Schema};
 	use std::sync::Arc as StdArc;

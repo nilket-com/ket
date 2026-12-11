@@ -47,8 +47,10 @@ rustls-pki-types = "1.10"
 tokio-rustls = "0.26"
 tls-pki = { path = "../tls-pki" }
 toron-client = { path = "../toron-client" }
+toron-query-id = { path = "../toron-query-id" }
 wendelon = { path = "../wendelon" }
 wendelon-client = { path = "../wendelon/crates/wendelon-client" }
+nilket-primitives = { path = "../nilket-primitives" }
 boson = { path = "../../../shared/boson" }
 
 [lints.clippy]

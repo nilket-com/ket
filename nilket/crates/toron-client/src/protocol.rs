@@ -4,39 +4,12 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use uuid::Uuid;
+pub use toron_query_id::QueryId;
 
 pub const SQL_REQUEST_FRAME_BYTES_HARD_CEILING: u32 = 64 * 1024 * 1024;
 pub const SQL_STATEMENT_BYTES_HARD_CEILING: u32 = 64 * 1024 * 1024;
 pub const DEFAULT_SQL_REQUEST_FRAME_BYTES: u32 = 4 * 1024 * 1024;
 pub const DEFAULT_SQL_STATEMENT_BYTES: u32 = 4 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct QueryId(Uuid);
-
-impl QueryId {
-	pub fn new() -> Self {
-		Self(Uuid::now_v7())
-	}
-
-	pub const fn from_uuid(value: Uuid) -> Self {
-		Self(value)
-	}
-
-	pub const fn from_u128(value: u128) -> Self {
-		Self(Uuid::from_u128(value))
-	}
-
-	pub const fn get(self) -> Uuid {
-		self.0
-	}
-}
-
-impl Default for QueryId {
-	fn default() -> Self {
-		Self::new()
-	}
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlFrame {
@@ -894,4 +867,22 @@ mod pd_ctas_outcome_boundary_tests {
 
 	const PD_OUTCOME_GOLDEN: &str =
 		"0d1001200000000070008000000000000001c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7020302030a0103010200";
+}
+
+#[cfg(test)]
+mod query_id_identity_tests {
+	use std::any::TypeId;
+
+	/// ADR 0751: protocol's QueryId, the crate root's and the leaf crate's are one type.
+	#[test]
+	fn protocol_query_id_is_the_leaf_query_id() {
+		assert_eq!(
+			TypeId::of::<super::QueryId>(),
+			TypeId::of::<toron_query_id::QueryId>()
+		);
+		assert_eq!(
+			TypeId::of::<crate::QueryId>(),
+			TypeId::of::<toron_query_id::QueryId>()
+		);
+	}
 }

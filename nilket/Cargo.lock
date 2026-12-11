@@ -5629,6 +5629,7 @@ dependencies = [
  "futures",
  "iana-time-zone",
  "libc",
+ "nilket-primitives",
  "observability",
  "postcard",
  "quinn",
@@ -5647,6 +5648,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "toron-client",
+ "toron-query-id",
  "tracing",
  "tracing-subscriber",
  "twox-hash",
@@ -5669,6 +5671,15 @@ dependencies = [
  "tls-pki",
  "tokio",
  "toml",
+ "toron-query-id",
+ "uuid",
+]
+
+[[package]]
+name = "toron-query-id"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "uuid",
 ]
 

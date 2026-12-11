@@ -13,7 +13,7 @@ use wendelon::schema::{
 	runtime_filter_exact_set_keys, runtime_filter_key_type as schema_runtime_filter_key_type,
 };
 
-use crate::distributed::task::RuntimeFilterFragment;
+use crate::distributed::task_telemetry::RuntimeFilterFragment;
 use crate::error::ExecutionError;
 use crate::ir::{BoundExprProgram, ColumnOrdinal};
 

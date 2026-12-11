@@ -25,9 +25,10 @@ pub fn join_replay_input_diagnostic_enabled() -> bool {
 	*ENABLED.get_or_init(|| std::env::var_os(JOIN_REPLAY_INPUT_DIAGNOSTIC_ENV).is_some())
 }
 
-fn replay_ledger_slot() -> &'static Mutex<Vec<crate::distributed::task::JoinInputReplayLedger>> {
+fn replay_ledger_slot()
+-> &'static Mutex<Vec<crate::distributed::task_telemetry::JoinInputReplayLedger>> {
 	static LEDGER: std::sync::OnceLock<
-		Mutex<Vec<crate::distributed::task::JoinInputReplayLedger>>,
+		Mutex<Vec<crate::distributed::task_telemetry::JoinInputReplayLedger>>,
 	> = std::sync::OnceLock::new();
 	LEDGER.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -99,8 +100,10 @@ pub fn reset_join_replay_input_diagnostic() -> std::io::Result<()> {
 
 /// Take the replay-keyed diagnostic and its independent completeness total
 /// after the in-process query completes.
-pub fn take_join_replay_input_diagnostic()
--> std::io::Result<(Vec<crate::distributed::task::JoinInputReplayLedger>, u64)> {
+pub fn take_join_replay_input_diagnostic() -> std::io::Result<(
+	Vec<crate::distributed::task_telemetry::JoinInputReplayLedger>,
+	u64,
+)> {
 	let mut ledger = replay_ledger_slot()
 		.lock()
 		.map_err(|_| std::io::Error::other("join replay input diagnostic lock is poisoned"))?;
@@ -208,7 +211,7 @@ fn time_join_replay_input_materialization_with_diagnostic<T>(
 	side: JoinInputSide,
 	batches: &[RecordBatch],
 	replay_diagnostic: bool,
-	replay_ledger: &Mutex<Vec<crate::distributed::task::JoinInputReplayLedger>>,
+	replay_ledger: &Mutex<Vec<crate::distributed::task_telemetry::JoinInputReplayLedger>>,
 	body: impl FnOnce() -> Result<T, ExecutionError>,
 ) -> Result<T, ExecutionError> {
 	if !replay_diagnostic {
@@ -225,7 +228,7 @@ fn time_join_replay_input_materialization_with_diagnostic<T>(
 }
 
 fn record_replay_input_materialization(
-	ledger: &mut Vec<crate::distributed::task::JoinInputReplayLedger>,
+	ledger: &mut Vec<crate::distributed::task_telemetry::JoinInputReplayLedger>,
 	replay_id: JoinReplayId,
 	side: JoinInputSide,
 	shape: InputShape,
@@ -234,9 +237,9 @@ fn record_replay_input_materialization(
 	let replay = match ledger.iter_mut().find(|entry| entry.replay_id == replay_id) {
 		Some(entry) => entry,
 		None => {
-			ledger.push(crate::distributed::task::JoinInputReplayLedger::for_replay(
-				replay_id,
-			));
+			ledger.push(
+				crate::distributed::task_telemetry::JoinInputReplayLedger::for_replay(replay_id),
+			);
 			ledger
 				.last_mut()
 				.expect("the replay ledger entry was just appended")
@@ -290,7 +293,7 @@ fn time_join_input_materialization_with_diagnostic<T>(
 #[cfg(test)]
 mod input_side_split_tests {
 	use super::*;
-	use crate::distributed::task::{INPUT_BATCH_COUNT_BUCKET_MINIMUMS, TaskTelemetry};
+	use crate::distributed::task_telemetry::{INPUT_BATCH_COUNT_BUCKET_MINIMUMS, TaskTelemetry};
 	use arrow::array::Int64Array;
 	use arrow::datatypes::{DataType, Field, Schema};
 	use std::sync::Arc as StdArc;

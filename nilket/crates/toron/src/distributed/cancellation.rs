@@ -13,10 +13,15 @@ use wendelon::schema::{
 	TenantId as WendelonTenantId,
 };
 
+use super::downstream_cancellation::{DownstreamAttemptCancel, MAX_DOWNSTREAM_CANCEL_FANOUTS};
+pub use super::downstream_cancellation::{
+	DownstreamAttemptGuard, DownstreamAttemptRegistry, DownstreamCancellationContext,
+	DownstreamCancellationMetrics, DownstreamCancellationOutcome, DownstreamCancellationTrigger,
+	DownstreamRegistrationError,
+};
+
 const MAX_PENDING_TASK_CANCELLATIONS: usize = 1024;
 const PENDING_TASK_CANCELLATION_TTL: Duration = Duration::from_secs(60);
-pub(crate) const DOWNSTREAM_CANCEL_ACK_TIMEOUT: Duration = Duration::from_millis(100);
-const MAX_DOWNSTREAM_CANCEL_FANOUTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CancellationTrigger {
@@ -95,129 +100,12 @@ impl CancellationMetrics {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DownstreamCancellationTrigger {
-	StatementTimeout,
-	ClientDisconnect,
-	SqlCancel,
-	WorkerCancelTask,
-}
-
-impl DownstreamCancellationTrigger {
-	pub const ALL: [Self; 4] = [
-		Self::StatementTimeout,
-		Self::ClientDisconnect,
-		Self::SqlCancel,
-		Self::WorkerCancelTask,
-	];
-
-	pub const fn as_str(self) -> &'static str {
-		match self {
-			Self::StatementTimeout => "statement_timeout",
-			Self::ClientDisconnect => "client_disconnect",
-			Self::SqlCancel => "sql_cancel",
-			Self::WorkerCancelTask => "worker_cancel_task",
-		}
-	}
-}
-
 impl From<CancellationTrigger> for DownstreamCancellationTrigger {
 	fn from(trigger: CancellationTrigger) -> Self {
 		match trigger {
 			CancellationTrigger::StatementTimeout => Self::StatementTimeout,
 			CancellationTrigger::ClientDisconnect => Self::ClientDisconnect,
 			CancellationTrigger::SqlCancel => Self::SqlCancel,
-		}
-	}
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DownstreamCancellationOutcome {
-	Accepted,
-	AlreadyTerminal,
-	RemoteTimeout,
-	RemoteError,
-}
-
-impl DownstreamCancellationOutcome {
-	pub const ALL: [Self; 4] = [
-		Self::Accepted,
-		Self::AlreadyTerminal,
-		Self::RemoteTimeout,
-		Self::RemoteError,
-	];
-
-	pub const fn as_str(self) -> &'static str {
-		match self {
-			Self::Accepted => "accepted",
-			Self::AlreadyTerminal => "already_terminal",
-			Self::RemoteTimeout => "remote_timeout",
-			Self::RemoteError => "remote_error",
-		}
-	}
-}
-
-#[derive(Debug, Default)]
-pub struct DownstreamCancellationMetrics {
-	statement_timeout: DownstreamCancellationOutcomeCounters,
-	client_disconnect: DownstreamCancellationOutcomeCounters,
-	sql_cancel: DownstreamCancellationOutcomeCounters,
-	worker_cancel_task: DownstreamCancellationOutcomeCounters,
-}
-
-impl DownstreamCancellationMetrics {
-	pub fn record(
-		&self,
-		trigger: DownstreamCancellationTrigger,
-		outcome: DownstreamCancellationOutcome,
-	) {
-		self.counters(trigger).increment(outcome);
-	}
-
-	pub fn get(
-		&self,
-		trigger: DownstreamCancellationTrigger,
-		outcome: DownstreamCancellationOutcome,
-	) -> u64 {
-		self.counters(trigger).get(outcome)
-	}
-
-	fn counters(
-		&self,
-		trigger: DownstreamCancellationTrigger,
-	) -> &DownstreamCancellationOutcomeCounters {
-		match trigger {
-			DownstreamCancellationTrigger::StatementTimeout => &self.statement_timeout,
-			DownstreamCancellationTrigger::ClientDisconnect => &self.client_disconnect,
-			DownstreamCancellationTrigger::SqlCancel => &self.sql_cancel,
-			DownstreamCancellationTrigger::WorkerCancelTask => &self.worker_cancel_task,
-		}
-	}
-}
-
-#[derive(Debug, Default)]
-struct DownstreamCancellationOutcomeCounters {
-	accepted: AtomicU64,
-	already_terminal: AtomicU64,
-	remote_timeout: AtomicU64,
-	remote_error: AtomicU64,
-}
-
-impl DownstreamCancellationOutcomeCounters {
-	fn increment(&self, outcome: DownstreamCancellationOutcome) {
-		self.counter(outcome).fetch_add(1, Ordering::Relaxed);
-	}
-
-	fn get(&self, outcome: DownstreamCancellationOutcome) -> u64 {
-		self.counter(outcome).load(Ordering::Relaxed)
-	}
-
-	fn counter(&self, outcome: DownstreamCancellationOutcome) -> &AtomicU64 {
-		match outcome {
-			DownstreamCancellationOutcome::Accepted => &self.accepted,
-			DownstreamCancellationOutcome::AlreadyTerminal => &self.already_terminal,
-			DownstreamCancellationOutcome::RemoteTimeout => &self.remote_timeout,
-			DownstreamCancellationOutcome::RemoteError => &self.remote_error,
 		}
 	}
 }
@@ -252,258 +140,81 @@ impl WendelonTableQueryCancelSender for wendelon_client::Client {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownstreamRegistrationError {
-	AlreadyCancelled,
-}
-
-impl fmt::Display for DownstreamRegistrationError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::AlreadyCancelled => {
-				f.write_str("downstream table-query attempt already cancelled")
-			}
-		}
-	}
-}
-
-impl std::error::Error for DownstreamRegistrationError {}
-
-#[derive(Clone)]
-pub struct DownstreamCancellationContext {
-	registry: DownstreamAttemptRegistry,
-}
-
-impl DownstreamCancellationContext {
-	pub fn is_cancelled(&self) -> bool {
-		self.registry.is_cancelled()
-	}
-
-	pub async fn cancelled(&self) {
-		self.registry.cancelled().await;
-	}
-
-	pub fn register_wendelon_table_query_attempt(
-		&self,
-		sender: Arc<dyn WendelonTableQueryCancelSender>,
-		attempt: WendelonTableQueryAttempt,
-	) -> Result<DownstreamAttemptGuard, DownstreamRegistrationError> {
-		self.registry.register_table_query_attempt(sender, attempt)
-	}
-
-	pub fn cancel_registered_attempts(&self, trigger: DownstreamCancellationTrigger) {
-		self.registry.cancel_registered_attempts(trigger);
-	}
-}
-
-impl fmt::Debug for DownstreamCancellationContext {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("DownstreamCancellationContext")
-			.field("cancelled", &self.is_cancelled())
-			.finish_non_exhaustive()
-	}
-}
-
-#[derive(Clone)]
-pub struct DownstreamAttemptRegistry {
-	inner: Arc<Mutex<DownstreamAttemptRegistryInner>>,
-	fanout_permits: Arc<Semaphore>,
-	metrics: Option<Arc<DownstreamCancellationMetrics>>,
-	notify: Arc<Notify>,
-}
-
-#[derive(Default)]
-struct DownstreamAttemptRegistryInner {
-	cancelled: bool,
-	next_registration_id: u64,
-	attempts: HashMap<u64, RegisteredDownstreamAttempt>,
-}
-
-#[derive(Clone)]
-struct RegisteredDownstreamAttempt {
+struct WendelonTableQueryCancel {
 	sender: Arc<dyn WendelonTableQueryCancelSender>,
 	attempt: WendelonTableQueryAttempt,
 }
 
-pub struct DownstreamAttemptGuard {
-	registry: Weak<Mutex<DownstreamAttemptRegistryInner>>,
-	registration_id: u64,
+#[async_trait::async_trait]
+impl DownstreamAttemptCancel for WendelonTableQueryCancel {
+	async fn cancel(&self) -> DownstreamCancellationOutcome {
+		let result = self
+			.sender
+			.cancel_table_query_attempt(
+				self.attempt.target,
+				self.attempt.tenant_id,
+				self.attempt.request_id,
+			)
+			.await;
+		match result {
+			Ok(response) if response.status == TableQueryCancelStatus::ACCEPTED => {
+				DownstreamCancellationOutcome::Accepted
+			}
+			Ok(response) if response.status == TableQueryCancelStatus::TERMINAL => {
+				DownstreamCancellationOutcome::AlreadyTerminal
+			}
+			Ok(response) => {
+				tracing::warn!(
+					status = response.status.0,
+					"downstream Wendelon table-query cancel returned unknown status"
+				);
+				DownstreamCancellationOutcome::RemoteError
+			}
+			Err(error) => {
+				tracing::warn!(
+					error = %error,
+					"downstream Wendelon table-query cancel failed"
+				);
+				DownstreamCancellationOutcome::RemoteError
+			}
+		}
+	}
 }
 
-impl DownstreamAttemptRegistry {
-	pub fn new(
-		fanout_permits: Arc<Semaphore>,
-		metrics: Option<Arc<DownstreamCancellationMetrics>>,
-	) -> Self {
-		Self {
-			inner: Arc::new(Mutex::new(DownstreamAttemptRegistryInner::default())),
-			fanout_permits,
-			metrics,
-			notify: Arc::new(Notify::new()),
-		}
-	}
+/// Registers a Wendelon table-query attempt with a downstream registry or context.
+pub trait WendelonTableQueryAttemptRegistration {
+	fn register_table_query_attempt(
+		&self,
+		sender: Arc<dyn WendelonTableQueryCancelSender>,
+		attempt: WendelonTableQueryAttempt,
+	) -> Result<DownstreamAttemptGuard, DownstreamRegistrationError>;
 
-	pub fn with_default_limits(metrics: Option<Arc<DownstreamCancellationMetrics>>) -> Self {
-		Self::new(
-			Arc::new(Semaphore::new(MAX_DOWNSTREAM_CANCEL_FANOUTS)),
-			metrics,
-		)
-	}
-
-	pub fn context(&self) -> DownstreamCancellationContext {
-		DownstreamCancellationContext {
-			registry: self.clone(),
-		}
-	}
-
-	pub fn is_cancelled(&self) -> bool {
-		self.inner
-			.lock()
-			.expect("downstream attempt registry poisoned")
-			.cancelled
-	}
-
-	pub async fn cancelled(&self) {
-		loop {
-			let notified = self.notify.notified();
-			tokio::pin!(notified);
-			notified.as_mut().enable();
-			if self.is_cancelled() {
-				return;
-			}
-			notified.await;
-		}
-	}
-
-	pub fn active_len(&self) -> usize {
-		self.inner
-			.lock()
-			.expect("downstream attempt registry poisoned")
-			.attempts
-			.len()
-	}
-
-	pub fn register_table_query_attempt(
+	fn register_wendelon_table_query_attempt(
 		&self,
 		sender: Arc<dyn WendelonTableQueryCancelSender>,
 		attempt: WendelonTableQueryAttempt,
 	) -> Result<DownstreamAttemptGuard, DownstreamRegistrationError> {
-		let mut inner = self
-			.inner
-			.lock()
-			.expect("downstream attempt registry poisoned");
-		if inner.cancelled {
-			return Err(DownstreamRegistrationError::AlreadyCancelled);
-		}
-		let registration_id = inner.next_registration_id;
-		inner.next_registration_id = inner.next_registration_id.wrapping_add(1);
-		inner.attempts.insert(
-			registration_id,
-			RegisteredDownstreamAttempt { sender, attempt },
-		);
-		Ok(DownstreamAttemptGuard {
-			registry: Arc::downgrade(&self.inner),
-			registration_id,
-		})
-	}
-
-	pub fn cancel_registered_attempts(&self, trigger: DownstreamCancellationTrigger) {
-		let attempts = {
-			let mut inner = self
-				.inner
-				.lock()
-				.expect("downstream attempt registry poisoned");
-			if inner.cancelled {
-				return;
-			}
-			inner.cancelled = true;
-			inner.attempts.values().cloned().collect::<Vec<_>>()
-		};
-		self.notify.notify_waiters();
-		if attempts.is_empty() {
-			return;
-		}
-		let Ok(permit) = self.fanout_permits.clone().try_acquire_owned() else {
-			if let Some(metrics) = &self.metrics {
-				for _ in &attempts {
-					metrics.record(trigger, DownstreamCancellationOutcome::RemoteError);
-				}
-			}
-			tracing::warn!("downstream Wendelon table-query cancel fan-out limit exhausted");
-			return;
-		};
-		let metrics = self.metrics.clone();
-		tokio::spawn(async move {
-			let _permit = permit;
-			for registered in attempts {
-				let result = tokio::time::timeout(
-					DOWNSTREAM_CANCEL_ACK_TIMEOUT,
-					registered.sender.cancel_table_query_attempt(
-						registered.attempt.target,
-						registered.attempt.tenant_id,
-						registered.attempt.request_id,
-					),
-				)
-				.await;
-				let outcome = match result {
-					Ok(Ok(response)) if response.status == TableQueryCancelStatus::ACCEPTED => {
-						DownstreamCancellationOutcome::Accepted
-					}
-					Ok(Ok(response)) if response.status == TableQueryCancelStatus::TERMINAL => {
-						DownstreamCancellationOutcome::AlreadyTerminal
-					}
-					Ok(Ok(response)) => {
-						tracing::warn!(
-							status = response.status.0,
-							"downstream Wendelon table-query cancel returned unknown status"
-						);
-						DownstreamCancellationOutcome::RemoteError
-					}
-					Ok(Err(error)) => {
-						tracing::warn!(
-							error = %error,
-							"downstream Wendelon table-query cancel failed"
-						);
-						DownstreamCancellationOutcome::RemoteError
-					}
-					Err(_) => {
-						tracing::warn!("downstream Wendelon table-query cancel timed out");
-						DownstreamCancellationOutcome::RemoteTimeout
-					}
-				};
-				if let Some(metrics) = &metrics {
-					metrics.record(trigger, outcome);
-				}
-			}
-		});
+		self.register_table_query_attempt(sender, attempt)
 	}
 }
 
-impl fmt::Debug for DownstreamAttemptRegistry {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("DownstreamAttemptRegistry")
-			.field("cancelled", &self.is_cancelled())
-			.field("active_len", &self.active_len())
-			.finish_non_exhaustive()
+impl WendelonTableQueryAttemptRegistration for DownstreamAttemptRegistry {
+	fn register_table_query_attempt(
+		&self,
+		sender: Arc<dyn WendelonTableQueryCancelSender>,
+		attempt: WendelonTableQueryAttempt,
+	) -> Result<DownstreamAttemptGuard, DownstreamRegistrationError> {
+		self.register_attempt(Arc::new(WendelonTableQueryCancel { sender, attempt }))
 	}
 }
 
-impl fmt::Debug for DownstreamAttemptGuard {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("DownstreamAttemptGuard")
-			.field("registration_id", &self.registration_id)
-			.finish_non_exhaustive()
-	}
-}
-
-impl Drop for DownstreamAttemptGuard {
-	fn drop(&mut self) {
-		let Some(registry) = self.registry.upgrade() else {
-			return;
-		};
-		if let Ok(mut inner) = registry.lock() {
-			inner.attempts.remove(&self.registration_id);
-		}
+impl WendelonTableQueryAttemptRegistration for DownstreamCancellationContext {
+	fn register_table_query_attempt(
+		&self,
+		sender: Arc<dyn WendelonTableQueryCancelSender>,
+		attempt: WendelonTableQueryAttempt,
+	) -> Result<DownstreamAttemptGuard, DownstreamRegistrationError> {
+		self.register_attempt(Arc::new(WendelonTableQueryCancel { sender, attempt }))
 	}
 }
 

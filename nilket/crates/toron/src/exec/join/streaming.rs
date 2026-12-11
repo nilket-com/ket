@@ -9960,7 +9960,7 @@ impl Executor {
 				record_join_spill_observation(
 					&self.context.task_telemetry,
 					replay_id,
-					crate::distributed::task::JoinSpillPath::StreamingScanBuild,
+					crate::distributed::task_telemetry::JoinSpillPath::StreamingScanBuild,
 					attributed_spill_bytes,
 				);
 
@@ -10142,7 +10142,7 @@ impl Executor {
 			record_join_spill_observation(
 				&self.context.task_telemetry,
 				replay_id,
-				crate::distributed::task::JoinSpillPath::StreamedSpilledBuild,
+				crate::distributed::task_telemetry::JoinSpillPath::StreamedSpilledBuild,
 				attributed_spill_bytes,
 			);
 
@@ -10313,7 +10313,7 @@ impl Executor {
 		record_join_spill_observation(
 			&self.context.task_telemetry,
 			replay_id,
-			crate::distributed::task::JoinSpillPath::InMemory,
+			crate::distributed::task_telemetry::JoinSpillPath::InMemory,
 			0,
 		);
 
@@ -10897,7 +10897,7 @@ impl Executor {
 		record_join_spill_observation(
 			&self.context.task_telemetry,
 			replay_id,
-			crate::distributed::task::JoinSpillPath::PartitionedStreamingScanBuild,
+			crate::distributed::task_telemetry::JoinSpillPath::PartitionedStreamingScanBuild,
 			total_spill_bytes,
 		);
 
@@ -31607,10 +31607,10 @@ mod tests {
 
 		assert_eq!(
 			telemetry.join_spill_observations,
-			vec![crate::distributed::task::JoinSpillObservation {
+			vec![crate::distributed::task_telemetry::JoinSpillObservation {
 				replay_id: JoinReplayId(0),
 
-				path: crate::distributed::task::JoinSpillPath::InMemory,
+				path: crate::distributed::task_telemetry::JoinSpillPath::InMemory,
 
 				spill_bytes: 0,
 			}]

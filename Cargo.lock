@@ -11611,6 +11611,15 @@ dependencies = [
  "tls-pki",
  "tokio",
  "toml 0.8.23",
+ "toron-query-id",
+ "uuid",
+]
+
+[[package]]
+name = "toron-query-id"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "uuid",
 ]
 

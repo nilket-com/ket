@@ -274,7 +274,7 @@ pub(crate) fn adr179_measures_does_not_act() {
 #[test]
 pub(crate) fn adr179_actual_correlates_via_replay_id() {
 	let binder = binder_source();
-	let task = source("src/distributed/task.rs");
+	let task = task_source_with_telemetry();
 	let exec = exec_source();
 	let render = first_block(&binder, "fn optimizer_analyze_join_order_row");
 	let measurement = first_block(&binder, "fn join_order_runtime_measurement");
@@ -335,7 +335,7 @@ pub(crate) fn adr179_capture_is_cheap_and_analyze_gated() {
 
 #[test]
 pub(crate) fn adr179_capture_allowlist_is_replay_id_only() {
-	let task = source("src/distributed/task.rs");
+	let task = task_source_with_telemetry();
 	let mode = first_block(&task, "pub enum JoinRuntimeObservationMode");
 	let measures = first_block(&task, "impl JoinRuntimeObservationMode");
 
@@ -365,6 +365,7 @@ pub(crate) fn adr179_no_star_order_vocabulary_in_exec() {
 	for path in [
 		manifest.join("src/exec.rs"),
 		manifest.join("src/distributed/task.rs"),
+		manifest.join("src/distributed/task_telemetry.rs"),
 		manifest.join("src/distributed/fragment.rs"),
 		manifest.join("src/distributed/scheduler.rs"),
 		manifest.join("src/server/mod.rs"),
@@ -561,6 +562,7 @@ pub(crate) fn adr180_no_exec_or_fragment_change() {
 	for path in [
 		manifest.join("src/exec.rs"),
 		manifest.join("src/distributed/task.rs"),
+		manifest.join("src/distributed/task_telemetry.rs"),
 		manifest.join("src/distributed/fragment.rs"),
 		manifest.join("src/distributed/scheduler.rs"),
 		manifest.join("src/server/mod.rs"),

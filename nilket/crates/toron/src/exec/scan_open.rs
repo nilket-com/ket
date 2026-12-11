@@ -88,7 +88,7 @@ mod tests {
 	use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 	use super::*;
-	use crate::distributed::task::{TaskPhaseReceipt, TaskTelemetry};
+	use crate::distributed::task_telemetry::{TaskPhaseReceipt, TaskTelemetry};
 	use crate::exec::ExecutionContext;
 	use crate::ir::ExecutionPlan;
 	use crate::ir::{ColumnOrdinal, TableId};

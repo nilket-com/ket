@@ -1220,6 +1220,7 @@ pub(crate) fn adr078_no_new_sql_surface_pbc_opcode_wendelon_wire_storage_or_depe
 		"src/telemetry.rs",
 		"src/distributed/scheduler.rs",
 		"src/distributed/task.rs",
+		"src/distributed/task_telemetry.rs",
 	] {
 		let path = manifest_dir().join(relative);
 		if !path.exists() {
@@ -1309,6 +1310,7 @@ pub(crate) fn adr074_no_wendelon_storage_wire_worker_audit_or_telemetry_change()
 		"src/telemetry.rs",
 		"src/distributed/scheduler.rs",
 		"src/distributed/task.rs",
+		"src/distributed/task_telemetry.rs",
 	] {
 		let path = manifest_dir().join(relative);
 		if !path.exists() {

@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::distributed::task::{TaskTelemetry, record_bounded_route};
+use crate::distributed::task_telemetry::{TaskTelemetry, record_bounded_route};
 use crate::error::ExecutionError;
 use crate::exec::join::stage_attribution;
 use crate::ir::ExecutionPlan;
@@ -7979,7 +7979,7 @@ pub(in crate::exec) mod tests {
 #[cfg(test)]
 mod vocabulary_receipt_tests {
 	use super::*;
-	use crate::distributed::task::{MAX_TASK_ROUTE_LABELS, TaskTelemetry};
+	use crate::distributed::task_telemetry::{MAX_TASK_ROUTE_LABELS, TaskTelemetry};
 	use std::sync::Arc;
 
 	fn slot() -> Option<Arc<Mutex<TaskTelemetry>>> {
@@ -8082,7 +8082,7 @@ mod vocabulary_receipt_tests {
 #[cfg(test)]
 mod node_kind_receipt_tests {
 	use super::*;
-	use crate::distributed::task::{MAX_TASK_ROUTE_LABELS, TaskTelemetry};
+	use crate::distributed::task_telemetry::{MAX_TASK_ROUTE_LABELS, TaskTelemetry};
 	use arrow::datatypes::{DataType, Field, Schema};
 	use std::sync::Arc;
 

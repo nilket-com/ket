@@ -1,4 +1,8 @@
 use super::*;
+use crate::distributed::task_telemetry::{
+	JoinSelectionLocality, JoinSelectionLocalitySides, JoinSpillObservation, JoinSpillPath,
+	TaskTelemetryPhases,
+};
 use crate::phase_ledger::OperatorKind as PhaseOperatorKind;
 
 mod build_profile;
@@ -337,7 +341,7 @@ pub(super) fn time_join_output_materialization<T>(
 fn time_join_materialization<T>(
 	telemetry: &Option<Arc<Mutex<TaskTelemetry>>>,
 	body: impl FnOnce() -> Result<T, ExecutionError>,
-	select: fn(&mut crate::distributed::task::TaskTelemetryPhases) -> &mut u64,
+	select: fn(&mut TaskTelemetryPhases) -> &mut u64,
 ) -> Result<T, ExecutionError> {
 	let started = Instant::now();
 	let outcome = body();
@@ -368,7 +372,7 @@ pub(super) enum SideTakeTiming<'a> {
 impl SideTakeTiming<'_> {
 	fn time<T>(
 		self,
-		side: fn(&mut crate::distributed::task::TaskTelemetryPhases) -> &mut u64,
+		side: fn(&mut TaskTelemetryPhases) -> &mut u64,
 		body: impl FnOnce() -> Result<T, ExecutionError>,
 	) -> Result<T, ExecutionError> {
 		let Self::Charged(telemetry) = self else {
@@ -479,9 +483,7 @@ impl SideTakeTiming<'_> {
 /// same substitution serves them. Grouping them with the outer control by family
 /// resemblance would have put eligible work in the arm that exists to prove what
 /// the substitution cannot reach.
-fn index_build_slot(
-	kind: JoinKind,
-) -> fn(&mut crate::distributed::task::TaskTelemetryPhases) -> &mut u64 {
+fn index_build_slot(kind: JoinKind) -> fn(&mut TaskTelemetryPhases) -> &mut u64 {
 	match kind {
 		JoinKind::Inner
 		| JoinKind::Cross
@@ -547,9 +549,7 @@ pub(super) fn record_join_selection_locality(
 pub(super) fn measure_join_selection_locality(
 	kind: JoinKind,
 	selection: &[JoinOutputRow],
-) -> crate::distributed::task::JoinSelectionLocalitySides {
-	use crate::distributed::task::{JoinSelectionLocality, JoinSelectionLocalitySides};
-
+) -> JoinSelectionLocalitySides {
 	let (touches_left, touches_right) = match kind {
 		JoinKind::Inner
 		| JoinKind::Cross
@@ -607,7 +607,7 @@ pub(super) fn measure_join_selection_locality(
 /// lookup for it, so treating duplicates as contiguous would overstate what
 /// slice reuse could claim.
 fn step(
-	stats: &mut crate::distributed::task::JoinSelectionLocality,
+	stats: &mut JoinSelectionLocality,
 	previous: &mut Option<u32>,
 	run: &mut u64,
 	index: Option<u32>,
@@ -664,19 +664,18 @@ pub(super) fn record_join_spill_observation(
 
 	replay_id: JoinReplayId,
 
-	path: crate::distributed::task::JoinSpillPath,
+	path: JoinSpillPath,
 
 	spill_bytes: u64,
 ) {
 	record_task_telemetry(telemetry, |task| {
-		task.join_spill_observations
-			.push(crate::distributed::task::JoinSpillObservation {
-				replay_id,
+		task.join_spill_observations.push(JoinSpillObservation {
+			replay_id,
 
-				path,
+			path,
 
-				spill_bytes,
-			});
+			spill_bytes,
+		});
 	});
 }
 
@@ -1232,7 +1231,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 		record_join_spill_observation(
 			&telemetry,
 			replay_id,
-			crate::distributed::task::JoinSpillPath::StreamedSpilledBuild,
+			JoinSpillPath::StreamedSpilledBuild,
 			attributed_spill_bytes,
 		);
 
@@ -1299,7 +1298,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 		record_join_spill_observation(
 			&telemetry,
 			replay_id,
-			crate::distributed::task::JoinSpillPath::EstimateSpillFallback,
+			JoinSpillPath::EstimateSpillFallback,
 			task_spill_bytes(&telemetry).saturating_sub(spill_before),
 		);
 
@@ -1376,7 +1375,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 			record_join_spill_observation(
 				&telemetry,
 				replay_id,
-				crate::distributed::task::JoinSpillPath::BuildSpillFallback,
+				JoinSpillPath::BuildSpillFallback,
 				task_spill_bytes(&telemetry).saturating_sub(spill_before),
 			);
 
@@ -1482,12 +1481,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 		},
 	);
 
-	record_join_spill_observation(
-		&telemetry,
-		replay_id,
-		crate::distributed::task::JoinSpillPath::InMemory,
-		0,
-	);
+	record_join_spill_observation(&telemetry, replay_id, JoinSpillPath::InMemory, 0);
 
 	Ok(())
 }
@@ -2975,7 +2969,7 @@ pub(super) fn estimated_build_hash_bytes_for_batches(
 #[cfg(test)]
 mod join_materialization_timing_tests {
 	use super::*;
-	use crate::distributed::task::TaskTelemetry;
+	use crate::distributed::task_telemetry::TaskTelemetry;
 
 	fn slot() -> Option<Arc<Mutex<TaskTelemetry>>> {
 		Some(Arc::new(Mutex::new(TaskTelemetry::default())))
@@ -3082,7 +3076,7 @@ mod join_materialization_timing_tests {
 #[cfg(test)]
 mod join_selection_locality_tests {
 	use super::*;
-	use crate::distributed::task::{
+	use crate::distributed::task_telemetry::{
 		JoinSelectionLocalitySides, RUN_LENGTH_BUCKET_MINIMUMS, TaskTelemetry,
 	};
 
@@ -3303,7 +3297,7 @@ mod join_selection_locality_tests {
 #[cfg(test)]
 mod index_build_split_tests {
 	use super::*;
-	use crate::distributed::task::TaskTelemetry;
+	use crate::distributed::task_telemetry::TaskTelemetry;
 	use arrow::array::Int64Array;
 	use arrow::datatypes::{DataType, Field, Schema};
 	use std::sync::Arc as StdArc;

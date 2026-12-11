@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::distributed::task::{
+use crate::distributed::task_telemetry::{
 	ExistenceSummaryProfile, JoinBuildProfile, RowCount, TaskTelemetry,
 };
 use crate::exec::join::{BuildRowList, JoinBuildRows, JoinKeyPlan};

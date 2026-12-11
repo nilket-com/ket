@@ -40,7 +40,7 @@ mod tests {
 
 	use super::super::tests::{batch, catalog};
 	use crate::binder::{PlannerConfig, bind};
-	use crate::distributed::task::TaskTelemetry;
+	use crate::distributed::task_telemetry::TaskTelemetry;
 	use crate::exec::{ExecutionContext, Executor};
 	use crate::ir::{Expr, LogicalPlan, ScalarValue, TableId};
 	use crate::storage::InMemoryStorageScan;

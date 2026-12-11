@@ -1197,7 +1197,7 @@ pub(crate) fn adr580_matched_rows_has_one_attributing_writer() {
 	let manifest = manifest_dir();
 	let offenders = source_files(&manifest.join("src"))
 		.into_iter()
-		.filter(|path| !path.ends_with("distributed/task.rs"))
+		.filter(|path| !path.ends_with("distributed/task_telemetry.rs"))
 		.flat_map(|path| {
 			std::fs::read_to_string(&path)
 				.expect("read source file")

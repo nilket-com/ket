@@ -1,7 +1,7 @@
 use crate::aggregate_kernel;
 use crate::distributed::budget::{BudgetDimension, ByteCount, QueryBudget, TaskBudget};
-use crate::distributed::cancellation::DownstreamCancellationContext;
-use crate::distributed::task::{
+use crate::distributed::downstream_cancellation::DownstreamCancellationContext;
+use crate::distributed::task_telemetry::{
 	JoinRuntimeObservation, JoinRuntimeObservationMode, PartitionWorkConcurrencyObservation,
 	PartitionWorkConcurrencyPath, RowCount, TaskTelemetry,
 };
@@ -3256,8 +3256,8 @@ mod tests {
 	use super::*;
 	use crate::binder::{PlannerConfig, bind};
 	use crate::catalog::{MockCatalog, TableRef};
-	use crate::distributed::cancellation::DownstreamAttemptRegistry;
 	use crate::distributed::determinism::{SortPolicy, canonical_arrow_ipc_digest};
+	use crate::distributed::downstream_cancellation::DownstreamAttemptRegistry;
 	use crate::error::StorageError;
 	use crate::ir::{
 		BoundExprProgram, BoundExprProgramBuilder, ColumnName, ColumnOrdinal, MorselId, PbcProgram,

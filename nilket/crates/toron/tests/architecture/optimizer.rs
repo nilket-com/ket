@@ -1516,8 +1516,7 @@ pub(crate) fn adr140_no_failure_wire_or_shufflebytes_scope_change() {
 	let trigger = source_block(&coordinator, "fn broadcast_cap_replay_trigger");
 	let server =
 		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
-	let task = std::fs::read_to_string(manifest_dir().join("src/distributed/task.rs"))
-		.expect("read task source");
+	let task = task_source_with_telemetry();
 
 	assert!(trigger.contains("BudgetDimension::BroadcastReplication"));
 	assert!(!trigger.contains("ShuffleBytes"));

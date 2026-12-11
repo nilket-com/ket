@@ -1767,14 +1767,18 @@ fn declare_primitive_scan_grouped_vocabulary(
 fn open_primitive_stage(
 	vocabulary: Option<&node_attribution::VocabularyHandle>,
 	name: &'static str,
-	telemetry: &Option<std::sync::Arc<std::sync::Mutex<crate::distributed::task::TaskTelemetry>>>,
+	telemetry: &Option<
+		std::sync::Arc<std::sync::Mutex<crate::distributed::task_telemetry::TaskTelemetry>>,
+	>,
 ) -> Option<node_attribution::StageToken> {
 	vocabulary.and_then(|vocabulary| node_attribution::open_stage(vocabulary, name, telemetry))
 }
 
 fn close_primitive_stage(
 	stage: Option<node_attribution::StageToken>,
-	telemetry: &Option<std::sync::Arc<std::sync::Mutex<crate::distributed::task::TaskTelemetry>>>,
+	telemetry: &Option<
+		std::sync::Arc<std::sync::Mutex<crate::distributed::task_telemetry::TaskTelemetry>>,
+	>,
 ) {
 	if let Some(stage) = stage {
 		node_attribution::close_stage(stage, telemetry);
