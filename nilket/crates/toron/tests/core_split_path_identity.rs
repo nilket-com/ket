@@ -138,3 +138,20 @@ fn storage_adapter_types_are_one_type_at_both_paths() {
 		toron::storage::WendelonStorageWrite => toron::wendelon_storage::WendelonStorageWrite,
 	);
 }
+
+/// ADR 0755: the Wendelon catalog adapter's public items keep their catalog
+/// paths through re-exports.
+#[test]
+fn catalog_adapter_items_are_one_item_at_both_paths() {
+	same_type!(
+		toron::catalog::DescriptorSyncMetricSnapshot => toron::wendelon_catalog::DescriptorSyncMetricSnapshot,
+		toron::catalog::DescriptorSyncMetrics => toron::wendelon_catalog::DescriptorSyncMetrics,
+		toron::catalog::FinalizedDropCompletion => toron::wendelon_catalog::FinalizedDropCompletion,
+		toron::catalog::WendelonCatalog => toron::wendelon_catalog::WendelonCatalog,
+		toron::catalog::WendelonDescriptorRegistry => toron::wendelon_catalog::WendelonDescriptorRegistry,
+	);
+	assert_eq!(
+		toron::catalog::PD_CTAS_RENEW_EVERY,
+		toron::wendelon_catalog::PD_CTAS_RENEW_EVERY
+	);
+}

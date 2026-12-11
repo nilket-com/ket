@@ -11,8 +11,7 @@ use super::{
 
 #[test]
 pub(crate) fn adr029_catalog_create_table_returns_binding() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let error =
 		std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error source");
 
@@ -27,8 +26,7 @@ pub(crate) fn adr029_catalog_create_table_returns_binding() {
 
 #[test]
 pub(crate) fn adr029_mock_catalog_is_interior_mutable() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 
 	assert!(catalog.contains("inner: Arc<RwLock<MockCatalogInner>>"));
 	assert!(catalog.contains("next_table_id: u64"));
@@ -38,8 +36,7 @@ pub(crate) fn adr029_mock_catalog_is_interior_mutable() {
 
 #[test]
 pub(crate) fn adr029_mock_catalog_identity_uses_descriptor_fingerprint() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let body = brace_blocks_after_marker(&catalog, "fn mock_table_identity")
 		.into_iter()
 		.next()
@@ -55,8 +52,7 @@ pub(crate) fn adr029_mock_catalog_identity_uses_descriptor_fingerprint() {
 
 #[test]
 pub(crate) fn adr029_mock_catalog_reference_insertion_does_not_overwrite() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let impl_block = catalog
 		.split("impl Catalog for MockCatalog")
 		.nth(1)
@@ -81,8 +77,7 @@ pub(crate) fn adr029_mock_catalog_reference_insertion_does_not_overwrite() {
 
 #[test]
 pub(crate) fn adr029_wendelon_catalog_create_table_has_admin_boundary() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let impl_block = catalog
 		.split("impl Catalog for WendelonCatalog")
 		.nth(1)
@@ -100,8 +95,7 @@ pub(crate) fn adr029_wendelon_catalog_create_table_has_admin_boundary() {
 
 #[test]
 pub(crate) fn adr030_catalog_has_no_insert_method() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let trait_body = brace_blocks_after_marker(&catalog, "pub trait Catalog")
 		.into_iter()
 		.next()
@@ -155,8 +149,7 @@ pub(crate) fn adr030_wendelon_storage_write_mirrors_scan_error_mapping() {
 
 #[test]
 pub(crate) fn adr034_catalog_drop_table_returns_optional_binding() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let trait_block = brace_blocks_after_marker(&catalog, "pub trait Catalog")
 		.into_iter()
 		.next()
@@ -169,8 +162,7 @@ pub(crate) fn adr034_catalog_drop_table_returns_optional_binding() {
 
 #[test]
 pub(crate) fn adr034_mock_catalog_drop_table_cleans_aliases() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let impl_block = catalog
 		.split("impl Catalog for MockCatalog")
 		.nth(1)
@@ -192,8 +184,7 @@ pub(crate) fn adr034_mock_catalog_drop_table_cleans_aliases() {
 
 #[test]
 pub(crate) fn adr039_wendelon_catalog_drop_table_consumes_finalized_marker() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let impl_block = catalog
 		.split("impl Catalog for WendelonCatalog")
 		.nth(1)
@@ -225,8 +216,7 @@ pub(crate) fn adr039_wendelon_catalog_drop_table_consumes_finalized_marker() {
 
 #[test]
 pub(crate) fn adr034_catalog_trait_grows_by_exactly_one_method() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let trait_block = catalog
 		.split("pub trait Catalog")
 		.nth(1)
@@ -360,8 +350,7 @@ pub(crate) fn adr038_drop_table_storage_first_catalog_second() {
 
 #[test]
 pub(crate) fn adr038_wendelon_create_table_admin_unavailable_removed() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let create_body = wendelon_catalog_method_body(&catalog, "async fn create_table");
 
 	assert!(!create_body.contains("CatalogError::AdminUnavailable"));
@@ -370,8 +359,7 @@ pub(crate) fn adr038_wendelon_create_table_admin_unavailable_removed() {
 
 #[test]
 pub(crate) fn adr038_wendelon_create_uses_table_schema_update_request_create() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let create_body = wendelon_catalog_method_body(&catalog, "async fn create_table");
 
 	assert!(create_body.contains("TableSchemaUpdateRequest::create"));
@@ -380,8 +368,7 @@ pub(crate) fn adr038_wendelon_create_uses_table_schema_update_request_create() {
 
 #[test]
 pub(crate) fn adr038_wendelon_create_uses_uuid_object_id_not_fingerprint() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let create_body = wendelon_catalog_method_body(&catalog, "async fn create_table");
 
 	assert!(create_body.contains("Uuid::new_v4"));
@@ -402,8 +389,7 @@ pub(crate) fn adr038_drop_route_uses_storage_admin_sink_when_configured() {
 
 #[test]
 pub(crate) fn adr039_wendelon_drop_admin_unavailable_lifted() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let drop_body = wendelon_catalog_method_body(&catalog, "async fn drop_table");
 
 	assert!(!drop_body.contains("CatalogError::AdminUnavailable"));
@@ -413,8 +399,7 @@ pub(crate) fn adr039_wendelon_drop_admin_unavailable_lifted() {
 
 #[test]
 pub(crate) fn adr039_wendelon_admin_error_mapping_is_structured() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let storage = toron_storage_source();
 	let catalog_body = brace_blocks_after_marker(&catalog, "fn map_wendelon_admin_error")
 		.into_iter()
@@ -477,8 +462,7 @@ pub(crate) fn adr039_no_catalog_drop_table_with_proof_method() {
 
 #[test]
 pub(crate) fn adr061_catalog_create_exposes_created_outcome() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let outcome = brace_blocks_after_marker(&catalog, "pub struct CreateTableOutcome")
 		.into_iter()
 		.next()
@@ -515,8 +499,7 @@ pub(crate) fn adr061_no_wendelon_wire_worker_or_sql_protocol_change() {
 
 #[test]
 pub(crate) fn adr062_catalog_create_request_carries_row_identity() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let trait_body = brace_blocks_after_marker(&catalog, "pub trait Catalog")
 		.into_iter()
 		.next()
@@ -529,8 +512,7 @@ pub(crate) fn adr062_catalog_create_request_carries_row_identity() {
 
 #[test]
 pub(crate) fn adr062_wendelon_catalog_maps_primary_key_descriptor() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 
 	assert!(catalog.contains("CreateTableRowIdentity::PrimaryKey"));
 	assert!(catalog.contains("RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single"));
@@ -613,8 +595,7 @@ pub(crate) fn adr038_in_memory_admin_validates_object_id_and_fingerprint() {
 
 #[test]
 pub(crate) fn adr038_wendelon_create_row_identity_policy_is_create_request_driven_after_adr062() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 
 	assert!(catalog.contains("CreateTableRowIdentity::AppendOnly"));
 	assert!(catalog.contains("CreateTableRowIdentity::PrimaryKey"));
@@ -625,8 +606,7 @@ pub(crate) fn adr038_wendelon_create_row_identity_policy_is_create_request_drive
 
 #[test]
 pub(crate) fn adr038_no_separate_catalog_cache_after_admin() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 
 	for forbidden in ["refresh_catalog", "evict_descriptor"] {
 		assert!(

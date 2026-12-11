@@ -165,8 +165,7 @@ pub(crate) fn adr049_coordinator_scopes_catalog_before_binding() {
 
 #[test]
 pub(crate) fn adr049_descriptor_registry_keys_refs_and_descriptors_by_tenant() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 
 	for required in [
 		"by_ref: HashMap<(TenantId, TableRef), TableId>",
@@ -183,8 +182,7 @@ pub(crate) fn adr049_descriptor_registry_keys_refs_and_descriptors_by_tenant() {
 
 #[test]
 pub(crate) fn adr049_create_and_drop_table_use_scoped_tenant() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 
 	assert!(catalog.contains("fn scoped(self: Arc<Self>, tenant_id: TenantId)"));
 	assert!(catalog.contains("TableSchemaUpdateRequest::create("));

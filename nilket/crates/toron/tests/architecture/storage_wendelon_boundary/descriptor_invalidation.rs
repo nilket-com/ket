@@ -12,8 +12,7 @@ use super::{
 #[test]
 pub(crate) fn adr038_wendelon_descriptor_registry_shared_by_all_adapters() {
 	let storage = toron_storage_source();
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 
 	assert!(catalog.contains("pub struct WendelonDescriptorRegistry"));
 	assert!(catalog.contains(
@@ -61,7 +60,7 @@ pub(crate) fn adr063_descriptor_evolved_invalidates_without_retry() {
 
 #[test]
 pub(crate) fn adr038_drop_does_not_invalidate_bound_plans() {
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest_dir().join("src/catalog.rs"),
 		manifest_dir().join("src/storage.rs"),
 		manifest_dir().join("src/coordinator.rs"),
@@ -114,5 +113,25 @@ pub(crate) fn storage_and_adapter_shared_test_helpers_stay_identical() {
 		assert_eq!(in_storage.len(), 1, "{helper} in storage.rs");
 		assert_eq!(in_adapter.len(), 1, "{helper} in wendelon_storage.rs");
 		assert_eq!(in_storage[0].1, in_adapter[0].1, "{helper} copies differ");
+	}
+}
+
+#[test]
+pub(crate) fn catalog_and_adapter_shared_test_helpers_stay_identical() {
+	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
+		.expect("read catalog source");
+	let adapter = std::fs::read_to_string(manifest_dir().join("src/wendelon_catalog.rs"))
+		.expect("read catalog adapter source");
+	for helper in [
+		"fn descriptor() -> TableSchemaDescriptor",
+		"fn descriptor_with_identity(",
+		"fn descriptor_optimizer_facts(",
+		"fn named_descriptor_with_identity(",
+	] {
+		let in_catalog = brace_blocks_after_marker(&catalog, helper);
+		let in_adapter = brace_blocks_after_marker(&adapter, helper);
+		assert_eq!(in_catalog.len(), 1, "{helper} in catalog.rs");
+		assert_eq!(in_adapter.len(), 1, "{helper} in wendelon_catalog.rs");
+		assert_eq!(in_catalog[0].1, in_adapter[0].1, "{helper} copies differ");
 	}
 }

@@ -1288,8 +1288,7 @@ pub(crate) fn adr061_ctas_binds_source_before_existing_target_skip() {
 
 #[test]
 pub(crate) fn adr061_ctas_uses_exact_schema_compatibility() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
 		.expect("read coordinator");
 
@@ -1399,8 +1398,7 @@ pub(crate) fn adr061_prior_adr033_to_060_guards_continue_to_pass_except_retarget
 #[test]
 pub(crate) fn adr038_no_background_gc_or_scheduler() {
 	let storage = toron_storage_source();
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let coordinator =
 		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
 	let storage_admin =
@@ -1475,8 +1473,7 @@ pub(crate) fn adr038_no_write_receipt_or_read_your_writes_fields() {
 pub(crate) fn adr038_no_blake3_or_name_hash_object_ids() {
 	let cargo =
 		std::fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("read Cargo.toml");
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 
 	assert!(cargo.contains("blake3 = \"1.5\""));
 	for forbidden in ["blake3", "Sha2", "Sha3", "xxh3"] {
@@ -1486,8 +1483,7 @@ pub(crate) fn adr038_no_blake3_or_name_hash_object_ids() {
 
 #[test]
 pub(crate) fn adr038_no_table_object_id_reuse() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let create_body = wendelon_catalog_method_body(&catalog, "async fn create_table");
 
 	assert!(create_body.contains("TableObjectId::new(*Uuid::new_v4().as_bytes())"));

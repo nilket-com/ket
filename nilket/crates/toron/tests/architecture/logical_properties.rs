@@ -11,8 +11,7 @@ fn source_block(source: &str, marker: &str) -> String {
 
 #[test]
 pub(crate) fn adr520_unique_key_proofs_are_proof_grade_and_planner_dark() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
+	let catalog = toron_catalog_source();
 	let provenance = source_block(&catalog, "pub enum UniqueKeyProofProvenance");
 	let proof = source_block(&catalog, "pub struct UniqueKeyProof");
 	let binding = source_block(&catalog, "pub struct TableBinding");

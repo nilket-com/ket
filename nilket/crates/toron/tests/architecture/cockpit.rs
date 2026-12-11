@@ -169,7 +169,7 @@ pub(crate) fn adr174_no_runtime_storage_or_producer_surface() {
 		"ScanFilterPushdownEvidence",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/ir.rs"),
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
@@ -358,7 +358,7 @@ pub(crate) fn adr175_no_runtime_storage_or_producer_surface() {
 		"spent_column_name",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/ir.rs"),
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),

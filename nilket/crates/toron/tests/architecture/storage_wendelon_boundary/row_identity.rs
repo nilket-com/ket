@@ -821,8 +821,7 @@ pub(crate) fn adr062_ctas_has_no_primary_key_identity_surface() {
 
 #[test]
 pub(crate) fn adr062_if_not_exists_compares_row_identity() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 
 	assert!(catalog.contains("matches_create_identity(&row_identity)"));
 	assert!(catalog.contains("CatalogError::SchemaMismatch"));

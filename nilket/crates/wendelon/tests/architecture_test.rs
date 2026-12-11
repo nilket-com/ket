@@ -6938,6 +6938,14 @@ fn toron_storage_and_adapter_source() -> String {
 	source
 }
 
+/// ADR 0755: Toron's catalog module followed by the Wendelon catalog adapter split out of it.
+fn toron_catalog_and_adapter_source() -> String {
+	let mut source = read_workspace("crates/toron/src/catalog.rs");
+	source.push('\n');
+	source.push_str(&read_workspace("crates/toron/src/wendelon_catalog.rs"));
+	source
+}
+
 /// ADR 077: production data-server source via the workspace root (the
 /// `read_workspace` style). Concatenates `network/data_server.rs` plus every
 /// non-test submodule, so guards that scan handler code keep working after the
@@ -7474,7 +7482,7 @@ fn adr072_schema_update_and_drop_paths_stay_unchanged() {
 
 #[test]
 fn adr072_no_toron_descriptor_sync_stub() {
-	let catalog = read_workspace("crates/toron/src/catalog.rs");
+	let catalog = toron_catalog_and_adapter_source();
 	assert!(catalog.contains("trait DescriptorSyncClient"));
 	assert!(catalog.contains("Client::get_table_schema_descriptor"));
 	assert!(catalog.contains("sync_descriptor_for_tenant"));

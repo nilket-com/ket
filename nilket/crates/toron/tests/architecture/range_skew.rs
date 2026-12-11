@@ -1,7 +1,7 @@
 use super::support::*;
 
 fn catalog_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog source")
+	toron_catalog_source()
 }
 
 fn coordinator_source() -> String {

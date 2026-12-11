@@ -28,7 +28,7 @@ fn lib_source() -> String {
 }
 
 fn catalog_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog source")
+	toron_catalog_source()
 }
 
 fn config_source() -> String {
@@ -1078,7 +1078,7 @@ pub(crate) fn adr138_no_substrate_or_wire_change() {
 		"RECORD_BATCH_IPC_FRAMING_OVERHEAD_BYTES",
 	];
 	let mut offenders = Vec::new();
-	for path in [
+	for path in with_wendelon_adapters([
 		manifest_dir.join("src/exec.rs"),
 		manifest_dir.join("src/distributed"),
 		manifest_dir.join("src/server"),
@@ -1086,7 +1086,7 @@ pub(crate) fn adr138_no_substrate_or_wire_change() {
 		manifest_dir.join("../toron-client/src/protocol.rs"),
 		manifest_dir.join("src/catalog.rs"),
 		manifest_dir.join("src/config.rs"),
-	] {
+	]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)

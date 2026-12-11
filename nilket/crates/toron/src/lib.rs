@@ -31,6 +31,7 @@ pub mod storage;
 pub mod telemetry;
 mod temporal_format;
 mod timestamp;
+pub mod wendelon_catalog;
 mod wendelon_evidence_store;
 pub mod wendelon_storage;
 pub mod wendelon_storage_error;

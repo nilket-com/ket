@@ -57,7 +57,7 @@ pub(crate) fn adr051_descriptor_bootstrap_rejects_missing_tenant_and_table_id() 
 pub(crate) fn adr051_descriptor_bootstrap_rejects_zero_tenant_and_table_id() {
 	let source = [
 		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config"),
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog"),
+		toron_catalog_source(),
 		std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 			.expect("read config test"),
 	]
@@ -78,8 +78,7 @@ pub(crate) fn adr051_descriptor_bootstrap_rejects_zero_tenant_and_table_id() {
 
 #[test]
 pub(crate) fn adr051_descriptor_bootstrap_rejects_duplicate_table_id_within_tenant() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config test");
 
@@ -90,8 +89,7 @@ pub(crate) fn adr051_descriptor_bootstrap_rejects_duplicate_table_id_within_tena
 
 #[test]
 pub(crate) fn adr051_descriptor_bootstrap_rejects_duplicate_table_name_within_tenant() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config test");
 
@@ -104,8 +102,7 @@ pub(crate) fn adr051_descriptor_bootstrap_rejects_duplicate_table_name_within_te
 
 #[test]
 pub(crate) fn adr051_descriptor_bootstrap_allows_duplicate_keys_across_tenants() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config test");
 
@@ -161,8 +158,7 @@ pub(crate) fn adr051_daemon_bootstrap_does_not_default_to_node_tenant() {
 
 #[test]
 pub(crate) fn adr051_registry_constructor_is_atomic_for_bootstrap() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let constructor =
 		brace_blocks_after_marker(&catalog, "pub fn from_tenant_descriptors_with_facts")
 			.into_iter()
@@ -180,8 +176,7 @@ pub(crate) fn adr051_registry_constructor_is_atomic_for_bootstrap() {
 pub(crate) fn adr051_descriptor_identity_fields_are_preserved() {
 	let config =
 		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config test");
 
@@ -318,8 +313,7 @@ pub(crate) fn adr051_new_surface_is_brand_clean_and_has_no_v1_suffix() {
 
 #[test]
 pub(crate) fn adr053_descriptor_sync_lives_in_toron_consumer() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let wendelon_server = source_lines(&wendelon_manifest_dir().join("src"))
 		.into_iter()
 		.map(|(_, _, line)| line)
@@ -352,8 +346,7 @@ pub(crate) fn adr053_wendelon_server_descriptor_get_surface_unchanged() {
 
 #[test]
 pub(crate) fn adr053_resolve_table_miss_is_only_sync_trigger() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let resolve_table = wendelon_catalog_method_body(&catalog, "async fn resolve_table");
 	let resolve_table_id = wendelon_catalog_method_body(&catalog, "async fn resolve_table_id");
 	let create_table = wendelon_catalog_method_body(&catalog, "async fn create_table");
@@ -377,8 +370,7 @@ pub(crate) fn adr053_resolve_table_miss_is_only_sync_trigger() {
 
 #[test]
 pub(crate) fn adr053_descriptor_sync_key_is_tenant_and_exact_name() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let key = brace_blocks_after_marker(&catalog, "struct DescriptorSyncKey")
 		.into_iter()
 		.next()
@@ -403,8 +395,7 @@ pub(crate) fn adr053_descriptor_sync_key_is_tenant_and_exact_name() {
 
 #[test]
 pub(crate) fn adr053_unqualified_bind_miss_uses_default_namespace() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 
 	assert!(catalog.contains("unwrap_or_else(|| \"default\".to_string())"));
 	assert!(catalog.contains("fn canonical_table_ref"));
@@ -414,8 +405,7 @@ pub(crate) fn adr053_unqualified_bind_miss_uses_default_namespace() {
 
 #[test]
 pub(crate) fn adr053_singleflight_shared_across_scoped_catalogs() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let scoped = wendelon_catalog_method_body(&catalog, "fn scoped");
 
 	assert!(catalog.contains("descriptor_sync_flights: Option<Arc<DescriptorSyncFlights>>"));
@@ -425,8 +415,7 @@ pub(crate) fn adr053_singleflight_shared_across_scoped_catalogs() {
 
 #[test]
 pub(crate) fn adr053_singleflight_waiters_do_not_consume_sync_budget() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let miss = brace_blocks_after_marker(&catalog, "async fn resolve_table_after_local_miss")
 		.into_iter()
 		.next()
@@ -465,8 +454,7 @@ pub(crate) fn adr053_descriptor_sync_budget_is_nonzero_configured() {
 
 #[test]
 pub(crate) fn adr053_sync_budget_rejection_maps_resource_exhausted() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let daemon =
 		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
 	let error = std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error");
@@ -480,8 +468,7 @@ pub(crate) fn adr053_sync_budget_rejection_maps_resource_exhausted() {
 
 #[test]
 pub(crate) fn adr053_descriptor_sync_uses_client_facade() {
-	let toron_catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let toron_catalog = toron_catalog_source();
 	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 
 	assert!(client.contains("pub async fn get_table_schema_descriptor"));
@@ -493,8 +480,7 @@ pub(crate) fn adr053_descriptor_sync_uses_client_facade() {
 
 #[test]
 pub(crate) fn adr053_sync_merges_registry_in_place_no_arc_swap() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let helper =
 		brace_blocks_after_marker(&catalog, "pub fn sync_descriptor_for_tenant_with_facts")
 			.into_iter()
@@ -512,8 +498,7 @@ pub(crate) fn adr053_sync_merges_registry_in_place_no_arc_swap() {
 
 #[test]
 pub(crate) fn adr053_runtime_sync_does_not_call_from_tenant_descriptors() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let helper = brace_blocks_after_marker(&catalog, "pub fn sync_descriptor_for_tenant")
 		.into_iter()
 		.next()
@@ -556,8 +541,7 @@ pub(crate) fn adr053_no_background_watch_reload_inventory_or_negative_cache() {
 #[test]
 pub(crate) fn adr053_create_drop_do_not_trigger_descriptor_sync_except_adr061_race_reconciliation()
 {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let create_table = wendelon_catalog_method_body(&catalog, "async fn create_table");
 	let drop_table = wendelon_catalog_method_body(&catalog, "async fn drop_table");
 
@@ -575,8 +559,7 @@ pub(crate) fn adr053_create_drop_do_not_trigger_descriptor_sync_except_adr061_ra
 
 #[test]
 pub(crate) fn adr053_resolve_table_id_and_storage_do_not_trigger_descriptor_sync() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let resolve_id = wendelon_catalog_method_body(&catalog, "async fn resolve_table_id");
 	let storage = toron_storage_source();
 
@@ -645,8 +628,7 @@ pub(crate) fn adr053_catalog_liveness_metrics_have_no_tenant_or_table_labels() {
 
 #[test]
 pub(crate) fn adr053_retry_is_internal_to_resolve_table_not_coordinator() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
 		.expect("read coordinator");
 	let resolve_table = wendelon_catalog_method_body(&catalog, "async fn resolve_table");
@@ -711,8 +693,7 @@ pub(crate) fn adr054_trigger_is_descriptor_evolved_only() {
 
 #[test]
 pub(crate) fn adr054_invalidation_removes_by_id_payload_and_all_refs() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let invalidation =
 		brace_blocks_after_marker(&catalog, "pub fn invalidate_descriptor_for_tenant")
 			.into_iter()
@@ -730,8 +711,7 @@ pub(crate) fn adr054_invalidation_removes_by_id_payload_and_all_refs() {
 
 #[test]
 pub(crate) fn adr054_invalidation_is_tenant_scoped_and_idempotent() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 	let invalidation =
 		brace_blocks_after_marker(&catalog, "pub fn invalidate_descriptor_for_tenant")
 			.into_iter()
@@ -752,8 +732,7 @@ pub(crate) fn adr054_invalidation_is_tenant_scoped_and_idempotent() {
 pub(crate) fn adr054_select_retry_reuses_adr053_bind_miss_sync() {
 	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
 		.expect("read coordinator");
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 
 	assert!(coordinator.contains("invalidate_descriptor_evolution(catalog.as_ref(), &error)"));
 	assert!(coordinator.contains("let bound = bind_with_statement_timestamp("));
@@ -768,8 +747,7 @@ pub(crate) fn adr054_select_retry_reuses_adr053_bind_miss_sync() {
 
 #[test]
 pub(crate) fn adr054_no_force_refresh_resolve_table_flag() {
-	let catalog =
-		std::fs::read_to_string(manifest_dir().join("src/catalog.rs")).expect("read catalog");
+	let catalog = toron_catalog_source();
 
 	assert!(!catalog.contains("force_refresh"));
 	assert!(!catalog.contains("force_descriptor_refresh"));

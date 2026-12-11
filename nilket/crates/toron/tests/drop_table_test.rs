@@ -613,8 +613,13 @@ async fn wendelon_dependent_index_reject_propagates_through_drop() {
 
 #[test]
 fn wendelon_create_row_identity_policy_is_request_driven_after_adr062() {
-	let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/catalog.rs"))
-		.expect("read catalog source");
+	// ADR 0755: the catalog module, then the Wendelon catalog adapter split out of it.
+	let source = [
+		concat!(env!("CARGO_MANIFEST_DIR"), "/src/catalog.rs"),
+		concat!(env!("CARGO_MANIFEST_DIR"), "/src/wendelon_catalog.rs"),
+	]
+	.map(|path| std::fs::read_to_string(path).expect("read catalog source"))
+	.join("\n");
 
 	assert!(source.contains("CreateTableRowIdentity::AppendOnly"));
 	assert!(source.contains("CreateTableRowIdentity::PrimaryKey"));

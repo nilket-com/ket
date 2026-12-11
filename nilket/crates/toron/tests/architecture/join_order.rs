@@ -180,7 +180,7 @@ pub(crate) fn adr178_no_executor_fragment_storage_or_wendelon_change() {
 		"join_order::",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -395,7 +395,7 @@ pub(crate) fn adr179_no_fragment_or_wendelon_storage_pbc_change() {
 		"join_order_runtime",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
 		manifest.join("src/catalog.rs"),
@@ -559,7 +559,7 @@ pub(crate) fn adr180_no_exec_or_fragment_change() {
 		"OverEager",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/distributed/task.rs"),
 		manifest.join("src/distributed/task_telemetry.rs"),
@@ -705,7 +705,7 @@ pub(crate) fn adr181_hash_star_order_is_binder_only() {
 		"strategy=hash_partitioned",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -988,7 +988,7 @@ pub(crate) fn adr183_no_executor_fragment_costmodel_or_wendelon_change() {
 		"flatten_snowflake_dimensions",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -1163,7 +1163,7 @@ pub(crate) fn adr184_no_executor_fragment_costmodel_or_wendelon_change() {
 		"MeasuredOrderRerank",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -1280,7 +1280,7 @@ pub(crate) fn adr185_no_executor_fragment_costmodel_or_wendelon_change() {
 		"preferred_hash_snowflake",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
@@ -1408,7 +1408,7 @@ pub(crate) fn adr182_no_executor_fragment_costmodel_or_wendelon_change() {
 		"join_order_snowflake",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
+	for path in with_wendelon_adapters([
 		manifest.join("src/exec.rs"),
 		manifest.join("src/pbc.rs"),
 		manifest.join("src/storage.rs"),
