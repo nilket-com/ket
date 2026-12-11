@@ -1,4 +1,4 @@
-use super::support::{manifest_dir, source_files};
+use super::support::{manifest_dir, source_files, wendelon_source_with_moved_items};
 
 #[test]
 pub(crate) fn adr083_task_execution_context_has_no_default_quantile_seed() {
@@ -144,8 +144,7 @@ pub(crate) fn adr546_quantile_has_one_stable_authoritative_execution_path() {
 	assert!(fragmenter.contains("const EXECUTION_CAP: usize = 1_024"));
 
 	let wendelon = manifest_dir().join("../wendelon/src");
-	let sketch = std::fs::read_to_string(wendelon.join("storage/sketch.rs"))
-		.expect("read Wendelon sketch source");
+	let sketch = wendelon_source_with_moved_items("src/storage/sketch.rs");
 	let sketch_fields = sketch
 		.split_once("pub struct KllSketch {")
 		.expect("KllSketch declaration")
@@ -161,8 +160,7 @@ pub(crate) fn adr546_quantile_has_one_stable_authoritative_execution_path() {
 		.expect("read Wendelon aggregate source");
 	assert!(!storage_aggregate.contains("levels.into_iter().flatten()"));
 
-	let storage_stats = std::fs::read_to_string(wendelon.join("storage/stats.rs"))
-		.expect("read Wendelon stats source");
+	let storage_stats = wendelon_source_with_moved_items("src/storage/stats.rs");
 	assert!(!storage_stats.contains("COLUMN_STATS_KLL_COMPACTION_SEED"));
 }
 

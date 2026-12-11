@@ -1769,9 +1769,7 @@ pub(crate) fn adr144_default_stats_policy_remains_empty() {
 pub(crate) fn adr144_range_scalar_tags_are_schema_owned() {
 	let binder = binder_source();
 	let schema_facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
-	let storage_stats =
-		std::fs::read_to_string(wendelon_manifest_dir().join("src/storage/stats.rs"))
-			.expect("read Wendelon storage stats");
+	let storage_stats = wendelon_source_with_moved_items("src/storage/stats.rs");
 	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 
 	assert!(schema_facts.contains("pub const ARROW_STATS_TAG_INT64"));
@@ -1882,9 +1880,7 @@ pub(crate) fn adr144_range_producer_reuses_full_coverage_and_truncation_fence() 
 pub(crate) fn adr147_float_range_facts_are_finite_and_estimate_channel_only() {
 	let binder = binder_source();
 	let schema_facts = wendelon_source_with_moved_items("src/schema/optimizer_facts.rs");
-	let storage_stats =
-		std::fs::read_to_string(wendelon_manifest_dir().join("src/storage/stats.rs"))
-			.expect("read Wendelon storage stats");
+	let storage_stats = wendelon_source_with_moved_items("src/storage/stats.rs");
 	let manager = wendelon_storage_manager_source();
 	let client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 	let arrow_tag = source_block(&storage_stats, "pub fn arrow_stats_type_tag");

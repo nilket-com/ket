@@ -40,6 +40,7 @@ const MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
 	),
 	("src/hash/identity.rs", "src/hash/identity.rs"),
 	("src/integration/compute.rs", "src/integration/compute.rs"),
+	("src/schema/aggregate.rs", "src/schema/aggregate.rs"),
 	("src/schema/core.rs", "src/schema/core.rs"),
 	(
 		"src/schema/optimizer_facts.rs",
@@ -52,6 +53,9 @@ const MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
 	),
 	("src/schema/table.rs", "src/schema/table.rs"),
 	("src/schema/units.rs", "src/schema/units.rs"),
+	("src/storage/ipc.rs", "src/storage/ipc.rs"),
+	("src/storage/sketch.rs", "src/storage/sketch.rs"),
+	("src/storage/stats.rs", "src/storage/stats.rs"),
 	("crates/wendelon-client/src/lib.rs", "src/client.rs"),
 ];
 
@@ -62,6 +66,7 @@ const MOVED_DIRS_TO_PRIMITIVES: &[(&str, &str)] = &[
 	("src/hash", "src/hash"),
 	("src/integration", "src/integration"),
 	("src/schema", "src/schema"),
+	("src/storage", "src/storage"),
 	("crates/wendelon-client/src", "src/client.rs"),
 ];
 
@@ -140,8 +145,7 @@ fn collect_identifiers(tokens: TokenStream, identifiers: &mut Vec<String>) {
 #[test]
 fn adr083_legacy_kll_identity_has_no_process_global_ordinal_or_weightless_constructor() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let sketch = fs::read_to_string(manifest_dir.join("src/storage/sketch.rs"))
-		.expect("read KLL sketch source");
+	let sketch = wendelon_source_with_moved_items(manifest_dir, "src/storage/sketch.rs");
 	assert!(!sketch.contains("LEGACY_KLL_IDENTITY_ORDINAL"));
 	assert!(!sketch.contains("AtomicU64"));
 	assert!(!sketch.contains("from_retained_values"));
@@ -1328,7 +1332,7 @@ fn test_adr043_storage_compression_surfaces_are_centralized() {
 		);
 	}
 
-	let storage_ipc = fs::read_to_string(manifest_dir.join("src/storage/ipc.rs")).unwrap();
+	let storage_ipc = wendelon_source_with_moved_items(&manifest_dir, "src/storage/ipc.rs");
 	assert!(storage_ipc.contains("try_with_compression"));
 	assert!(storage_ipc.contains("CompressionType::LZ4_FRAME"));
 	assert!(storage_ipc.contains("StreamWriter::try_new_with_options"));
@@ -2322,7 +2326,7 @@ fn test_adr051_descriptor_fingerprint_split_boundaries() {
 	}
 
 	let aggregate_source =
-		fs::read_to_string(manifest_dir.join("src/schema/aggregate.rs")).unwrap();
+		wendelon_source_with_moved_items(&manifest_dir, "src/schema/aggregate.rs");
 	if !aggregate_source.contains("pub logical_schema_fingerprint: LogicalSchemaFingerprint") {
 		violations.push(
 			"src/schema/aggregate.rs: aggregate wire must use LogicalSchemaFingerprint".to_string(),
@@ -2335,7 +2339,7 @@ fn test_adr051_descriptor_fingerprint_split_boundaries() {
 		);
 	}
 
-	let stats_source = fs::read_to_string(manifest_dir.join("src/storage/stats.rs")).unwrap();
+	let stats_source = wendelon_source_with_moved_items(&manifest_dir, "src/storage/stats.rs");
 	for needle in [
 		"pub logical_schema_fingerprint: LogicalSchemaFingerprint",
 		"header.logical_schema_fingerprint.as_bytes()",
@@ -2986,7 +2990,7 @@ fn test_adr053_wire_ipc_compression_architecture_guards() {
 		"wire_decode_batch",
 		"wire_encode_batch_for_path",
 		"observe_wire_decode_error_for_bytes",
-		"descriptor-schema: `src/schema/table.rs::encode_arrow_schema_ipc`",
+		"descriptor-schema: `nilket-primitives/src/schema/table.rs::encode_arrow_schema_ipc`",
 		"test-or-bench-default",
 	] {
 		if !network_ipc.contains(required) {
@@ -3083,7 +3087,7 @@ fn test_adr053_wire_ipc_compression_architecture_guards() {
 			));
 		}
 	}
-	let storage_ipc = fs::read_to_string(manifest_dir.join("src/storage/ipc.rs")).unwrap();
+	let storage_ipc = wendelon_source_with_moved_items(&manifest_dir, "src/storage/ipc.rs");
 	if !storage_ipc.contains("ipc_write_options_for_policy") {
 		violations
 			.push("src/storage/ipc.rs: ADR 043 storage IPC policy helper is missing".to_string());
@@ -6748,7 +6752,7 @@ fn test_adr063_page_level_predicate_stats_guards() {
 	let mut violations = Vec::new();
 
 	let units = wendelon_source_with_moved_items(&manifest_dir, "src/schema/units.rs");
-	let stats = fs::read_to_string(manifest_dir.join("src/storage/stats.rs")).unwrap();
+	let stats = wendelon_source_with_moved_items(&manifest_dir, "src/storage/stats.rs");
 	let encoding_types =
 		fs::read_to_string(manifest_dir.join("src/storage/encoding/types.rs")).unwrap();
 	let encoding_directory =

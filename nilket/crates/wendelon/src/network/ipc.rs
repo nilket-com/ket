@@ -1,7 +1,7 @@
 //! Wire-side Arrow IPC compression helpers for ADR 053.
 //!
 //! Writer audit exclusions:
-//! - descriptor-schema: `src/schema/table.rs::encode_arrow_schema_ipc`
+//! - descriptor-schema: `nilket-primitives/src/schema/table.rs::encode_arrow_schema_ipc`
 //!   stays on default IPC options for boot-time independence.
 //! - storage: `src/storage/ipc.rs` owns slab record-body policy
 //!   selection under ADR 043 and is not a wire fresh-encode path.

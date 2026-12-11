@@ -1,3 +1,4 @@
+pub mod aggregate;
 pub mod core;
 pub mod optimizer_facts;
 pub mod pbc;
@@ -8,6 +9,7 @@ pub mod units;
 pub use crate::hash::descriptor_fingerprint::{
 	LogicalSchemaFingerprint, PhysicalDescriptorFingerprint,
 };
+pub use aggregate::*;
 pub use core::*;
 pub use optimizer_facts::*;
 pub use runtime_filter::*;

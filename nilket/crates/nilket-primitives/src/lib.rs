@@ -43,5 +43,6 @@ pub mod client;
 pub mod hash;
 pub mod integration;
 pub mod schema;
+pub mod storage;
 #[doc(hidden)]
 pub mod wendelon_bridge;

@@ -811,8 +811,7 @@ mod tests {
 			tenant_id: TenantId::new(1),
 			table_object_id: TableObjectId::new([7; 16]),
 			schema_generation: 3,
-			logical_schema_fingerprint:
-				crate::hash::descriptor_fingerprint::logical_schema_fingerprint_from_bytes([4; 32]),
+			logical_schema_fingerprint: LogicalSchemaFingerprint::from_bytes([4; 32]),
 			consistency: Consistency::LINEARIZABLE,
 			min_hlc: HybridTimestamp {
 				physical_ms: 10,

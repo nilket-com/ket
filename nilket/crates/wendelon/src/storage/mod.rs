@@ -29,7 +29,7 @@ pub mod row_group;
 pub mod secondary_index;
 pub mod secondary_index_backfill;
 pub mod secondary_index_segment;
-pub mod sketch;
+pub use nilket_primitives::storage::sketch;
 pub mod slab_pins;
 pub mod stats;
 pub mod sweeper;

@@ -1,4 +1,4 @@
-pub mod aggregate;
+pub use nilket_primitives::schema::aggregate;
 pub mod cdc;
 pub mod core;
 pub mod ctas;

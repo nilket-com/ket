@@ -1,6 +1,7 @@
+#[cfg(test)]
+use crate::schema::table::COLUMN_STATS_HLL_MIN_PRECISION;
 use crate::schema::table::{
-	COLUMN_STATS_CSB_AEAD_TAG_BYTES, COLUMN_STATS_HLL_MAX_PRECISION,
-	COLUMN_STATS_HLL_MIN_PRECISION, ColumnBloomSpec, ColumnGroupNdvSpec, ColumnGroupTopKSpec,
+	COLUMN_STATS_CSB_AEAD_TAG_BYTES, ColumnBloomSpec, ColumnGroupNdvSpec, ColumnGroupTopKSpec,
 	ColumnHeavyHitterSpec, ColumnHllSpec, ColumnRangeDistributionSpec, ColumnSmallSetSpec,
 	TableObjectId, TableSchemaDescriptor, max_column_stats_block_ciphertext_bytes_for_slab_payload,
 };
@@ -28,6 +29,8 @@ use arrow::datatypes::{
 	TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow::record_batch::RecordBatch;
+pub use nilket_primitives::storage::stats::{ColumnStatsHllPayload, estimate_hll_distinct_count};
+use nilket_primitives::wendelon_bridge::{hll_register_count, kll_sketch_compaction_seed};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Error, ErrorKind};
@@ -117,12 +120,6 @@ pub struct ParsedColumnStatsBlock {
 pub struct ColumnStatsBloomPayload {
 	pub bit_count: u32,
 	pub bit_array: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ColumnStatsHllPayload {
-	pub precision: u8,
-	pub registers: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1198,28 +1195,6 @@ pub fn bloom_may_contain_encoded_value(bloom: &ColumnStatsBloomPayload, value: &
 		.all(|bit_index| bloom_bit_is_set(&bloom.bit_array, bit_index))
 }
 
-pub fn estimate_hll_distinct_count(hll: &ColumnStatsHllPayload) -> std::io::Result<f64> {
-	validate_hll_payload_shape(hll)?;
-	let m = hll.registers.len() as f64;
-	let alpha = 0.7213 / (1.0 + 1.079 / m);
-	let inverse_sum = hll
-		.registers
-		.iter()
-		.map(|register| 2_f64.powi(-i32::from(*register)))
-		.sum::<f64>();
-	let raw = alpha * m * m / inverse_sum;
-	let zero_registers = hll
-		.registers
-		.iter()
-		.filter(|register| **register == 0)
-		.count();
-	if raw <= 2.5 * m && zero_registers != 0 {
-		Ok(m * (m / zero_registers as f64).ln())
-	} else {
-		Ok(raw)
-	}
-}
-
 pub fn distinct_count_for_column_stats_payload(
 	payload: &DecodedColumnStatsPayload,
 ) -> std::io::Result<DistinctCount> {
@@ -2264,7 +2239,7 @@ fn encode_kll_range_distribution(out: &mut Vec<u8>, sketch: &KllSketch) -> std::
 	})?;
 	out.extend_from_slice(&sketch.k().get().to_be_bytes());
 	out.extend_from_slice(&sketch.total_item_count().to_be_bytes());
-	out.extend_from_slice(&sketch.compaction_seed().to_be_bytes());
+	out.extend_from_slice(&kll_sketch_compaction_seed(sketch).to_be_bytes());
 	let mut values = sketch.retained_values().to_vec();
 	values.sort();
 	let value_count = u32::try_from(values.len()).map_err(|_| {
@@ -2378,36 +2353,6 @@ fn bloom_bit_array_len(bit_count: u32) -> std::io::Result<usize> {
 			"CSB bloom bit_count does not fit in usize",
 		)
 	})
-}
-
-fn hll_register_count(precision: u8) -> std::io::Result<usize> {
-	if !(COLUMN_STATS_HLL_MIN_PRECISION..=COLUMN_STATS_HLL_MAX_PRECISION).contains(&precision) {
-		return Err(Error::new(
-			ErrorKind::InvalidData,
-			format!(
-				"CSB HLL precision {precision} outside {}..={}",
-				COLUMN_STATS_HLL_MIN_PRECISION, COLUMN_STATS_HLL_MAX_PRECISION
-			),
-		));
-	}
-	1_usize
-		.checked_shl(u32::from(precision))
-		.ok_or_else(|| Error::new(ErrorKind::InvalidData, "CSB HLL register count overflow"))
-}
-
-fn validate_hll_payload_shape(hll: &ColumnStatsHllPayload) -> std::io::Result<()> {
-	let expected_len = hll_register_count(hll.precision)?;
-	if hll.registers.len() != expected_len {
-		return Err(Error::new(
-			ErrorKind::InvalidData,
-			format!(
-				"CSB HLL register count {} does not match precision {}",
-				hll.registers.len(),
-				hll.precision
-			),
-		));
-	}
-	Ok(())
 }
 
 fn bloom_bit_set(bit_array: &mut [u8], bit_index: u32) {

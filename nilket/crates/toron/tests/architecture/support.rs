@@ -316,6 +316,7 @@ pub(crate) const WENDELON_FILES_MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
 	),
 	("src/hash/identity.rs", "src/hash/identity.rs"),
 	("src/integration/compute.rs", "src/integration/compute.rs"),
+	("src/schema/aggregate.rs", "src/schema/aggregate.rs"),
 	("src/schema/core.rs", "src/schema/core.rs"),
 	(
 		"src/schema/optimizer_facts.rs",
@@ -328,6 +329,9 @@ pub(crate) const WENDELON_FILES_MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
 	),
 	("src/schema/table.rs", "src/schema/table.rs"),
 	("src/schema/units.rs", "src/schema/units.rs"),
+	("src/storage/ipc.rs", "src/storage/ipc.rs"),
+	("src/storage/sketch.rs", "src/storage/sketch.rs"),
+	("src/storage/stats.rs", "src/storage/stats.rs"),
 	("crates/wendelon-client/src/lib.rs", "src/client.rs"),
 ];
 
@@ -338,6 +342,7 @@ pub(crate) const WENDELON_DIRS_MOVED_TO_PRIMITIVES: &[(&str, &str)] = &[
 	("src/hash", "src/hash"),
 	("src/integration", "src/integration"),
 	("src/schema", "src/schema"),
+	("src/storage", "src/storage"),
 	("crates/wendelon-client/src", "src/client.rs"),
 ];
 

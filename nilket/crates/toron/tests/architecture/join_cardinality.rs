@@ -26,8 +26,7 @@ fn wendelon_storage_manager_source() -> String {
 }
 
 fn wendelon_storage_stats_source() -> String {
-	std::fs::read_to_string(wendelon_manifest_dir().join("src/storage/stats.rs"))
-		.expect("read wendelon storage stats source")
+	wendelon_source_with_moved_items("src/storage/stats.rs")
 }
 
 fn source_block(source: &str, marker: &str) -> String {

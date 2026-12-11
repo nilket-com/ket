@@ -219,6 +219,690 @@ mod values_cross_paths {
 		let new: nilket_primitives::schema::table::PbcRejectCode = old;
 		takes_old_wendelon_client_pbcrejectcode(new)
 	}
+	fn takes_old_wendelon_schema_table_recordlayoutpolicy(
+		value: wendelon::schema::table::RecordLayoutPolicy,
+	) -> wendelon::schema::table::RecordLayoutPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_recordlayoutpolicy(
+		value: nilket_primitives::schema::table::RecordLayoutPolicy,
+	) -> wendelon::schema::table::RecordLayoutPolicy {
+		let old: wendelon::schema::table::RecordLayoutPolicy = value;
+		let new: nilket_primitives::schema::table::RecordLayoutPolicy = old;
+		takes_old_wendelon_schema_table_recordlayoutpolicy(new)
+	}
+	fn takes_old_wendelon_schema_recordlayoutpolicy(
+		value: wendelon::schema::RecordLayoutPolicy,
+	) -> wendelon::schema::RecordLayoutPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_recordlayoutpolicy(
+		value: nilket_primitives::schema::table::RecordLayoutPolicy,
+	) -> wendelon::schema::RecordLayoutPolicy {
+		let old: wendelon::schema::RecordLayoutPolicy = value;
+		let new: nilket_primitives::schema::table::RecordLayoutPolicy = old;
+		takes_old_wendelon_schema_recordlayoutpolicy(new)
+	}
+	fn takes_old_wendelon_schema_table_recordbodycompressionpolicy(
+		value: wendelon::schema::table::RecordBodyCompressionPolicy,
+	) -> wendelon::schema::table::RecordBodyCompressionPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_recordbodycompressionpolicy(
+		value: nilket_primitives::schema::table::RecordBodyCompressionPolicy,
+	) -> wendelon::schema::table::RecordBodyCompressionPolicy {
+		let old: wendelon::schema::table::RecordBodyCompressionPolicy = value;
+		let new: nilket_primitives::schema::table::RecordBodyCompressionPolicy = old;
+		takes_old_wendelon_schema_table_recordbodycompressionpolicy(new)
+	}
+	fn takes_old_wendelon_schema_recordbodycompressionpolicy(
+		value: wendelon::schema::RecordBodyCompressionPolicy,
+	) -> wendelon::schema::RecordBodyCompressionPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_recordbodycompressionpolicy(
+		value: nilket_primitives::schema::table::RecordBodyCompressionPolicy,
+	) -> wendelon::schema::RecordBodyCompressionPolicy {
+		let old: wendelon::schema::RecordBodyCompressionPolicy = value;
+		let new: nilket_primitives::schema::table::RecordBodyCompressionPolicy = old;
+		takes_old_wendelon_schema_recordbodycompressionpolicy(new)
+	}
+	fn takes_old_wendelon_schema_table_multirowlayoutdescriptor(
+		value: wendelon::schema::table::MultiRowLayoutDescriptor,
+	) -> wendelon::schema::table::MultiRowLayoutDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_multirowlayoutdescriptor(
+		value: nilket_primitives::schema::table::MultiRowLayoutDescriptor,
+	) -> wendelon::schema::table::MultiRowLayoutDescriptor {
+		let old: wendelon::schema::table::MultiRowLayoutDescriptor = value;
+		let new: nilket_primitives::schema::table::MultiRowLayoutDescriptor = old;
+		takes_old_wendelon_schema_table_multirowlayoutdescriptor(new)
+	}
+	fn takes_old_wendelon_schema_multirowlayoutdescriptor(
+		value: wendelon::schema::MultiRowLayoutDescriptor,
+	) -> wendelon::schema::MultiRowLayoutDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_multirowlayoutdescriptor(
+		value: nilket_primitives::schema::table::MultiRowLayoutDescriptor,
+	) -> wendelon::schema::MultiRowLayoutDescriptor {
+		let old: wendelon::schema::MultiRowLayoutDescriptor = value;
+		let new: nilket_primitives::schema::table::MultiRowLayoutDescriptor = old;
+		takes_old_wendelon_schema_multirowlayoutdescriptor(new)
+	}
+	fn takes_old_wendelon_schema_table_tableschemadescriptor(
+		value: wendelon::schema::table::TableSchemaDescriptor,
+	) -> wendelon::schema::table::TableSchemaDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_tableschemadescriptor(
+		value: nilket_primitives::schema::table::TableSchemaDescriptor,
+	) -> wendelon::schema::table::TableSchemaDescriptor {
+		let old: wendelon::schema::table::TableSchemaDescriptor = value;
+		let new: nilket_primitives::schema::table::TableSchemaDescriptor = old;
+		takes_old_wendelon_schema_table_tableschemadescriptor(new)
+	}
+	fn takes_old_wendelon_schema_tableschemadescriptor(
+		value: wendelon::schema::TableSchemaDescriptor,
+	) -> wendelon::schema::TableSchemaDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_tableschemadescriptor(
+		value: nilket_primitives::schema::table::TableSchemaDescriptor,
+	) -> wendelon::schema::TableSchemaDescriptor {
+		let old: wendelon::schema::TableSchemaDescriptor = value;
+		let new: nilket_primitives::schema::table::TableSchemaDescriptor = old;
+		takes_old_wendelon_schema_tableschemadescriptor(new)
+	}
+	fn takes_old_wendelon_client_tableschemadescriptor(
+		value: wendelon_client::TableSchemaDescriptor,
+	) -> wendelon_client::TableSchemaDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_client_tableschemadescriptor(
+		value: nilket_primitives::schema::table::TableSchemaDescriptor,
+	) -> wendelon_client::TableSchemaDescriptor {
+		let old: wendelon_client::TableSchemaDescriptor = value;
+		let new: nilket_primitives::schema::table::TableSchemaDescriptor = old;
+		takes_old_wendelon_client_tableschemadescriptor(new)
+	}
+	fn takes_old_wendelon_schema_table_primarykeydescriptor(
+		value: wendelon::schema::table::PrimaryKeyDescriptor,
+	) -> wendelon::schema::table::PrimaryKeyDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_primarykeydescriptor(
+		value: nilket_primitives::schema::table::PrimaryKeyDescriptor,
+	) -> wendelon::schema::table::PrimaryKeyDescriptor {
+		let old: wendelon::schema::table::PrimaryKeyDescriptor = value;
+		let new: nilket_primitives::schema::table::PrimaryKeyDescriptor = old;
+		takes_old_wendelon_schema_table_primarykeydescriptor(new)
+	}
+	fn takes_old_wendelon_schema_primarykeydescriptor(
+		value: wendelon::schema::PrimaryKeyDescriptor,
+	) -> wendelon::schema::PrimaryKeyDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_primarykeydescriptor(
+		value: nilket_primitives::schema::table::PrimaryKeyDescriptor,
+	) -> wendelon::schema::PrimaryKeyDescriptor {
+		let old: wendelon::schema::PrimaryKeyDescriptor = value;
+		let new: nilket_primitives::schema::table::PrimaryKeyDescriptor = old;
+		takes_old_wendelon_schema_primarykeydescriptor(new)
+	}
+	fn takes_old_wendelon_client_primarykeydescriptor(
+		value: wendelon_client::PrimaryKeyDescriptor,
+	) -> wendelon_client::PrimaryKeyDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_client_primarykeydescriptor(
+		value: nilket_primitives::schema::table::PrimaryKeyDescriptor,
+	) -> wendelon_client::PrimaryKeyDescriptor {
+		let old: wendelon_client::PrimaryKeyDescriptor = value;
+		let new: nilket_primitives::schema::table::PrimaryKeyDescriptor = old;
+		takes_old_wendelon_client_primarykeydescriptor(new)
+	}
+	fn takes_old_wendelon_schema_table_primarykeyencoding(
+		value: wendelon::schema::table::PrimaryKeyEncoding,
+	) -> wendelon::schema::table::PrimaryKeyEncoding {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_primarykeyencoding(
+		value: nilket_primitives::schema::table::PrimaryKeyEncoding,
+	) -> wendelon::schema::table::PrimaryKeyEncoding {
+		let old: wendelon::schema::table::PrimaryKeyEncoding = value;
+		let new: nilket_primitives::schema::table::PrimaryKeyEncoding = old;
+		takes_old_wendelon_schema_table_primarykeyencoding(new)
+	}
+	fn takes_old_wendelon_schema_primarykeyencoding(
+		value: wendelon::schema::PrimaryKeyEncoding,
+	) -> wendelon::schema::PrimaryKeyEncoding {
+		value
+	}
+	fn new_to_old_wendelon_schema_primarykeyencoding(
+		value: nilket_primitives::schema::table::PrimaryKeyEncoding,
+	) -> wendelon::schema::PrimaryKeyEncoding {
+		let old: wendelon::schema::PrimaryKeyEncoding = value;
+		let new: nilket_primitives::schema::table::PrimaryKeyEncoding = old;
+		takes_old_wendelon_schema_primarykeyencoding(new)
+	}
+	fn takes_old_wendelon_client_primarykeyencoding(
+		value: wendelon_client::PrimaryKeyEncoding,
+	) -> wendelon_client::PrimaryKeyEncoding {
+		value
+	}
+	fn new_to_old_wendelon_client_primarykeyencoding(
+		value: nilket_primitives::schema::table::PrimaryKeyEncoding,
+	) -> wendelon_client::PrimaryKeyEncoding {
+		let old: wendelon_client::PrimaryKeyEncoding = value;
+		let new: nilket_primitives::schema::table::PrimaryKeyEncoding = old;
+		takes_old_wendelon_client_primarykeyencoding(new)
+	}
+	fn takes_old_wendelon_schema_table_rowidentitypolicy(
+		value: wendelon::schema::table::RowIdentityPolicy,
+	) -> wendelon::schema::table::RowIdentityPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_rowidentitypolicy(
+		value: nilket_primitives::schema::table::RowIdentityPolicy,
+	) -> wendelon::schema::table::RowIdentityPolicy {
+		let old: wendelon::schema::table::RowIdentityPolicy = value;
+		let new: nilket_primitives::schema::table::RowIdentityPolicy = old;
+		takes_old_wendelon_schema_table_rowidentitypolicy(new)
+	}
+	fn takes_old_wendelon_schema_rowidentitypolicy(
+		value: wendelon::schema::RowIdentityPolicy,
+	) -> wendelon::schema::RowIdentityPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_rowidentitypolicy(
+		value: nilket_primitives::schema::table::RowIdentityPolicy,
+	) -> wendelon::schema::RowIdentityPolicy {
+		let old: wendelon::schema::RowIdentityPolicy = value;
+		let new: nilket_primitives::schema::table::RowIdentityPolicy = old;
+		takes_old_wendelon_schema_rowidentitypolicy(new)
+	}
+	fn takes_old_wendelon_client_rowidentitypolicy(
+		value: wendelon_client::RowIdentityPolicy,
+	) -> wendelon_client::RowIdentityPolicy {
+		value
+	}
+	fn new_to_old_wendelon_client_rowidentitypolicy(
+		value: nilket_primitives::schema::table::RowIdentityPolicy,
+	) -> wendelon_client::RowIdentityPolicy {
+		let old: wendelon_client::RowIdentityPolicy = value;
+		let new: nilket_primitives::schema::table::RowIdentityPolicy = old;
+		takes_old_wendelon_client_rowidentitypolicy(new)
+	}
+	fn takes_old_wendelon_schema_table_localitypolicy(
+		value: wendelon::schema::table::LocalityPolicy,
+	) -> wendelon::schema::table::LocalityPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_localitypolicy(
+		value: nilket_primitives::schema::table::LocalityPolicy,
+	) -> wendelon::schema::table::LocalityPolicy {
+		let old: wendelon::schema::table::LocalityPolicy = value;
+		let new: nilket_primitives::schema::table::LocalityPolicy = old;
+		takes_old_wendelon_schema_table_localitypolicy(new)
+	}
+	fn takes_old_wendelon_schema_localitypolicy(
+		value: wendelon::schema::LocalityPolicy,
+	) -> wendelon::schema::LocalityPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_localitypolicy(
+		value: nilket_primitives::schema::table::LocalityPolicy,
+	) -> wendelon::schema::LocalityPolicy {
+		let old: wendelon::schema::LocalityPolicy = value;
+		let new: nilket_primitives::schema::table::LocalityPolicy = old;
+		takes_old_wendelon_schema_localitypolicy(new)
+	}
+	fn takes_old_wendelon_client_localitypolicy(
+		value: wendelon_client::LocalityPolicy,
+	) -> wendelon_client::LocalityPolicy {
+		value
+	}
+	fn new_to_old_wendelon_client_localitypolicy(
+		value: nilket_primitives::schema::table::LocalityPolicy,
+	) -> wendelon_client::LocalityPolicy {
+		let old: wendelon_client::LocalityPolicy = value;
+		let new: nilket_primitives::schema::table::LocalityPolicy = old;
+		takes_old_wendelon_client_localitypolicy(new)
+	}
+	fn takes_old_wendelon_schema_table_tablespreadlocalitydescriptor(
+		value: wendelon::schema::table::TableSpreadLocalityDescriptor,
+	) -> wendelon::schema::table::TableSpreadLocalityDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_tablespreadlocalitydescriptor(
+		value: nilket_primitives::schema::table::TableSpreadLocalityDescriptor,
+	) -> wendelon::schema::table::TableSpreadLocalityDescriptor {
+		let old: wendelon::schema::table::TableSpreadLocalityDescriptor = value;
+		let new: nilket_primitives::schema::table::TableSpreadLocalityDescriptor = old;
+		takes_old_wendelon_schema_table_tablespreadlocalitydescriptor(new)
+	}
+	fn takes_old_wendelon_schema_tablespreadlocalitydescriptor(
+		value: wendelon::schema::TableSpreadLocalityDescriptor,
+	) -> wendelon::schema::TableSpreadLocalityDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_tablespreadlocalitydescriptor(
+		value: nilket_primitives::schema::table::TableSpreadLocalityDescriptor,
+	) -> wendelon::schema::TableSpreadLocalityDescriptor {
+		let old: wendelon::schema::TableSpreadLocalityDescriptor = value;
+		let new: nilket_primitives::schema::table::TableSpreadLocalityDescriptor = old;
+		takes_old_wendelon_schema_tablespreadlocalitydescriptor(new)
+	}
+	fn takes_old_wendelon_client_tablespreadlocalitydescriptor(
+		value: wendelon_client::TableSpreadLocalityDescriptor,
+	) -> wendelon_client::TableSpreadLocalityDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_client_tablespreadlocalitydescriptor(
+		value: nilket_primitives::schema::table::TableSpreadLocalityDescriptor,
+	) -> wendelon_client::TableSpreadLocalityDescriptor {
+		let old: wendelon_client::TableSpreadLocalityDescriptor = value;
+		let new: nilket_primitives::schema::table::TableSpreadLocalityDescriptor = old;
+		takes_old_wendelon_client_tablespreadlocalitydescriptor(new)
+	}
+	fn takes_old_wendelon_schema_table_columnlocalitydescriptor(
+		value: wendelon::schema::table::ColumnLocalityDescriptor,
+	) -> wendelon::schema::table::ColumnLocalityDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_columnlocalitydescriptor(
+		value: nilket_primitives::schema::table::ColumnLocalityDescriptor,
+	) -> wendelon::schema::table::ColumnLocalityDescriptor {
+		let old: wendelon::schema::table::ColumnLocalityDescriptor = value;
+		let new: nilket_primitives::schema::table::ColumnLocalityDescriptor = old;
+		takes_old_wendelon_schema_table_columnlocalitydescriptor(new)
+	}
+	fn takes_old_wendelon_schema_columnlocalitydescriptor(
+		value: wendelon::schema::ColumnLocalityDescriptor,
+	) -> wendelon::schema::ColumnLocalityDescriptor {
+		value
+	}
+	fn new_to_old_wendelon_schema_columnlocalitydescriptor(
+		value: nilket_primitives::schema::table::ColumnLocalityDescriptor,
+	) -> wendelon::schema::ColumnLocalityDescriptor {
+		let old: wendelon::schema::ColumnLocalityDescriptor = value;
+		let new: nilket_primitives::schema::table::ColumnLocalityDescriptor = old;
+		takes_old_wendelon_schema_columnlocalitydescriptor(new)
+	}
+	fn takes_old_wendelon_schema_table_clusteringcolumnspec(
+		value: wendelon::schema::table::ClusteringColumnSpec,
+	) -> wendelon::schema::table::ClusteringColumnSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_clusteringcolumnspec(
+		value: nilket_primitives::schema::table::ClusteringColumnSpec,
+	) -> wendelon::schema::table::ClusteringColumnSpec {
+		let old: wendelon::schema::table::ClusteringColumnSpec = value;
+		let new: nilket_primitives::schema::table::ClusteringColumnSpec = old;
+		takes_old_wendelon_schema_table_clusteringcolumnspec(new)
+	}
+	fn takes_old_wendelon_schema_clusteringcolumnspec(
+		value: wendelon::schema::ClusteringColumnSpec,
+	) -> wendelon::schema::ClusteringColumnSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_clusteringcolumnspec(
+		value: nilket_primitives::schema::table::ClusteringColumnSpec,
+	) -> wendelon::schema::ClusteringColumnSpec {
+		let old: wendelon::schema::ClusteringColumnSpec = value;
+		let new: nilket_primitives::schema::table::ClusteringColumnSpec = old;
+		takes_old_wendelon_schema_clusteringcolumnspec(new)
+	}
+	fn takes_old_wendelon_schema_table_columnstatspolicy(
+		value: wendelon::schema::table::ColumnStatsPolicy,
+	) -> wendelon::schema::table::ColumnStatsPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_columnstatspolicy(
+		value: nilket_primitives::schema::table::ColumnStatsPolicy,
+	) -> wendelon::schema::table::ColumnStatsPolicy {
+		let old: wendelon::schema::table::ColumnStatsPolicy = value;
+		let new: nilket_primitives::schema::table::ColumnStatsPolicy = old;
+		takes_old_wendelon_schema_table_columnstatspolicy(new)
+	}
+	fn takes_old_wendelon_schema_columnstatspolicy(
+		value: wendelon::schema::ColumnStatsPolicy,
+	) -> wendelon::schema::ColumnStatsPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_columnstatspolicy(
+		value: nilket_primitives::schema::table::ColumnStatsPolicy,
+	) -> wendelon::schema::ColumnStatsPolicy {
+		let old: wendelon::schema::ColumnStatsPolicy = value;
+		let new: nilket_primitives::schema::table::ColumnStatsPolicy = old;
+		takes_old_wendelon_schema_columnstatspolicy(new)
+	}
+	fn takes_old_wendelon_schema_table_columnbloomspec(
+		value: wendelon::schema::table::ColumnBloomSpec,
+	) -> wendelon::schema::table::ColumnBloomSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_columnbloomspec(
+		value: nilket_primitives::schema::table::ColumnBloomSpec,
+	) -> wendelon::schema::table::ColumnBloomSpec {
+		let old: wendelon::schema::table::ColumnBloomSpec = value;
+		let new: nilket_primitives::schema::table::ColumnBloomSpec = old;
+		takes_old_wendelon_schema_table_columnbloomspec(new)
+	}
+	fn takes_old_wendelon_schema_columnbloomspec(
+		value: wendelon::schema::ColumnBloomSpec,
+	) -> wendelon::schema::ColumnBloomSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_columnbloomspec(
+		value: nilket_primitives::schema::table::ColumnBloomSpec,
+	) -> wendelon::schema::ColumnBloomSpec {
+		let old: wendelon::schema::ColumnBloomSpec = value;
+		let new: nilket_primitives::schema::table::ColumnBloomSpec = old;
+		takes_old_wendelon_schema_columnbloomspec(new)
+	}
+	fn takes_old_wendelon_schema_table_columnhllspec(
+		value: wendelon::schema::table::ColumnHllSpec,
+	) -> wendelon::schema::table::ColumnHllSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_columnhllspec(
+		value: nilket_primitives::schema::table::ColumnHllSpec,
+	) -> wendelon::schema::table::ColumnHllSpec {
+		let old: wendelon::schema::table::ColumnHllSpec = value;
+		let new: nilket_primitives::schema::table::ColumnHllSpec = old;
+		takes_old_wendelon_schema_table_columnhllspec(new)
+	}
+	fn takes_old_wendelon_schema_columnhllspec(
+		value: wendelon::schema::ColumnHllSpec,
+	) -> wendelon::schema::ColumnHllSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_columnhllspec(
+		value: nilket_primitives::schema::table::ColumnHllSpec,
+	) -> wendelon::schema::ColumnHllSpec {
+		let old: wendelon::schema::ColumnHllSpec = value;
+		let new: nilket_primitives::schema::table::ColumnHllSpec = old;
+		takes_old_wendelon_schema_columnhllspec(new)
+	}
+	fn takes_old_wendelon_schema_table_columnsmallsetspec(
+		value: wendelon::schema::table::ColumnSmallSetSpec,
+	) -> wendelon::schema::table::ColumnSmallSetSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_columnsmallsetspec(
+		value: nilket_primitives::schema::table::ColumnSmallSetSpec,
+	) -> wendelon::schema::table::ColumnSmallSetSpec {
+		let old: wendelon::schema::table::ColumnSmallSetSpec = value;
+		let new: nilket_primitives::schema::table::ColumnSmallSetSpec = old;
+		takes_old_wendelon_schema_table_columnsmallsetspec(new)
+	}
+	fn takes_old_wendelon_schema_columnsmallsetspec(
+		value: wendelon::schema::ColumnSmallSetSpec,
+	) -> wendelon::schema::ColumnSmallSetSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_columnsmallsetspec(
+		value: nilket_primitives::schema::table::ColumnSmallSetSpec,
+	) -> wendelon::schema::ColumnSmallSetSpec {
+		let old: wendelon::schema::ColumnSmallSetSpec = value;
+		let new: nilket_primitives::schema::table::ColumnSmallSetSpec = old;
+		takes_old_wendelon_schema_columnsmallsetspec(new)
+	}
+	fn takes_old_wendelon_schema_table_columnrangedistributionspec(
+		value: wendelon::schema::table::ColumnRangeDistributionSpec,
+	) -> wendelon::schema::table::ColumnRangeDistributionSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_columnrangedistributionspec(
+		value: nilket_primitives::schema::table::ColumnRangeDistributionSpec,
+	) -> wendelon::schema::table::ColumnRangeDistributionSpec {
+		let old: wendelon::schema::table::ColumnRangeDistributionSpec = value;
+		let new: nilket_primitives::schema::table::ColumnRangeDistributionSpec = old;
+		takes_old_wendelon_schema_table_columnrangedistributionspec(new)
+	}
+	fn takes_old_wendelon_schema_columnrangedistributionspec(
+		value: wendelon::schema::ColumnRangeDistributionSpec,
+	) -> wendelon::schema::ColumnRangeDistributionSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_columnrangedistributionspec(
+		value: nilket_primitives::schema::table::ColumnRangeDistributionSpec,
+	) -> wendelon::schema::ColumnRangeDistributionSpec {
+		let old: wendelon::schema::ColumnRangeDistributionSpec = value;
+		let new: nilket_primitives::schema::table::ColumnRangeDistributionSpec = old;
+		takes_old_wendelon_schema_columnrangedistributionspec(new)
+	}
+	fn takes_old_wendelon_schema_table_columnheavyhitterspec(
+		value: wendelon::schema::table::ColumnHeavyHitterSpec,
+	) -> wendelon::schema::table::ColumnHeavyHitterSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_columnheavyhitterspec(
+		value: nilket_primitives::schema::table::ColumnHeavyHitterSpec,
+	) -> wendelon::schema::table::ColumnHeavyHitterSpec {
+		let old: wendelon::schema::table::ColumnHeavyHitterSpec = value;
+		let new: nilket_primitives::schema::table::ColumnHeavyHitterSpec = old;
+		takes_old_wendelon_schema_table_columnheavyhitterspec(new)
+	}
+	fn takes_old_wendelon_schema_columnheavyhitterspec(
+		value: wendelon::schema::ColumnHeavyHitterSpec,
+	) -> wendelon::schema::ColumnHeavyHitterSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_columnheavyhitterspec(
+		value: nilket_primitives::schema::table::ColumnHeavyHitterSpec,
+	) -> wendelon::schema::ColumnHeavyHitterSpec {
+		let old: wendelon::schema::ColumnHeavyHitterSpec = value;
+		let new: nilket_primitives::schema::table::ColumnHeavyHitterSpec = old;
+		takes_old_wendelon_schema_columnheavyhitterspec(new)
+	}
+	fn takes_old_wendelon_schema_table_columngrouptopkspec(
+		value: wendelon::schema::table::ColumnGroupTopKSpec,
+	) -> wendelon::schema::table::ColumnGroupTopKSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_columngrouptopkspec(
+		value: nilket_primitives::schema::table::ColumnGroupTopKSpec,
+	) -> wendelon::schema::table::ColumnGroupTopKSpec {
+		let old: wendelon::schema::table::ColumnGroupTopKSpec = value;
+		let new: nilket_primitives::schema::table::ColumnGroupTopKSpec = old;
+		takes_old_wendelon_schema_table_columngrouptopkspec(new)
+	}
+	fn takes_old_wendelon_schema_columngrouptopkspec(
+		value: wendelon::schema::ColumnGroupTopKSpec,
+	) -> wendelon::schema::ColumnGroupTopKSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_columngrouptopkspec(
+		value: nilket_primitives::schema::table::ColumnGroupTopKSpec,
+	) -> wendelon::schema::ColumnGroupTopKSpec {
+		let old: wendelon::schema::ColumnGroupTopKSpec = value;
+		let new: nilket_primitives::schema::table::ColumnGroupTopKSpec = old;
+		takes_old_wendelon_schema_columngrouptopkspec(new)
+	}
+	fn takes_old_wendelon_schema_table_columngroupndvspec(
+		value: wendelon::schema::table::ColumnGroupNdvSpec,
+	) -> wendelon::schema::table::ColumnGroupNdvSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_columngroupndvspec(
+		value: nilket_primitives::schema::table::ColumnGroupNdvSpec,
+	) -> wendelon::schema::table::ColumnGroupNdvSpec {
+		let old: wendelon::schema::table::ColumnGroupNdvSpec = value;
+		let new: nilket_primitives::schema::table::ColumnGroupNdvSpec = old;
+		takes_old_wendelon_schema_table_columngroupndvspec(new)
+	}
+	fn takes_old_wendelon_schema_columngroupndvspec(
+		value: wendelon::schema::ColumnGroupNdvSpec,
+	) -> wendelon::schema::ColumnGroupNdvSpec {
+		value
+	}
+	fn new_to_old_wendelon_schema_columngroupndvspec(
+		value: nilket_primitives::schema::table::ColumnGroupNdvSpec,
+	) -> wendelon::schema::ColumnGroupNdvSpec {
+		let old: wendelon::schema::ColumnGroupNdvSpec = value;
+		let new: nilket_primitives::schema::table::ColumnGroupNdvSpec = old;
+		takes_old_wendelon_schema_columngroupndvspec(new)
+	}
+	fn takes_old_wendelon_schema_table_bloombitsperrow(
+		value: wendelon::schema::table::BloomBitsPerRow,
+	) -> wendelon::schema::table::BloomBitsPerRow {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_bloombitsperrow(
+		value: nilket_primitives::schema::table::BloomBitsPerRow,
+	) -> wendelon::schema::table::BloomBitsPerRow {
+		let old: wendelon::schema::table::BloomBitsPerRow = value;
+		let new: nilket_primitives::schema::table::BloomBitsPerRow = old;
+		takes_old_wendelon_schema_table_bloombitsperrow(new)
+	}
+	fn takes_old_wendelon_schema_bloombitsperrow(
+		value: wendelon::schema::BloomBitsPerRow,
+	) -> wendelon::schema::BloomBitsPerRow {
+		value
+	}
+	fn new_to_old_wendelon_schema_bloombitsperrow(
+		value: nilket_primitives::schema::table::BloomBitsPerRow,
+	) -> wendelon::schema::BloomBitsPerRow {
+		let old: wendelon::schema::BloomBitsPerRow = value;
+		let new: nilket_primitives::schema::table::BloomBitsPerRow = old;
+		takes_old_wendelon_schema_bloombitsperrow(new)
+	}
+	fn takes_old_wendelon_schema_table_hllprecision(
+		value: wendelon::schema::table::HllPrecision,
+	) -> wendelon::schema::table::HllPrecision {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_hllprecision(
+		value: nilket_primitives::schema::table::HllPrecision,
+	) -> wendelon::schema::table::HllPrecision {
+		let old: wendelon::schema::table::HllPrecision = value;
+		let new: nilket_primitives::schema::table::HllPrecision = old;
+		takes_old_wendelon_schema_table_hllprecision(new)
+	}
+	fn takes_old_wendelon_schema_hllprecision(
+		value: wendelon::schema::HllPrecision,
+	) -> wendelon::schema::HllPrecision {
+		value
+	}
+	fn new_to_old_wendelon_schema_hllprecision(
+		value: nilket_primitives::schema::table::HllPrecision,
+	) -> wendelon::schema::HllPrecision {
+		let old: wendelon::schema::HllPrecision = value;
+		let new: nilket_primitives::schema::table::HllPrecision = old;
+		takes_old_wendelon_schema_hllprecision(new)
+	}
+	fn takes_old_wendelon_schema_table_smallsetvaluecap(
+		value: wendelon::schema::table::SmallSetValueCap,
+	) -> wendelon::schema::table::SmallSetValueCap {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_smallsetvaluecap(
+		value: nilket_primitives::schema::table::SmallSetValueCap,
+	) -> wendelon::schema::table::SmallSetValueCap {
+		let old: wendelon::schema::table::SmallSetValueCap = value;
+		let new: nilket_primitives::schema::table::SmallSetValueCap = old;
+		takes_old_wendelon_schema_table_smallsetvaluecap(new)
+	}
+	fn takes_old_wendelon_schema_smallsetvaluecap(
+		value: wendelon::schema::SmallSetValueCap,
+	) -> wendelon::schema::SmallSetValueCap {
+		value
+	}
+	fn new_to_old_wendelon_schema_smallsetvaluecap(
+		value: nilket_primitives::schema::table::SmallSetValueCap,
+	) -> wendelon::schema::SmallSetValueCap {
+		let old: wendelon::schema::SmallSetValueCap = value;
+		let new: nilket_primitives::schema::table::SmallSetValueCap = old;
+		takes_old_wendelon_schema_smallsetvaluecap(new)
+	}
+	fn takes_old_wendelon_schema_table_smallsetbytecap(
+		value: wendelon::schema::table::SmallSetByteCap,
+	) -> wendelon::schema::table::SmallSetByteCap {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_smallsetbytecap(
+		value: nilket_primitives::schema::table::SmallSetByteCap,
+	) -> wendelon::schema::table::SmallSetByteCap {
+		let old: wendelon::schema::table::SmallSetByteCap = value;
+		let new: nilket_primitives::schema::table::SmallSetByteCap = old;
+		takes_old_wendelon_schema_table_smallsetbytecap(new)
+	}
+	fn takes_old_wendelon_schema_smallsetbytecap(
+		value: wendelon::schema::SmallSetByteCap,
+	) -> wendelon::schema::SmallSetByteCap {
+		value
+	}
+	fn new_to_old_wendelon_schema_smallsetbytecap(
+		value: nilket_primitives::schema::table::SmallSetByteCap,
+	) -> wendelon::schema::SmallSetByteCap {
+		let old: wendelon::schema::SmallSetByteCap = value;
+		let new: nilket_primitives::schema::table::SmallSetByteCap = old;
+		takes_old_wendelon_schema_smallsetbytecap(new)
+	}
+	fn takes_old_wendelon_schema_table_projectionfunction(
+		value: wendelon::schema::table::ProjectionFunction,
+	) -> wendelon::schema::table::ProjectionFunction {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_projectionfunction(
+		value: nilket_primitives::schema::table::ProjectionFunction,
+	) -> wendelon::schema::table::ProjectionFunction {
+		let old: wendelon::schema::table::ProjectionFunction = value;
+		let new: nilket_primitives::schema::table::ProjectionFunction = old;
+		takes_old_wendelon_schema_table_projectionfunction(new)
+	}
+	fn takes_old_wendelon_schema_projectionfunction(
+		value: wendelon::schema::ProjectionFunction,
+	) -> wendelon::schema::ProjectionFunction {
+		value
+	}
+	fn new_to_old_wendelon_schema_projectionfunction(
+		value: nilket_primitives::schema::table::ProjectionFunction,
+	) -> wendelon::schema::ProjectionFunction {
+		let old: wendelon::schema::ProjectionFunction = value;
+		let new: nilket_primitives::schema::table::ProjectionFunction = old;
+		takes_old_wendelon_schema_projectionfunction(new)
+	}
+	fn takes_old_wendelon_schema_table_schemaevolutionpolicy(
+		value: wendelon::schema::table::SchemaEvolutionPolicy,
+	) -> wendelon::schema::table::SchemaEvolutionPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_table_schemaevolutionpolicy(
+		value: nilket_primitives::schema::table::SchemaEvolutionPolicy,
+	) -> wendelon::schema::table::SchemaEvolutionPolicy {
+		let old: wendelon::schema::table::SchemaEvolutionPolicy = value;
+		let new: nilket_primitives::schema::table::SchemaEvolutionPolicy = old;
+		takes_old_wendelon_schema_table_schemaevolutionpolicy(new)
+	}
+	fn takes_old_wendelon_schema_schemaevolutionpolicy(
+		value: wendelon::schema::SchemaEvolutionPolicy,
+	) -> wendelon::schema::SchemaEvolutionPolicy {
+		value
+	}
+	fn new_to_old_wendelon_schema_schemaevolutionpolicy(
+		value: nilket_primitives::schema::table::SchemaEvolutionPolicy,
+	) -> wendelon::schema::SchemaEvolutionPolicy {
+		let old: wendelon::schema::SchemaEvolutionPolicy = value;
+		let new: nilket_primitives::schema::table::SchemaEvolutionPolicy = old;
+		takes_old_wendelon_schema_schemaevolutionpolicy(new)
+	}
+	fn takes_old_wendelon_client_schemaevolutionpolicy(
+		value: wendelon_client::SchemaEvolutionPolicy,
+	) -> wendelon_client::SchemaEvolutionPolicy {
+		value
+	}
+	fn new_to_old_wendelon_client_schemaevolutionpolicy(
+		value: nilket_primitives::schema::table::SchemaEvolutionPolicy,
+	) -> wendelon_client::SchemaEvolutionPolicy {
+		let old: wendelon_client::SchemaEvolutionPolicy = value;
+		let new: nilket_primitives::schema::table::SchemaEvolutionPolicy = old;
+		takes_old_wendelon_client_schemaevolutionpolicy(new)
+	}
 	fn takes_old_wendelon_schema_units_identity(
 		value: wendelon::schema::units::Identity,
 	) -> wendelon::schema::units::Identity {
@@ -1300,6 +1984,414 @@ mod values_cross_paths {
 		let new: nilket_primitives::schema::pbc::PredicateTree = old;
 		takes_old_wendelon_schema_pbc_predicatetree(new)
 	}
+	fn takes_old_wendelon_schema_aggregate_aggregatefunctiontag(
+		value: wendelon::schema::aggregate::AggregateFunctionTag,
+	) -> wendelon::schema::aggregate::AggregateFunctionTag {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregatefunctiontag(
+		value: nilket_primitives::schema::aggregate::AggregateFunctionTag,
+	) -> wendelon::schema::aggregate::AggregateFunctionTag {
+		let old: wendelon::schema::aggregate::AggregateFunctionTag = value;
+		let new: nilket_primitives::schema::aggregate::AggregateFunctionTag = old;
+		takes_old_wendelon_schema_aggregate_aggregatefunctiontag(new)
+	}
+	fn takes_old_wendelon_schema_aggregatefunctiontag(
+		value: wendelon::schema::AggregateFunctionTag,
+	) -> wendelon::schema::AggregateFunctionTag {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregatefunctiontag(
+		value: nilket_primitives::schema::aggregate::AggregateFunctionTag,
+	) -> wendelon::schema::AggregateFunctionTag {
+		let old: wendelon::schema::AggregateFunctionTag = value;
+		let new: nilket_primitives::schema::aggregate::AggregateFunctionTag = old;
+		takes_old_wendelon_schema_aggregatefunctiontag(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggregatefunction(
+		value: wendelon::schema::aggregate::AggregateFunction,
+	) -> wendelon::schema::aggregate::AggregateFunction {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregatefunction(
+		value: nilket_primitives::schema::aggregate::AggregateFunction,
+	) -> wendelon::schema::aggregate::AggregateFunction {
+		let old: wendelon::schema::aggregate::AggregateFunction = value;
+		let new: nilket_primitives::schema::aggregate::AggregateFunction = old;
+		takes_old_wendelon_schema_aggregate_aggregatefunction(new)
+	}
+	fn takes_old_wendelon_schema_aggregatefunction(
+		value: wendelon::schema::AggregateFunction,
+	) -> wendelon::schema::AggregateFunction {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregatefunction(
+		value: nilket_primitives::schema::aggregate::AggregateFunction,
+	) -> wendelon::schema::AggregateFunction {
+		let old: wendelon::schema::AggregateFunction = value;
+		let new: nilket_primitives::schema::aggregate::AggregateFunction = old;
+		takes_old_wendelon_schema_aggregatefunction(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_quantilesketch(
+		value: wendelon::schema::aggregate::QuantileSketch,
+	) -> wendelon::schema::aggregate::QuantileSketch {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_quantilesketch(
+		value: nilket_primitives::schema::aggregate::QuantileSketch,
+	) -> wendelon::schema::aggregate::QuantileSketch {
+		let old: wendelon::schema::aggregate::QuantileSketch = value;
+		let new: nilket_primitives::schema::aggregate::QuantileSketch = old;
+		takes_old_wendelon_schema_aggregate_quantilesketch(new)
+	}
+	fn takes_old_wendelon_schema_quantilesketch(
+		value: wendelon::schema::QuantileSketch,
+	) -> wendelon::schema::QuantileSketch {
+		value
+	}
+	fn new_to_old_wendelon_schema_quantilesketch(
+		value: nilket_primitives::schema::aggregate::QuantileSketch,
+	) -> wendelon::schema::QuantileSketch {
+		let old: wendelon::schema::QuantileSketch = value;
+		let new: nilket_primitives::schema::aggregate::QuantileSketch = old;
+		takes_old_wendelon_schema_quantilesketch(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggregateexpression(
+		value: wendelon::schema::aggregate::AggregateExpression,
+	) -> wendelon::schema::aggregate::AggregateExpression {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregateexpression(
+		value: nilket_primitives::schema::aggregate::AggregateExpression,
+	) -> wendelon::schema::aggregate::AggregateExpression {
+		let old: wendelon::schema::aggregate::AggregateExpression = value;
+		let new: nilket_primitives::schema::aggregate::AggregateExpression = old;
+		takes_old_wendelon_schema_aggregate_aggregateexpression(new)
+	}
+	fn takes_old_wendelon_schema_aggregateexpression(
+		value: wendelon::schema::AggregateExpression,
+	) -> wendelon::schema::AggregateExpression {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregateexpression(
+		value: nilket_primitives::schema::aggregate::AggregateExpression,
+	) -> wendelon::schema::AggregateExpression {
+		let old: wendelon::schema::AggregateExpression = value;
+		let new: nilket_primitives::schema::aggregate::AggregateExpression = old;
+		takes_old_wendelon_schema_aggregateexpression(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggregatebudgets(
+		value: wendelon::schema::aggregate::AggregateBudgets,
+	) -> wendelon::schema::aggregate::AggregateBudgets {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregatebudgets(
+		value: nilket_primitives::schema::aggregate::AggregateBudgets,
+	) -> wendelon::schema::aggregate::AggregateBudgets {
+		let old: wendelon::schema::aggregate::AggregateBudgets = value;
+		let new: nilket_primitives::schema::aggregate::AggregateBudgets = old;
+		takes_old_wendelon_schema_aggregate_aggregatebudgets(new)
+	}
+	fn takes_old_wendelon_schema_aggregatebudgets(
+		value: wendelon::schema::AggregateBudgets,
+	) -> wendelon::schema::AggregateBudgets {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregatebudgets(
+		value: nilket_primitives::schema::aggregate::AggregateBudgets,
+	) -> wendelon::schema::AggregateBudgets {
+		let old: wendelon::schema::AggregateBudgets = value;
+		let new: nilket_primitives::schema::aggregate::AggregateBudgets = old;
+		takes_old_wendelon_schema_aggregatebudgets(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggregaterequest(
+		value: wendelon::schema::aggregate::AggregateRequest,
+	) -> wendelon::schema::aggregate::AggregateRequest {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregaterequest(
+		value: nilket_primitives::schema::aggregate::AggregateRequest,
+	) -> wendelon::schema::aggregate::AggregateRequest {
+		let old: wendelon::schema::aggregate::AggregateRequest = value;
+		let new: nilket_primitives::schema::aggregate::AggregateRequest = old;
+		takes_old_wendelon_schema_aggregate_aggregaterequest(new)
+	}
+	fn takes_old_wendelon_schema_aggregaterequest(
+		value: wendelon::schema::AggregateRequest,
+	) -> wendelon::schema::AggregateRequest {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregaterequest(
+		value: nilket_primitives::schema::aggregate::AggregateRequest,
+	) -> wendelon::schema::AggregateRequest {
+		let old: wendelon::schema::AggregateRequest = value;
+		let new: nilket_primitives::schema::aggregate::AggregateRequest = old;
+		takes_old_wendelon_schema_aggregaterequest(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggregatestatus(
+		value: wendelon::schema::aggregate::AggregateStatus,
+	) -> wendelon::schema::aggregate::AggregateStatus {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregatestatus(
+		value: nilket_primitives::schema::aggregate::AggregateStatus,
+	) -> wendelon::schema::aggregate::AggregateStatus {
+		let old: wendelon::schema::aggregate::AggregateStatus = value;
+		let new: nilket_primitives::schema::aggregate::AggregateStatus = old;
+		takes_old_wendelon_schema_aggregate_aggregatestatus(new)
+	}
+	fn takes_old_wendelon_schema_aggregatestatus(
+		value: wendelon::schema::AggregateStatus,
+	) -> wendelon::schema::AggregateStatus {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregatestatus(
+		value: nilket_primitives::schema::aggregate::AggregateStatus,
+	) -> wendelon::schema::AggregateStatus {
+		let old: wendelon::schema::AggregateStatus = value;
+		let new: nilket_primitives::schema::aggregate::AggregateStatus = old;
+		takes_old_wendelon_schema_aggregatestatus(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggrejectcode(
+		value: wendelon::schema::aggregate::AggRejectCode,
+	) -> wendelon::schema::aggregate::AggRejectCode {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggrejectcode(
+		value: nilket_primitives::schema::aggregate::AggRejectCode,
+	) -> wendelon::schema::aggregate::AggRejectCode {
+		let old: wendelon::schema::aggregate::AggRejectCode = value;
+		let new: nilket_primitives::schema::aggregate::AggRejectCode = old;
+		takes_old_wendelon_schema_aggregate_aggrejectcode(new)
+	}
+	fn takes_old_wendelon_schema_aggrejectcode(
+		value: wendelon::schema::AggRejectCode,
+	) -> wendelon::schema::AggRejectCode {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggrejectcode(
+		value: nilket_primitives::schema::aggregate::AggRejectCode,
+	) -> wendelon::schema::AggRejectCode {
+		let old: wendelon::schema::AggRejectCode = value;
+		let new: nilket_primitives::schema::aggregate::AggRejectCode = old;
+		takes_old_wendelon_schema_aggrejectcode(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggregatediagnostics(
+		value: wendelon::schema::aggregate::AggregateDiagnostics,
+	) -> wendelon::schema::aggregate::AggregateDiagnostics {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregatediagnostics(
+		value: nilket_primitives::schema::aggregate::AggregateDiagnostics,
+	) -> wendelon::schema::aggregate::AggregateDiagnostics {
+		let old: wendelon::schema::aggregate::AggregateDiagnostics = value;
+		let new: nilket_primitives::schema::aggregate::AggregateDiagnostics = old;
+		takes_old_wendelon_schema_aggregate_aggregatediagnostics(new)
+	}
+	fn takes_old_wendelon_schema_aggregatediagnostics(
+		value: wendelon::schema::AggregateDiagnostics,
+	) -> wendelon::schema::AggregateDiagnostics {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregatediagnostics(
+		value: nilket_primitives::schema::aggregate::AggregateDiagnostics,
+	) -> wendelon::schema::AggregateDiagnostics {
+		let old: wendelon::schema::AggregateDiagnostics = value;
+		let new: nilket_primitives::schema::aggregate::AggregateDiagnostics = old;
+		takes_old_wendelon_schema_aggregatediagnostics(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggregatepartial(
+		value: wendelon::schema::aggregate::AggregatePartial,
+	) -> wendelon::schema::aggregate::AggregatePartial {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregatepartial(
+		value: nilket_primitives::schema::aggregate::AggregatePartial,
+	) -> wendelon::schema::aggregate::AggregatePartial {
+		let old: wendelon::schema::aggregate::AggregatePartial = value;
+		let new: nilket_primitives::schema::aggregate::AggregatePartial = old;
+		takes_old_wendelon_schema_aggregate_aggregatepartial(new)
+	}
+	fn takes_old_wendelon_schema_aggregatepartial(
+		value: wendelon::schema::AggregatePartial,
+	) -> wendelon::schema::AggregatePartial {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregatepartial(
+		value: nilket_primitives::schema::aggregate::AggregatePartial,
+	) -> wendelon::schema::AggregatePartial {
+		let old: wendelon::schema::AggregatePartial = value;
+		let new: nilket_primitives::schema::aggregate::AggregatePartial = old;
+		takes_old_wendelon_schema_aggregatepartial(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggregateresponse(
+		value: wendelon::schema::aggregate::AggregateResponse,
+	) -> wendelon::schema::aggregate::AggregateResponse {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregateresponse(
+		value: nilket_primitives::schema::aggregate::AggregateResponse,
+	) -> wendelon::schema::aggregate::AggregateResponse {
+		let old: wendelon::schema::aggregate::AggregateResponse = value;
+		let new: nilket_primitives::schema::aggregate::AggregateResponse = old;
+		takes_old_wendelon_schema_aggregate_aggregateresponse(new)
+	}
+	fn takes_old_wendelon_schema_aggregateresponse(
+		value: wendelon::schema::AggregateResponse,
+	) -> wendelon::schema::AggregateResponse {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregateresponse(
+		value: nilket_primitives::schema::aggregate::AggregateResponse,
+	) -> wendelon::schema::AggregateResponse {
+		let old: wendelon::schema::AggregateResponse = value;
+		let new: nilket_primitives::schema::aggregate::AggregateResponse = old;
+		takes_old_wendelon_schema_aggregateresponse(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_kllsamplerstate(
+		value: wendelon::schema::aggregate::KllSamplerState,
+	) -> wendelon::schema::aggregate::KllSamplerState {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_kllsamplerstate(
+		value: nilket_primitives::schema::aggregate::KllSamplerState,
+	) -> wendelon::schema::aggregate::KllSamplerState {
+		let old: wendelon::schema::aggregate::KllSamplerState = value;
+		let new: nilket_primitives::schema::aggregate::KllSamplerState = old;
+		takes_old_wendelon_schema_aggregate_kllsamplerstate(new)
+	}
+	fn takes_old_wendelon_schema_kllsamplerstate(
+		value: wendelon::schema::KllSamplerState,
+	) -> wendelon::schema::KllSamplerState {
+		value
+	}
+	fn new_to_old_wendelon_schema_kllsamplerstate(
+		value: nilket_primitives::schema::aggregate::KllSamplerState,
+	) -> wendelon::schema::KllSamplerState {
+		let old: wendelon::schema::KllSamplerState = value;
+		let new: nilket_primitives::schema::aggregate::KllSamplerState = old;
+		takes_old_wendelon_schema_kllsamplerstate(new)
+	}
+	fn takes_old_wendelon_schema_aggregate_aggregatestate(
+		value: wendelon::schema::aggregate::AggregateState,
+	) -> wendelon::schema::aggregate::AggregateState {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregate_aggregatestate(
+		value: nilket_primitives::schema::aggregate::AggregateState,
+	) -> wendelon::schema::aggregate::AggregateState {
+		let old: wendelon::schema::aggregate::AggregateState = value;
+		let new: nilket_primitives::schema::aggregate::AggregateState = old;
+		takes_old_wendelon_schema_aggregate_aggregatestate(new)
+	}
+	fn takes_old_wendelon_schema_aggregatestate(
+		value: wendelon::schema::AggregateState,
+	) -> wendelon::schema::AggregateState {
+		value
+	}
+	fn new_to_old_wendelon_schema_aggregatestate(
+		value: nilket_primitives::schema::aggregate::AggregateState,
+	) -> wendelon::schema::AggregateState {
+		let old: wendelon::schema::AggregateState = value;
+		let new: nilket_primitives::schema::aggregate::AggregateState = old;
+		takes_old_wendelon_schema_aggregatestate(new)
+	}
+	fn takes_old_wendelon_storage_sketch_hllregisters(
+		value: wendelon::storage::sketch::HllRegisters,
+	) -> wendelon::storage::sketch::HllRegisters {
+		value
+	}
+	fn new_to_old_wendelon_storage_sketch_hllregisters(
+		value: nilket_primitives::storage::sketch::HllRegisters,
+	) -> wendelon::storage::sketch::HllRegisters {
+		let old: wendelon::storage::sketch::HllRegisters = value;
+		let new: nilket_primitives::storage::sketch::HllRegisters = old;
+		takes_old_wendelon_storage_sketch_hllregisters(new)
+	}
+	fn takes_old_wendelon_storage_hllregisters(
+		value: wendelon::storage::HllRegisters,
+	) -> wendelon::storage::HllRegisters {
+		value
+	}
+	fn new_to_old_wendelon_storage_hllregisters(
+		value: nilket_primitives::storage::sketch::HllRegisters,
+	) -> wendelon::storage::HllRegisters {
+		let old: wendelon::storage::HllRegisters = value;
+		let new: nilket_primitives::storage::sketch::HllRegisters = old;
+		takes_old_wendelon_storage_hllregisters(new)
+	}
+	fn takes_old_wendelon_storage_sketch_spacesaving(
+		value: wendelon::storage::sketch::SpaceSaving<u8>,
+	) -> wendelon::storage::sketch::SpaceSaving<u8> {
+		value
+	}
+	fn new_to_old_wendelon_storage_sketch_spacesaving(
+		value: nilket_primitives::storage::sketch::SpaceSaving<u8>,
+	) -> wendelon::storage::sketch::SpaceSaving<u8> {
+		let old: wendelon::storage::sketch::SpaceSaving<u8> = value;
+		let new: nilket_primitives::storage::sketch::SpaceSaving<u8> = old;
+		takes_old_wendelon_storage_sketch_spacesaving(new)
+	}
+	fn takes_old_wendelon_storage_spacesaving(
+		value: wendelon::storage::SpaceSaving<u8>,
+	) -> wendelon::storage::SpaceSaving<u8> {
+		value
+	}
+	fn new_to_old_wendelon_storage_spacesaving(
+		value: nilket_primitives::storage::sketch::SpaceSaving<u8>,
+	) -> wendelon::storage::SpaceSaving<u8> {
+		let old: wendelon::storage::SpaceSaving<u8> = value;
+		let new: nilket_primitives::storage::sketch::SpaceSaving<u8> = old;
+		takes_old_wendelon_storage_spacesaving(new)
+	}
+	fn takes_old_wendelon_storage_sketch_kllsketch(
+		value: wendelon::storage::sketch::KllSketch,
+	) -> wendelon::storage::sketch::KllSketch {
+		value
+	}
+	fn new_to_old_wendelon_storage_sketch_kllsketch(
+		value: nilket_primitives::storage::sketch::KllSketch,
+	) -> wendelon::storage::sketch::KllSketch {
+		let old: wendelon::storage::sketch::KllSketch = value;
+		let new: nilket_primitives::storage::sketch::KllSketch = old;
+		takes_old_wendelon_storage_sketch_kllsketch(new)
+	}
+	fn takes_old_wendelon_storage_kllsketch(
+		value: wendelon::storage::KllSketch,
+	) -> wendelon::storage::KllSketch {
+		value
+	}
+	fn new_to_old_wendelon_storage_kllsketch(
+		value: nilket_primitives::storage::sketch::KllSketch,
+	) -> wendelon::storage::KllSketch {
+		let old: wendelon::storage::KllSketch = value;
+		let new: nilket_primitives::storage::sketch::KllSketch = old;
+		takes_old_wendelon_storage_kllsketch(new)
+	}
+	fn takes_old_wendelon_storage_stats_columnstatshllpayload(
+		value: wendelon::storage::stats::ColumnStatsHllPayload,
+	) -> wendelon::storage::stats::ColumnStatsHllPayload {
+		value
+	}
+	fn new_to_old_wendelon_storage_stats_columnstatshllpayload(
+		value: nilket_primitives::storage::stats::ColumnStatsHllPayload,
+	) -> wendelon::storage::stats::ColumnStatsHllPayload {
+		let old: wendelon::storage::stats::ColumnStatsHllPayload = value;
+		let new: nilket_primitives::storage::stats::ColumnStatsHllPayload = old;
+		takes_old_wendelon_storage_stats_columnstatshllpayload(new)
+	}
+	fn takes_old_wendelon_storage_columnstatshllpayload(
+		value: wendelon::storage::ColumnStatsHllPayload,
+	) -> wendelon::storage::ColumnStatsHllPayload {
+		value
+	}
+	fn new_to_old_wendelon_storage_columnstatshllpayload(
+		value: nilket_primitives::storage::stats::ColumnStatsHllPayload,
+	) -> wendelon::storage::ColumnStatsHllPayload {
+		let old: wendelon::storage::ColumnStatsHllPayload = value;
+		let new: nilket_primitives::storage::stats::ColumnStatsHllPayload = old;
+		takes_old_wendelon_storage_columnstatshllpayload(new)
+	}
 }
 
 #[test]
@@ -1388,6 +2480,291 @@ fn every_moved_type_is_one_type_at_each_old_path() {
 		TypeId::of::<wendelon_client::PbcRejectCode>(),
 		TypeId::of::<nilket_primitives::schema::table::PbcRejectCode>(),
 		"wendelon_client::PbcRejectCode"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::RecordLayoutPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::RecordLayoutPolicy>(),
+		"wendelon::schema::table::RecordLayoutPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::RecordLayoutPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::RecordLayoutPolicy>(),
+		"wendelon::schema::RecordLayoutPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::RecordBodyCompressionPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::RecordBodyCompressionPolicy>(),
+		"wendelon::schema::table::RecordBodyCompressionPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::RecordBodyCompressionPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::RecordBodyCompressionPolicy>(),
+		"wendelon::schema::RecordBodyCompressionPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::MultiRowLayoutDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::MultiRowLayoutDescriptor>(),
+		"wendelon::schema::table::MultiRowLayoutDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::MultiRowLayoutDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::MultiRowLayoutDescriptor>(),
+		"wendelon::schema::MultiRowLayoutDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::TableSchemaDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::TableSchemaDescriptor>(),
+		"wendelon::schema::table::TableSchemaDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::TableSchemaDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::TableSchemaDescriptor>(),
+		"wendelon::schema::TableSchemaDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::TableSchemaDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::TableSchemaDescriptor>(),
+		"wendelon_client::TableSchemaDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::PrimaryKeyDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::PrimaryKeyDescriptor>(),
+		"wendelon::schema::table::PrimaryKeyDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::PrimaryKeyDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::PrimaryKeyDescriptor>(),
+		"wendelon::schema::PrimaryKeyDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::PrimaryKeyDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::PrimaryKeyDescriptor>(),
+		"wendelon_client::PrimaryKeyDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::PrimaryKeyEncoding>(),
+		TypeId::of::<nilket_primitives::schema::table::PrimaryKeyEncoding>(),
+		"wendelon::schema::table::PrimaryKeyEncoding"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::PrimaryKeyEncoding>(),
+		TypeId::of::<nilket_primitives::schema::table::PrimaryKeyEncoding>(),
+		"wendelon::schema::PrimaryKeyEncoding"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::PrimaryKeyEncoding>(),
+		TypeId::of::<nilket_primitives::schema::table::PrimaryKeyEncoding>(),
+		"wendelon_client::PrimaryKeyEncoding"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::RowIdentityPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::RowIdentityPolicy>(),
+		"wendelon::schema::table::RowIdentityPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::RowIdentityPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::RowIdentityPolicy>(),
+		"wendelon::schema::RowIdentityPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::RowIdentityPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::RowIdentityPolicy>(),
+		"wendelon_client::RowIdentityPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::LocalityPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::LocalityPolicy>(),
+		"wendelon::schema::table::LocalityPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::LocalityPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::LocalityPolicy>(),
+		"wendelon::schema::LocalityPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::LocalityPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::LocalityPolicy>(),
+		"wendelon_client::LocalityPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::TableSpreadLocalityDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::TableSpreadLocalityDescriptor>(),
+		"wendelon::schema::table::TableSpreadLocalityDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::TableSpreadLocalityDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::TableSpreadLocalityDescriptor>(),
+		"wendelon::schema::TableSpreadLocalityDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::TableSpreadLocalityDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::TableSpreadLocalityDescriptor>(),
+		"wendelon_client::TableSpreadLocalityDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ColumnLocalityDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnLocalityDescriptor>(),
+		"wendelon::schema::table::ColumnLocalityDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ColumnLocalityDescriptor>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnLocalityDescriptor>(),
+		"wendelon::schema::ColumnLocalityDescriptor"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ClusteringColumnSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ClusteringColumnSpec>(),
+		"wendelon::schema::table::ClusteringColumnSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ClusteringColumnSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ClusteringColumnSpec>(),
+		"wendelon::schema::ClusteringColumnSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ColumnStatsPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnStatsPolicy>(),
+		"wendelon::schema::table::ColumnStatsPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ColumnStatsPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnStatsPolicy>(),
+		"wendelon::schema::ColumnStatsPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ColumnBloomSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnBloomSpec>(),
+		"wendelon::schema::table::ColumnBloomSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ColumnBloomSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnBloomSpec>(),
+		"wendelon::schema::ColumnBloomSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ColumnHllSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnHllSpec>(),
+		"wendelon::schema::table::ColumnHllSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ColumnHllSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnHllSpec>(),
+		"wendelon::schema::ColumnHllSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ColumnSmallSetSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnSmallSetSpec>(),
+		"wendelon::schema::table::ColumnSmallSetSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ColumnSmallSetSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnSmallSetSpec>(),
+		"wendelon::schema::ColumnSmallSetSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ColumnRangeDistributionSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnRangeDistributionSpec>(),
+		"wendelon::schema::table::ColumnRangeDistributionSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ColumnRangeDistributionSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnRangeDistributionSpec>(),
+		"wendelon::schema::ColumnRangeDistributionSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ColumnHeavyHitterSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnHeavyHitterSpec>(),
+		"wendelon::schema::table::ColumnHeavyHitterSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ColumnHeavyHitterSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnHeavyHitterSpec>(),
+		"wendelon::schema::ColumnHeavyHitterSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ColumnGroupTopKSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnGroupTopKSpec>(),
+		"wendelon::schema::table::ColumnGroupTopKSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ColumnGroupTopKSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnGroupTopKSpec>(),
+		"wendelon::schema::ColumnGroupTopKSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ColumnGroupNdvSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnGroupNdvSpec>(),
+		"wendelon::schema::table::ColumnGroupNdvSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ColumnGroupNdvSpec>(),
+		TypeId::of::<nilket_primitives::schema::table::ColumnGroupNdvSpec>(),
+		"wendelon::schema::ColumnGroupNdvSpec"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::BloomBitsPerRow>(),
+		TypeId::of::<nilket_primitives::schema::table::BloomBitsPerRow>(),
+		"wendelon::schema::table::BloomBitsPerRow"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::BloomBitsPerRow>(),
+		TypeId::of::<nilket_primitives::schema::table::BloomBitsPerRow>(),
+		"wendelon::schema::BloomBitsPerRow"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::HllPrecision>(),
+		TypeId::of::<nilket_primitives::schema::table::HllPrecision>(),
+		"wendelon::schema::table::HllPrecision"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::HllPrecision>(),
+		TypeId::of::<nilket_primitives::schema::table::HllPrecision>(),
+		"wendelon::schema::HllPrecision"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::SmallSetValueCap>(),
+		TypeId::of::<nilket_primitives::schema::table::SmallSetValueCap>(),
+		"wendelon::schema::table::SmallSetValueCap"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::SmallSetValueCap>(),
+		TypeId::of::<nilket_primitives::schema::table::SmallSetValueCap>(),
+		"wendelon::schema::SmallSetValueCap"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::SmallSetByteCap>(),
+		TypeId::of::<nilket_primitives::schema::table::SmallSetByteCap>(),
+		"wendelon::schema::table::SmallSetByteCap"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::SmallSetByteCap>(),
+		TypeId::of::<nilket_primitives::schema::table::SmallSetByteCap>(),
+		"wendelon::schema::SmallSetByteCap"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::ProjectionFunction>(),
+		TypeId::of::<nilket_primitives::schema::table::ProjectionFunction>(),
+		"wendelon::schema::table::ProjectionFunction"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::ProjectionFunction>(),
+		TypeId::of::<nilket_primitives::schema::table::ProjectionFunction>(),
+		"wendelon::schema::ProjectionFunction"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::table::SchemaEvolutionPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::SchemaEvolutionPolicy>(),
+		"wendelon::schema::table::SchemaEvolutionPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::SchemaEvolutionPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::SchemaEvolutionPolicy>(),
+		"wendelon::schema::SchemaEvolutionPolicy"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon_client::SchemaEvolutionPolicy>(),
+		TypeId::of::<nilket_primitives::schema::table::SchemaEvolutionPolicy>(),
+		"wendelon_client::SchemaEvolutionPolicy"
 	);
 	assert_eq!(
 		TypeId::of::<wendelon::schema::units::Identity>(),
@@ -1842,6 +3219,176 @@ fn every_moved_type_is_one_type_at_each_old_path() {
 		TypeId::of::<nilket_primitives::schema::pbc::PredicateTree>(),
 		"wendelon::schema::pbc::PredicateTree"
 	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregateFunctionTag>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateFunctionTag>(),
+		"wendelon::schema::aggregate::AggregateFunctionTag"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregateFunctionTag>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateFunctionTag>(),
+		"wendelon::schema::AggregateFunctionTag"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregateFunction>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateFunction>(),
+		"wendelon::schema::aggregate::AggregateFunction"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregateFunction>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateFunction>(),
+		"wendelon::schema::AggregateFunction"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::QuantileSketch>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::QuantileSketch>(),
+		"wendelon::schema::aggregate::QuantileSketch"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::QuantileSketch>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::QuantileSketch>(),
+		"wendelon::schema::QuantileSketch"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregateExpression>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateExpression>(),
+		"wendelon::schema::aggregate::AggregateExpression"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregateExpression>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateExpression>(),
+		"wendelon::schema::AggregateExpression"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregateBudgets>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateBudgets>(),
+		"wendelon::schema::aggregate::AggregateBudgets"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregateBudgets>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateBudgets>(),
+		"wendelon::schema::AggregateBudgets"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregateRequest>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateRequest>(),
+		"wendelon::schema::aggregate::AggregateRequest"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregateRequest>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateRequest>(),
+		"wendelon::schema::AggregateRequest"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregateStatus>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateStatus>(),
+		"wendelon::schema::aggregate::AggregateStatus"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregateStatus>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateStatus>(),
+		"wendelon::schema::AggregateStatus"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggRejectCode>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggRejectCode>(),
+		"wendelon::schema::aggregate::AggRejectCode"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggRejectCode>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggRejectCode>(),
+		"wendelon::schema::AggRejectCode"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregateDiagnostics>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateDiagnostics>(),
+		"wendelon::schema::aggregate::AggregateDiagnostics"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregateDiagnostics>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateDiagnostics>(),
+		"wendelon::schema::AggregateDiagnostics"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregatePartial>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregatePartial>(),
+		"wendelon::schema::aggregate::AggregatePartial"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregatePartial>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregatePartial>(),
+		"wendelon::schema::AggregatePartial"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregateResponse>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateResponse>(),
+		"wendelon::schema::aggregate::AggregateResponse"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregateResponse>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateResponse>(),
+		"wendelon::schema::AggregateResponse"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::KllSamplerState>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::KllSamplerState>(),
+		"wendelon::schema::aggregate::KllSamplerState"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::KllSamplerState>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::KllSamplerState>(),
+		"wendelon::schema::KllSamplerState"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::aggregate::AggregateState>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateState>(),
+		"wendelon::schema::aggregate::AggregateState"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::schema::AggregateState>(),
+		TypeId::of::<nilket_primitives::schema::aggregate::AggregateState>(),
+		"wendelon::schema::AggregateState"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::storage::sketch::HllRegisters>(),
+		TypeId::of::<nilket_primitives::storage::sketch::HllRegisters>(),
+		"wendelon::storage::sketch::HllRegisters"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::storage::HllRegisters>(),
+		TypeId::of::<nilket_primitives::storage::sketch::HllRegisters>(),
+		"wendelon::storage::HllRegisters"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::storage::sketch::SpaceSaving<u8>>(),
+		TypeId::of::<nilket_primitives::storage::sketch::SpaceSaving<u8>>(),
+		"wendelon::storage::sketch::SpaceSaving"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::storage::SpaceSaving<u8>>(),
+		TypeId::of::<nilket_primitives::storage::sketch::SpaceSaving<u8>>(),
+		"wendelon::storage::SpaceSaving"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::storage::sketch::KllSketch>(),
+		TypeId::of::<nilket_primitives::storage::sketch::KllSketch>(),
+		"wendelon::storage::sketch::KllSketch"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::storage::KllSketch>(),
+		TypeId::of::<nilket_primitives::storage::sketch::KllSketch>(),
+		"wendelon::storage::KllSketch"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::storage::stats::ColumnStatsHllPayload>(),
+		TypeId::of::<nilket_primitives::storage::stats::ColumnStatsHllPayload>(),
+		"wendelon::storage::stats::ColumnStatsHllPayload"
+	);
+	assert_eq!(
+		TypeId::of::<wendelon::storage::ColumnStatsHllPayload>(),
+		TypeId::of::<nilket_primitives::storage::stats::ColumnStatsHllPayload>(),
+		"wendelon::storage::ColumnStatsHllPayload"
+	);
 }
 
 #[test]
@@ -1856,6 +3403,62 @@ fn every_moved_function_is_one_function_at_each_old_path() {
 		type_id_of_value(&wendelon::schema::uuid_v7_unix_millis),
 		type_id_of_value(&nilket_primitives::schema::core::uuid_v7_unix_millis),
 		"wendelon::schema::uuid_v7_unix_millis"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::table::encode_arrow_schema_ipc),
+		type_id_of_value(&nilket_primitives::schema::table::encode_arrow_schema_ipc),
+		"wendelon::schema::table::encode_arrow_schema_ipc"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::encode_arrow_schema_ipc),
+		type_id_of_value(&nilket_primitives::schema::table::encode_arrow_schema_ipc),
+		"wendelon::schema::encode_arrow_schema_ipc"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::table::decode_arrow_schema_ipc),
+		type_id_of_value(&nilket_primitives::schema::table::decode_arrow_schema_ipc),
+		"wendelon::schema::table::decode_arrow_schema_ipc"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::decode_arrow_schema_ipc),
+		type_id_of_value(&nilket_primitives::schema::table::decode_arrow_schema_ipc),
+		"wendelon::schema::decode_arrow_schema_ipc"
+	);
+	assert_eq!(type_id_of_value(&wendelon::schema::table::max_column_stats_block_ciphertext_bytes_for_slab_payload), type_id_of_value(&nilket_primitives::schema::table::max_column_stats_block_ciphertext_bytes_for_slab_payload), "wendelon::schema::table::max_column_stats_block_ciphertext_bytes_for_slab_payload");
+	assert_eq!(type_id_of_value(&wendelon::schema::max_column_stats_block_ciphertext_bytes_for_slab_payload), type_id_of_value(&nilket_primitives::schema::table::max_column_stats_block_ciphertext_bytes_for_slab_payload), "wendelon::schema::max_column_stats_block_ciphertext_bytes_for_slab_payload");
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::table::is_supported_column_stats_type),
+		type_id_of_value(&nilket_primitives::schema::table::is_supported_column_stats_type),
+		"wendelon::schema::table::is_supported_column_stats_type"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::is_supported_column_stats_type),
+		type_id_of_value(&nilket_primitives::schema::table::is_supported_column_stats_type),
+		"wendelon::schema::is_supported_column_stats_type"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::table::is_supported_heavy_hitter_stats_type),
+		type_id_of_value(&nilket_primitives::schema::table::is_supported_heavy_hitter_stats_type),
+		"wendelon::schema::table::is_supported_heavy_hitter_stats_type"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::is_supported_heavy_hitter_stats_type),
+		type_id_of_value(&nilket_primitives::schema::table::is_supported_heavy_hitter_stats_type),
+		"wendelon::schema::is_supported_heavy_hitter_stats_type"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::table::is_supported_range_distribution_stats_type),
+		type_id_of_value(
+			&nilket_primitives::schema::table::is_supported_range_distribution_stats_type
+		),
+		"wendelon::schema::table::is_supported_range_distribution_stats_type"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::is_supported_range_distribution_stats_type),
+		type_id_of_value(
+			&nilket_primitives::schema::table::is_supported_range_distribution_stats_type
+		),
+		"wendelon::schema::is_supported_range_distribution_stats_type"
 	);
 	assert_eq!(
 		type_id_of_value(&wendelon::schema::optimizer_facts::range_fact_tag_supported),
@@ -2253,6 +3856,36 @@ fn every_moved_function_is_one_function_at_each_old_path() {
 		type_id_of_value(&nilket_primitives::schema::pbc::survival_mask),
 		"wendelon::schema::pbc::survival_mask"
 	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::aggregate::validate_kll_k),
+		type_id_of_value(&nilket_primitives::schema::aggregate::validate_kll_k),
+		"wendelon::schema::aggregate::validate_kll_k"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::validate_kll_k),
+		type_id_of_value(&nilket_primitives::schema::aggregate::validate_kll_k),
+		"wendelon::schema::validate_kll_k"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::aggregate::encode_aggregate_state),
+		type_id_of_value(&nilket_primitives::schema::aggregate::encode_aggregate_state),
+		"wendelon::schema::aggregate::encode_aggregate_state"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::schema::encode_aggregate_state),
+		type_id_of_value(&nilket_primitives::schema::aggregate::encode_aggregate_state),
+		"wendelon::schema::encode_aggregate_state"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::storage::stats::estimate_hll_distinct_count),
+		type_id_of_value(&nilket_primitives::storage::stats::estimate_hll_distinct_count),
+		"wendelon::storage::stats::estimate_hll_distinct_count"
+	);
+	assert_eq!(
+		type_id_of_value(&wendelon::storage::estimate_hll_distinct_count),
+		type_id_of_value(&nilket_primitives::storage::stats::estimate_hll_distinct_count),
+		"wendelon::storage::estimate_hll_distinct_count"
+	);
 }
 
 #[test]
@@ -2316,6 +3949,306 @@ fn every_moved_constant_has_its_value_at_each_old_path() {
 		wendelon::schema::STORAGE_ROW_PARTITION_COLUMN,
 		nilket_primitives::schema::table::STORAGE_ROW_PARTITION_COLUMN,
 		"wendelon::schema::STORAGE_ROW_PARTITION_COLUMN"
+	);
+	assert_eq!(
+		wendelon::schema::table::TABLE_SCHEMA_DESCRIPTOR_VERSION,
+		nilket_primitives::schema::table::TABLE_SCHEMA_DESCRIPTOR_VERSION,
+		"wendelon::schema::table::TABLE_SCHEMA_DESCRIPTOR_VERSION"
+	);
+	assert_eq!(
+		wendelon::schema::TABLE_SCHEMA_DESCRIPTOR_VERSION,
+		nilket_primitives::schema::table::TABLE_SCHEMA_DESCRIPTOR_VERSION,
+		"wendelon::schema::TABLE_SCHEMA_DESCRIPTOR_VERSION"
+	);
+	assert_eq!(
+		wendelon::schema::table::TABLE_SPREAD_DEFAULT_FACTOR,
+		nilket_primitives::schema::table::TABLE_SPREAD_DEFAULT_FACTOR,
+		"wendelon::schema::table::TABLE_SPREAD_DEFAULT_FACTOR"
+	);
+	assert_eq!(
+		wendelon::schema::TABLE_SPREAD_DEFAULT_FACTOR,
+		nilket_primitives::schema::table::TABLE_SPREAD_DEFAULT_FACTOR,
+		"wendelon::schema::TABLE_SPREAD_DEFAULT_FACTOR"
+	);
+	assert_eq!(
+		wendelon::schema::table::TABLE_SPREAD_MAX_FACTOR,
+		nilket_primitives::schema::table::TABLE_SPREAD_MAX_FACTOR,
+		"wendelon::schema::table::TABLE_SPREAD_MAX_FACTOR"
+	);
+	assert_eq!(
+		wendelon::schema::TABLE_SPREAD_MAX_FACTOR,
+		nilket_primitives::schema::table::TABLE_SPREAD_MAX_FACTOR,
+		"wendelon::schema::TABLE_SPREAD_MAX_FACTOR"
+	);
+	assert_eq!(
+		wendelon::schema::table::TABLE_SPREAD_DEFAULT_PREFIX_BITS,
+		nilket_primitives::schema::table::TABLE_SPREAD_DEFAULT_PREFIX_BITS,
+		"wendelon::schema::table::TABLE_SPREAD_DEFAULT_PREFIX_BITS"
+	);
+	assert_eq!(
+		wendelon::schema::TABLE_SPREAD_DEFAULT_PREFIX_BITS,
+		nilket_primitives::schema::table::TABLE_SPREAD_DEFAULT_PREFIX_BITS,
+		"wendelon::schema::TABLE_SPREAD_DEFAULT_PREFIX_BITS"
+	);
+	assert_eq!(
+		wendelon::schema::table::TABLE_WRITE_MAX_ROWS,
+		nilket_primitives::schema::table::TABLE_WRITE_MAX_ROWS,
+		"wendelon::schema::table::TABLE_WRITE_MAX_ROWS"
+	);
+	assert_eq!(
+		wendelon::schema::TABLE_WRITE_MAX_ROWS,
+		nilket_primitives::schema::table::TABLE_WRITE_MAX_ROWS,
+		"wendelon::schema::TABLE_WRITE_MAX_ROWS"
+	);
+	assert_eq!(
+		wendelon::schema::table::MULTI_ROW_DEFAULT_TARGET_ROWS,
+		nilket_primitives::schema::table::MULTI_ROW_DEFAULT_TARGET_ROWS,
+		"wendelon::schema::table::MULTI_ROW_DEFAULT_TARGET_ROWS"
+	);
+	assert_eq!(
+		wendelon::schema::MULTI_ROW_DEFAULT_TARGET_ROWS,
+		nilket_primitives::schema::table::MULTI_ROW_DEFAULT_TARGET_ROWS,
+		"wendelon::schema::MULTI_ROW_DEFAULT_TARGET_ROWS"
+	);
+	assert_eq!(
+		wendelon::schema::table::MULTI_ROW_DEFAULT_MAX_ROWS,
+		nilket_primitives::schema::table::MULTI_ROW_DEFAULT_MAX_ROWS,
+		"wendelon::schema::table::MULTI_ROW_DEFAULT_MAX_ROWS"
+	);
+	assert_eq!(
+		wendelon::schema::MULTI_ROW_DEFAULT_MAX_ROWS,
+		nilket_primitives::schema::table::MULTI_ROW_DEFAULT_MAX_ROWS,
+		"wendelon::schema::MULTI_ROW_DEFAULT_MAX_ROWS"
+	);
+	assert_eq!(
+		wendelon::schema::table::MULTI_ROW_DEFAULT_MAX_RECORD_BYTES,
+		nilket_primitives::schema::table::MULTI_ROW_DEFAULT_MAX_RECORD_BYTES,
+		"wendelon::schema::table::MULTI_ROW_DEFAULT_MAX_RECORD_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::MULTI_ROW_DEFAULT_MAX_RECORD_BYTES,
+		nilket_primitives::schema::table::MULTI_ROW_DEFAULT_MAX_RECORD_BYTES,
+		"wendelon::schema::MULTI_ROW_DEFAULT_MAX_RECORD_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::MULTI_ROW_MAX_RECORD_BYTES,
+		nilket_primitives::schema::table::MULTI_ROW_MAX_RECORD_BYTES,
+		"wendelon::schema::table::MULTI_ROW_MAX_RECORD_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::MULTI_ROW_MAX_RECORD_BYTES,
+		nilket_primitives::schema::table::MULTI_ROW_MAX_RECORD_BYTES,
+		"wendelon::schema::MULTI_ROW_MAX_RECORD_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::TABLE_CLUSTERING_MAX_COLUMNS,
+		nilket_primitives::schema::table::TABLE_CLUSTERING_MAX_COLUMNS,
+		"wendelon::schema::table::TABLE_CLUSTERING_MAX_COLUMNS"
+	);
+	assert_eq!(
+		wendelon::schema::TABLE_CLUSTERING_MAX_COLUMNS,
+		nilket_primitives::schema::table::TABLE_CLUSTERING_MAX_COLUMNS,
+		"wendelon::schema::TABLE_CLUSTERING_MAX_COLUMNS"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_BLOOM_DEFAULT_BITS_PER_ROW,
+		nilket_primitives::schema::table::COLUMN_STATS_BLOOM_DEFAULT_BITS_PER_ROW,
+		"wendelon::schema::table::COLUMN_STATS_BLOOM_DEFAULT_BITS_PER_ROW"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_BLOOM_DEFAULT_BITS_PER_ROW,
+		nilket_primitives::schema::table::COLUMN_STATS_BLOOM_DEFAULT_BITS_PER_ROW,
+		"wendelon::schema::COLUMN_STATS_BLOOM_DEFAULT_BITS_PER_ROW"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_BLOOM_MIN_BITS_PER_ROW,
+		nilket_primitives::schema::table::COLUMN_STATS_BLOOM_MIN_BITS_PER_ROW,
+		"wendelon::schema::table::COLUMN_STATS_BLOOM_MIN_BITS_PER_ROW"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_BLOOM_MIN_BITS_PER_ROW,
+		nilket_primitives::schema::table::COLUMN_STATS_BLOOM_MIN_BITS_PER_ROW,
+		"wendelon::schema::COLUMN_STATS_BLOOM_MIN_BITS_PER_ROW"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_BLOOM_MAX_BITS_PER_ROW,
+		nilket_primitives::schema::table::COLUMN_STATS_BLOOM_MAX_BITS_PER_ROW,
+		"wendelon::schema::table::COLUMN_STATS_BLOOM_MAX_BITS_PER_ROW"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_BLOOM_MAX_BITS_PER_ROW,
+		nilket_primitives::schema::table::COLUMN_STATS_BLOOM_MAX_BITS_PER_ROW,
+		"wendelon::schema::COLUMN_STATS_BLOOM_MAX_BITS_PER_ROW"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_HLL_DEFAULT_PRECISION,
+		nilket_primitives::schema::table::COLUMN_STATS_HLL_DEFAULT_PRECISION,
+		"wendelon::schema::table::COLUMN_STATS_HLL_DEFAULT_PRECISION"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_HLL_DEFAULT_PRECISION,
+		nilket_primitives::schema::table::COLUMN_STATS_HLL_DEFAULT_PRECISION,
+		"wendelon::schema::COLUMN_STATS_HLL_DEFAULT_PRECISION"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_HLL_MIN_PRECISION,
+		nilket_primitives::schema::table::COLUMN_STATS_HLL_MIN_PRECISION,
+		"wendelon::schema::table::COLUMN_STATS_HLL_MIN_PRECISION"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_HLL_MIN_PRECISION,
+		nilket_primitives::schema::table::COLUMN_STATS_HLL_MIN_PRECISION,
+		"wendelon::schema::COLUMN_STATS_HLL_MIN_PRECISION"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_HLL_MAX_PRECISION,
+		nilket_primitives::schema::table::COLUMN_STATS_HLL_MAX_PRECISION,
+		"wendelon::schema::table::COLUMN_STATS_HLL_MAX_PRECISION"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_HLL_MAX_PRECISION,
+		nilket_primitives::schema::table::COLUMN_STATS_HLL_MAX_PRECISION,
+		"wendelon::schema::COLUMN_STATS_HLL_MAX_PRECISION"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_DISTINCT_VALUES,
+		nilket_primitives::schema::table::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_DISTINCT_VALUES,
+		"wendelon::schema::table::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_DISTINCT_VALUES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_DISTINCT_VALUES,
+		nilket_primitives::schema::table::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_DISTINCT_VALUES,
+		"wendelon::schema::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_DISTINCT_VALUES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_SMALL_SET_MAX_DISTINCT_VALUES,
+		nilket_primitives::schema::table::COLUMN_STATS_SMALL_SET_MAX_DISTINCT_VALUES,
+		"wendelon::schema::table::COLUMN_STATS_SMALL_SET_MAX_DISTINCT_VALUES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_SMALL_SET_MAX_DISTINCT_VALUES,
+		nilket_primitives::schema::table::COLUMN_STATS_SMALL_SET_MAX_DISTINCT_VALUES,
+		"wendelon::schema::COLUMN_STATS_SMALL_SET_MAX_DISTINCT_VALUES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_BYTES,
+		"wendelon::schema::table::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_BYTES,
+		"wendelon::schema::COLUMN_STATS_SMALL_SET_DEFAULT_MAX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_SMALL_SET_MAX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_SMALL_SET_MAX_BYTES,
+		"wendelon::schema::table::COLUMN_STATS_SMALL_SET_MAX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_SMALL_SET_MAX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_SMALL_SET_MAX_BYTES,
+		"wendelon::schema::COLUMN_STATS_SMALL_SET_MAX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_ENTRIES,
+		nilket_primitives::schema::table::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_ENTRIES,
+		"wendelon::schema::table::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_ENTRIES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_ENTRIES,
+		nilket_primitives::schema::table::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_ENTRIES,
+		"wendelon::schema::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_ENTRIES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_HEAVY_HITTER_MAX_ENTRIES,
+		nilket_primitives::schema::table::COLUMN_STATS_HEAVY_HITTER_MAX_ENTRIES,
+		"wendelon::schema::table::COLUMN_STATS_HEAVY_HITTER_MAX_ENTRIES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_HEAVY_HITTER_MAX_ENTRIES,
+		nilket_primitives::schema::table::COLUMN_STATS_HEAVY_HITTER_MAX_ENTRIES,
+		"wendelon::schema::COLUMN_STATS_HEAVY_HITTER_MAX_ENTRIES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_BYTES,
+		"wendelon::schema::table::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_BYTES,
+		"wendelon::schema::COLUMN_STATS_HEAVY_HITTER_DEFAULT_MAX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_HEAVY_HITTER_MAX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_HEAVY_HITTER_MAX_BYTES,
+		"wendelon::schema::table::COLUMN_STATS_HEAVY_HITTER_MAX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_HEAVY_HITTER_MAX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_HEAVY_HITTER_MAX_BYTES,
+		"wendelon::schema::COLUMN_STATS_HEAVY_HITTER_MAX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_CIPHERTEXT_BUDGET_DIVISOR,
+		nilket_primitives::schema::table::COLUMN_STATS_CIPHERTEXT_BUDGET_DIVISOR,
+		"wendelon::schema::table::COLUMN_STATS_CIPHERTEXT_BUDGET_DIVISOR"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_CIPHERTEXT_BUDGET_DIVISOR,
+		nilket_primitives::schema::table::COLUMN_STATS_CIPHERTEXT_BUDGET_DIVISOR,
+		"wendelon::schema::COLUMN_STATS_CIPHERTEXT_BUDGET_DIVISOR"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_DESCRIPTOR_SLAB_PAYLOAD_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_DESCRIPTOR_SLAB_PAYLOAD_BYTES,
+		"wendelon::schema::table::COLUMN_STATS_DESCRIPTOR_SLAB_PAYLOAD_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_DESCRIPTOR_SLAB_PAYLOAD_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_DESCRIPTOR_SLAB_PAYLOAD_BYTES,
+		"wendelon::schema::COLUMN_STATS_DESCRIPTOR_SLAB_PAYLOAD_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_CSB_AEAD_TAG_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_CSB_AEAD_TAG_BYTES,
+		"wendelon::schema::table::COLUMN_STATS_CSB_AEAD_TAG_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_CSB_AEAD_TAG_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_CSB_AEAD_TAG_BYTES,
+		"wendelon::schema::COLUMN_STATS_CSB_AEAD_TAG_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_CSB_HEADER_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_CSB_HEADER_BYTES,
+		"wendelon::schema::table::COLUMN_STATS_CSB_HEADER_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_CSB_HEADER_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_CSB_HEADER_BYTES,
+		"wendelon::schema::COLUMN_STATS_CSB_HEADER_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_CSB_COLUMN_HEADER_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_CSB_COLUMN_HEADER_BYTES,
+		"wendelon::schema::table::COLUMN_STATS_CSB_COLUMN_HEADER_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_CSB_COLUMN_HEADER_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_CSB_COLUMN_HEADER_BYTES,
+		"wendelon::schema::COLUMN_STATS_CSB_COLUMN_HEADER_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::table::COLUMN_STATS_DEFAULT_STRING_PREFIX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_DEFAULT_STRING_PREFIX_BYTES,
+		"wendelon::schema::table::COLUMN_STATS_DEFAULT_STRING_PREFIX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::COLUMN_STATS_DEFAULT_STRING_PREFIX_BYTES,
+		nilket_primitives::schema::table::COLUMN_STATS_DEFAULT_STRING_PREFIX_BYTES,
+		"wendelon::schema::COLUMN_STATS_DEFAULT_STRING_PREFIX_BYTES"
 	);
 	assert_eq!(
 		wendelon::schema::optimizer_facts::ARROW_STATS_TAG_INT8,
@@ -2766,5 +4699,75 @@ fn every_moved_constant_has_its_value_at_each_old_path() {
 		wendelon::schema::pbc::STACK_DEPTH_LIMIT,
 		nilket_primitives::schema::pbc::STACK_DEPTH_LIMIT,
 		"wendelon::schema::pbc::STACK_DEPTH_LIMIT"
+	);
+	assert_eq!(
+		wendelon::schema::aggregate::AGG_FORMAT_VERSION,
+		nilket_primitives::schema::aggregate::AGG_FORMAT_VERSION,
+		"wendelon::schema::aggregate::AGG_FORMAT_VERSION"
+	);
+	assert_eq!(
+		wendelon::schema::AGG_FORMAT_VERSION,
+		nilket_primitives::schema::aggregate::AGG_FORMAT_VERSION,
+		"wendelon::schema::AGG_FORMAT_VERSION"
+	);
+	assert_eq!(
+		wendelon::schema::aggregate::AGG_MAX_AGGREGATES,
+		nilket_primitives::schema::aggregate::AGG_MAX_AGGREGATES,
+		"wendelon::schema::aggregate::AGG_MAX_AGGREGATES"
+	);
+	assert_eq!(
+		wendelon::schema::AGG_MAX_AGGREGATES,
+		nilket_primitives::schema::aggregate::AGG_MAX_AGGREGATES,
+		"wendelon::schema::AGG_MAX_AGGREGATES"
+	);
+	assert_eq!(
+		wendelon::schema::aggregate::AGG_COUNT_STAR_COLUMN_SENTINEL,
+		nilket_primitives::schema::aggregate::AGG_COUNT_STAR_COLUMN_SENTINEL,
+		"wendelon::schema::aggregate::AGG_COUNT_STAR_COLUMN_SENTINEL"
+	);
+	assert_eq!(
+		wendelon::schema::AGG_COUNT_STAR_COLUMN_SENTINEL,
+		nilket_primitives::schema::aggregate::AGG_COUNT_STAR_COLUMN_SENTINEL,
+		"wendelon::schema::AGG_COUNT_STAR_COLUMN_SENTINEL"
+	);
+	assert_eq!(
+		wendelon::schema::aggregate::AGG_KLL_DEFAULT_K,
+		nilket_primitives::schema::aggregate::AGG_KLL_DEFAULT_K,
+		"wendelon::schema::aggregate::AGG_KLL_DEFAULT_K"
+	);
+	assert_eq!(
+		wendelon::schema::AGG_KLL_DEFAULT_K,
+		nilket_primitives::schema::aggregate::AGG_KLL_DEFAULT_K,
+		"wendelon::schema::AGG_KLL_DEFAULT_K"
+	);
+	assert_eq!(
+		wendelon::schema::aggregate::AGG_KLL_MIN_K,
+		nilket_primitives::schema::aggregate::AGG_KLL_MIN_K,
+		"wendelon::schema::aggregate::AGG_KLL_MIN_K"
+	);
+	assert_eq!(
+		wendelon::schema::AGG_KLL_MIN_K,
+		nilket_primitives::schema::aggregate::AGG_KLL_MIN_K,
+		"wendelon::schema::AGG_KLL_MIN_K"
+	);
+	assert_eq!(
+		wendelon::schema::aggregate::AGG_KLL_MAX_K,
+		nilket_primitives::schema::aggregate::AGG_KLL_MAX_K,
+		"wendelon::schema::aggregate::AGG_KLL_MAX_K"
+	);
+	assert_eq!(
+		wendelon::schema::AGG_KLL_MAX_K,
+		nilket_primitives::schema::aggregate::AGG_KLL_MAX_K,
+		"wendelon::schema::AGG_KLL_MAX_K"
+	);
+	assert_eq!(
+		wendelon::schema::aggregate::AGG_MIN_MAX_PREFIX_BYTES,
+		nilket_primitives::schema::aggregate::AGG_MIN_MAX_PREFIX_BYTES,
+		"wendelon::schema::aggregate::AGG_MIN_MAX_PREFIX_BYTES"
+	);
+	assert_eq!(
+		wendelon::schema::AGG_MIN_MAX_PREFIX_BYTES,
+		nilket_primitives::schema::aggregate::AGG_MIN_MAX_PREFIX_BYTES,
+		"wendelon::schema::AGG_MIN_MAX_PREFIX_BYTES"
 	);
 }

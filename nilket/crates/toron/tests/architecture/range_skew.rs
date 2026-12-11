@@ -22,8 +22,7 @@ fn wendelon_manager_source() -> String {
 }
 
 fn wendelon_sketch_source() -> String {
-	std::fs::read_to_string(wendelon_manifest_dir().join("src/storage/sketch.rs"))
-		.expect("read Wendelon sketch source")
+	wendelon_source_with_moved_items("src/storage/sketch.rs")
 }
 
 fn source_block(source: &str, marker: &str) -> String {

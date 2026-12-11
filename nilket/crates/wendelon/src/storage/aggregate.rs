@@ -27,6 +27,7 @@ use arrow::datatypes::{
 	TimestampMillisecondType, TimestampNanosecondType,
 };
 use arrow::record_batch::RecordBatch;
+use nilket_primitives::wendelon_bridge::kll_sketch_from_legacy_levels;
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
@@ -468,7 +469,7 @@ fn decode_legacy_kll_state(bytes: &[u8]) -> Result<AggregateState, AggRejectCode
 	if cursor != bytes.len() {
 		return Err(AggRejectCode::PartialCrossbindFailed);
 	}
-	KllSketch::from_legacy_levels(arrow_type_tag, k, total_item_count, levels, compaction_seed)
+	kll_sketch_from_legacy_levels(arrow_type_tag, k, total_item_count, levels, compaction_seed)
 		.map(KllSketch::into_state)
 		.map_err(|_| AggRejectCode::PartialCrossbindFailed)
 }
