@@ -767,3 +767,11 @@ PD-35's tests, by panic site (paths under `crates/libaryon/src/`; "controlled" m
   - `engine::runtime::system::tests::deep_short_row_csv_keeps_visible_coloring_after_context_gap`
 - `engine/test_support.rs:665`, `expected viewport update: Timeout`:
   - `engine::runtime::system::tests::split_focus_and_close_pane_commands_update_the_layout_tree`
+
+## Candidate found by the ADR 0749 S1-B qualification (2026-12-11)
+
+Found on bigfoot in Product CI's nilket lane, in `toron-core-r0-s1b-r3-run1` (SHA256SUMS `f8064fb1`) at `92f65f36`. That commit changes nothing under `nilket/crates/wendelon/src/network`.
+
+| ID | Test | Rate | Symptom | Hypothesis / finding | Status |
+|---|---|---|---|---|---|
+| PD-36 | `mutation_integrity_pins::delete_identity_replay_returns_original_counts_and_does_not_delete_a_different_key` and `mutation_integrity_pins::configured_tenant_replay_is_tenant_isolated` (toron `sql_listener_test`, Product CI's nilket lane) | 1/1 for each in `toron-core-r0-s1b-r3-run1` (binary: 39 passed, 2 failed). Both passed in the 14 earlier logged nilket lanes, including `pd-fixes-gate-g1-r4-run1` and `toron-core-r0-s1a-r6-run1`. | The DELETE reports one row, and its committed outcome resolves `Present`, `OK`, `Committed`, but with `delete_counts` `None` instead of `Some([1, 0, 0])`. In the first test, the original caller's first resolve fails (`:3538`). In the second, the original tenant's read passes (`:3771`); the replay tenant's `resolve_mutation` fails (`:3790`). | A mechanism found in code; the run's event order is not established. The foreground write completes the pending delete with its counts and then removes the witness and its counts. A reconciler or duplicate replay that loaded the record earlier then takes the free claim and finalizes it again with no counts hint (`data_server.rs` `try_reconcile_pending_record_once`). The counts lookup finds nothing, and `MutationOutcomeStore::upsert` replaces the terminal outcome with `delete_counts: None`. The retained run directories are kept in `toron-core-r0-s1b-r3-retained`. | Open. ADR 0153 (Wendelon) is proposed. |
