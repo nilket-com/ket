@@ -182,3 +182,42 @@ fn error_classification_is_one_function_item_at_both_paths() {
 		item_type_id(&toron::error::task_failure_error_class)
 	);
 }
+
+/// ADR 0759: CtasIntentFingerprint moved from Wendelon's schema::ctas to nilket-primitives. Each
+/// path it had, and each new path, names the one type.
+#[test]
+fn ctas_intent_fingerprint_is_one_type_at_every_path() {
+	same_type!(
+		wendelon::schema::ctas::CtasIntentFingerprint => nilket_primitives::schema::ctas::CtasIntentFingerprint,
+		wendelon::schema::CtasIntentFingerprint => nilket_primitives::schema::ctas::CtasIntentFingerprint,
+		wendelon_client::CtasIntentFingerprint => nilket_primitives::schema::ctas::CtasIntentFingerprint,
+		nilket_primitives::schema::CtasIntentFingerprint => nilket_primitives::schema::ctas::CtasIntentFingerprint,
+	);
+}
+
+/// ADR 0759: values cross between the old and new paths, and the CTAS execution plan's field binds at
+/// both; this compiles only if they name one type.
+#[test]
+fn ctas_intent_fingerprint_binds_at_old_and_new_paths() {
+	fn new_field(
+		plan: toron::ir::ExecutionPlan,
+	) -> Option<nilket_primitives::schema::CtasIntentFingerprint> {
+		match plan {
+			toron::ir::ExecutionPlan::CreateTableAsSelect {
+				intent_fingerprint, ..
+			} => Some(intent_fingerprint),
+			_ => None,
+		}
+	}
+	fn old_field(plan: toron::ir::ExecutionPlan) -> Option<wendelon_client::CtasIntentFingerprint> {
+		new_field(plan)
+	}
+	let _ = old_field;
+	let bytes: [u8; 32] = std::array::from_fn(|index| index as u8);
+	let old: wendelon::schema::ctas::CtasIntentFingerprint =
+		nilket_primitives::schema::CtasIntentFingerprint::new(bytes);
+	let client: wendelon_client::CtasIntentFingerprint = old;
+	let new: nilket_primitives::schema::ctas::CtasIntentFingerprint = client;
+	assert_eq!(new.into_bytes(), bytes);
+	assert_eq!(wendelon::schema::CtasIntentFingerprint::new(bytes), new);
+}

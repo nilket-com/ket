@@ -3,6 +3,9 @@ use crate::schema::{ClientWriteId, TableObjectId, TableSchemaDescriptor, TenantI
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// ADR 0759: the intent fingerprint lives in nilket-primitives; Wendelon keeps this path.
+pub use nilket_primitives::schema::ctas::CtasIntentFingerprint;
+
 /// Caller-retained ADR 548 composite identity. The bytes are the SQL/Rune UUIDv7
 /// query id; phase-specific identities must not replace these bytes with a hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -31,20 +34,6 @@ impl CtasOperationId {
 /// pool is full and no terminal detail has aged past the retention horizon.
 pub const CTAS_SAGA_CAPACITY: usize = 4_096;
 pub const CTAS_SAGA_DETAIL_RETENTION_MS: u64 = 15 * 60 * 1_000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct CtasIntentFingerprint([u8; 32]);
-
-impl CtasIntentFingerprint {
-	pub const fn new(bytes: [u8; 32]) -> Self {
-		Self(bytes)
-	}
-
-	pub const fn into_bytes(self) -> [u8; 32] {
-		self.0
-	}
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CtasExpectedBinding {

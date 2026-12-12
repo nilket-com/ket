@@ -1,5 +1,3 @@
-binder.rs	prod	extern:wendelon_client	wendelon_client::CtasIntentFingerprint
-binder.rs	prod	extern:wendelon_client	wendelon_client::CtasIntentFingerprint::new
 binder.rs	prod	wendelon_evidence_store.rs	crate::wendelon_evidence_store::DurableEvidenceBinding
 binder/runtime_evidence.rs	test	extern:wendelon	wendelon::client::ClusterPeerWire
 binder/runtime_evidence.rs	test	extern:wendelon	wendelon::client::ClusterStatusWire
@@ -53,7 +51,6 @@ exec/join/spill.rs	test	extern:wendelon	wendelon::storage::DirectoryEntry
 exec/join/spill_placement.rs	test	extern:wendelon	wendelon::storage::BlockingFileOps
 exec/join/streaming.rs	test	extern:wendelon	wendelon::storage::AlignedBuf
 exec/join/streaming.rs	test	extern:wendelon	wendelon::storage::DirectoryEntry
-ir/execution.rs	prod	extern:wendelon_client	wendelon_client::CtasIntentFingerprint
 pbc.rs	test	lib.rs	crate::fixture_file::FixtureFile
 pbc.rs	test	lib.rs	crate::fixture_file::Outcome
 pbc.rs	test	lib.rs	crate::fixture_file::hex

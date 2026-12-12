@@ -319,7 +319,7 @@ pub(crate) fn adr033_execution_ctas_has_no_precreate_identity() {
 	for required in [
 		"table: TableRef,",
 		"schema: SchemaRef,",
-		"intent_fingerprint: wendelon_client::CtasIntentFingerprint,",
+		"intent_fingerprint: nilket_primitives::schema::CtasIntentFingerprint,",
 		"if_not_exists: bool,",
 		"source: Box<ExecutionPlan>,",
 	] {

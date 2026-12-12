@@ -3981,7 +3981,7 @@ fn ctas_intent_fingerprint(
 	result_schema: &SchemaRef,
 	session_timezone: &str,
 	allow_experimental_kernels: bool,
-) -> wendelon_client::CtasIntentFingerprint {
+) -> nilket_primitives::schema::CtasIntentFingerprint {
 	fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 		hasher.update(&(bytes.len() as u64).to_be_bytes());
 		hasher.update(bytes);
@@ -4004,7 +4004,7 @@ fn ctas_intent_fingerprint(
 	field(&mut hasher, &encoded_schema);
 	field(&mut hasher, session_timezone.as_bytes());
 	hasher.update(&[u8::from(allow_experimental_kernels)]);
-	wendelon_client::CtasIntentFingerprint::new(*hasher.finalize().as_bytes())
+	nilket_primitives::schema::CtasIntentFingerprint::new(*hasher.finalize().as_bytes())
 }
 
 fn validate_ctas_column_name(name: &str) -> Result<(), BindingError> {
