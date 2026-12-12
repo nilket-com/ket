@@ -107,6 +107,9 @@ fn counter_add_status_detail(status: WriteStatus) -> String {
 }
 
 #[cfg(test)]
+mod wire_tests;
+
+#[cfg(test)]
 mod tests {
 	use std::sync::Mutex;
 

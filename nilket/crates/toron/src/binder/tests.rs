@@ -22,6 +22,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
+/// runtime_evidence.rs's checks that the Wendelon evidence store's wire tests run (ADR 0761).
+pub(crate) use super::runtime_evidence::tests as runtime_evidence_tests;
+
 const DAY_NANOS: i64 = 86_400_000_000_000;
 
 #[test]

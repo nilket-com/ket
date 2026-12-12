@@ -7,12 +7,10 @@ fn source(relative: &str) -> String {
 	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
 }
 
-/// The test-only imports runtime_evidence.rs keeps for its unchanged tests, each directly
-/// after its own `#[cfg(test)]` line.
-const RUNTIME_EVIDENCE_TEST_ONLY_IMPORTS: [&str; 2] = [
-	"use crate::wendelon_evidence_store::DurableEvidenceBinding;",
-	"use nilket_primitives::schema::{TenantId, WriteStatus};",
-];
+/// The test-only import runtime_evidence.rs keeps for its tests, directly after its own
+/// `#[cfg(test)]` line. ADR 0761: the Wendelon binding and the tenant left with the wire tests.
+const RUNTIME_EVIDENCE_TEST_ONLY_IMPORTS: [&str; 1] =
+	["use nilket_primitives::schema::WriteStatus;"];
 
 /// Names that belong to the Wendelon client side of the evidence store seam.
 const EVIDENCE_CLIENT_NAMES: [&str; 7] = [
@@ -34,12 +32,12 @@ fn names_word(line: &str, word: &str) -> bool {
 	})
 }
 
-/// What in runtime_evidence.rs's production items (the text above `mod tests {`) reaches
-/// the Wendelon client. The two permitted test-only import pairs are removed first, and
-/// only those.
+/// What in runtime_evidence.rs's production items (the text above `pub(crate) mod tests {`)
+/// reaches the Wendelon client. The permitted test-only import pair is removed first, and only
+/// that.
 fn evidence_seam_violations(source: &str) -> Vec<String> {
-	let Some(tests_start) = source.find("\nmod tests {") else {
-		return vec!["runtime_evidence.rs has no `mod tests {`".to_string()];
+	let Some(tests_start) = source.find("\npub(crate) mod tests {") else {
+		return vec!["runtime_evidence.rs has no `pub(crate) mod tests {`".to_string()];
 	};
 	let lines = source[..tests_start].lines().collect::<Vec<_>>();
 	let mut removed = vec![false; lines.len()];
