@@ -527,8 +527,8 @@ fn invalid_compact_join_spill_key(expected: &str, encoded_key: &[u8]) -> Executi
 pub(in crate::exec) struct SpilledJoinBuild {
 	spill_id: u64,
 	path: PathBuf,
-	file_ops: Arc<dyn AsyncFileOps>,
-	file: FileHandle,
+	file_ops: Arc<dyn SpillFileOps>,
+	file: Arc<dyn SpillFile>,
 	key: LessSafeKey,
 	pages: Vec<JoinSpillPage>,
 	index: JoinSpillPageLocator,
@@ -593,7 +593,7 @@ impl SpilledJoinBuild {
 		build_rows: HashMap<Vec<u8>, Vec<u32>>,
 		key_plan: JoinKeyPlan,
 		task_budget: TaskBudget,
-		file_ops: Arc<dyn AsyncFileOps>,
+		file_ops: Arc<dyn SpillFileOps>,
 		spill_dir: PathBuf,
 	) -> Result<Self, ExecutionError> {
 		let spill_id = NEXT_JOIN_SPILL_ID.fetch_add(1, Ordering::SeqCst);
@@ -622,7 +622,7 @@ impl SpilledJoinBuild {
 		build_rows: HashMap<Vec<u8>, Vec<u32>>,
 		key_plan: JoinKeyPlan,
 		task_budget: TaskBudget,
-		file_ops: Arc<dyn AsyncFileOps>,
+		file_ops: Arc<dyn SpillFileOps>,
 	) -> Result<Self, ExecutionError> {
 		let spill_dir = path.parent().ok_or_else(|| ExecutionError::Kernel {
 			message: "join spill path has no parent directory".to_string(),
@@ -642,15 +642,7 @@ impl SpilledJoinBuild {
 		})?;
 		let key = LessSafeKey::new(unbound);
 		let file = file_ops
-			.open(
-				&path,
-				OpenFlags {
-					read: true,
-					write: true,
-					create_new: true,
-					..OpenFlags::default()
-				},
-			)
+			.create_new(&path)
 			.await
 			.map_err(|error| ExecutionError::Kernel {
 				message: format!("join spill open failed: {error}"),
@@ -672,8 +664,7 @@ impl SpilledJoinBuild {
 			{
 				let page_index = pages.len();
 				let page = write_join_spill_page(
-					file_ops.as_ref(),
-					&file,
+					file.as_ref(),
 					&key,
 					spill_id,
 					page_index,
@@ -707,8 +698,7 @@ impl SpilledJoinBuild {
 		if !current_entries.is_empty() {
 			let page_index = pages.len();
 			let page = write_join_spill_page(
-				file_ops.as_ref(),
-				&file,
+				file.as_ref(),
 				&key,
 				spill_id,
 				page_index,
@@ -732,12 +722,10 @@ impl SpilledJoinBuild {
 			next_offset = next_offset.saturating_add(page.ciphertext_len as u64);
 			pages.push(page);
 		}
-		file_ops
-			.set_len(&file, next_offset)
+		file.set_len(next_offset)
 			.await
 			.map_err(|error| join_spill_io_error("set_len", error))?;
-		file_ops
-			.fdatasync(&file)
+		file.fdatasync()
 			.await
 			.map_err(|error| join_spill_io_error("fdatasync", error))?;
 
@@ -834,8 +822,7 @@ impl SpilledJoinBuild {
 				message: format!("join spill page {page_index} is missing"),
 			})?;
 		let mut ciphertext = read_plain_exact(
-			self.file_ops.as_ref(),
-			&self.file,
+			self.file.as_ref(),
 			page.offset,
 			page.ciphertext_len,
 			None,
@@ -2048,8 +2035,8 @@ impl BuildWriteLedger {
 pub(in crate::exec) struct SpilledInnerJoinBuild {
 	spill_id: u64,
 	path: PathBuf,
-	file_ops: Arc<dyn AsyncFileOps>,
-	file: FileHandle,
+	file_ops: Arc<dyn SpillFileOps>,
+	file: Arc<dyn SpillFile>,
 	key: LessSafeKey,
 	pages: Vec<JoinSpillPage>,
 	page_rows: Vec<u32>,
@@ -2153,7 +2140,7 @@ fn checked_spill_sum(values: impl IntoIterator<Item = u64>) -> Option<u64> {
 impl SpilledInnerJoinBuild {
 	pub(in crate::exec) async fn create(
 		task_budget: TaskBudget,
-		file_ops: Arc<dyn AsyncFileOps>,
+		file_ops: Arc<dyn SpillFileOps>,
 		spill_dir: PathBuf,
 	) -> Result<Self, ExecutionError> {
 		Self::create_with_resident_baseline(task_budget, file_ops, spill_dir, 0).await
@@ -2161,7 +2148,7 @@ impl SpilledInnerJoinBuild {
 
 	pub(in crate::exec) async fn create_with_resident_baseline(
 		task_budget: TaskBudget,
-		file_ops: Arc<dyn AsyncFileOps>,
+		file_ops: Arc<dyn SpillFileOps>,
 		spill_dir: PathBuf,
 		resident_baseline_bytes: u64,
 	) -> Result<Self, ExecutionError> {
@@ -2188,7 +2175,7 @@ impl SpilledInnerJoinBuild {
 		spill_id: u64,
 		path: PathBuf,
 		task_budget: TaskBudget,
-		file_ops: Arc<dyn AsyncFileOps>,
+		file_ops: Arc<dyn SpillFileOps>,
 		resident_baseline_bytes: u64,
 	) -> Result<Self, ExecutionError> {
 		let spill_dir = path.parent().ok_or_else(|| ExecutionError::Kernel {
@@ -2209,15 +2196,7 @@ impl SpilledInnerJoinBuild {
 		})?;
 		let key = LessSafeKey::new(unbound);
 		let file = file_ops
-			.open(
-				&path,
-				OpenFlags {
-					read: true,
-					write: true,
-					create_new: true,
-					..OpenFlags::default()
-				},
-			)
+			.create_new(&path)
 			.await
 			.map_err(|error| ExecutionError::Kernel {
 				message: format!("inner join batch spill open failed: {error}"),
@@ -3065,8 +3044,7 @@ impl SpilledInnerJoinBuild {
 		let plaintext = std::mem::take(&mut self.scratch_plaintext);
 		let page_started = BuildWriteLedger::begin(&ledger);
 		let (page, mut plaintext) = write_join_spill_plaintext_page_returning_buffer(
-			self.file_ops.as_ref(),
-			&self.file,
+			self.file.as_ref(),
 			&self.key,
 			self.spill_id,
 			page_index,
@@ -3676,12 +3654,12 @@ impl SpilledInnerJoinBuild {
 						.to_string(),
 			});
 		}
-		self.file_ops
-			.set_len(&self.file, self.next_offset)
+		self.file
+			.set_len(self.next_offset)
 			.await
 			.map_err(|error| join_spill_io_error("set_len", error))?;
-		self.file_ops
-			.fdatasync(&self.file)
+		self.file
+			.fdatasync()
 			.await
 			.map_err(|error| join_spill_io_error("fdatasync", error))?;
 		self.guard_resident_state(task_budget.memory.get(), SpillResidentGuardSite::Finish)
@@ -4084,8 +4062,7 @@ impl SpilledInnerJoinBuild {
 				message: format!("inner join batch spill page {page_index} is missing"),
 			})?;
 		let mut ciphertext = read_plain_exact(
-			self.file_ops.as_ref(),
-			&self.file,
+			self.file.as_ref(),
 			page.offset,
 			page.ciphertext_len,
 			self.throughput_profile.as_deref_mut(),
@@ -4456,8 +4433,8 @@ pub(super) struct SpilledExistenceRowRef {
 pub(in crate::exec) struct SpilledSemiAntiExistenceBuild {
 	spill_id: u64,
 	path: PathBuf,
-	file_ops: Arc<dyn AsyncFileOps>,
-	file: FileHandle,
+	file_ops: Arc<dyn SpillFileOps>,
+	file: Arc<dyn SpillFile>,
 	key: LessSafeKey,
 	projection: Option<SpilledSemiAntiExistenceProjection>,
 	pages: Vec<JoinSpillPage>,
@@ -4484,7 +4461,7 @@ struct SpilledSemiAntiExistenceProjection {
 impl SpilledSemiAntiExistenceBuild {
 	pub(in crate::exec) async fn create(
 		task_budget: TaskBudget,
-		file_ops: Arc<dyn AsyncFileOps>,
+		file_ops: Arc<dyn SpillFileOps>,
 		spill_dir: PathBuf,
 	) -> Result<Self, ExecutionError> {
 		let spill_id = NEXT_JOIN_SPILL_ID.fetch_add(1, Ordering::SeqCst);
@@ -4506,7 +4483,7 @@ impl SpilledSemiAntiExistenceBuild {
 		spill_id: u64,
 		path: PathBuf,
 		task_budget: TaskBudget,
-		file_ops: Arc<dyn AsyncFileOps>,
+		file_ops: Arc<dyn SpillFileOps>,
 	) -> Result<Self, ExecutionError> {
 		let spill_dir = path.parent().ok_or_else(|| ExecutionError::Kernel {
 			message: "semi/anti existence spill path has no parent directory".to_string(),
@@ -4526,15 +4503,7 @@ impl SpilledSemiAntiExistenceBuild {
 		})?;
 		let key = LessSafeKey::new(unbound);
 		let file = file_ops
-			.open(
-				&path,
-				OpenFlags {
-					read: true,
-					write: true,
-					create_new: true,
-					..OpenFlags::default()
-				},
-			)
+			.create_new(&path)
 			.await
 			.map_err(|error| ExecutionError::Kernel {
 				message: format!("semi/anti existence spill open failed: {error}"),
@@ -4747,8 +4716,7 @@ impl SpilledSemiAntiExistenceBuild {
 		let page_index = self.pages.len();
 		let plaintext = encode_record_batch_ipc(batch)?;
 		let page = write_join_spill_plaintext_page(
-			self.file_ops.as_ref(),
-			&self.file,
+			self.file.as_ref(),
 			&self.key,
 			self.spill_id,
 			page_index,
@@ -4785,12 +4753,12 @@ impl SpilledSemiAntiExistenceBuild {
 		&self,
 		task_budget: TaskBudget,
 	) -> Result<(), ExecutionError> {
-		self.file_ops
-			.set_len(&self.file, self.next_offset)
+		self.file
+			.set_len(self.next_offset)
 			.await
 			.map_err(|error| join_spill_io_error("set_len", error))?;
-		self.file_ops
-			.fdatasync(&self.file)
+		self.file
+			.fdatasync()
 			.await
 			.map_err(|error| join_spill_io_error("fdatasync", error))?;
 		self.guard_resident_state(task_budget.memory.get())
@@ -4981,8 +4949,7 @@ impl SpilledSemiAntiExistenceBuild {
 				message: format!("semi/anti existence spill page {page_index} is missing"),
 			})?;
 		let mut ciphertext = read_plain_exact(
-			self.file_ops.as_ref(),
-			&self.file,
+			self.file.as_ref(),
 			page.offset,
 			page.ciphertext_len,
 			None,
@@ -5036,8 +5003,7 @@ impl SpilledSemiAntiExistenceBuild {
 }
 
 async fn write_join_spill_page(
-	file_ops: &dyn AsyncFileOps,
-	file: &FileHandle,
+	file: &dyn SpillFile,
 	key: &LessSafeKey,
 	spill_id: u64,
 	page_index: usize,
@@ -5045,13 +5011,11 @@ async fn write_join_spill_page(
 	entries: &[(Vec<u8>, Vec<u32>)],
 ) -> Result<JoinSpillPage, ExecutionError> {
 	let plaintext = encode_join_spill_page(entries)?;
-	write_join_spill_plaintext_page(file_ops, file, key, spill_id, page_index, offset, plaintext)
-		.await
+	write_join_spill_plaintext_page(file, key, spill_id, page_index, offset, plaintext).await
 }
 
 async fn write_join_spill_plaintext_page(
-	file_ops: &dyn AsyncFileOps,
-	file: &FileHandle,
+	file: &dyn SpillFile,
 	key: &LessSafeKey,
 	spill_id: u64,
 	page_index: usize,
@@ -5059,15 +5023,14 @@ async fn write_join_spill_plaintext_page(
 	plaintext: Vec<u8>,
 ) -> Result<JoinSpillPage, ExecutionError> {
 	let (page, _) = write_join_spill_plaintext_page_returning_buffer(
-		file_ops, file, key, spill_id, page_index, offset, plaintext, None,
+		file, key, spill_id, page_index, offset, plaintext, None,
 	)
 	.await?;
 	Ok(page)
 }
 
 async fn write_join_spill_plaintext_page_returning_buffer(
-	file_ops: &dyn AsyncFileOps,
-	file: &FileHandle,
+	file: &dyn SpillFile,
 	key: &LessSafeKey,
 	spill_id: u64,
 	page_index: usize,
@@ -5091,8 +5054,7 @@ async fn write_join_spill_plaintext_page_returning_buffer(
 	let write_timer = observer
 		.map(|observer| observer.begin(GroupedChainSubLeaf::WritePhysicalWrite))
 		.transpose()?;
-	let plaintext =
-		write_plain_all_returning_buffer(file_ops, file, offset, plaintext, observer).await?;
+	let plaintext = write_plain_all_returning_buffer(file, offset, plaintext, observer).await?;
 	if let Some(observer) = observer {
 		observer.record_written_page(spill_id, page_index, ciphertext_len)?;
 	}
@@ -5110,17 +5072,15 @@ async fn write_join_spill_plaintext_page_returning_buffer(
 }
 
 async fn write_plain_all_returning_buffer(
-	file_ops: &dyn AsyncFileOps,
-	file: &FileHandle,
+	file: &dyn SpillFile,
 	offset: u64,
 	bytes: Vec<u8>,
 	observer: Option<&GroupedChainSpillObserver<'_>>,
 ) -> Result<Vec<u8>, ExecutionError> {
 	let mut written_total = 0usize;
 	while written_total < bytes.len() {
-		let written = file_ops
+		let written = file
 			.write_plain_at(
-				file,
 				offset.saturating_add(written_total as u64),
 				bytes[written_total..].to_vec(),
 			)
@@ -5144,8 +5104,7 @@ async fn write_plain_all_returning_buffer(
 }
 
 async fn read_plain_exact(
-	file_ops: &dyn AsyncFileOps,
-	file: &FileHandle,
+	file: &dyn SpillFile,
 	offset: u64,
 	len: usize,
 	mut profile: Option<&mut StreamedSpilledLeftOuterProfile>,
@@ -5158,7 +5117,7 @@ async fn read_plain_exact(
 		let chunk = if let Some(profile) = profile.as_deref_mut() {
 			let started = Instant::now();
 			let mut returned_pending = false;
-			let mut read = file_ops.read_plain_at(file, read_offset, requested);
+			let mut read = file.read_plain_at(read_offset, requested);
 			let result = std::future::poll_fn(|context| match read.as_mut().poll(context) {
 				std::task::Poll::Pending => {
 					returned_pending = true;
@@ -5171,8 +5130,7 @@ async fn read_plain_exact(
 			profile.record_file_read(requested, result.len(), started.elapsed(), returned_pending);
 			result
 		} else {
-			file_ops
-				.read_plain_at(file, read_offset, requested)
+			file.read_plain_at(read_offset, requested)
 				.await
 				.map_err(|error| join_spill_io_error("read", error))?
 		};
@@ -5447,7 +5405,6 @@ mod tests {
 	use std::io::{Error, ErrorKind};
 	use std::path::Path;
 	use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-	use wendelon::storage::{AlignedBuf, DirectoryEntry};
 
 	// -----------------------------------------------------------------------------------------
 	// ADR 601: the finish-built primitive index — its states, its pass, and its arithmetic.
@@ -5637,17 +5594,17 @@ mod tests {
 	}
 
 	struct CoalescedFaultFileOps {
-		inner: BlockingFileOps,
+		inner: StdSpillFileOps,
 		fault: CoalescedFileFault,
-		fired: AtomicBool,
+		fired: Arc<AtomicBool>,
 	}
 
 	impl CoalescedFaultFileOps {
 		fn new(fault: CoalescedFileFault) -> Self {
 			Self {
-				inner: BlockingFileOps,
+				inner: StdSpillFileOps,
 				fault,
-				fired: AtomicBool::new(false),
+				fired: Arc::new(AtomicBool::new(false)),
 			}
 		}
 
@@ -5660,96 +5617,32 @@ mod tests {
 		}
 	}
 
+	/// A file `CoalescedFaultFileOps` opened: it shares the ops object's one-shot `fired` flag.
+	struct CoalescedFaultFile {
+		inner: Arc<dyn SpillFile>,
+		fault: CoalescedFileFault,
+		fired: Arc<AtomicBool>,
+	}
+
+	impl CoalescedFaultFile {
+		fn should_fail(&self, fault: CoalescedFileFault) -> bool {
+			self.fault == fault && !self.fired.swap(true, AtomicOrdering::SeqCst)
+		}
+	}
+
 	#[async_trait::async_trait]
-	impl AsyncFileOps for CoalescedFaultFileOps {
-		async fn open(&self, path: &Path, flags: OpenFlags) -> std::io::Result<FileHandle> {
-			self.inner.open(path, flags).await
-		}
-
-		async fn read_plain_at(
-			&self,
-			handle: &FileHandle,
-			offset: u64,
-			len: usize,
-		) -> std::io::Result<Vec<u8>> {
-			self.inner.read_plain_at(handle, offset, len).await
-		}
-
-		async fn write_plain_at(
-			&self,
-			handle: &FileHandle,
-			offset: u64,
-			bytes: Vec<u8>,
-		) -> std::io::Result<usize> {
-			if self.should_fail(CoalescedFileFault::Write) {
-				return Err(Error::new(ErrorKind::Other, "injected coalesced write"));
-			}
-			self.inner.write_plain_at(handle, offset, bytes).await
-		}
-
-		async fn read_at(
-			&self,
-			handle: &FileHandle,
-			offset: u64,
-			buf: AlignedBuf,
-		) -> std::io::Result<(usize, AlignedBuf)> {
-			self.inner.read_at(handle, offset, buf).await
-		}
-
-		async fn write_at(
-			&self,
-			handle: &FileHandle,
-			offset: u64,
-			buf: AlignedBuf,
-		) -> std::io::Result<(usize, AlignedBuf)> {
-			self.inner.write_at(handle, offset, buf).await
-		}
-
-		async fn fsync(&self, handle: &FileHandle) -> std::io::Result<()> {
-			self.inner.fsync(handle).await
-		}
-
-		async fn fdatasync(&self, handle: &FileHandle) -> std::io::Result<()> {
-			if self.should_fail(CoalescedFileFault::Finish) {
-				return Err(Error::new(ErrorKind::Other, "injected coalesced finish"));
-			}
-			self.inner.fdatasync(handle).await
-		}
-
-		async fn read_all(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-			self.inner.read_all(path).await
-		}
-
-		async fn write_all(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-			self.inner.write_all(path, bytes).await
-		}
-
-		async fn file_len(&self, path: &Path) -> std::io::Result<Option<u64>> {
-			self.inner.file_len(path).await
-		}
-
-		async fn set_len(&self, handle: &FileHandle, len: u64) -> std::io::Result<()> {
-			self.inner.set_len(handle, len).await
+	impl SpillFileOps for CoalescedFaultFileOps {
+		async fn create_new(&self, path: &Path) -> std::io::Result<Arc<dyn SpillFile>> {
+			let inner = self.inner.create_new(path).await?;
+			Ok(Arc::new(CoalescedFaultFile {
+				inner,
+				fault: self.fault,
+				fired: Arc::clone(&self.fired),
+			}))
 		}
 
 		async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
 			self.inner.create_dir_all(path).await
-		}
-
-		async fn read_dir(&self, path: &Path) -> std::io::Result<Vec<DirectoryEntry>> {
-			self.inner.read_dir(path).await
-		}
-
-		async fn fsync_dir(&self, path: &Path) -> std::io::Result<()> {
-			self.inner.fsync_dir(path).await
-		}
-
-		async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-			self.inner.rename(from, to).await
-		}
-
-		async fn link_no_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-			self.inner.link_no_replace(from, to).await
 		}
 
 		async fn unlink(&self, path: &Path) -> std::io::Result<()> {
@@ -5757,6 +5650,31 @@ mod tests {
 				return Err(Error::new(ErrorKind::Other, "injected coalesced cleanup"));
 			}
 			self.inner.unlink(path).await
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl SpillFile for CoalescedFaultFile {
+		async fn read_plain_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+			self.inner.read_plain_at(offset, len).await
+		}
+
+		async fn write_plain_at(&self, offset: u64, bytes: Vec<u8>) -> std::io::Result<usize> {
+			if self.should_fail(CoalescedFileFault::Write) {
+				return Err(Error::new(ErrorKind::Other, "injected coalesced write"));
+			}
+			self.inner.write_plain_at(offset, bytes).await
+		}
+
+		async fn set_len(&self, len: u64) -> std::io::Result<()> {
+			self.inner.set_len(len).await
+		}
+
+		async fn fdatasync(&self) -> std::io::Result<()> {
+			if self.should_fail(CoalescedFileFault::Finish) {
+				return Err(Error::new(ErrorKind::Other, "injected coalesced finish"));
+			}
+			self.inner.fdatasync().await
 		}
 	}
 
@@ -5865,7 +5783,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir(label);
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create coalesced spill");
 		for batch in batches {
@@ -5916,7 +5834,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir(label);
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create projected coalesced spill");
 		for batch in batches {
@@ -6216,7 +6134,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("coalesced_mode_change");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create mode-change spill");
 		let batch = batch_with_keys(&[1, 2, 3, 4]);
@@ -6251,7 +6169,7 @@ mod tests {
 		let tight_budget = test_task_budget_with_memory(1);
 		let mut tight = SpilledInnerJoinBuild::create(
 			tight_budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			tight_dir.clone(),
 		)
 		.await
@@ -6282,7 +6200,7 @@ mod tests {
 		let budget = test_task_budget();
 		let empty_dir = test_spill_dir("coalesced_empty_build");
 		let mut empty =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), empty_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), empty_dir.clone())
 				.await
 				.expect("create empty spill");
 		empty.finish(budget).await.expect("finish empty spill");
@@ -6434,7 +6352,7 @@ mod tests {
 
 		let insert_dir = test_spill_dir("coalesced_insert_failure");
 		let mut insert_build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), insert_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), insert_dir.clone())
 				.await
 				.expect("create insert-failure spill");
 		insert_build.fail_candidate_index_insert_at = Some(1);
@@ -6703,7 +6621,7 @@ mod tests {
 			rows.clone(),
 			JoinKeyPlan::Int64,
 			budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			compact_dir.clone(),
 		)
 		.await
@@ -6712,7 +6630,7 @@ mod tests {
 			rows,
 			JoinKeyPlan::Generic,
 			budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			legacy_dir.clone(),
 		)
 		.await
@@ -6764,7 +6682,7 @@ mod tests {
 			legacy_join_spill_rows(keys.len()),
 			JoinKeyPlan::Int64,
 			test_task_budget(),
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			spill_dir.clone(),
 		)
 		.await
@@ -6824,7 +6742,7 @@ mod tests {
 			rows.clone(),
 			JoinKeyPlan::Int64,
 			test_task_budget(),
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			row_dir.clone(),
 		)
 		.await
@@ -6833,7 +6751,7 @@ mod tests {
 			rows,
 			JoinKeyPlan::Generic,
 			test_task_budget(),
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			encoded_dir.clone(),
 		)
 		.await
@@ -6912,7 +6830,7 @@ mod tests {
 			rows.clone(),
 			JoinKeyPlan::Int64,
 			high_budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			compact_profile_dir.clone(),
 		)
 		.await
@@ -6921,7 +6839,7 @@ mod tests {
 			rows.clone(),
 			JoinKeyPlan::Generic,
 			high_budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			legacy_profile_dir.clone(),
 		)
 		.await
@@ -6951,7 +6869,7 @@ mod tests {
 			rows.clone(),
 			JoinKeyPlan::Int64,
 			low_budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			compact_dir.clone(),
 		)
 		.await
@@ -6960,7 +6878,7 @@ mod tests {
 			rows,
 			JoinKeyPlan::Generic,
 			low_budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			legacy_dir.clone(),
 		)
 		.await
@@ -6983,7 +6901,7 @@ mod tests {
 			legacy_join_spill_rows(200),
 			JoinKeyPlan::Int64,
 			compact_guard_budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			compact_guard_dir.clone(),
 		)
 		.await
@@ -7030,7 +6948,7 @@ mod tests {
 			false,
 			test_task_budget_with_memory(80_000),
 			JoinTiming::disabled(None),
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			spill_dir.clone(),
 		)
 		.await
@@ -7049,7 +6967,7 @@ mod tests {
 			rows,
 			JoinKeyPlan::Int64,
 			test_task_budget(),
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			spill_dir.clone(),
 		)
 		.await
@@ -7067,7 +6985,7 @@ mod tests {
 			legacy_join_spill_rows(1),
 			JoinKeyPlan::Int64,
 			test_task_budget(),
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			probe_dir.clone(),
 		)
 		.await
@@ -7394,7 +7312,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("unindexed_page_coalescing");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let keys = [ColumnOrdinal(0)];
@@ -7451,7 +7369,7 @@ mod tests {
 		let partial = batch_with_keys(&[7, 8, 9]);
 
 		let mut partition =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		partition
@@ -7493,7 +7411,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("inner_scratch_reuse");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let keys = [ColumnOrdinal(0)];
@@ -7576,7 +7494,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("combined_rebuild_pin");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let values = (0..(CROSS_JOIN_OUTPUT_CHUNK_ROWS + 17))
@@ -7637,7 +7555,7 @@ mod tests {
 		let spill_dir = test_spill_dir("decoded_pin_admitted");
 		let profile_path = spill_dir.with_extension("profile.json");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let values = (0..(CROSS_JOIN_OUTPUT_CHUNK_ROWS + 17))
@@ -7700,7 +7618,7 @@ mod tests {
 		let spill_dir = test_spill_dir("decoded_pin_preflight_reject");
 		let profile_path = spill_dir.with_extension("profile.json");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let expected = batch_with_keys(&[1, 2, 3, 4]);
@@ -7752,7 +7670,7 @@ mod tests {
 		let spill_dir = test_spill_dir("decoded_pin_mid_decode_reject");
 		let profile_path = spill_dir.with_extension("profile.json");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let expected = batch_with_keys(&[1, 2, 3, 4]);
@@ -7811,7 +7729,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("inner_decoded_cache");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let keys = [ColumnOrdinal(0)];
@@ -7861,7 +7779,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("resident_cache_bypass");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let batch = batch_with_keys(&[1, 2, 3, 4]);
@@ -7897,7 +7815,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("inner_refs");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		build.use_compact_resident_index();
@@ -8013,7 +7931,7 @@ mod tests {
 				let spill_dir = test_spill_dir("adr602_forms");
 				let mut build = SpilledInnerJoinBuild::create(
 					budget,
-					Arc::new(BlockingFileOps),
+					Arc::new(StdSpillFileOps),
 					spill_dir.clone(),
 				)
 				.await
@@ -8101,7 +8019,7 @@ mod tests {
 		// The legacy index: `Inline` refused, the form left `Collected`, lookups as before.
 		let spill_dir = test_spill_dir("adr602_legacy");
 		let mut legacy =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		assert!(legacy.use_lookup_form(SpilledLookupForm::Inline).is_err());
@@ -8140,7 +8058,7 @@ mod tests {
 		// still the cloned `Vec`.
 		let spill_dir = test_spill_dir("adr602_compact_hash");
 		let mut hashed =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		hashed.use_compact_resident_index();
@@ -8211,11 +8129,11 @@ mod tests {
 		let keys = [ColumnOrdinal(0)];
 		for partition_keys in [vec![1, 2, 2], vec![3, 4, 4]] {
 			let mut primitive =
-				SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+				SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 					.await
 					.expect("create primitive partition spill");
 			let mut legacy =
-				SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+				SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 					.await
 					.expect("create legacy partition spill");
 			let batch = batch_with_keys(&partition_keys);
@@ -8274,7 +8192,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("inner_hash_fence");
 		let mut generic =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create generic inner spill");
 		let keys = [ColumnOrdinal(0)];
@@ -8306,7 +8224,7 @@ mod tests {
 
 		let spill_dir = test_spill_dir("inner_null_safe_hash_fence");
 		let mut null_safe =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create null-safe inner spill");
 		let null_safe_batch = nullable_batch_with_keys(&[Some(1), None, Some(2)]);
@@ -8365,7 +8283,7 @@ mod tests {
 		let spill_dir = test_spill_dir("primitive_rebuild_guard");
 		let mut build = SpilledInnerJoinBuild::create(
 			write_budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			spill_dir.clone(),
 		)
 		.await
@@ -8412,7 +8330,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("inner_hash_override");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let keys = [ColumnOrdinal(0)];
@@ -8453,7 +8371,7 @@ mod tests {
 		let budget = test_task_budget();
 		let spill_dir = test_spill_dir("inner_compact_rescue_guard");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		let keys = [ColumnOrdinal(0)];
@@ -8534,7 +8452,7 @@ mod tests {
 		let spill_dir = test_spill_dir("existence_membership");
 		let mut build = SpilledSemiAntiExistenceBuild::create(
 			budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			spill_dir.clone(),
 		)
 		.await
@@ -8577,7 +8495,7 @@ mod tests {
 		let spill_dir = test_spill_dir("existence_payload");
 		let mut build = SpilledSemiAntiExistenceBuild::create(
 			budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			spill_dir.clone(),
 		)
 		.await
@@ -8625,7 +8543,7 @@ mod tests {
 		let budget = test_task_budget();
 		let inner_dir = test_spill_dir("inner_guard");
 		let mut inner =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), inner_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), inner_dir.clone())
 				.await
 				.expect("create inner spill");
 		inner
@@ -8659,7 +8577,7 @@ mod tests {
 		let existence_dir = test_spill_dir("existence_guard");
 		let mut existence = SpilledSemiAntiExistenceBuild::create(
 			budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			existence_dir.clone(),
 		)
 		.await
@@ -8701,7 +8619,7 @@ mod tests {
 		let cap = join_spill_retained_footprint_memory_cap(memory_cap);
 		let spill_dir = test_spill_dir("inner_guard_detail");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 		build.resident_index_bytes = cap;
@@ -8747,7 +8665,7 @@ mod tests {
 		let spill_dir = test_spill_dir("inner_guard_baseline");
 		let mut build = SpilledInnerJoinBuild::create_with_resident_baseline(
 			budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			spill_dir.clone(),
 			baseline,
 		)
@@ -8791,7 +8709,7 @@ mod tests {
 		let cap = join_spill_retained_footprint_memory_cap(memory_cap);
 		let spill_dir = test_spill_dir("inner_guard_sheds_writer");
 		let mut build =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("create inner spill");
 
@@ -8820,7 +8738,7 @@ mod tests {
 		let budget = test_task_budget();
 		let inner_dir = test_spill_dir("inner_fresh");
 		let mut first_inner =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), inner_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), inner_dir.clone())
 				.await
 				.expect("create first inner spill");
 		first_inner
@@ -8836,7 +8754,7 @@ mod tests {
 		assert!(first_inner.resident_index_bytes() > 0);
 		first_inner.cleanup().await;
 		let second_inner =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), inner_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), inner_dir.clone())
 				.await
 				.expect("create second inner spill");
 		assert_eq!(second_inner.resident_index_bytes(), 0);
@@ -8850,7 +8768,7 @@ mod tests {
 		let existence_dir = test_spill_dir("existence_fresh");
 		let mut first_existence = SpilledSemiAntiExistenceBuild::create(
 			budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			existence_dir.clone(),
 		)
 		.await
@@ -8867,7 +8785,7 @@ mod tests {
 		first_existence.cleanup().await;
 		let second_existence = SpilledSemiAntiExistenceBuild::create(
 			budget,
-			Arc::new(BlockingFileOps),
+			Arc::new(StdSpillFileOps),
 			existence_dir.clone(),
 		)
 		.await

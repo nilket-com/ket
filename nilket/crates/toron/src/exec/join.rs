@@ -727,7 +727,7 @@ pub(super) async fn execute_hash_join(
 
 	join_runtime_observation_mode: JoinRuntimeObservationMode,
 
-	spill_file_ops: Arc<dyn AsyncFileOps>,
+	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
@@ -1114,7 +1114,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 
 	join_runtime_observation_mode: JoinRuntimeObservationMode,
 
-	spill_file_ops: Arc<dyn AsyncFileOps>,
+	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
 ) -> Result<(), ExecutionError> {

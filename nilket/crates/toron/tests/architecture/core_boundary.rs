@@ -837,29 +837,36 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		)],
 	);
 
-	// A test-gated import moved out of its gate becomes a production crossing.
-	let gated = Tree::new(real.clone());
-	let test_row = listed
-		.iter()
-		.find(|row| {
-			row.kind == "test"
-				&& !gated.test_files.contains(&row.file)
-				&& !listed.contains(&Crossing {
-					kind: "prod",
-					..(*row).clone()
-				})
-		})
-		.expect("a listed test crossing in a production file");
+	// A test-gated import is a test crossing; moved out of its gate it becomes a production crossing.
+	// ADR 0762: no test row is left to borrow, so the control writes its own, in a fixed file.
+	let gated_file = "exec/join/spill.rs";
+	let gated_import = "use wendelon::storage::AlignedBuf;";
+	let gate = "#[cfg(test)]\nmod tests {\n";
+	assert_eq!(
+		real[gated_file].matches(gate).count(),
+		1,
+		"one test gate in {gated_file}"
+	);
 	assert_adds(
-		"a #[cfg(test)] import moved out of its gate",
-		altered(&test_row.file, &|text| {
-			format!("use {};\n{text}", test_row.path)
+		"an added #[cfg(test)] import",
+		altered(gated_file, &|text| {
+			text.replacen(gate, &format!("{gate}{gated_import}\n"), 1)
 		}),
 		vec![crossing(
-			&test_row.file,
+			gated_file,
+			"test",
+			"extern:wendelon",
+			"wendelon::storage::AlignedBuf",
+		)],
+	);
+	assert_adds(
+		"a #[cfg(test)] import moved out of its gate",
+		altered(gated_file, &|text| format!("{gated_import}\n{text}")),
+		vec![crossing(
+			gated_file,
 			"prod",
-			&test_row.target,
-			&test_row.path,
+			"extern:wendelon",
+			"wendelon::storage::AlignedBuf",
 		)],
 	);
 

@@ -22,8 +22,8 @@ fn legacy_join_spill_dir() -> PathBuf {
 mod tests {
 	use super::*;
 	use crate::exec::ExecutionContext;
+	use crate::exec::StdSpillFileOps;
 	use std::sync::Arc;
-	use wendelon::storage::BlockingFileOps;
 
 	#[test]
 	fn non_empty_environment_path_overrides_legacy_default() {
@@ -64,7 +64,7 @@ mod tests {
 		let mut context = ExecutionContext::local_test();
 		context.join_spill_dir = configured;
 
-		let context = context.with_join_spill_store(Arc::new(BlockingFileOps), builder.clone());
+		let context = context.with_join_spill_store(Arc::new(StdSpillFileOps), builder.clone());
 		assert_eq!(context.join_spill_dir, builder);
 	}
 }

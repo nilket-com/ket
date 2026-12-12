@@ -23,7 +23,7 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 
 	telemetry: JoinTiming,
 
-	spill_file_ops: Arc<dyn AsyncFileOps>,
+	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
@@ -195,7 +195,7 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 
 	telemetry: JoinTiming,
 
-	spill_file_ops: Arc<dyn AsyncFileOps>,
+	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
 ) -> Result<u64, ExecutionError> {
@@ -372,7 +372,7 @@ pub(in crate::exec) async fn visit_spilled_hash_join_filtered_chunks<F>(
 
 	telemetry: JoinTiming,
 
-	spill_file_ops: Arc<dyn AsyncFileOps>,
+	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
 

@@ -33,7 +33,7 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_left_semi_join(
 
 	join_runtime_observation_mode: JoinRuntimeObservationMode,
 
-	spill_file_ops: Arc<dyn AsyncFileOps>,
+	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
 ) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
@@ -277,7 +277,7 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 
 	join_runtime_observation_mode: JoinRuntimeObservationMode,
 
-	spill_file_ops: Arc<dyn AsyncFileOps>,
+	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
 ) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
@@ -835,7 +835,7 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_inner_join(
 
 	join_runtime_observation_mode: JoinRuntimeObservationMode,
 
-	spill_file_ops: Arc<dyn AsyncFileOps>,
+	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
 ) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
@@ -965,7 +965,7 @@ pub(in crate::exec) async fn try_create_streamed_spilled_inner_build(
 
 	task_budget: TaskBudget,
 
-	spill_file_ops: Arc<dyn AsyncFileOps>,
+	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
 ) -> Result<Option<(SpilledInnerJoinBuild, JoinKeyPlan)>, ExecutionError> {

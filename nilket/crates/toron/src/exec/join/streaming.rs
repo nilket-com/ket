@@ -27890,17 +27890,17 @@ mod tests {
 	}
 
 	struct CountingFileOps {
-		inner: BlockingFileOps,
+		inner: StdSpillFileOps,
 
-		read_plain_calls: std::sync::atomic::AtomicU64,
+		read_plain_calls: Arc<std::sync::atomic::AtomicU64>,
 	}
 
 	impl CountingFileOps {
 		fn new() -> Self {
 			Self {
-				inner: BlockingFileOps,
+				inner: StdSpillFileOps,
 
-				read_plain_calls: std::sync::atomic::AtomicU64::new(0),
+				read_plain_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
 			}
 		}
 
@@ -28173,129 +28173,50 @@ mod tests {
 	}
 
 	#[async_trait::async_trait]
-
-	impl AsyncFileOps for CountingFileOps {
-		async fn open(
-			&self,
-
-			path: &std::path::Path,
-
-			flags: OpenFlags,
-		) -> std::io::Result<FileHandle> {
-			self.inner.open(path, flags).await
-		}
-
-		async fn read_plain_at(
-			&self,
-
-			handle: &FileHandle,
-
-			offset: u64,
-
-			len: usize,
-		) -> std::io::Result<Vec<u8>> {
-			self.read_plain_calls
-				.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-			self.inner.read_plain_at(handle, offset, len).await
-		}
-
-		async fn write_plain_at(
-			&self,
-
-			handle: &FileHandle,
-
-			offset: u64,
-
-			bytes: Vec<u8>,
-		) -> std::io::Result<usize> {
-			self.inner.write_plain_at(handle, offset, bytes).await
-		}
-
-		async fn read_at(
-			&self,
-
-			handle: &FileHandle,
-
-			offset: u64,
-
-			buf: wendelon::storage::AlignedBuf,
-		) -> std::io::Result<(usize, wendelon::storage::AlignedBuf)> {
-			self.inner.read_at(handle, offset, buf).await
-		}
-
-		async fn write_at(
-			&self,
-
-			handle: &FileHandle,
-
-			offset: u64,
-
-			buf: wendelon::storage::AlignedBuf,
-		) -> std::io::Result<(usize, wendelon::storage::AlignedBuf)> {
-			self.inner.write_at(handle, offset, buf).await
-		}
-
-		async fn fsync(&self, handle: &FileHandle) -> std::io::Result<()> {
-			self.inner.fsync(handle).await
-		}
-
-		async fn fdatasync(&self, handle: &FileHandle) -> std::io::Result<()> {
-			self.inner.fdatasync(handle).await
-		}
-
-		async fn read_all(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-			self.inner.read_all(path).await
-		}
-
-		async fn write_all(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-			self.inner.write_all(path, bytes).await
-		}
-
-		async fn file_len(&self, path: &std::path::Path) -> std::io::Result<Option<u64>> {
-			self.inner.file_len(path).await
-		}
-
-		async fn set_len(&self, handle: &FileHandle, len: u64) -> std::io::Result<()> {
-			self.inner.set_len(handle, len).await
+	impl SpillFileOps for CountingFileOps {
+		async fn create_new(&self, path: &std::path::Path) -> std::io::Result<Arc<dyn SpillFile>> {
+			let inner = self.inner.create_new(path).await?;
+			Ok(Arc::new(CountingFile {
+				inner,
+				read_plain_calls: Arc::clone(&self.read_plain_calls),
+			}))
 		}
 
 		async fn create_dir_all(&self, path: &std::path::Path) -> std::io::Result<()> {
 			self.inner.create_dir_all(path).await
 		}
 
-		async fn read_dir(
-			&self,
-
-			path: &std::path::Path,
-		) -> std::io::Result<Vec<wendelon::storage::DirectoryEntry>> {
-			self.inner.read_dir(path).await
-		}
-
-		async fn fsync_dir(&self, path: &std::path::Path) -> std::io::Result<()> {
-			self.inner.fsync_dir(path).await
-		}
-
-		async fn rename(
-			&self,
-
-			from: &std::path::Path,
-
-			to: &std::path::Path,
-		) -> std::io::Result<()> {
-			self.inner.rename(from, to).await
-		}
-
-		async fn link_no_replace(
-			&self,
-			from: &std::path::Path,
-			to: &std::path::Path,
-		) -> std::io::Result<()> {
-			self.inner.link_no_replace(from, to).await
-		}
-
 		async fn unlink(&self, path: &std::path::Path) -> std::io::Result<()> {
 			self.inner.unlink(path).await
+		}
+	}
+
+	/// A file `CountingFileOps` opened: its reads count on the ops object's counter.
+	struct CountingFile {
+		inner: Arc<dyn SpillFile>,
+
+		read_plain_calls: Arc<std::sync::atomic::AtomicU64>,
+	}
+
+	#[async_trait::async_trait]
+	impl SpillFile for CountingFile {
+		async fn read_plain_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+			self.read_plain_calls
+				.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+			self.inner.read_plain_at(offset, len).await
+		}
+
+		async fn write_plain_at(&self, offset: u64, bytes: Vec<u8>) -> std::io::Result<usize> {
+			self.inner.write_plain_at(offset, bytes).await
+		}
+
+		async fn set_len(&self, len: u64) -> std::io::Result<()> {
+			self.inner.set_len(len).await
+		}
+
+		async fn fdatasync(&self) -> std::io::Result<()> {
+			self.inner.fdatasync().await
 		}
 	}
 
@@ -28551,7 +28472,7 @@ mod tests {
 			storage,
 			ExecutionContext::local_test()
 				.with_task_budget(high_test_budget())
-				.with_join_spill_store(Arc::new(BlockingFileOps), spill_dir.clone()),
+				.with_join_spill_store(Arc::new(StdSpillFileOps), spill_dir.clone()),
 		);
 
 		let supplier = exchange_plan(
@@ -28967,7 +28888,7 @@ mod tests {
 			storage,
 			ExecutionContext::local_test()
 				.with_task_budget(budget)
-				.with_join_spill_store(Arc::new(BlockingFileOps), spill_dir),
+				.with_join_spill_store(Arc::new(StdSpillFileOps), spill_dir),
 		);
 
 		let customer = exchange_plan(
@@ -30419,7 +30340,7 @@ mod tests {
 			}),
 			ExecutionContext::local_test()
 				.with_task_budget(budget)
-				.with_join_spill_store(Arc::new(BlockingFileOps), spill_dir.clone()),
+				.with_join_spill_store(Arc::new(StdSpillFileOps), spill_dir.clone()),
 		);
 
 		let result = executor
@@ -30940,12 +30861,12 @@ mod tests {
 		]));
 
 		let mut small =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("small spill");
 
 		let mut large =
-			SpilledInnerJoinBuild::create(budget, Arc::new(BlockingFileOps), spill_dir.clone())
+			SpilledInnerJoinBuild::create(budget, Arc::new(StdSpillFileOps), spill_dir.clone())
 				.await
 				.expect("large spill");
 

@@ -1033,6 +1033,8 @@ pub(crate) fn adr119_consumer_readiness_uses_running_not_advertisement() {
 
 #[test]
 pub(crate) fn g19_join_hash_spill_uses_m10_async_file_ops() {
+	// ADR 0762: the spill's file IO is core's SpillFileOps and SpillFile (exec/spill_io.rs), no longer
+	// Wendelon's AsyncFileOps. StdSpillFileOps' std calls are in spill_io.rs, outside the slice.
 	let source = exec_source();
 	let spill = source
 		.split("struct SpilledJoinBuild")
@@ -1040,13 +1042,25 @@ pub(crate) fn g19_join_hash_spill_uses_m10_async_file_ops() {
 		.and_then(|rest| rest.split("fn encode_join_spill_page").next())
 		.expect("SpilledJoinBuild block");
 
-	assert!(source.contains("use wendelon::storage::{AsyncFileOps"));
-	assert!(spill.contains("Arc<dyn AsyncFileOps>"));
-	assert!(spill.contains(".open("));
-	assert!(spill.contains(".write_plain_at("));
-	assert!(spill.contains(".read_plain_at("));
-	assert!(spill.contains(".fdatasync("));
-	assert!(spill.contains(".unlink("));
+	assert!(source.contains("mod spill_io;"));
+	assert!(source.contains("pub trait SpillFileOps: Send + Sync"));
+	assert!(source.contains("pub trait SpillFile: Send + Sync"));
+	for needle in [
+		"Arc<dyn SpillFileOps>",
+		"file: Arc<dyn SpillFile>,",
+		".create_new(",
+		".write_plain_at(",
+		".read_plain_at(",
+		".set_len(",
+		".fdatasync(",
+		".create_dir_all(",
+		".unlink(",
+	] {
+		assert!(
+			spill.contains(needle),
+			"join hash spill no longer calls {needle}"
+		);
+	}
 	for forbidden in [
 		"std::fs::remove_file",
 		"OpenOptions::new",
@@ -1056,7 +1070,7 @@ pub(crate) fn g19_join_hash_spill_uses_m10_async_file_ops() {
 	] {
 		assert!(
 			!spill.contains(forbidden),
-			"join hash spill bypasses AsyncFileOps with {forbidden}"
+			"join hash spill bypasses SpillFileOps with {forbidden}"
 		);
 	}
 }

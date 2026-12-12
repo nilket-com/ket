@@ -4976,7 +4976,7 @@ fn tpch_execution_context_with_budget(
 	ExecutionContext::local_test()
 		.with_task_telemetry(task_telemetry)
 		.with_join_spill_store(
-			Arc::new(wendelon::storage::BlockingFileOps),
+			Arc::new(toron::exec::StdSpillFileOps),
 			PathBuf::from(CACHE_ROOT).join("join_spill"),
 		)
 		.with_task_budget(TaskBudget::from_query_budget(budget))

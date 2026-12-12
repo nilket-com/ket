@@ -52,6 +52,7 @@ use nilket_primitives::schema::{
 	SchemaEvolutionPolicy, TableObjectId, TableSchemaDescriptor,
 };
 use nilket_primitives::storage::sketch::KllSketch;
+pub use spill_io::{SpillFile, SpillFileOps, StdSpillFileOps};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -62,7 +63,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use twox_hash::XxHash3_64;
-use wendelon::storage::{AsyncFileOps, BlockingFileOps, FileHandle, OpenFlags};
 
 /// ADR 255: the safety cap on recursive-CTE fixpoint iterations. Termination is normally delta-empty
 /// (the recursive term self-limits via its `WHERE`); this is the hard net so an unbounded recursion
@@ -114,6 +114,7 @@ mod exchange;
 mod expr;
 mod input_processing;
 mod join;
+mod spill_io;
 
 /// ADR 554 follow-on and ADR 580: the THREE opt-in join diagnostics — the selection locality probe
 /// and the slice/`take` equivalence check — re-exported with their env names and the
@@ -184,7 +185,7 @@ pub struct ExecutionContext {
 	/// storage scan this execution issues. None means no total wall-clock cap.
 	pub deadline: Option<std::time::Instant>,
 	pub partition_parallelism: usize,
-	join_spill_file_ops: Arc<dyn AsyncFileOps>,
+	join_spill_file_ops: Arc<dyn SpillFileOps>,
 	join_spill_dir: PathBuf,
 }
 
@@ -262,7 +263,7 @@ impl ExecutionContext {
 			downstream_cancellation: None,
 			deadline: None,
 			partition_parallelism: default_partition_parallelism(),
-			join_spill_file_ops: Arc::new(BlockingFileOps),
+			join_spill_file_ops: Arc::new(StdSpillFileOps),
 			join_spill_dir: crate::exec::join::default_join_spill_dir(),
 		}
 	}
@@ -330,7 +331,7 @@ impl ExecutionContext {
 
 	pub fn with_join_spill_store(
 		mut self,
-		file_ops: Arc<dyn AsyncFileOps>,
+		file_ops: Arc<dyn SpillFileOps>,
 		spill_dir: PathBuf,
 	) -> Self {
 		self.join_spill_file_ops = file_ops;

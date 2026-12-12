@@ -10,15 +10,6 @@ catalog.rs	prod	wendelon_catalog.rs	crate::wendelon_catalog::FinalizedDropComple
 catalog.rs	prod	wendelon_catalog.rs	crate::wendelon_catalog::PD_CTAS_RENEW_EVERY
 catalog.rs	prod	wendelon_catalog.rs	crate::wendelon_catalog::WendelonCatalog
 catalog.rs	prod	wendelon_catalog.rs	crate::wendelon_catalog::WendelonDescriptorRegistry
-exec.rs	prod	extern:wendelon	wendelon::storage::AsyncFileOps
-exec.rs	prod	extern:wendelon	wendelon::storage::BlockingFileOps
-exec.rs	prod	extern:wendelon	wendelon::storage::FileHandle
-exec.rs	prod	extern:wendelon	wendelon::storage::OpenFlags
-exec/join/spill.rs	test	extern:wendelon	wendelon::storage::AlignedBuf
-exec/join/spill.rs	test	extern:wendelon	wendelon::storage::DirectoryEntry
-exec/join/spill_placement.rs	test	extern:wendelon	wendelon::storage::BlockingFileOps
-exec/join/streaming.rs	test	extern:wendelon	wendelon::storage::AlignedBuf
-exec/join/streaming.rs	test	extern:wendelon	wendelon::storage::DirectoryEntry
 storage.rs	prod	wendelon_storage.rs	crate::wendelon_storage::WendelonStorageAdmin
 storage.rs	prod	wendelon_storage.rs	crate::wendelon_storage::WendelonStorageDeleteRows
 storage.rs	prod	wendelon_storage.rs	crate::wendelon_storage::WendelonStorageScan
