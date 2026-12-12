@@ -956,10 +956,11 @@ pub(crate) fn error_classification_lives_in_core_error_module() {
 		std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error source");
 	let audit =
 		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read audit source");
+	// ADR 0763: the query classifiers moved with QueryError to the adapter's query_error.rs; the
+	// seven that classify core errors stay in error.rs, crate-visible for query_error.rs.
+	let query_error = std::fs::read_to_string(manifest_dir().join("src/query_error.rs"))
+		.expect("read query error source");
 	for name in [
-		"worker_task_error_class",
-		"runtime_error_class",
-		"task_failure_error_class",
 		"execution_error_class",
 		"storage_error_class",
 		"binding_error_class",
@@ -970,10 +971,33 @@ pub(crate) fn error_classification_lives_in_core_error_module() {
 	] {
 		let definition = format!("fn {name}(");
 		assert_eq!(
+			error.matches(&format!("pub(crate) fn {name}(")).count(),
+			1,
+			"error.rs defines {name} once, crate-visible"
+		);
+		assert_eq!(
 			error.matches(&definition).count(),
 			1,
 			"error.rs defines {name} once"
 		);
+		assert!(
+			!query_error.contains(&definition),
+			"query_error.rs defines {name}"
+		);
+		assert!(!audit.contains(&definition), "audit.rs defines {name}");
+	}
+	for name in [
+		"worker_task_error_class",
+		"runtime_error_class",
+		"task_failure_error_class",
+	] {
+		let definition = format!("fn {name}(");
+		assert_eq!(
+			query_error.matches(&definition).count(),
+			1,
+			"query_error.rs defines {name} once"
+		);
+		assert!(!error.contains(&definition), "error.rs defines {name}");
 		assert!(!audit.contains(&definition), "audit.rs defines {name}");
 	}
 	let error_imports = audit

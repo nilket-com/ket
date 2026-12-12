@@ -22,6 +22,7 @@ pub mod network;
 pub mod pbc;
 pub mod phase_ledger;
 pub mod planner;
+mod query_error;
 pub mod quic;
 pub mod rune_engine;
 pub mod scan_metering;

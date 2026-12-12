@@ -10,6 +10,14 @@ catalog.rs	prod	wendelon_catalog.rs	crate::wendelon_catalog::FinalizedDropComple
 catalog.rs	prod	wendelon_catalog.rs	crate::wendelon_catalog::PD_CTAS_RENEW_EVERY
 catalog.rs	prod	wendelon_catalog.rs	crate::wendelon_catalog::WendelonCatalog
 catalog.rs	prod	wendelon_catalog.rs	crate::wendelon_catalog::WendelonDescriptorRegistry
+error.rs	prod	query_error.rs	crate::query_error::QueryError
+error.rs	prod	query_error.rs	crate::query_error::distributed
+error.rs	prod	query_error.rs	crate::query_error::distributed::EstablishmentFailure
+error.rs	prod	query_error.rs	crate::query_error::distributed::PartitionMissingReason
+error.rs	prod	query_error.rs	crate::query_error::distributed::RuntimeError
+error.rs	prod	query_error.rs	crate::query_error::distributed::TaskFailureKind
+error.rs	prod	query_error.rs	crate::query_error::task_failure_error_class
+error.rs	prod	query_error.rs	crate::query_error::worker_task_error_class
 storage.rs	prod	wendelon_storage.rs	crate::wendelon_storage::WendelonStorageAdmin
 storage.rs	prod	wendelon_storage.rs	crate::wendelon_storage::WendelonStorageDeleteRows
 storage.rs	prod	wendelon_storage.rs	crate::wendelon_storage::WendelonStorageScan

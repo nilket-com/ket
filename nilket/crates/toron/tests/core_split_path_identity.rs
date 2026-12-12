@@ -3,8 +3,9 @@
 //! toron-query-id crate. ADR 0752 moved FragmentError to error.rs. ADR 0754 moved the Wendelon
 //! storage adapter to wendelon_storage.rs. ADR 0755 moved the Wendelon catalog adapter to
 //! wendelon_catalog.rs, ADR 0756 the CTAS catalog capability to ctas_catalog.rs, and ADR 0757 the error
-//! classification to error.rs. Each moved item is one item at every path it is
-//! reachable by: the same type, the same constant value, the same function item.
+//! classification to error.rs. ADR 0763 moved QueryError, its classifiers and the distributed error
+//! module to the adapter's query_error.rs, re-exported at toron::error. Each moved item is one item at
+//! every path it is reachable by: the same type, the same constant value, the same function item.
 
 use std::any::TypeId;
 
@@ -180,6 +181,30 @@ fn error_classification_is_one_function_item_at_both_paths() {
 	assert_eq!(
 		item_type_id(&toron::audit::task_failure_error_class),
 		item_type_id(&toron::error::task_failure_error_class)
+	);
+}
+
+/// ADR 0763: toron::error still names QueryError and the two public classifiers, and
+/// toron::error::distributed is still the module that defines the four distributed error types.
+#[test]
+fn query_error_items_keep_their_toron_error_paths() {
+	same_type!(
+		toron::error::RuntimeError => toron::error::distributed::RuntimeError,
+		toron::error::TaskFailureKind => toron::error::distributed::TaskFailureKind,
+		toron::error::EstablishmentFailure => toron::error::distributed::EstablishmentFailure,
+		toron::error::PartitionMissingReason => toron::error::distributed::PartitionMissingReason,
+	);
+	let worker_task: fn(&toron::error::QueryError) -> &'static str =
+		toron::error::worker_task_error_class;
+	let task_failure: fn(&toron::error::TaskFailureKind) -> &'static str =
+		toron::error::task_failure_error_class;
+	assert_eq!(
+		worker_task(&toron::error::QueryError::SchemaInstability),
+		"schema_instability"
+	);
+	assert_eq!(
+		task_failure(&toron::error::distributed::TaskFailureKind::Cancelled),
+		"cancelled"
 	);
 }
 

@@ -1,11 +1,13 @@
-pub mod distributed;
-
 use crate::distributed::identity::StageId;
 use crate::ir::{JoinKind, TableId};
 use crate::rune_engine::RuneSandboxViolation;
-pub use distributed::{
+// ADR 0763: the distributed error module, QueryError and its three classifiers belong to the
+// adapter's query_error module. These re-exports keep every public path.
+pub use crate::query_error::distributed;
+pub use crate::query_error::distributed::{
 	EstablishmentFailure, PartitionMissingReason, RuntimeError, TaskFailureKind,
 };
+pub use crate::query_error::{QueryError, task_failure_error_class, worker_task_error_class};
 
 use nilket_primitives::schema::PbcRejectCode;
 use thiserror::Error;
@@ -369,86 +371,7 @@ pub enum FragmentError {
 	},
 }
 
-#[derive(Debug, Error)]
-pub enum QueryError {
-	#[error(transparent)]
-	Fragment(#[from] FragmentError),
-	#[error(transparent)]
-	Execution(#[from] ExecutionError),
-	#[error(transparent)]
-	Storage(#[from] StorageError),
-	#[error(transparent)]
-	Binding(#[from] BindingError),
-	#[error(transparent)]
-	Catalog(#[from] CatalogError),
-	#[error(transparent)]
-	Frontend(#[from] FrontendError),
-	#[error(transparent)]
-	Wire(#[from] WireError),
-	#[error(transparent)]
-	Spill(#[from] SpillError),
-	#[error(transparent)]
-	Runtime(#[from] RuntimeError),
-	#[error("query IO error: {0}")]
-	Io(#[from] std::io::Error),
-	#[error("query arrow error: {0}")]
-	Arrow(#[from] arrow::error::ArrowError),
-	#[error("remote worker error: {message}")]
-	Remote { message: String },
-	#[error("unexpected message: expected {expected}")]
-	UnexpectedMessage { expected: &'static str },
-	#[error("schema changed repeatedly during query admission/execution")]
-	SchemaInstability,
-	#[error("internal query error: {message}")]
-	Internal { message: String },
-}
-
-pub fn worker_task_error_class(error: &QueryError) -> &'static str {
-	match error {
-		QueryError::Fragment(_) => "fragment",
-		QueryError::Execution(error) => execution_error_class(error),
-		QueryError::Storage(error) => storage_error_class(error),
-		QueryError::Binding(error) => binding_error_class(error),
-		QueryError::Catalog(error) => catalog_error_class(error),
-		QueryError::Frontend(error) => frontend_error_class(error),
-		QueryError::Wire(error) => wire_error_class(error),
-		QueryError::Spill(error) => spill_error_class(error),
-		QueryError::Runtime(error) => runtime_error_class(error),
-		QueryError::Io(_) => "io",
-		QueryError::Arrow(_) => "arrow",
-		QueryError::Remote { .. } => "remote_worker",
-		QueryError::UnexpectedMessage { .. } => "unexpected_message",
-		QueryError::SchemaInstability => "schema_instability",
-		QueryError::Internal { .. } => "internal",
-	}
-}
-
-fn runtime_error_class(error: &RuntimeError) -> &'static str {
-	match error {
-		RuntimeError::ProtocolMismatch { .. } => "protocol_mismatch",
-		RuntimeError::PartitionStoreMismatch { .. } => "partition_store_mismatch",
-		RuntimeError::TaskFailure { kind } => task_failure_error_class(kind),
-		RuntimeError::QueryLeaseIgnored { .. } => "query_lease_ignored",
-	}
-}
-
-pub fn task_failure_error_class(kind: &TaskFailureKind) -> &'static str {
-	match kind {
-		TaskFailureKind::ProtocolMismatch => "protocol_mismatch",
-		TaskFailureKind::DescriptorEvolved { .. } => "descriptor_evolved",
-		TaskFailureKind::WorkerLost { .. } => "worker_lost",
-		TaskFailureKind::TaskFailed { .. } => "task_failed",
-		TaskFailureKind::BudgetExhausted { .. } => "budget_exhausted",
-		TaskFailureKind::Cancelled => "cancelled",
-		TaskFailureKind::QueryLeaseMissing => "query_lease_missing",
-		TaskFailureKind::QueryLeaseExpired => "query_lease_expired",
-		TaskFailureKind::Internal { .. } => "internal",
-		TaskFailureKind::ProducerUnreachable { .. } => "producer_unreachable",
-		TaskFailureKind::PeerRefused { .. } => "establishment_refused",
-	}
-}
-
-fn execution_error_class(error: &ExecutionError) -> &'static str {
+pub(crate) fn execution_error_class(error: &ExecutionError) -> &'static str {
 	match error {
 		ExecutionError::Storage(error) => storage_error_class(error),
 		ExecutionError::Compute(_) => "compute",
@@ -462,7 +385,7 @@ fn execution_error_class(error: &ExecutionError) -> &'static str {
 	}
 }
 
-fn storage_error_class(error: &StorageError) -> &'static str {
+pub(crate) fn storage_error_class(error: &StorageError) -> &'static str {
 	match error {
 		StorageError::TableNotFound { .. } => "table_not_found",
 		StorageError::TableAlreadyDropped { .. } => "table_already_dropped",
@@ -488,7 +411,7 @@ fn storage_error_class(error: &StorageError) -> &'static str {
 	}
 }
 
-fn binding_error_class(error: &BindingError) -> &'static str {
+pub(crate) fn binding_error_class(error: &BindingError) -> &'static str {
 	match error {
 		BindingError::Catalog(error) => catalog_error_class(error),
 		BindingError::UnknownColumn { .. } => "unknown_column",
@@ -514,7 +437,7 @@ fn binding_error_class(error: &BindingError) -> &'static str {
 	}
 }
 
-fn catalog_error_class(error: &CatalogError) -> &'static str {
+pub(crate) fn catalog_error_class(error: &CatalogError) -> &'static str {
 	match error {
 		CatalogError::TableNotFound { .. } => "table_not_found",
 		CatalogError::SchemaNotFound { .. } => "schema_not_found",
@@ -530,7 +453,7 @@ fn catalog_error_class(error: &CatalogError) -> &'static str {
 	}
 }
 
-fn frontend_error_class(error: &FrontendError) -> &'static str {
+pub(crate) fn frontend_error_class(error: &FrontendError) -> &'static str {
 	match error {
 		FrontendError::SqlParse { .. } => "sql_parse",
 		FrontendError::RuneCompile { .. } => "rune_compile",
@@ -540,14 +463,14 @@ fn frontend_error_class(error: &FrontendError) -> &'static str {
 	}
 }
 
-fn wire_error_class(error: &WireError) -> &'static str {
+pub(crate) fn wire_error_class(error: &WireError) -> &'static str {
 	match error {
 		WireError::Decode(_) => "wire_decode",
 		WireError::FrameTooLarge { .. } => "wire_frame_too_large",
 	}
 }
 
-fn spill_error_class(error: &SpillError) -> &'static str {
+pub(crate) fn spill_error_class(error: &SpillError) -> &'static str {
 	match error {
 		SpillError::Random { .. } => "spill_random",
 		SpillError::Crypto { .. } => "spill_crypto",
