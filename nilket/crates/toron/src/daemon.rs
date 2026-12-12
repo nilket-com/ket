@@ -3730,9 +3730,9 @@ mod storage_error_sql_mapping_tests {
 			),
 			(
 				"PermissionDenied",
-				// Built in error.rs: the ADR 043 and 044 architecture rules keep the client's
-				// auth-failure variant name out of this file.
-				crate::error::test_errors::permission_denied(),
+				// Built in wendelon_storage_error/test_errors.rs: the ADR 043 and 044 architecture
+				// rules keep the client's auth-failure variant name out of this file.
+				crate::wendelon_storage_error::test_errors::permission_denied(),
 			),
 			(
 				"Unavailable",

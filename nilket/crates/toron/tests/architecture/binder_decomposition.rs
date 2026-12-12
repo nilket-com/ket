@@ -156,7 +156,7 @@ pub(crate) fn adr176_test_module_is_extracted() {
 	let tests_path = manifest.join("src/binder/tests.rs");
 
 	assert!(tests_path.exists(), "binder/tests.rs must exist");
-	assert!(root.contains("#[cfg(test)]\nmod tests;"));
+	assert!(root.contains("#[cfg(test)]\npub(crate) mod tests;"));
 	assert!(
 		!root.contains("mod tests {"),
 		"binder root must not keep inline test module"

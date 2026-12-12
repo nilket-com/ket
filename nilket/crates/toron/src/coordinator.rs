@@ -4835,6 +4835,9 @@ impl StorageDeleteRows for UnsupportedStorageDeleteRows {
 mod adr629_interleaving_tests;
 
 #[cfg(test)]
+mod binder_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 

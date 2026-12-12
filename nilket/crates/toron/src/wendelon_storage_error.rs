@@ -6,6 +6,9 @@ use wendelon_client::ClientError;
 
 use crate::error::StorageError;
 
+#[cfg(test)]
+pub(crate) mod test_errors;
+
 /// Maps a client error onto a storage error: Toron's classification policy, arm for arm in the
 /// order the former `From<ClientError> for StorageError` used. Each backend source is boxed as
 /// [`BackendError`](crate::error::BackendError), so `source()` still returns the client error.

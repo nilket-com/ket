@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::support::*;
 
 const CORE_DIRS: [&str; 4] = ["ir/", "binder/", "sql_planner/", "exec/"];
-const CORE_FILES: [&str; 25] = [
+const CORE_FILES: [&str; 26] = [
 	"ir.rs",
 	"binder.rs",
 	"sql_planner.rs",
@@ -40,6 +40,7 @@ const CORE_FILES: [&str; 25] = [
 	"distributed/identity.rs",
 	"distributed/task_telemetry.rs",
 	"distributed/downstream_cancellation.rs",
+	"fixture_file.rs",
 ];
 const FORBIDDEN_EXTERNAL: [&str; 8] = [
 	"wendelon",
@@ -602,7 +603,51 @@ fn test_module_files(files: &BTreeMap<String, String>) -> BTreeSet<String> {
 	out
 }
 
+/// lib.rs mounts the fixture support, test-only, from outside `src` (ADR 0760).
+const FIXTURE_FILE_MOUNT: &str =
+	"#[cfg(test)]\n#[path = \"../tests/support/fixture_file.rs\"]\npub(crate) mod fixture_file;\n";
+
+/// Adds the fixture support to the tree as `fixture_file.rs`, the file its module path names, after
+/// checking lib.rs mounts it exactly once as ADR 0760 binds it and no `src` file shadows it.
+fn mount_fixture_file(files: &mut BTreeMap<String, String>, text: String) -> Result<(), String> {
+	let lib = files.get("lib.rs").ok_or("no lib.rs")?;
+	if lib.matches(FIXTURE_FILE_MOUNT).count() != 1 || lib.matches("mod fixture_file").count() != 1
+	{
+		return Err("lib.rs does not mount fixture_file exactly as bound".to_owned());
+	}
+	if files
+		.keys()
+		.any(|file| file == "fixture_file.rs" || file.starts_with("fixture_file/"))
+	{
+		return Err("a src file shadows the fixture_file mount".to_owned());
+	}
+	files.insert("fixture_file.rs".to_owned(), text);
+	Ok(())
+}
+
+/// The `use` paths in a file that do not start at std, core or the file's own module.
+fn foreign_uses(text: &str) -> Vec<String> {
+	let clean = strip_comments(text);
+	let mut out = Vec::new();
+	for (_, _, tree) in use_statements(&clean) {
+		for segments in expand_use(&[], &normalize_tree(&tree)) {
+			if !matches!(segments[0].as_str(), "std" | "core" | "super" | "self") {
+				out.push(segments.join("::"));
+			}
+		}
+	}
+	out
+}
+
 fn toron_source_tree() -> BTreeMap<String, String> {
+	let mut files = src_tree();
+	let fixture = std::fs::read_to_string(manifest_dir().join("tests/support/fixture_file.rs"))
+		.expect("read the fixture support");
+	mount_fixture_file(&mut files, fixture).expect("the fixture_file mount");
+	files
+}
+
+fn src_tree() -> BTreeMap<String, String> {
 	let src = manifest_dir().join("src");
 	let mut paths = Vec::new();
 	collect_rs_files(&src, &mut paths);
@@ -832,6 +877,45 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		prod_row.row()
 	);
 
+	// ADR 0760: the fixture support is scanned as a core file; it is test-only, so its rows are test.
+	assert_adds(
+		"an added crate::coordinator import in the fixture support",
+		altered("fixture_file.rs", &|text| {
+			format!("use crate::coordinator::CoreBoundaryControl;\n{text}")
+		}),
+		vec![crossing(
+			"fixture_file.rs",
+			"test",
+			"coordinator.rs",
+			"crate::coordinator::CoreBoundaryControl",
+		)],
+	);
+	assert_adds(
+		"an inline wendelon path in the fixture support",
+		altered("fixture_file.rs", &|text| {
+			format!(
+				"{text}\nfn core_boundary_control() -> wendelon::CoreBoundaryControl {{\n\ttodo!()\n}}\n"
+			)
+		}),
+		vec![crossing(
+			"fixture_file.rs",
+			"test",
+			"extern:wendelon",
+			"wendelon::CoreBoundaryControl",
+		)],
+	);
+	let fixture = real["fixture_file.rs"].clone();
+	let mut moved_mount = src_tree();
+	let lib = moved_mount["lib.rs"].replace(
+		"\"../tests/support/fixture_file.rs\"",
+		"\"../tests/support/other_fixture_file.rs\"",
+	);
+	moved_mount.insert("lib.rs".to_owned(), lib);
+	assert!(mount_fixture_file(&mut moved_mount, fixture.clone()).is_err());
+	let mut shadowed = src_tree();
+	shadowed.insert("fixture_file.rs".to_owned(), String::new());
+	assert!(mount_fixture_file(&mut shadowed, fixture).is_err());
+
 	assert_adds(
 		"a path in a comment is not a crossing",
 		altered("exec.rs", &|text| {
@@ -840,6 +924,22 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 			)
 		}),
 		Vec::new(),
+	);
+}
+
+/// ADR 0760: the fixture support's `use` declarations name only std and its own module; a
+/// third-party import (which the core denylist alone would pass) is reported.
+#[test]
+pub(crate) fn fixture_support_uses_only_std() {
+	let files = toron_source_tree();
+	assert_eq!(
+		foreign_uses(&files["fixture_file.rs"]),
+		Vec::<String>::new()
+	);
+	let with_arrow = format!("use arrow::array::ArrayRef;\n{}", files["fixture_file.rs"]);
+	assert_eq!(
+		foreign_uses(&with_arrow),
+		vec!["arrow::array::ArrayRef".to_owned()]
 	);
 }
 

@@ -741,18 +741,3 @@ fn backup_hold_message(
 		}
 	}
 }
-
-/// Errors that other modules' tests need but cannot spell: architecture rules keep some identifiers
-/// out of those modules' source text.
-#[cfg(test)]
-pub(crate) mod test_errors {
-	use super::StorageError;
-	use wendelon_client::ClientError;
-
-	/// The permission-denied storage error, with the one client error that maps to it.
-	pub(crate) fn permission_denied() -> StorageError {
-		StorageError::PermissionDenied {
-			source: Box::new(ClientError::AuthorizationFailed),
-		}
-	}
-}

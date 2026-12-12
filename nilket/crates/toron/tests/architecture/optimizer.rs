@@ -993,9 +993,25 @@ pub(crate) fn adr138_estimate_over_counts_encoded_payload_unit() {
 	let estimator = source_block(&binder, "fn estimate_materialized_byte_size");
 	let per_row = source_block(&binder, "fn per_row_estimate_bytes");
 
-	assert!(binder.contains("estimated_size_over_counts_encoded_payload"));
-	assert!(binder.contains("encode_record_batch"));
-	assert!(binder.contains("representative_estimate_batches"));
+	// ADR 0760: the test that injects the real IPC encoder lives with the adapter.
+	let adapter_tests =
+		std::fs::read_to_string(manifest_dir().join("src/coordinator/binder_tests.rs"))
+			.expect("read the binder adapter tests");
+	let adapter_test = source_block(
+		&adapter_tests,
+		"fn estimated_size_over_counts_encoded_payload",
+	);
+	assert!(adapter_tests.contains("ADR 138"));
+	assert!(adapter_test.contains("assert_estimates_cover_encoded_payload("));
+	assert!(adapter_test.contains("encode_record_batch(batch)"));
+	assert!(!binder.contains("encode_record_batch"));
+	let shared_check = source_block(
+		&binder,
+		"pub(crate) fn assert_estimates_cover_encoded_payload",
+	);
+	assert!(shared_check.contains("representative_estimate_batches(rows)"));
+	assert!(shared_check.contains("estimate_materialized_byte_size("));
+	assert!(shared_check.contains("estimate.get() >= u64::try_from(encoded)"));
 	assert!(estimator.contains("pad_to_arrow_buffer_alignment"));
 	assert!(estimator.contains("div_ceil_u64(rows, 8)"));
 	assert!(estimator.contains("saturating_add"));

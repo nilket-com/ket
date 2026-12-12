@@ -6481,4 +6481,4 @@ fn is_pbc_eligible_type(data_type: &DataType) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

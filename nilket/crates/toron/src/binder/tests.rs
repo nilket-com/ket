@@ -3,8 +3,6 @@ use crate::catalog::{
 	DescriptorColumnNdvFact, DescriptorColumnRangeDistributionFact, DescriptorColumnRangeFact,
 	DescriptorOptimizerFacts, MockCatalog, RangeDistributionBucket, RangeFact, WendelonCatalog,
 };
-use crate::coordinator::QueryCoordinator;
-use crate::distributed::arrow_ipc::encode_record_batch;
 use crate::distributed::identity::QueryId;
 use crate::ir::{BoundBinaryOp, BoundExprNode, QueryProfileHint, ScalarValue, SessionId, TableId};
 use crate::rune_engine::{RuneEngine, RuneSandboxConfig};
@@ -7712,8 +7710,10 @@ async fn and_filter_uses_single_equality_not_independence_product() {
 	assert_ne!(scoped.facts.estimated_row_count, Some(RowCount::new(1)));
 }
 
-#[test]
-fn estimated_size_over_counts_encoded_payload() {
+/// ADR 138: the estimate for each representative batch covers its encoded IPC length. ADR 0760:
+/// the encoder is the adapter's, so the adapter test (coordinator/binder_tests.rs) injects it and
+/// the estimate stays private to the binder.
+pub(crate) fn assert_estimates_cover_encoded_payload(encoded_len: impl Fn(&RecordBatch) -> usize) {
 	for rows in [1_usize, 8, 1_000] {
 		for batch in representative_estimate_batches(rows) {
 			let estimate = estimate_materialized_byte_size(
@@ -7721,11 +7721,10 @@ fn estimated_size_over_counts_encoded_payload() {
 				batch.schema().as_ref(),
 			)
 			.expect("representative schema is estimate-supported");
-			let encoded = encode_record_batch(&batch).expect("representative batch encodes to IPC");
+			let encoded = encoded_len(&batch);
 			assert!(
-				estimate.get() >= u64::try_from(encoded.len()).expect("encoded length fits u64"),
-				"estimate {estimate:?} under-counted encoded IPC bytes {} for schema {:?} rows {rows}",
-				encoded.len(),
+				estimate.get() >= u64::try_from(encoded).expect("encoded length fits u64"),
+				"estimate {estimate:?} under-counted encoded IPC bytes {encoded} for schema {:?} rows {rows}",
 				batch.schema()
 			);
 		}
@@ -15234,139 +15233,6 @@ async fn demoted_decision_dual_writes_total_and_demoted_sibling() {
 }
 
 #[tokio::test]
-async fn measured_verdicts_accrue_for_sampled_queries() {
-	let (catalog, storage) = star_order_execution_fixture().await;
-	let catalog = Arc::new(catalog);
-	let config = PlannerConfig {
-		measured_accrual_sample_rate: 1,
-		..auto_broadcast_config(1)
-	};
-
-	let (_schema, rows) = execute_star_order_query_with_coordinator(
-		catalog.clone(),
-		storage.clone(),
-		non_optimal_star_order_project_sql(),
-		config.clone(),
-	)
-	.await;
-	assert!(!rows.is_empty());
-	let verdict_rows = optimizer_runtime_verdict_rows(catalog.as_ref(), &config).await;
-	assert_eq!(
-		optimizer_runtime_verdict_count(&verdict_rows, "flat_star", "over_eager"),
-		1
-	);
-
-	let (_schema, rows) = execute_star_order_query_with_coordinator(
-		catalog.clone(),
-		storage,
-		preferred_star_order_project_sql(),
-		config.clone(),
-	)
-	.await;
-	assert!(!rows.is_empty());
-	let verdict_rows = optimizer_runtime_verdict_rows(catalog.as_ref(), &config).await;
-	assert_eq!(
-		optimizer_runtime_verdict_count(&verdict_rows, "flat_star", "vindicated"),
-		1
-	);
-}
-
-#[tokio::test]
-async fn measured_accrual_off_by_default_is_zero_overhead() {
-	let (catalog, storage) = star_order_execution_fixture().await;
-	let catalog = Arc::new(catalog);
-	let config = auto_broadcast_config(1);
-	let (expected_schema, expected_rows) = execute_star_order_query(
-		catalog.as_ref(),
-		storage.clone(),
-		non_optimal_star_order_project_sql(),
-		&config,
-	)
-	.await;
-	let (actual_schema, actual_rows) = execute_star_order_query_with_coordinator(
-		catalog.clone(),
-		storage,
-		non_optimal_star_order_project_sql(),
-		config.clone(),
-	)
-	.await;
-
-	assert_eq!(
-		schema_signature(&actual_schema),
-		schema_signature(&expected_schema)
-	);
-	assert_eq!(actual_rows, expected_rows);
-	assert!(
-		optimizer_runtime_verdict_rows(catalog.as_ref(), &config)
-			.await
-			.is_empty()
-	);
-}
-
-#[tokio::test]
-async fn sampled_query_returns_user_data_not_analyze_table() {
-	let (catalog, storage) = star_order_execution_fixture().await;
-	let catalog = Arc::new(catalog);
-	let expected_config = auto_broadcast_config(1);
-	let sampled_config = PlannerConfig {
-		measured_accrual_sample_rate: 1,
-		..auto_broadcast_config(1)
-	};
-	let (expected_schema, expected_rows) = execute_star_order_query(
-		catalog.as_ref(),
-		storage.clone(),
-		non_optimal_star_order_project_sql(),
-		&expected_config,
-	)
-	.await;
-	let (sampled_schema, sampled_rows) = execute_star_order_query_with_coordinator(
-		catalog,
-		storage,
-		non_optimal_star_order_project_sql(),
-		sampled_config,
-	)
-	.await;
-
-	assert_eq!(
-		schema_signature(&sampled_schema),
-		schema_signature(&expected_schema)
-	);
-	assert_eq!(sampled_rows, expected_rows);
-	assert_eq!(
-		field_names(&sampled_schema),
-		vec!["id", "id", "id", "id"],
-		"sampled query must return user rows, not optimizer analyze rows"
-	);
-}
-
-#[tokio::test]
-async fn measured_accrual_samples_every_nth_query() {
-	let (catalog, storage) = star_order_execution_fixture().await;
-	let catalog = Arc::new(catalog);
-	let config = PlannerConfig {
-		measured_accrual_sample_rate: 3,
-		..auto_broadcast_config(1)
-	};
-
-	for _ in 0..4 {
-		let (_schema, rows) = execute_star_order_query_with_coordinator(
-			catalog.clone(),
-			storage.clone(),
-			non_optimal_star_order_project_sql(),
-			config.clone(),
-		)
-		.await;
-		assert!(!rows.is_empty());
-	}
-
-	let verdict_rows = optimizer_runtime_verdict_rows(catalog.as_ref(), &config).await;
-	assert_eq!(
-		optimizer_runtime_verdict_count(&verdict_rows, "flat_star", "over_eager"),
-		1
-	);
-}
-
-#[tokio::test]
 async fn measured_verdict_reuses_180_184_computation() {
 	let catalog = star_join_order_catalog();
 	let logical = SqlPlanner::new()
@@ -16242,35 +16108,6 @@ async fn measured_verdicts_record_per_level_for_recursive_snowflake() {
 			OptimizerDecisionKind::SnowflakeRoot,
 			OptimizerDecisionKind::SnowflakeBranch
 		]
-	);
-}
-
-#[tokio::test]
-async fn sampled_runtime_verdicts_record_per_level_for_recursive_snowflake() {
-	let (catalog, storage) = snowflake_order_execution_fixture().await;
-	let catalog = Arc::new(catalog);
-	let config = PlannerConfig {
-		measured_accrual_sample_rate: 1,
-		..auto_broadcast_config(1)
-	};
-
-	let (_schema, rows) = execute_star_order_query_with_coordinator(
-		catalog.clone(),
-		storage,
-		non_optimal_snowflake_order_project_sql(),
-		config.clone(),
-	)
-	.await;
-	assert!(!rows.is_empty());
-	let verdict_rows = optimizer_runtime_verdict_rows(catalog.as_ref(), &config).await;
-
-	assert_eq!(
-		optimizer_runtime_verdict_kind_count(&verdict_rows, "snowflake_root"),
-		1
-	);
-	assert_eq!(
-		optimizer_runtime_verdict_kind_count(&verdict_rows, "snowflake_branch"),
-		1
 	);
 }
 
@@ -20782,7 +20619,7 @@ fn scan_has_pbc(plan: &ExecutionPlan) -> bool {
 	}
 }
 
-fn auto_broadcast_config(max_build_bytes: u64) -> PlannerConfig {
+pub(crate) fn auto_broadcast_config(max_build_bytes: u64) -> PlannerConfig {
 	PlannerConfig {
 		auto_broadcast_max_build_bytes: Some(ByteCount::new(max_build_bytes)),
 		..PlannerConfig::default()
@@ -22449,7 +22286,7 @@ fn optimizer_readout_seeded_config() -> PlannerConfig {
 	config
 }
 
-fn representative_estimate_batches(rows: usize) -> Vec<RecordBatch> {
+pub(crate) fn representative_estimate_batches(rows: usize) -> Vec<RecordBatch> {
 	let fixed_schema = Arc::new(Schema::new(vec![
 		Field::new("id", DataType::Int64, false),
 		Field::new("amount", DataType::Int32, true),
@@ -22556,7 +22393,7 @@ async fn optimizer_decision_rows(
 	rows
 }
 
-async fn optimizer_runtime_verdict_rows(
+pub(crate) async fn optimizer_runtime_verdict_rows(
 	catalog: &dyn Catalog,
 	config: &PlannerConfig,
 ) -> Vec<Vec<ScalarValue>> {
@@ -22745,7 +22582,11 @@ fn optimizer_decision_count_by_provenance(
 		.unwrap_or(0)
 }
 
-fn optimizer_runtime_verdict_count(rows: &[Vec<ScalarValue>], kind: &str, verdict: &str) -> i64 {
+pub(crate) fn optimizer_runtime_verdict_count(
+	rows: &[Vec<ScalarValue>],
+	kind: &str,
+	verdict: &str,
+) -> i64 {
 	let row = rows
 		.iter()
 		.find(|row| {
@@ -22785,7 +22626,7 @@ fn optimizer_runtime_verdict_count_by_provenance(
 	count
 }
 
-fn optimizer_runtime_verdict_kind_count(rows: &[Vec<ScalarValue>], kind: &str) -> i64 {
+pub(crate) fn optimizer_runtime_verdict_kind_count(rows: &[Vec<ScalarValue>], kind: &str) -> i64 {
 	rows.iter()
 		.filter(|row| row[0] == ScalarValue::Utf8(Some(kind.to_string())))
 		.map(|row| {
@@ -23587,7 +23428,7 @@ fn collect_logical_join_kinds(plan: &LogicalPlan, kinds: &mut Vec<JoinKind>) {
 	}
 }
 
-fn field_names(schema: &SchemaRef) -> Vec<&str> {
+pub(crate) fn field_names(schema: &SchemaRef) -> Vec<&str> {
 	schema
 		.fields()
 		.iter()
@@ -25586,7 +25427,7 @@ fn seed_star_join_order_facts_with_bytes(
 	);
 }
 
-async fn star_order_execution_fixture() -> (MockCatalog, Arc<InMemoryTableStorage>) {
+pub(crate) async fn star_order_execution_fixture() -> (MockCatalog, Arc<InMemoryTableStorage>) {
 	let catalog = hash_star_join_order_catalog();
 	let storage = Arc::new(InMemoryTableStorage::new());
 	for (table_id, descriptor, batch) in star_order_storage_batches() {
@@ -25604,7 +25445,8 @@ async fn outer_star_order_execution_fixture() -> (MockCatalog, Arc<InMemoryTable
 	(catalog, storage)
 }
 
-async fn snowflake_order_execution_fixture() -> (MockCatalog, Arc<InMemoryTableStorage>) {
+pub(crate) async fn snowflake_order_execution_fixture() -> (MockCatalog, Arc<InMemoryTableStorage>)
+{
 	let mut catalog = snowflake_join_order_catalog();
 	seed_snowflake_join_order_facts(
 		&mut catalog,
@@ -25888,7 +25730,7 @@ async fn write_star_order_table(
 		.expect("write star order fixture");
 }
 
-async fn execute_star_order_query(
+pub(crate) async fn execute_star_order_query(
 	catalog: &MockCatalog,
 	storage: Arc<InMemoryTableStorage>,
 	sql: &str,
@@ -25931,26 +25773,7 @@ async fn execute_star_order_plan(
 	(schema, normalized_i64_rows(&batches))
 }
 
-async fn execute_star_order_query_with_coordinator(
-	catalog: Arc<MockCatalog>,
-	storage: Arc<InMemoryTableStorage>,
-	sql: &str,
-	config: PlannerConfig,
-) -> (SchemaRef, Vec<Vec<Option<i64>>>) {
-	let logical = SqlPlanner::new().plan(sql).expect("plan star order SQL");
-	let coordinator = QueryCoordinator::new(catalog, Executor::new(storage), config);
-	let batches = coordinator
-		.execute_query(&logical, None)
-		.await
-		.expect("execute star order SQL through coordinator");
-	let schema = batches
-		.first()
-		.map(RecordBatch::schema)
-		.expect("star order query returns at least one batch");
-	(schema, normalized_i64_rows(&batches))
-}
-
-fn normalized_i64_rows(batches: &[RecordBatch]) -> Vec<Vec<Option<i64>>> {
+pub(crate) fn normalized_i64_rows(batches: &[RecordBatch]) -> Vec<Vec<Option<i64>>> {
 	let mut rows = Vec::new();
 	for batch in batches {
 		let columns = (0..batch.num_columns())
@@ -25981,7 +25804,7 @@ fn normalized_i64_rows(batches: &[RecordBatch]) -> Vec<Vec<Option<i64>>> {
 	rows
 }
 
-fn schema_signature(schema: &SchemaRef) -> Vec<(String, DataType)> {
+pub(crate) fn schema_signature(schema: &SchemaRef) -> Vec<(String, DataType)> {
 	schema
 		.fields()
 		.iter()
@@ -26052,7 +25875,7 @@ fn non_optimal_star_order_sql() -> String {
 		.to_string()
 }
 
-fn non_optimal_star_order_project_sql() -> &'static str {
+pub(crate) fn non_optimal_star_order_project_sql() -> &'static str {
 	"SELECT o.id, c.id, p.id, s.id FROM orders o \
 	 INNER JOIN customers c ON o.customer_id = c.id \
 	 INNER JOIN products p ON o.product_id = p.id \
@@ -26322,7 +26145,7 @@ fn mixed_strategy_snowflake_order_sql() -> &'static str {
 	 INNER JOIN segments g ON c.segment_id = g.id"
 }
 
-fn non_optimal_snowflake_order_project_sql() -> &'static str {
+pub(crate) fn non_optimal_snowflake_order_project_sql() -> &'static str {
 	"SELECT o.id, c.id, r.id, g.id, s.id FROM orders o \
 	 INNER JOIN customers c ON o.customer_id = c.id \
 	 INNER JOIN regions r ON c.region_id = r.id \
@@ -26369,7 +26192,7 @@ fn preferred_star_order_sql() -> &'static str {
 	 INNER JOIN customers c ON o.customer_id = c.id"
 }
 
-fn preferred_star_order_project_sql() -> &'static str {
+pub(crate) fn preferred_star_order_project_sql() -> &'static str {
 	"SELECT o.id, c.id, p.id, s.id FROM orders o \
 	 INNER JOIN stores s ON o.store_id = s.id \
 	 INNER JOIN products p ON o.product_id = p.id \
