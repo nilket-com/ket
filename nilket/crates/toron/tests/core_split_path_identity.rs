@@ -2,7 +2,8 @@
 //! downstream cancellation registry to distributed::downstream_cancellation, and QueryId to the
 //! toron-query-id crate. ADR 0752 moved FragmentError to error.rs. ADR 0754 moved the Wendelon
 //! storage adapter to wendelon_storage.rs. ADR 0755 moved the Wendelon catalog adapter to
-//! wendelon_catalog.rs, and ADR 0756 the CTAS catalog capability to ctas_catalog.rs. Each moved item is one item at every path it is
+//! wendelon_catalog.rs, ADR 0756 the CTAS catalog capability to ctas_catalog.rs, and ADR 0757 the error
+//! classification to error.rs. Each moved item is one item at every path it is
 //! reachable by: the same type, the same constant value, the same function item.
 
 use std::any::TypeId;
@@ -167,5 +168,17 @@ fn ctas_catalog_items_are_one_item_at_both_paths() {
 		toron::catalog::PdCtasOutcome => toron::ctas_catalog::PdCtasOutcome,
 		toron::catalog::PdCtasRequest => toron::ctas_catalog::PdCtasRequest,
 		dyn toron::catalog::CtasCatalog => dyn toron::ctas_catalog::CtasCatalog,
+	);
+}
+
+#[test]
+fn error_classification_is_one_function_item_at_both_paths() {
+	assert_eq!(
+		item_type_id(&toron::audit::worker_task_error_class),
+		item_type_id(&toron::error::worker_task_error_class)
+	);
+	assert_eq!(
+		item_type_id(&toron::audit::task_failure_error_class),
+		item_type_id(&toron::error::task_failure_error_class)
 	);
 }

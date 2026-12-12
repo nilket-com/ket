@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::support::*;
 
 const CORE_DIRS: [&str; 4] = ["ir/", "binder/", "sql_planner/", "exec/"];
-const CORE_FILES: [&str; 25] = [
+const CORE_FILES: [&str; 24] = [
 	"ir.rs",
 	"binder.rs",
 	"sql_planner.rs",
@@ -34,7 +34,6 @@ const CORE_FILES: [&str; 25] = [
 	"catalog.rs",
 	"storage.rs",
 	"error.rs",
-	"audit.rs",
 	"distributed/budget.rs",
 	"distributed/determinism.rs",
 	"distributed/identity.rs",
@@ -840,5 +839,41 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 			)
 		}),
 		Vec::new(),
+	);
+}
+
+#[test]
+pub(crate) fn error_classification_lives_in_core_error_module() {
+	let error =
+		std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error source");
+	let audit =
+		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read audit source");
+	for name in [
+		"worker_task_error_class",
+		"runtime_error_class",
+		"task_failure_error_class",
+		"execution_error_class",
+		"storage_error_class",
+		"binding_error_class",
+		"catalog_error_class",
+		"frontend_error_class",
+		"wire_error_class",
+		"spill_error_class",
+	] {
+		let definition = format!("fn {name}(");
+		assert_eq!(
+			error.matches(&definition).count(),
+			1,
+			"error.rs defines {name} once"
+		);
+		assert!(!audit.contains(&definition), "audit.rs defines {name}");
+	}
+	let error_imports = audit
+		.lines()
+		.filter(|line| line.contains("crate::error"))
+		.collect::<Vec<_>>();
+	assert_eq!(
+		error_imports,
+		["pub use crate::error::{task_failure_error_class, worker_task_error_class};"]
 	);
 }

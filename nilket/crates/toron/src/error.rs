@@ -403,6 +403,161 @@ pub enum QueryError {
 	Internal { message: String },
 }
 
+pub fn worker_task_error_class(error: &QueryError) -> &'static str {
+	match error {
+		QueryError::Fragment(_) => "fragment",
+		QueryError::Execution(error) => execution_error_class(error),
+		QueryError::Storage(error) => storage_error_class(error),
+		QueryError::Binding(error) => binding_error_class(error),
+		QueryError::Catalog(error) => catalog_error_class(error),
+		QueryError::Frontend(error) => frontend_error_class(error),
+		QueryError::Wire(error) => wire_error_class(error),
+		QueryError::Spill(error) => spill_error_class(error),
+		QueryError::Runtime(error) => runtime_error_class(error),
+		QueryError::Io(_) => "io",
+		QueryError::Arrow(_) => "arrow",
+		QueryError::Remote { .. } => "remote_worker",
+		QueryError::UnexpectedMessage { .. } => "unexpected_message",
+		QueryError::SchemaInstability => "schema_instability",
+		QueryError::Internal { .. } => "internal",
+	}
+}
+
+fn runtime_error_class(error: &RuntimeError) -> &'static str {
+	match error {
+		RuntimeError::ProtocolMismatch { .. } => "protocol_mismatch",
+		RuntimeError::PartitionStoreMismatch { .. } => "partition_store_mismatch",
+		RuntimeError::TaskFailure { kind } => task_failure_error_class(kind),
+		RuntimeError::QueryLeaseIgnored { .. } => "query_lease_ignored",
+	}
+}
+
+pub fn task_failure_error_class(kind: &TaskFailureKind) -> &'static str {
+	match kind {
+		TaskFailureKind::ProtocolMismatch => "protocol_mismatch",
+		TaskFailureKind::DescriptorEvolved { .. } => "descriptor_evolved",
+		TaskFailureKind::WorkerLost { .. } => "worker_lost",
+		TaskFailureKind::TaskFailed { .. } => "task_failed",
+		TaskFailureKind::BudgetExhausted { .. } => "budget_exhausted",
+		TaskFailureKind::Cancelled => "cancelled",
+		TaskFailureKind::QueryLeaseMissing => "query_lease_missing",
+		TaskFailureKind::QueryLeaseExpired => "query_lease_expired",
+		TaskFailureKind::Internal { .. } => "internal",
+		TaskFailureKind::ProducerUnreachable { .. } => "producer_unreachable",
+		TaskFailureKind::PeerRefused { .. } => "establishment_refused",
+	}
+}
+
+fn execution_error_class(error: &ExecutionError) -> &'static str {
+	match error {
+		ExecutionError::Storage(error) => storage_error_class(error),
+		ExecutionError::Compute(_) => "compute",
+		ExecutionError::Binding(error) => binding_error_class(error),
+		ExecutionError::NotImplemented { .. } => "not_implemented",
+		ExecutionError::ColumnNotFound { .. } => "column_not_found",
+		ExecutionError::InvalidExpression { .. } => "invalid_expression",
+		ExecutionError::Kernel { .. } => "kernel",
+		ExecutionError::BudgetExhausted { .. } => "budget_exhausted",
+		ExecutionError::ConcurrencyExhausted { .. } => "concurrency_exhausted",
+	}
+}
+
+fn storage_error_class(error: &StorageError) -> &'static str {
+	match error {
+		StorageError::TableNotFound { .. } => "table_not_found",
+		StorageError::TableAlreadyDropped { .. } => "table_already_dropped",
+		StorageError::DescriptorEvolved { .. } => "descriptor_evolved",
+		StorageError::Cancelled => "cancelled",
+		StorageError::ReadBoundUnavailable { .. } => "read_bound_unavailable",
+		StorageError::TableWriteRejected { .. } => "table_write_rejected",
+		StorageError::TableDeleteRejected { .. } => "table_delete_rejected",
+		StorageError::InvalidPbcProgram { .. } => "invalid_pbc_program",
+		StorageError::PermissionDenied { .. } => "permission_denied",
+		StorageError::Unavailable { .. } => "storage_unavailable",
+		// One rendering for audit and SQL alike: the server's own status name.
+		StorageError::QueryFailed { status, .. } => status.as_str(),
+		StorageError::TableReferenceIntegrity { .. } => "table_reference_integrity",
+		StorageError::Client { .. } => "storage_client",
+		StorageError::UnsupportedUnderParentDecisions { .. } => {
+			"unsupported_under_parent_decisions"
+		}
+		StorageError::BackupHoldActive { .. } => "backup_hold_active",
+		StorageError::StorageTableMissing { .. } => "storage_table_missing",
+		StorageError::Arrow(_) => "arrow",
+		StorageError::Internal { .. } => "internal",
+	}
+}
+
+fn binding_error_class(error: &BindingError) -> &'static str {
+	match error {
+		BindingError::Catalog(error) => catalog_error_class(error),
+		BindingError::UnknownColumn { .. } => "unknown_column",
+		BindingError::AmbiguousColumn { .. } | BindingError::AmbiguousColumnRef { .. } => {
+			"ambiguous_column"
+		}
+		BindingError::UnknownTableRef { .. } => "unknown_table_ref",
+		BindingError::AmbiguousTableRef { .. } => "ambiguous_table_ref",
+		BindingError::UnknownColumnInRelation { .. } => "unknown_column_in_relation",
+		BindingError::JoinPredicateNotEqui => "join_predicate_not_equi",
+		BindingError::JoinKeyTypeMismatch { .. } => "join_key_type_mismatch",
+		BindingError::JoinKeyTypeUnsupported { .. } => "join_key_type_unsupported",
+		BindingError::JoinComputedKeyUnsupported => "join_computed_key_unsupported",
+		BindingError::JoinPartitionCountMismatch { .. } => "join_partition_count_mismatch",
+		BindingError::JoinKeyExchangeMismatch => "join_key_exchange_mismatch",
+		BindingError::BroadcastBuildSidePlacement => "broadcast_build_side_placement",
+		BindingError::BroadcastCapExceededAtBind { .. } => "broadcast_cap_exceeded",
+		BindingError::TypeMismatch { .. } => "type_mismatch",
+		BindingError::NominalTypeMismatch { .. } => "nominal_type_mismatch",
+		BindingError::ExperimentalKernel { .. } => "experimental_kernel",
+		BindingError::UnresolvedTable { .. } => "unresolved_table",
+		BindingError::UnsupportedExpression { .. } => "unsupported_expression",
+	}
+}
+
+fn catalog_error_class(error: &CatalogError) -> &'static str {
+	match error {
+		CatalogError::TableNotFound { .. } => "table_not_found",
+		CatalogError::SchemaNotFound { .. } => "schema_not_found",
+		CatalogError::TableAlreadyExists { .. } => "table_already_exists",
+		CatalogError::LogicalTypeNotFound { .. } => "logical_type_not_found",
+		CatalogError::SchemaMismatch { .. } => "schema_mismatch",
+		CatalogError::AdminUnavailable { .. } => "admin_unavailable",
+		CatalogError::AdminFailed { .. } => "admin_failed",
+		CatalogError::ResourceExhausted { .. } => "resource_exhausted",
+		CatalogError::FingerprintResolution { .. } => "fingerprint_resolution",
+		CatalogError::CtasUnderParentDecisions => "ctas_under_parent_decisions",
+		CatalogError::Storage(error) => storage_error_class(error),
+	}
+}
+
+fn frontend_error_class(error: &FrontendError) -> &'static str {
+	match error {
+		FrontendError::SqlParse { .. } => "sql_parse",
+		FrontendError::RuneCompile { .. } => "rune_compile",
+		FrontendError::RuneRuntime { .. } => "rune_runtime",
+		FrontendError::RuneSandbox { .. } => "rune_sandbox",
+		FrontendError::Unsupported { .. } => "unsupported_frontend",
+	}
+}
+
+fn wire_error_class(error: &WireError) -> &'static str {
+	match error {
+		WireError::Decode(_) => "wire_decode",
+		WireError::FrameTooLarge { .. } => "wire_frame_too_large",
+	}
+}
+
+fn spill_error_class(error: &SpillError) -> &'static str {
+	match error {
+		SpillError::Random { .. } => "spill_random",
+		SpillError::Crypto { .. } => "spill_crypto",
+		SpillError::MissingSpill { .. } => "missing_spill",
+		SpillError::EmptySpill { .. } => "empty_spill",
+		SpillError::Io(_) => "spill_io",
+		SpillError::Arrow(_) => "spill_arrow",
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
