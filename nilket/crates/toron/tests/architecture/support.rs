@@ -751,45 +751,59 @@ pub(crate) fn with_storage_adapter<E: StorageSourceEntry>(
 	expanded
 }
 
-/// ADR 0755: Toron's catalog module followed by the Wendelon catalog adapter
-/// split out of it, so a guard over the catalog's text sees both halves.
+/// ADR 0755/0756: Toron's catalog module followed by the two files split out of
+/// it, the Wendelon catalog adapter and then the CTAS catalog capability, so a
+/// guard over the catalog's text sees all of it.
 pub(crate) fn toron_catalog_source() -> String {
 	let mut source = toron_storage_file("src/catalog.rs");
 	source.push('\n');
 	source.push_str(&toron_storage_file("src/wendelon_catalog.rs"));
+	source.push('\n');
+	source.push_str(&toron_storage_file("src/ctas_catalog.rs"));
 	source
 }
 
 /// ADR 0755: an entry in a list of Toron source files to scan.
 pub(crate) trait CatalogSourceEntry: Sized {
-	/// The Wendelon catalog adapter's entry, when this entry is catalog.rs.
-	fn catalog_adapter_entry(&self) -> Option<Self>;
+	/// The entries of the files split out of catalog.rs, in order (ADR 0755's
+	/// Wendelon catalog adapter, then ADR 0756's CTAS catalog capability), when
+	/// this entry is catalog.rs; otherwise none.
+	fn catalog_split_entries(&self) -> Vec<Self>;
 }
 
 impl CatalogSourceEntry for PathBuf {
-	fn catalog_adapter_entry(&self) -> Option<Self> {
-		self.ends_with("src/catalog.rs")
-			.then(|| self.with_file_name("wendelon_catalog.rs"))
+	fn catalog_split_entries(&self) -> Vec<Self> {
+		if !self.ends_with("src/catalog.rs") {
+			return Vec::new();
+		}
+		vec![
+			self.with_file_name("wendelon_catalog.rs"),
+			self.with_file_name("ctas_catalog.rs"),
+		]
 	}
 }
 
 impl CatalogSourceEntry for &'static str {
-	fn catalog_adapter_entry(&self) -> Option<Self> {
-		(*self == "src/catalog.rs").then_some("src/wendelon_catalog.rs")
+	fn catalog_split_entries(&self) -> Vec<Self> {
+		if *self != "src/catalog.rs" {
+			return Vec::new();
+		}
+		vec!["src/wendelon_catalog.rs", "src/ctas_catalog.rs"]
 	}
 }
 
 /// ADR 0755: the entries in order, with each Wendelon adapter inserted after
 /// the core file it was split out of (storage.rs, catalog.rs), so a scan over
-/// those files also covers the code split out of them.
+/// those files also covers the code split out of them. ADR 0756: catalog.rs is
+/// followed by both files split out of it.
 pub(crate) fn with_wendelon_adapters<E: StorageSourceEntry + CatalogSourceEntry>(
 	entries: impl IntoIterator<Item = E>,
 ) -> Vec<E> {
 	let mut expanded = Vec::new();
 	for entry in with_storage_adapter(entries) {
-		let adapter = entry.catalog_adapter_entry();
+		let split = entry.catalog_split_entries();
 		expanded.push(entry);
-		expanded.extend(adapter);
+		expanded.extend(split);
 	}
 	expanded
 }

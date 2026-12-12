@@ -61,7 +61,7 @@ use toron::binder::{
 	PlannerConfig, bind, bind_with_explain_summary, bind_with_local_join_admissions,
 	bind_with_targeted_local_join_admissions,
 };
-use toron::catalog::{Catalog, MockCatalog, TableOptimizerFacts, TableRef, UniqueKeyProof};
+use toron::catalog::{CtasCatalog, MockCatalog, TableOptimizerFacts, TableRef, UniqueKeyProof};
 use toron::coordinator::DistributedQueryCoordinator;
 use toron::distributed::budget::{BudgetDimension, ByteCount, QueryBudget, TaskBudget};
 use toron::distributed::cancellation::CancellationTrigger;
@@ -6007,7 +6007,7 @@ impl TimingAtlasHarness for CensusTimingAtlasHarness {
 				}
 			}
 		}
-		let catalog: Arc<dyn Catalog> = Arc::new(
+		let catalog: Arc<dyn CtasCatalog> = Arc::new(
 			self.catalog
 				.take()
 				.ok_or_else(|| "timing atlas catalog already consumed".to_string())?,
@@ -6388,7 +6388,7 @@ impl PlacementHarness for CensusPlacementHarness {
 				}
 			}
 		}
-		let catalog: Arc<dyn Catalog> = Arc::new(
+		let catalog: Arc<dyn CtasCatalog> = Arc::new(
 			self.catalog
 				.take()
 				.ok_or_else(|| "placement A/B catalog already consumed".to_string())?,
@@ -10659,7 +10659,7 @@ fn execution_census_distributed_planner_config(memory_per_task: ByteCount) -> Pl
 /// faithful. Callers that need extra configuration chain it onto the returned coordinator
 /// rather than re-calling the constructor.
 fn build_execution_census_coordinator(
-	catalog: Arc<dyn Catalog>,
+	catalog: Arc<dyn CtasCatalog>,
 	workers: &[ExecutionCensusWorkerHarness],
 	memory_pool_max_buffer_capacity_bytes: usize,
 	distributed_budget: QueryBudget,
@@ -10681,7 +10681,7 @@ fn build_execution_census_coordinator(
 /// describes only its own arm's placement, and the driver seals that an arm
 /// drains to zero before its peer begins.
 fn build_execution_census_coordinator_with_placement(
-	catalog: Arc<dyn Catalog>,
+	catalog: Arc<dyn CtasCatalog>,
 	workers: &[ExecutionCensusWorkerHarness],
 	memory_pool_max_buffer_capacity_bytes: usize,
 	distributed_budget: QueryBudget,
@@ -10703,7 +10703,7 @@ fn build_execution_census_coordinator_with_placement(
 /// before its peer starts. Returning the same `Arc` is essential: reconstructing a registry
 /// merely to inspect it would inspect an empty look-alike rather than the coordinator's load.
 fn build_execution_census_coordinator_with_placement_and_registry(
-	catalog: Arc<dyn Catalog>,
+	catalog: Arc<dyn CtasCatalog>,
 	workers: &[ExecutionCensusWorkerHarness],
 	memory_pool_max_buffer_capacity_bytes: usize,
 	distributed_budget: QueryBudget,
@@ -11278,7 +11278,7 @@ async fn run_execution_census_input(
 			}
 		}
 	}
-	let catalog: Arc<dyn Catalog> = Arc::new(preflight.catalog);
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(preflight.catalog);
 	let coordinator = build_execution_census_coordinator(
 		catalog,
 		&workers,

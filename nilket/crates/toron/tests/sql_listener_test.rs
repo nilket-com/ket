@@ -19,6 +19,7 @@ use rcgen::{
 };
 use tokio::io::AsyncWriteExt;
 use toron::audit::AuditSinksConfig;
+use toron::catalog::Catalog;
 use toron::config::{
 	AuditConfig, AuditEnabledConfig, CoordinatorConfig, DescriptorBootstrap,
 	DescriptorBootstrapEntry, ObservabilityConfig, SqlConfig, SqlTransport, TlsConfig,
@@ -1727,7 +1728,7 @@ async fn adr0118_a_table_storage_does_not_hold_is_never_dropped_or_evicted() {
 #[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dc277_a_lost_ctas_publication_is_recorded_as_a_conflict_on_live_wendelon() {
-	use toron::catalog::{Catalog, TableRef, WendelonCatalog, WendelonDescriptorRegistry};
+	use toron::catalog::{CtasCatalog, TableRef, WendelonCatalog, WendelonDescriptorRegistry};
 	use toron::storage::{WendelonStorageAdmin, WendelonStorageScan, WendelonStorageWrite};
 	let fixture = LiveWendelonFixture::start(1620).await;
 	let source = descriptor_with_object_id([0xBA; 16]);
@@ -1914,6 +1915,31 @@ impl toron::catalog::Catalog for PublicationRace {
 			.await
 	}
 
+	async fn drop_table(
+		&self,
+		name: &toron::catalog::TableRef,
+		if_exists: bool,
+	) -> Result<Option<toron::catalog::TableBinding>, toron::error::CatalogError> {
+		self.inner.drop_table(name, if_exists).await
+	}
+
+	async fn complete_table_drop(
+		&self,
+		binding: &toron::catalog::TableBinding,
+	) -> Result<(), toron::error::CatalogError> {
+		self.inner.complete_table_drop(binding).await
+	}
+}
+
+#[async_trait::async_trait]
+impl toron::catalog::CtasCatalog for PublicationRace {
+	fn scoped_ctas(
+		self: Arc<Self>,
+		_tenant_id: ToronTenantId,
+	) -> Arc<dyn toron::catalog::CtasCatalog> {
+		self
+	}
+
 	async fn provision_ctas(
 		&self,
 		request: toron::catalog::CtasProvisionRequest,
@@ -2015,21 +2041,6 @@ impl toron::catalog::Catalog for PublicationRace {
 		binding: &toron::catalog::TableBinding,
 	) -> Result<wendelon_client::TableSchemaDescriptor, toron::error::CatalogError> {
 		self.inner.descriptor_for_ctas_binding(binding)
-	}
-
-	async fn drop_table(
-		&self,
-		name: &toron::catalog::TableRef,
-		if_exists: bool,
-	) -> Result<Option<toron::catalog::TableBinding>, toron::error::CatalogError> {
-		self.inner.drop_table(name, if_exists).await
-	}
-
-	async fn complete_table_drop(
-		&self,
-		binding: &toron::catalog::TableBinding,
-	) -> Result<(), toron::error::CatalogError> {
-		self.inner.complete_table_drop(binding).await
 	}
 }
 

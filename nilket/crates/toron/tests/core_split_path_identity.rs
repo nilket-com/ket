@@ -1,7 +1,8 @@
 //! ADR 0751 moved Toron's task telemetry types to distributed::task_telemetry, the generic
 //! downstream cancellation registry to distributed::downstream_cancellation, and QueryId to the
 //! toron-query-id crate. ADR 0752 moved FragmentError to error.rs. ADR 0754 moved the Wendelon
-//! storage adapter to wendelon_storage.rs. Each moved item is one item at every path it is
+//! storage adapter to wendelon_storage.rs. ADR 0755 moved the Wendelon catalog adapter to
+//! wendelon_catalog.rs, and ADR 0756 the CTAS catalog capability to ctas_catalog.rs. Each moved item is one item at every path it is
 //! reachable by: the same type, the same constant value, the same function item.
 
 use std::any::TypeId;
@@ -153,5 +154,18 @@ fn catalog_adapter_items_are_one_item_at_both_paths() {
 	assert_eq!(
 		toron::catalog::PD_CTAS_RENEW_EVERY,
 		toron::wendelon_catalog::PD_CTAS_RENEW_EVERY
+	);
+}
+
+/// ADR 0756: the CTAS catalog capability's public items keep their catalog paths
+/// through re-exports.
+#[test]
+fn ctas_catalog_items_are_one_item_at_both_paths() {
+	same_type!(
+		toron::catalog::CtasProvisionOutcome => toron::ctas_catalog::CtasProvisionOutcome,
+		toron::catalog::CtasProvisionRequest => toron::ctas_catalog::CtasProvisionRequest,
+		toron::catalog::PdCtasOutcome => toron::ctas_catalog::PdCtasOutcome,
+		toron::catalog::PdCtasRequest => toron::ctas_catalog::PdCtasRequest,
+		dyn toron::catalog::CtasCatalog => dyn toron::ctas_catalog::CtasCatalog,
 	);
 }

@@ -218,7 +218,7 @@ pub(crate) fn adr029_coordinators_intercept_create_table() {
 		.expect("fragmenter call");
 	assert!(distributed_branch < fragment_call);
 	assert!(distributed_impl.contains("execute_catalog_plan("));
-	assert!(distributed_impl.contains("Arc::clone(&self.catalog).scoped(context.tenant_id)"));
+	assert!(distributed_impl.contains("Arc::clone(&self.catalog).scoped_ctas(context.tenant_id)"));
 	assert!(distributed_impl.contains("catalog.as_ref()"));
 	assert!(distributed_impl.contains("self.admin.as_ref()"));
 

@@ -1,11 +1,14 @@
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
+pub use crate::ctas_catalog::{
+	CtasCatalog, CtasProvisionOutcome, CtasProvisionRequest, PdCtasOutcome, PdCtasRequest,
+};
 use crate::distributed::budget::ByteCount;
 use crate::distributed::task_telemetry::RowCount;
 use crate::error::CatalogError;
@@ -14,20 +17,15 @@ use crate::ir::{
 	LogicalTypeSpec, ScalarLiteralKey, TableId, decode_column_logical_type_with_resolver,
 };
 use crate::storage::TenantId;
+pub use crate::wendelon_catalog::{
+	DescriptorSyncMetricSnapshot, DescriptorSyncMetrics, FinalizedDropCompletion,
+	PD_CTAS_RENEW_EVERY, WendelonCatalog, WendelonDescriptorRegistry,
+};
 use nilket_primitives::schema::{
 	LocalityPolicy, MultiRowLayoutDescriptor, NdvFact as StorageNdvFact,
 	PhysicalDescriptorFingerprint, PrimaryKeyDescriptor, RecordLayoutPolicy, RowIdentityPolicy,
 	SchemaEvolutionPolicy, TableObjectId, TableOptimizerFacts as StorageTableOptimizerFacts,
 	TableSchemaDescriptor, TenantId as WendelonTenantId,
-};
-use wendelon_client::{
-	CtasExpectedBinding, CtasIntentFingerprint, CtasOperationId, CtasSagaEntry, CtasSagaMutation,
-	CtasSagaPhase, CtasTerminalCause,
-};
-
-pub use crate::wendelon_catalog::{
-	DescriptorSyncMetricSnapshot, DescriptorSyncMetrics, FinalizedDropCompletion,
-	PD_CTAS_RENEW_EVERY, WendelonCatalog, WendelonDescriptorRegistry,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1119,57 +1117,6 @@ pub struct CreateTableOutcome {
 	pub created: bool,
 }
 
-#[derive(Clone)]
-/// Wendelon ADR 0120: a ParentDecisions CTAS over its materialized, non-empty
-/// chunks (an empty result has none).
-pub struct PdCtasRequest {
-	pub op: [u8; 16],
-	pub fingerprint: [u8; 32],
-	pub name: TableRef,
-	pub schema: SchemaRef,
-	pub chunks: Vec<arrow::record_batch::RecordBatch>,
-	/// The originating caller's absolute deadline: every fresh effect is checked
-	/// against it, and chunk writes carry it.
-	pub deadline: Option<std::time::Instant>,
-	/// How often the owner renews its lease while it dispatches.
-	pub renew_every: std::time::Duration,
-}
-
-/// Wendelon ADR 0120: how a ParentDecisions CTAS ended without an error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PdCtasOutcome {
-	/// This statement published its rows.
-	Published,
-	/// Another client holding this operation won its Begin; its publication is
-	/// adopted, and this statement dispatched nothing.
-	AdoptedPublished,
-	/// The target name was bound first (at Begin, or at Publish as a conflict).
-	NameBound,
-}
-
-pub struct CtasProvisionRequest {
-	pub operation_id: CtasOperationId,
-	pub intent_fingerprint: CtasIntentFingerprint,
-	pub name: TableRef,
-	pub schema: SchemaRef,
-	pub row_identity: CreateTableRowIdentity,
-	pub expected_binding: CtasExpectedBinding,
-	pub prior_descriptor: Option<nilket_primitives::schema::TableSchemaDescriptor>,
-	pub row_write_id: nilket_primitives::schema::ClientWriteId,
-	pub owner_epoch: u64,
-	pub observed_now_ms: u64,
-	pub owner_lease_expires_at_ms: u64,
-	/// ADR 572: the materialization certificate, set only by the materialize
-	/// verb; plain CTAS provisions None.
-	pub certificate: Option<Vec<u8>>,
-}
-
-#[derive(Clone)]
-pub struct CtasProvisionOutcome {
-	pub entry: CtasSagaEntry,
-	pub binding: TableBinding,
-}
-
 #[async_trait::async_trait]
 pub trait Catalog: Send + Sync {
 	fn scoped(self: Arc<Self>, tenant_id: TenantId) -> Arc<dyn Catalog>;
@@ -1207,70 +1154,6 @@ pub trait Catalog: Send + Sync {
 		&self,
 		table: TableId,
 	) -> Result<Option<InvalidatedDescriptor>, CatalogError>;
-
-	async fn provision_ctas(
-		&self,
-		_request: CtasProvisionRequest,
-	) -> Result<CtasProvisionOutcome, CatalogError> {
-		Err(CatalogError::AdminFailed {
-			message: "CTAS staged publication requires a saga-capable catalog".to_string(),
-		})
-	}
-
-	async fn mutate_ctas_saga(
-		&self,
-		_mutation: CtasSagaMutation,
-	) -> Result<CtasSagaEntry, CatalogError> {
-		Err(CatalogError::AdminFailed {
-			message: "CTAS staged publication requires a saga-capable catalog".to_string(),
-		})
-	}
-
-	async fn resolve_ctas_saga(
-		&self,
-		_operation_id: CtasOperationId,
-	) -> Result<Option<CtasSagaEntry>, CatalogError> {
-		Ok(None)
-	}
-
-	/// Wendelon ADR 0120: the ParentDecisions chain of CTAS operation `op` in this
-	/// catalog's tenant, read at the leader after a linearizable barrier.
-	async fn resolve_pd_ctas(
-		&self,
-		_op: [u8; 16],
-	) -> Result<Option<wendelon_client::CtasChain>, CatalogError> {
-		Err(CatalogError::AdminFailed {
-			message: "a ParentDecisions CTAS requires a Wendelon catalog".to_string(),
-		})
-	}
-
-	/// Wendelon ADR 0120: runs a ParentDecisions CTAS over its materialized
-	/// chunks: Begin, the owner's chunk writes, then Publish (or Abandon).
-	async fn run_pd_ctas(&self, _request: PdCtasRequest) -> Result<PdCtasOutcome, CatalogError> {
-		Err(CatalogError::AdminFailed {
-			message: "a ParentDecisions CTAS requires a Wendelon catalog".to_string(),
-		})
-	}
-
-	/// Resolve a saga-owned object by durable identity, including provisional or
-	/// retired objects that are deliberately not name-resolvable.
-	async fn resolve_ctas_object(
-		&self,
-		_table_object_id: TableObjectId,
-	) -> Result<TableBinding, CatalogError> {
-		Err(CatalogError::AdminFailed {
-			message: "CTAS object resolution requires a saga-capable catalog".to_string(),
-		})
-	}
-
-	fn descriptor_for_ctas_binding(
-		&self,
-		_binding: &TableBinding,
-	) -> Result<nilket_primitives::schema::TableSchemaDescriptor, CatalogError> {
-		Err(CatalogError::AdminFailed {
-			message: "CTAS descriptor capture requires a saga-capable catalog".to_string(),
-		})
-	}
 
 	async fn create_table_with_outcome(
 		&self,
@@ -1351,22 +1234,27 @@ pub struct MockCatalog {
 	descriptor_refresh_metrics: Arc<DescriptorRefreshMetrics>,
 }
 
-struct MockCatalogInner {
-	by_ref: HashMap<(TenantId, TableRef), TableId>,
-	by_id: HashMap<(TenantId, TableId), TableBinding>,
-	descriptors: HashMap<(TenantId, TableId), nilket_primitives::schema::TableSchemaDescriptor>,
-	provisional: HashMap<
+/// ADR 0756: MockCatalog's state behind its one lock. The CTAS capability (ctas_catalog.rs) reaches it only
+/// through `MockCatalog::with_extension_mut` and `MockCatalog::with_extension`.
+pub(crate) struct MockCatalogInner {
+	pub(crate) by_ref: HashMap<(TenantId, TableRef), TableId>,
+	pub(crate) by_id: HashMap<(TenantId, TableId), TableBinding>,
+	pub(crate) descriptors:
+		HashMap<(TenantId, TableId), nilket_primitives::schema::TableSchemaDescriptor>,
+	pub(crate) provisional: HashMap<
 		(TenantId, TableId),
 		(
 			TableBinding,
 			nilket_primitives::schema::TableSchemaDescriptor,
 		),
 	>,
-	ctas_sagas: HashMap<(TenantId, CtasOperationId), CtasSagaEntry>,
-	materialization_certificates:
+	/// ADR 0756: one opaque extension value, private to this module, so a closure handed the core state
+	/// cannot reach it. CTAS keeps its sagas here.
+	extension: Option<Box<dyn Any + Send + Sync>>,
+	pub(crate) materialization_certificates:
 		HashMap<(TenantId, nilket_primitives::schema::TableObjectId), Vec<u8>>,
-	logical_types: HashMap<TenantId, LogicalTypeRegistry>,
-	next_table_id: u64,
+	pub(crate) logical_types: HashMap<TenantId, LogicalTypeRegistry>,
+	pub(crate) next_table_id: u64,
 }
 
 impl Default for MockCatalog {
@@ -1386,7 +1274,7 @@ impl Default for MockCatalogInner {
 			by_id: HashMap::new(),
 			descriptors: HashMap::new(),
 			provisional: HashMap::new(),
-			ctas_sagas: HashMap::new(),
+			extension: None,
 			materialization_certificates: HashMap::new(),
 			logical_types: HashMap::new(),
 			next_table_id: 1,
@@ -1550,6 +1438,66 @@ impl MockCatalog {
 			})?;
 		Ok(())
 	}
+	/// ADR 0756: the tenant this view is scoped to.
+	pub(crate) fn tenant_id(&self) -> TenantId {
+		self.tenant_id
+	}
+
+	/// ADR 0756: a view of this catalog scoped to `tenant_id`; it shares the state, as `scoped` does.
+	pub(crate) fn with_tenant(&self, tenant_id: TenantId) -> MockCatalog {
+		Self {
+			tenant_id,
+			inner: Arc::clone(&self.inner),
+			descriptor_refresh_metrics: Arc::clone(&self.descriptor_refresh_metrics),
+		}
+	}
+
+	/// ADR 0756: runs `f` under the write lock with the core state and the extension slot's value. An absent
+	/// slot gets `S::default()`, which is kept. A slot holding another type is an error and is left as it is.
+	/// The slot is taken out for `f`'s run and put back before the lock is released, whatever `f` returns.
+	pub(crate) fn with_extension_mut<S: Any + Send + Sync + Default, R>(
+		&self,
+		f: impl FnOnce(&mut MockCatalogInner, &mut S) -> R,
+	) -> Result<R, CatalogError> {
+		let mut inner = self.inner.write().expect("MockCatalog lock poisoned");
+		let mut slot = inner
+			.extension
+			.take()
+			.unwrap_or_else(|| Box::new(S::default()));
+		if !(*slot).is::<S>() {
+			inner.extension = Some(slot);
+			return Err(extension_slot_type_error());
+		}
+		let state = (*slot)
+			.downcast_mut::<S>()
+			.expect("extension slot type checked");
+		let result = f(&mut *inner, state);
+		inner.extension = Some(slot);
+		Ok(result)
+	}
+
+	/// ADR 0756: runs `f` under the read lock with the core state and the extension slot's value, `None` when the
+	/// slot is absent. A slot holding another type is an error.
+	pub(crate) fn with_extension<S: Any + Send + Sync, R>(
+		&self,
+		f: impl FnOnce(&MockCatalogInner, Option<&S>) -> R,
+	) -> Result<R, CatalogError> {
+		let inner = self.inner.read().expect("MockCatalog lock poisoned");
+		let state = match inner.extension.as_deref() {
+			None => None,
+			Some(slot) => Some(
+				slot.downcast_ref::<S>()
+					.ok_or_else(extension_slot_type_error)?,
+			),
+		};
+		Ok(f(&*inner, state))
+	}
+}
+
+fn extension_slot_type_error() -> CatalogError {
+	CatalogError::AdminFailed {
+		message: "MockCatalog extension slot holds another type".to_string(),
+	}
 }
 
 #[async_trait::async_trait]
@@ -1660,371 +1608,6 @@ impl Catalog for MockCatalog {
 			fingerprint: binding.fingerprint,
 			refs,
 		}))
-	}
-
-	async fn provision_ctas(
-		&self,
-		request: CtasProvisionRequest,
-	) -> Result<CtasProvisionOutcome, CatalogError> {
-		let mut inner = self.inner.write().expect("MockCatalog lock poisoned");
-		if request.certificate.as_ref().is_some_and(|bytes| {
-			bytes.len() > wendelon_client::MATERIALIZATION_CERTIFICATE_MAX_BYTES
-		}) {
-			return Err(CatalogError::AdminFailed {
-				message: "CTAS provision rejected: certificate_too_large".to_string(),
-			});
-		}
-		if let Some(entry) = inner
-			.ctas_sagas
-			.get(&(self.tenant_id, request.operation_id))
-			.cloned()
-		{
-			if entry.intent_fingerprint != request.intent_fingerprint {
-				return Err(CatalogError::AdminFailed {
-					message: "CTAS provision rejected: intent_mismatch".to_string(),
-				});
-			}
-			let binding = inner
-				.provisional
-				.values()
-				.find_map(|(binding, _)| {
-					(binding.table == entry.descriptor.table_object_id).then(|| binding.clone())
-				})
-				.ok_or_else(|| CatalogError::AdminFailed {
-					message: "CTAS replay lost its provisional binding".to_string(),
-				})?;
-			return Ok(CtasProvisionOutcome { entry, binding });
-		}
-		let observed = inner
-			.by_ref
-			.get(&(self.tenant_id, request.name.clone()))
-			.and_then(|id| inner.by_id.get(&(self.tenant_id, *id)));
-		let matches_expected = match (request.expected_binding, observed) {
-			(CtasExpectedBinding::Absent, None) => true,
-			(
-				CtasExpectedBinding::Bound {
-					table_object_id,
-					schema_generation,
-				},
-				Some(binding),
-			) => {
-				binding.table == table_object_id
-					&& binding.schema_generation == schema_generation.get()
-			}
-			_ => false,
-		};
-		if !matches_expected {
-			return Err(CatalogError::AdminFailed {
-				message: "CTAS provision rejected: binding_changed".to_string(),
-			});
-		}
-		let local_table_id = TableId(inner.next_table_id);
-		inner.next_table_id = inner.next_table_id.saturating_add(1);
-		let table_object_id = TableObjectId::new(*Uuid::new_v4().as_bytes());
-		let descriptor = create_table_descriptor(
-			&request.name,
-			request.schema.as_ref(),
-			&request.row_identity,
-			table_object_id,
-		)?;
-		let logical_types = inner
-			.logical_types
-			.get(&self.tenant_id)
-			.cloned()
-			.unwrap_or_default();
-		let binding = TableBinding::from_descriptor_with_logical_types(
-			local_table_id,
-			&descriptor,
-			LogicalTypeResolver::with_registry(&logical_types),
-		)?;
-		let entry = CtasSagaEntry {
-			tenant_id: wendelon_tenant_id(self.tenant_id),
-			operation_id: request.operation_id,
-			intent_fingerprint: request.intent_fingerprint,
-			descriptor: descriptor.clone(),
-			expected_binding: request.expected_binding,
-			row_write_id: request.row_write_id,
-			prior_descriptor: request.prior_descriptor,
-			row_count: None,
-			chunk_count: None,
-			chain_pins_released: true,
-			phase: CtasSagaPhase::Provisioned,
-			terminal_cause: None,
-			owner_epoch: request.owner_epoch,
-			owner_lease_expires_at_ms: request.owner_lease_expires_at_ms,
-			retry_debt: 0,
-			terminal_at_ms: None,
-			certificate: request.certificate,
-		};
-		inner.provisional.insert(
-			(self.tenant_id, local_table_id),
-			(binding.clone(), descriptor),
-		);
-		inner
-			.ctas_sagas
-			.insert((self.tenant_id, request.operation_id), entry.clone());
-		Ok(CtasProvisionOutcome { entry, binding })
-	}
-
-	async fn mutate_ctas_saga(
-		&self,
-		mutation: CtasSagaMutation,
-	) -> Result<CtasSagaEntry, CatalogError> {
-		let operation_id = mutation.operation_id();
-		let mut inner = self.inner.write().expect("MockCatalog lock poisoned");
-		let mut entry = inner
-			.ctas_sagas
-			.get(&(self.tenant_id, operation_id))
-			.cloned()
-			.ok_or_else(|| CatalogError::AdminFailed {
-				message: "CTAS saga transition rejected: not_found".to_string(),
-			})?;
-		match mutation {
-			CtasSagaMutation::DeclareChain {
-				owner_epoch,
-				row_count,
-				chunk_count,
-				..
-			} if owner_epoch == entry.owner_epoch
-				&& matches!(entry.phase, CtasSagaPhase::Provisioned)
-				&& entry.row_count.is_none() =>
-			{
-				entry.row_count = Some(row_count);
-				entry.chunk_count = Some(chunk_count);
-				entry.chain_pins_released = false;
-			}
-			CtasSagaMutation::MarkRowDispatched {
-				owner_epoch,
-				row_count,
-				..
-			} if owner_epoch == entry.owner_epoch
-				&& matches!(entry.phase, CtasSagaPhase::Provisioned) =>
-			{
-				if entry.row_count != Some(row_count) || entry.chunk_count.is_none() {
-					return Err(CatalogError::AdminFailed {
-						message: "CTAS saga transition rejected: invalid_transition".to_string(),
-					});
-				}
-				entry.phase = CtasSagaPhase::RowDispatched;
-			}
-			CtasSagaMutation::MarkChainPinsReleased { owner_epoch, .. }
-				if owner_epoch == entry.owner_epoch =>
-			{
-				entry.chain_pins_released = true;
-			}
-			CtasSagaMutation::AttestRowsCommitted {
-				owner_epoch,
-				row_count,
-				..
-			} if owner_epoch == entry.owner_epoch
-				&& matches!(entry.phase, CtasSagaPhase::RowDispatched)
-				&& entry.row_count == Some(row_count) =>
-			{
-				entry.phase = CtasSagaPhase::RowsCommitted { row_count };
-			}
-			CtasSagaMutation::Publish { owner_epoch, .. }
-				if owner_epoch == entry.owner_epoch
-					&& matches!(entry.phase, CtasSagaPhase::RowsCommitted { .. })
-					&& entry.chain_pins_released =>
-			{
-				let name = TableRef::with_schema(
-					&entry.descriptor.namespace,
-					&entry.descriptor.table_name,
-				);
-				let observed = inner
-					.by_ref
-					.get(&(self.tenant_id, name.clone()))
-					.or_else(|| {
-						inner
-							.by_ref
-							.get(&(self.tenant_id, TableRef::new(name.table.clone())))
-					})
-					.and_then(|id| inner.by_id.get(&(self.tenant_id, *id)));
-				let matches_expected = match (entry.expected_binding, observed) {
-					(CtasExpectedBinding::Absent, None) => true,
-					(
-						CtasExpectedBinding::Bound {
-							table_object_id,
-							schema_generation,
-						},
-						Some(binding),
-					) => {
-						binding.table == table_object_id
-							&& binding.schema_generation == schema_generation.get()
-					}
-					_ => false,
-				};
-				if !matches_expected {
-					return Err(CatalogError::AdminFailed {
-						message: format!(
-							"CTAS saga transition rejected: binding_changed expected={:?} observed={:?}",
-							entry.expected_binding,
-							observed.map(|binding| (binding.table, binding.schema_generation))
-						),
-					});
-				}
-				let certificate_key = (self.tenant_id, entry.descriptor.table_object_id);
-				if entry.certificate.is_some()
-					&& inner
-						.materialization_certificates
-						.contains_key(&certificate_key)
-				{
-					return Err(CatalogError::AdminFailed {
-						message: "CTAS saga transition rejected: foreign_provisional_object"
-							.to_string(),
-					});
-				}
-				let key = inner
-					.provisional
-					.iter()
-					.find_map(|(key, (binding, _))| {
-						(binding.table == entry.descriptor.table_object_id).then_some(*key)
-					})
-					.expect("mock CTAS provisional exists");
-				let (binding, descriptor) = inner.provisional.remove(&key).unwrap();
-				inner.by_id.insert(key, binding);
-				inner.descriptors.insert(key, descriptor);
-				inner.by_ref.insert((self.tenant_id, name.clone()), key.1);
-				if name.schema.is_some() {
-					inner
-						.by_ref
-						.insert((self.tenant_id, TableRef::new(name.table)), key.1);
-				}
-				if let Some(certificate) = entry.certificate.clone() {
-					inner
-						.materialization_certificates
-						.insert(certificate_key, certificate);
-				}
-				entry.phase = CtasSagaPhase::Published;
-			}
-			CtasSagaMutation::MarkRetiringOld { owner_epoch, .. }
-				if owner_epoch == entry.owner_epoch =>
-			{
-				entry.phase = CtasSagaPhase::RetiringOld;
-			}
-			CtasSagaMutation::Complete {
-				owner_epoch,
-				completed_at_ms,
-				..
-			} if owner_epoch == entry.owner_epoch => {
-				if let CtasExpectedBinding::Bound {
-					table_object_id, ..
-				} = entry.expected_binding
-					&& let Some(old_key) = inner.by_id.iter().find_map(|(key, binding)| {
-						(key.0 == self.tenant_id && binding.table == table_object_id)
-							.then_some(*key)
-					}) {
-					inner.by_id.remove(&old_key);
-					inner.descriptors.remove(&old_key);
-					inner.by_ref.retain(|_, table_id| *table_id != old_key.1);
-				}
-				entry.phase = CtasSagaPhase::Complete;
-				entry.terminal_at_ms = Some(completed_at_ms);
-			}
-			CtasSagaMutation::Reclaim {
-				owner_epoch,
-				cause,
-				completed_at_ms,
-				..
-			} if owner_epoch == entry.owner_epoch => {
-				entry.phase = CtasSagaPhase::Reclaimed;
-				entry.terminal_cause = Some(cause);
-				entry.terminal_at_ms = Some(completed_at_ms);
-				inner
-					.provisional
-					.retain(|_, (binding, _)| binding.table != entry.descriptor.table_object_id);
-			}
-			CtasSagaMutation::RecordPublicationConflict {
-				owner_epoch,
-				completed_at_ms,
-				..
-			} if owner_epoch == entry.owner_epoch => {
-				entry.phase = CtasSagaPhase::Conflict;
-				entry.terminal_cause = Some(CtasTerminalCause::PublicationConflict);
-				entry.terminal_at_ms = Some(completed_at_ms);
-				inner
-					.provisional
-					.retain(|_, (binding, _)| binding.table != entry.descriptor.table_object_id);
-			}
-			CtasSagaMutation::RecordRetryDebt { owner_epoch, .. }
-				if owner_epoch == entry.owner_epoch =>
-			{
-				entry.retry_debt = entry.retry_debt.saturating_add(1);
-				entry.owner_lease_expires_at_ms = 0;
-			}
-			CtasSagaMutation::Claim {
-				expected_owner_epoch,
-				new_owner_epoch,
-				lease_expires_at_ms,
-				..
-			} if expected_owner_epoch == entry.owner_epoch => {
-				entry.owner_epoch = new_owner_epoch;
-				entry.owner_lease_expires_at_ms = lease_expires_at_ms;
-			}
-			_ => {
-				return Err(CatalogError::AdminFailed {
-					message: "CTAS saga transition rejected: invalid_transition".to_string(),
-				});
-			}
-		}
-		inner
-			.ctas_sagas
-			.insert((self.tenant_id, operation_id), entry.clone());
-		Ok(entry)
-	}
-
-	async fn resolve_ctas_saga(
-		&self,
-		operation_id: CtasOperationId,
-	) -> Result<Option<CtasSagaEntry>, CatalogError> {
-		Ok(self
-			.inner
-			.read()
-			.expect("MockCatalog lock poisoned")
-			.ctas_sagas
-			.get(&(self.tenant_id, operation_id))
-			.cloned())
-	}
-
-	async fn resolve_ctas_object(
-		&self,
-		table_object_id: TableObjectId,
-	) -> Result<TableBinding, CatalogError> {
-		let inner = self.inner.read().expect("MockCatalog lock poisoned");
-		inner
-			.by_id
-			.iter()
-			.find_map(|((tenant_id, _), binding)| {
-				(*tenant_id == self.tenant_id && binding.table == table_object_id)
-					.then(|| binding.clone())
-			})
-			.or_else(|| {
-				inner
-					.provisional
-					.iter()
-					.find_map(|((tenant_id, _), (binding, _))| {
-						(*tenant_id == self.tenant_id && binding.table == table_object_id)
-							.then(|| binding.clone())
-					})
-			})
-			.ok_or_else(|| CatalogError::TableNotFound {
-				table: format!("{table_object_id:?}"),
-			})
-	}
-
-	fn descriptor_for_ctas_binding(
-		&self,
-		binding: &TableBinding,
-	) -> Result<nilket_primitives::schema::TableSchemaDescriptor, CatalogError> {
-		self.inner
-			.read()
-			.expect("MockCatalog lock poisoned")
-			.descriptors
-			.get(&(self.tenant_id, binding.local_table_id))
-			.cloned()
-			.ok_or_else(|| CatalogError::TableNotFound {
-				table: format!("{:?}", binding.local_table_id),
-			})
 	}
 
 	async fn create_table_with_outcome(
@@ -2218,7 +1801,7 @@ fn mock_table_identity(
 	Ok((table_object_id, descriptor.physical_descriptor_fingerprint))
 }
 
-fn create_table_descriptor(
+pub(crate) fn create_table_descriptor(
 	name: &TableRef,
 	schema: &Schema,
 	row_identity: &CreateTableRowIdentity,

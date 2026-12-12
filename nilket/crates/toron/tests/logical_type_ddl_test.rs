@@ -7,8 +7,8 @@ use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use toron::binder::{PlannerConfig, bind};
 use toron::catalog::{
-	Catalog, CreateTableOutcome, DescriptorRefreshMetrics, MockCatalog, TableBinding, TableRef,
-	WendelonDescriptorRegistry,
+	Catalog, CreateTableOutcome, CtasCatalog, DescriptorRefreshMetrics, MockCatalog, TableBinding,
+	TableRef, WendelonDescriptorRegistry,
 };
 use toron::coordinator::QueryCoordinator;
 use toron::error::{BindingError, CatalogError, StorageError};
@@ -3694,7 +3694,7 @@ async fn information_schema_tables_lists_authoritative_tenant_tables() {
 		)]),
 	);
 	let refreshes = Arc::new(AtomicU64::new(0));
-	let catalog: Arc<dyn Catalog> = Arc::new(RefreshingTableDescriptorCatalog {
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(RefreshingTableDescriptorCatalog {
 		inner: Arc::new(MockCatalog::new()),
 		tenant_id: TenantId(1),
 		descriptors: vec![descriptor],
@@ -3735,7 +3735,7 @@ async fn information_schema_columns_lists_authoritative_columns() {
 			arrow::datatypes::Field::new("event_date", DataType::Date32, false),
 		]),
 	);
-	let catalog: Arc<dyn Catalog> = Arc::new(RefreshingTableDescriptorCatalog {
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(RefreshingTableDescriptorCatalog {
 		inner: Arc::new(MockCatalog::new()),
 		tenant_id: TenantId(1),
 		descriptors: vec![descriptor],
@@ -3816,7 +3816,7 @@ async fn information_schema_columns_renders_logical_type_names_after_refresh() {
 			LogicalTypeId(logical_type_id),
 		)]),
 	);
-	let catalog: Arc<dyn Catalog> = Arc::new(RefreshingTableDescriptorCatalog {
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(RefreshingTableDescriptorCatalog {
 		inner: Arc::new(MockCatalog::new()),
 		tenant_id: TenantId(1),
 		descriptors: vec![descriptor],
@@ -3885,7 +3885,7 @@ async fn information_schema_schemata_lists_descriptor_namespaces_distinct_sorted
 		),
 	];
 	let refreshes = Arc::new(AtomicU64::new(0));
-	let catalog: Arc<dyn Catalog> = Arc::new(RefreshingTableDescriptorCatalog {
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(RefreshingTableDescriptorCatalog {
 		inner: Arc::new(MockCatalog::new()),
 		tenant_id: TenantId(1),
 		descriptors,
@@ -4028,7 +4028,7 @@ async fn information_schema_schemata_is_latest_only() {
 		.expect("upsert latest descriptor");
 	let descriptors = source.latest_descriptors_for_tenant(tenant);
 	assert_eq!(descriptors.len(), 1);
-	let catalog: Arc<dyn Catalog> = Arc::new(RefreshingTableDescriptorCatalog {
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(RefreshingTableDescriptorCatalog {
 		inner: Arc::new(MockCatalog::new()),
 		tenant_id: TenantId(1),
 		descriptors,
@@ -4055,7 +4055,7 @@ async fn information_schema_schemata_is_latest_only() {
 
 #[tokio::test]
 async fn information_schema_schemata_empty_catalog_has_no_rows() {
-	let catalog: Arc<dyn Catalog> = Arc::new(RefreshingTableDescriptorCatalog {
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(RefreshingTableDescriptorCatalog {
 		inner: Arc::new(MockCatalog::new()),
 		tenant_id: TenantId(1),
 		descriptors: Vec::new(),
@@ -4152,7 +4152,7 @@ async fn information_schema_schemata_composes_with_query_ops() {
 			)]),
 		),
 	];
-	let catalog: Arc<dyn Catalog> = Arc::new(RefreshingTableDescriptorCatalog {
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(RefreshingTableDescriptorCatalog {
 		inner: Arc::new(MockCatalog::new()),
 		tenant_id: TenantId(1),
 		descriptors,
@@ -4369,7 +4369,7 @@ async fn information_schema_tables_columns_are_latest_only() {
 		.expect("upsert latest descriptor");
 	let descriptors = source.latest_descriptors_for_tenant(tenant);
 	assert_eq!(descriptors.len(), 1);
-	let catalog: Arc<dyn Catalog> = Arc::new(RefreshingTableDescriptorCatalog {
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(RefreshingTableDescriptorCatalog {
 		inner: Arc::new(MockCatalog::new()),
 		tenant_id: TenantId(1),
 		descriptors,
@@ -4423,7 +4423,7 @@ async fn information_schema_tables_and_columns_compose_with_query_ops() {
 			),
 		)
 		.expect("register descriptor");
-	let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+	let catalog: Arc<dyn CtasCatalog> = Arc::new(catalog);
 	let coordinator = QueryCoordinator::new(
 		catalog,
 		Executor::new(empty_storage()),
@@ -5132,6 +5132,20 @@ impl Catalog for RefreshingTableDescriptorCatalog {
 
 	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
 		self.delegate().complete_table_drop(binding).await
+	}
+}
+
+#[async_trait]
+impl CtasCatalog for RefreshingTableDescriptorCatalog {
+	fn scoped_ctas(self: Arc<Self>, tenant_id: TenantId) -> Arc<dyn CtasCatalog> {
+		Arc::new(Self {
+			inner: Arc::clone(&self.inner),
+			tenant_id,
+			descriptors: self.descriptors.clone(),
+			definitions: self.definitions.clone(),
+			refreshes: Arc::clone(&self.refreshes),
+			fail_message: self.fail_message.clone(),
+		})
 	}
 }
 

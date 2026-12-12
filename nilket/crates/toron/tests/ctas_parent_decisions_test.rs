@@ -9,8 +9,8 @@ use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use toron::binder::PlannerConfig;
 use toron::catalog::{
-	Catalog, CreateTableOutcome, DescriptorRefreshMetrics, InvalidatedDescriptor, MockCatalog,
-	PdCtasOutcome, PdCtasRequest, TableBinding, TableRef,
+	Catalog, CreateTableOutcome, CtasCatalog, DescriptorRefreshMetrics, InvalidatedDescriptor,
+	MockCatalog, PdCtasOutcome, PdCtasRequest, TableBinding, TableRef,
 };
 use toron::coordinator::QueryCoordinator;
 use toron::distributed::identity::QueryId;
@@ -172,6 +172,25 @@ impl Catalog for PdCatalog {
 			.await
 	}
 
+	async fn drop_table(
+		&self,
+		name: &TableRef,
+		if_exists: bool,
+	) -> Result<Option<TableBinding>, CatalogError> {
+		self.inner.drop_table(name, if_exists).await
+	}
+
+	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
+		self.inner.complete_table_drop(binding).await
+	}
+}
+
+#[async_trait]
+impl CtasCatalog for PdCatalog {
+	fn scoped_ctas(self: Arc<Self>, _tenant_id: TenantId) -> Arc<dyn CtasCatalog> {
+		self
+	}
+
 	async fn resolve_ctas_saga(
 		&self,
 		_operation_id: wendelon_client::CtasOperationId,
@@ -247,18 +266,6 @@ impl Catalog for PdCatalog {
 				Ok(PdCtasOutcome::NameBound)
 			}
 		}
-	}
-
-	async fn drop_table(
-		&self,
-		name: &TableRef,
-		if_exists: bool,
-	) -> Result<Option<TableBinding>, CatalogError> {
-		self.inner.drop_table(name, if_exists).await
-	}
-
-	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
-		self.inner.complete_table_drop(binding).await
 	}
 }
 

@@ -8,7 +8,7 @@ use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use toron::binder::{PlannerConfig, bind};
 use toron::catalog::{
-	Catalog, CreateTableOutcome, CtasProvisionOutcome, CtasProvisionRequest,
+	Catalog, CreateTableOutcome, CtasCatalog, CtasProvisionOutcome, CtasProvisionRequest,
 	DescriptorRefreshMetrics, InvalidatedDescriptor, MockCatalog, TableBinding, TableRef,
 };
 use toron::coordinator::{DistributedQueryCoordinator, QueryCoordinator};
@@ -1683,6 +1683,25 @@ impl Catalog for HidesTargetOnFirstResolve {
 			.await
 	}
 
+	async fn drop_table(
+		&self,
+		name: &TableRef,
+		if_exists: bool,
+	) -> Result<Option<TableBinding>, CatalogError> {
+		self.inner.drop_table(name, if_exists).await
+	}
+
+	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
+		self.inner.complete_table_drop(binding).await
+	}
+}
+
+#[async_trait]
+impl CtasCatalog for HidesTargetOnFirstResolve {
+	fn scoped_ctas(self: Arc<Self>, _tenant_id: TenantId) -> Arc<dyn CtasCatalog> {
+		self
+	}
+
 	async fn provision_ctas(
 		&self,
 		request: CtasProvisionRequest,
@@ -1716,18 +1735,6 @@ impl Catalog for HidesTargetOnFirstResolve {
 		binding: &TableBinding,
 	) -> Result<wendelon_client::TableSchemaDescriptor, CatalogError> {
 		self.inner.descriptor_for_ctas_binding(binding)
-	}
-
-	async fn drop_table(
-		&self,
-		name: &TableRef,
-		if_exists: bool,
-	) -> Result<Option<TableBinding>, CatalogError> {
-		self.inner.drop_table(name, if_exists).await
-	}
-
-	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
-		self.inner.complete_table_drop(binding).await
 	}
 }
 
@@ -1786,6 +1793,25 @@ impl Catalog for RacingCatalog {
 		self.inner
 			.create_table_with_outcome(name, schema, row_identity, if_not_exists)
 			.await
+	}
+
+	async fn drop_table(
+		&self,
+		name: &TableRef,
+		if_exists: bool,
+	) -> Result<Option<TableBinding>, CatalogError> {
+		self.inner.drop_table(name, if_exists).await
+	}
+
+	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
+		self.inner.complete_table_drop(binding).await
+	}
+}
+
+#[async_trait]
+impl CtasCatalog for RacingCatalog {
+	fn scoped_ctas(self: Arc<Self>, _tenant_id: TenantId) -> Arc<dyn CtasCatalog> {
+		self
 	}
 
 	async fn provision_ctas(
@@ -1853,18 +1879,6 @@ impl Catalog for RacingCatalog {
 		binding: &TableBinding,
 	) -> Result<wendelon_client::TableSchemaDescriptor, CatalogError> {
 		self.inner.descriptor_for_ctas_binding(binding)
-	}
-
-	async fn drop_table(
-		&self,
-		name: &TableRef,
-		if_exists: bool,
-	) -> Result<Option<TableBinding>, CatalogError> {
-		self.inner.drop_table(name, if_exists).await
-	}
-
-	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
-		self.inner.complete_table_drop(binding).await
 	}
 }
 
@@ -2127,6 +2141,37 @@ impl Catalog for ExpiredLeaseCatalog {
 		self.inner.invalidate_table_descriptor(table).await
 	}
 
+	async fn create_table_with_outcome(
+		&self,
+		name: &TableRef,
+		schema: SchemaRef,
+		row_identity: CreateTableRowIdentity,
+		if_not_exists: bool,
+	) -> Result<CreateTableOutcome, CatalogError> {
+		self.inner
+			.create_table_with_outcome(name, schema, row_identity, if_not_exists)
+			.await
+	}
+
+	async fn drop_table(
+		&self,
+		name: &TableRef,
+		if_exists: bool,
+	) -> Result<Option<TableBinding>, CatalogError> {
+		self.inner.drop_table(name, if_exists).await
+	}
+
+	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
+		self.inner.complete_table_drop(binding).await
+	}
+}
+
+#[async_trait]
+impl CtasCatalog for ExpiredLeaseCatalog {
+	fn scoped_ctas(self: Arc<Self>, _tenant_id: TenantId) -> Arc<dyn CtasCatalog> {
+		self
+	}
+
 	async fn provision_ctas(
 		&self,
 		request: CtasProvisionRequest,
@@ -2180,30 +2225,6 @@ impl Catalog for ExpiredLeaseCatalog {
 		binding: &TableBinding,
 	) -> Result<wendelon_client::TableSchemaDescriptor, CatalogError> {
 		self.inner.descriptor_for_ctas_binding(binding)
-	}
-
-	async fn create_table_with_outcome(
-		&self,
-		name: &TableRef,
-		schema: SchemaRef,
-		row_identity: CreateTableRowIdentity,
-		if_not_exists: bool,
-	) -> Result<CreateTableOutcome, CatalogError> {
-		self.inner
-			.create_table_with_outcome(name, schema, row_identity, if_not_exists)
-			.await
-	}
-
-	async fn drop_table(
-		&self,
-		name: &TableRef,
-		if_exists: bool,
-	) -> Result<Option<TableBinding>, CatalogError> {
-		self.inner.drop_table(name, if_exists).await
-	}
-
-	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
-		self.inner.complete_table_drop(binding).await
 	}
 }
 

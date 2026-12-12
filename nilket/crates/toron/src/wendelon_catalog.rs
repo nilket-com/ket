@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::catalog::{
-	Catalog, CreateTableOutcome, CtasProvisionOutcome, CtasProvisionRequest,
+	Catalog, CreateTableOutcome, CtasCatalog, CtasProvisionOutcome, CtasProvisionRequest,
 	DescriptorOptimizerFacts, DescriptorRefreshMetrics, InvalidatedDescriptor, PdCtasOutcome,
 	PdCtasRequest, TableBinding, TableRef, create_table_row_identity_policy,
 	descriptor_optimizer_facts_from_storage, sorted_descriptors_for_tenant, table_name,
@@ -1711,6 +1711,160 @@ impl Catalog for WendelonCatalog {
 		Ok(invalidated)
 	}
 
+	async fn create_table_with_outcome(
+		&self,
+		name: &TableRef,
+		schema: SchemaRef,
+		row_identity: CreateTableRowIdentity,
+		if_not_exists: bool,
+	) -> Result<CreateTableOutcome, CatalogError> {
+		if let Some(existing) = self.registry.try_resolve_table(self.tenant_id, name) {
+			if if_not_exists {
+				if existing.schema.as_ref() == schema.as_ref()
+					&& existing.row_identity.matches_create_identity(&row_identity)
+				{
+					return Ok(CreateTableOutcome {
+						binding: existing,
+						created: false,
+					});
+				}
+				return Err(CatalogError::SchemaMismatch {
+					table: table_name(name),
+				});
+			}
+			return Err(CatalogError::TableAlreadyExists {
+				table: table_name(name),
+			});
+		}
+
+		let client = self
+			.client
+			.as_ref()
+			.ok_or_else(|| CatalogError::AdminFailed {
+				message: "CREATE TABLE requires a configured Wendelon catalog admin client"
+					.to_string(),
+			})?;
+		let local_table_id = self.registry.allocate_table_id();
+		let table_object_id = TableObjectId::new(*Uuid::new_v4().as_bytes());
+		let row_identity_policy =
+			create_table_row_identity_policy(name, schema.as_ref(), &row_identity)?;
+		let descriptor = TableSchemaDescriptor::new_with_layout(
+			table_object_id,
+			1,
+			name.schema.as_deref().unwrap_or("default"),
+			&name.table,
+			schema.as_ref(),
+			row_identity_policy,
+			LocalityPolicy::default_table_spread(),
+			RecordLayoutPolicy::MultiRow(MultiRowLayoutDescriptor::default()),
+			SchemaEvolutionPolicy::AdditiveOnly,
+		)
+		.map_err(|error| CatalogError::FingerprintResolution {
+			message: error.to_string(),
+		})?;
+		let intent_id = SchemaIntentId::new(*Uuid::new_v4().as_bytes());
+		let request = TableSchemaUpdateRequest::create(
+			wendelon_tenant_id(self.tenant_id),
+			descriptor.clone(),
+			intent_id,
+		);
+
+		if let Err(error) = client.submit_table_schema_update(request).await {
+			let schema_update_rejected = matches!(error, ClientError::SchemaUpdateRejected { .. });
+			let original_error = map_wendelon_admin_error(name, error);
+			if if_not_exists
+				&& schema_update_rejected
+				&& let Ok(existing) = self.resolve_table_after_local_miss(name).await
+			{
+				if existing.schema.as_ref() == schema.as_ref()
+					&& existing.row_identity.matches_create_identity(&row_identity)
+				{
+					return Ok(CreateTableOutcome {
+						binding: existing,
+						created: false,
+					});
+				}
+				return Err(CatalogError::SchemaMismatch {
+					table: table_name(name),
+				});
+			}
+			return Err(original_error);
+		}
+
+		let logical_types = self.registry.logical_type_registry(self.tenant_id);
+		let binding = TableBinding::from_descriptor_with_logical_types(
+			local_table_id,
+			&descriptor,
+			LogicalTypeResolver::with_registry(&logical_types),
+		)?;
+		self.registry.insert_descriptor(
+			self.tenant_id,
+			name.clone(),
+			binding.clone(),
+			descriptor,
+		)?;
+		Ok(CreateTableOutcome {
+			binding,
+			created: true,
+		})
+	}
+
+	/// Wendelon ADR 0118 D6: a Wendelon table's local binding is removed only by
+	/// [`Catalog::complete_table_drop`], after its storage DROP and by the captured
+	/// identity. A removal by name is refused: it could name a fresh binding.
+	async fn drop_table(
+		&self,
+		name: &TableRef,
+		if_exists: bool,
+	) -> Result<Option<TableBinding>, CatalogError> {
+		if self
+			.registry
+			.try_resolve_table(self.tenant_id, name)
+			.is_none()
+		{
+			return if if_exists {
+				Ok(None)
+			} else {
+				Err(CatalogError::TableNotFound {
+					table: table_name(name),
+				})
+			};
+		}
+		Err(CatalogError::AdminFailed {
+			message: format!(
+				"a Wendelon table's local binding is removed only after its storage DROP, by the \
+				 captured identity; {} is not removed by name",
+				table_name(name)
+			),
+		})
+	}
+
+	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
+		let operation_id = DropOperationId {
+			tenant_id: wendelon_tenant_id(self.tenant_id),
+			table_object_id: binding.table,
+			schema_generation: SchemaGeneration::new(binding.schema_generation),
+		};
+		self.registry
+			.complete_finalized_drop(self.tenant_id, binding.local_table_id, operation_id);
+		Ok(())
+	}
+}
+
+#[async_trait::async_trait]
+impl CtasCatalog for WendelonCatalog {
+	fn scoped_ctas(self: Arc<Self>, tenant_id: TenantId) -> Arc<dyn CtasCatalog> {
+		Arc::new(Self {
+			client: self.client.clone(),
+			descriptor_sync_client: self.descriptor_sync_client.clone(),
+			descriptor_sync_flights: self.descriptor_sync_flights.clone(),
+			descriptor_sync_metrics: Arc::clone(&self.descriptor_sync_metrics),
+			descriptor_refresh_metrics: Arc::clone(&self.descriptor_refresh_metrics),
+			tenant_id,
+			registry: Arc::clone(&self.registry),
+		})
+	}
+
 	async fn resolve_pd_ctas(
 		&self,
 		op: [u8; 16],
@@ -2155,145 +2309,6 @@ impl Catalog for WendelonCatalog {
 		self.registry
 			.descriptor(self.tenant_id, binding.local_table_id)
 			.map_err(CatalogError::Storage)
-	}
-
-	async fn create_table_with_outcome(
-		&self,
-		name: &TableRef,
-		schema: SchemaRef,
-		row_identity: CreateTableRowIdentity,
-		if_not_exists: bool,
-	) -> Result<CreateTableOutcome, CatalogError> {
-		if let Some(existing) = self.registry.try_resolve_table(self.tenant_id, name) {
-			if if_not_exists {
-				if existing.schema.as_ref() == schema.as_ref()
-					&& existing.row_identity.matches_create_identity(&row_identity)
-				{
-					return Ok(CreateTableOutcome {
-						binding: existing,
-						created: false,
-					});
-				}
-				return Err(CatalogError::SchemaMismatch {
-					table: table_name(name),
-				});
-			}
-			return Err(CatalogError::TableAlreadyExists {
-				table: table_name(name),
-			});
-		}
-
-		let client = self
-			.client
-			.as_ref()
-			.ok_or_else(|| CatalogError::AdminFailed {
-				message: "CREATE TABLE requires a configured Wendelon catalog admin client"
-					.to_string(),
-			})?;
-		let local_table_id = self.registry.allocate_table_id();
-		let table_object_id = TableObjectId::new(*Uuid::new_v4().as_bytes());
-		let row_identity_policy =
-			create_table_row_identity_policy(name, schema.as_ref(), &row_identity)?;
-		let descriptor = TableSchemaDescriptor::new_with_layout(
-			table_object_id,
-			1,
-			name.schema.as_deref().unwrap_or("default"),
-			&name.table,
-			schema.as_ref(),
-			row_identity_policy,
-			LocalityPolicy::default_table_spread(),
-			RecordLayoutPolicy::MultiRow(MultiRowLayoutDescriptor::default()),
-			SchemaEvolutionPolicy::AdditiveOnly,
-		)
-		.map_err(|error| CatalogError::FingerprintResolution {
-			message: error.to_string(),
-		})?;
-		let intent_id = SchemaIntentId::new(*Uuid::new_v4().as_bytes());
-		let request = TableSchemaUpdateRequest::create(
-			wendelon_tenant_id(self.tenant_id),
-			descriptor.clone(),
-			intent_id,
-		);
-
-		if let Err(error) = client.submit_table_schema_update(request).await {
-			let schema_update_rejected = matches!(error, ClientError::SchemaUpdateRejected { .. });
-			let original_error = map_wendelon_admin_error(name, error);
-			if if_not_exists
-				&& schema_update_rejected
-				&& let Ok(existing) = self.resolve_table_after_local_miss(name).await
-			{
-				if existing.schema.as_ref() == schema.as_ref()
-					&& existing.row_identity.matches_create_identity(&row_identity)
-				{
-					return Ok(CreateTableOutcome {
-						binding: existing,
-						created: false,
-					});
-				}
-				return Err(CatalogError::SchemaMismatch {
-					table: table_name(name),
-				});
-			}
-			return Err(original_error);
-		}
-
-		let logical_types = self.registry.logical_type_registry(self.tenant_id);
-		let binding = TableBinding::from_descriptor_with_logical_types(
-			local_table_id,
-			&descriptor,
-			LogicalTypeResolver::with_registry(&logical_types),
-		)?;
-		self.registry.insert_descriptor(
-			self.tenant_id,
-			name.clone(),
-			binding.clone(),
-			descriptor,
-		)?;
-		Ok(CreateTableOutcome {
-			binding,
-			created: true,
-		})
-	}
-
-	/// Wendelon ADR 0118 D6: a Wendelon table's local binding is removed only by
-	/// [`Catalog::complete_table_drop`], after its storage DROP and by the captured
-	/// identity. A removal by name is refused: it could name a fresh binding.
-	async fn drop_table(
-		&self,
-		name: &TableRef,
-		if_exists: bool,
-	) -> Result<Option<TableBinding>, CatalogError> {
-		if self
-			.registry
-			.try_resolve_table(self.tenant_id, name)
-			.is_none()
-		{
-			return if if_exists {
-				Ok(None)
-			} else {
-				Err(CatalogError::TableNotFound {
-					table: table_name(name),
-				})
-			};
-		}
-		Err(CatalogError::AdminFailed {
-			message: format!(
-				"a Wendelon table's local binding is removed only after its storage DROP, by the \
-				 captured identity; {} is not removed by name",
-				table_name(name)
-			),
-		})
-	}
-
-	async fn complete_table_drop(&self, binding: &TableBinding) -> Result<(), CatalogError> {
-		let operation_id = DropOperationId {
-			tenant_id: wendelon_tenant_id(self.tenant_id),
-			table_object_id: binding.table,
-			schema_generation: SchemaGeneration::new(binding.schema_generation),
-		};
-		self.registry
-			.complete_finalized_drop(self.tenant_id, binding.local_table_id, operation_id);
-		Ok(())
 	}
 }
 

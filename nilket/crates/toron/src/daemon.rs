@@ -271,7 +271,7 @@ impl ToronDaemon {
 			config.worker.memory_budget_bytes,
 		);
 		let worker_registry = Arc::new(StaticWorkerRegistry::new(registry_workers));
-		let coordinator_catalog: Arc<dyn crate::catalog::Catalog> = catalog.clone();
+		let coordinator_catalog: Arc<dyn crate::catalog::CtasCatalog> = catalog.clone();
 		let coordinator_writer: Arc<dyn crate::storage::StorageWrite> = writer.clone();
 		let coordinator_deleter: Arc<dyn crate::storage::StorageDeleteRows> = deleter.clone();
 		let coordinator_admin: Arc<dyn crate::storage::StorageAdmin> = admin.clone();

@@ -6938,11 +6938,14 @@ fn toron_storage_and_adapter_source() -> String {
 	source
 }
 
-/// ADR 0755: Toron's catalog module followed by the Wendelon catalog adapter split out of it.
+/// ADR 0755/0756: Toron's catalog module followed by the Wendelon catalog adapter and the CTAS
+/// catalog capability split out of it.
 fn toron_catalog_and_adapter_source() -> String {
 	let mut source = read_workspace("crates/toron/src/catalog.rs");
 	source.push('\n');
 	source.push_str(&read_workspace("crates/toron/src/wendelon_catalog.rs"));
+	source.push('\n');
+	source.push_str(&read_workspace("crates/toron/src/ctas_catalog.rs"));
 	source
 }
 

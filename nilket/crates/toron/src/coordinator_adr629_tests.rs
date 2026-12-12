@@ -4,7 +4,7 @@
 //! Writers capture requests, not Wendelon durability or final table state.
 use super::*;
 use crate::binder::bind;
-use crate::catalog::{MockCatalog, TableRef};
+use crate::catalog::{Catalog, MockCatalog, TableRef};
 use crate::ir::{CreateTableRowIdentity, SessionId};
 use crate::sql_planner::SqlPlanner;
 use crate::storage::{HlcBound, InMemoryTableStorage};

@@ -15,7 +15,7 @@ use crate::binder::{
 	PlannerConfig, bind_explain_analyze_with_statement_timestamp, bind_with_statement_timestamp,
 	measured_explain_analyze_verdicts, render_explain_analyze,
 };
-use crate::catalog::{Catalog, CtasProvisionRequest, InvalidatedDescriptor};
+use crate::catalog::{CtasCatalog, CtasProvisionRequest, InvalidatedDescriptor};
 use crate::distributed::budget::{
 	AdmissionAttempt, AdmissionPolicy, AdmissionReservation, AdmissionResource, BudgetDimension,
 	BudgetRejection, QueryBudget, TaskBudget, TenantAdmissionController, TenantAdmissionRejection,
@@ -289,7 +289,7 @@ where
 	Registry: WorkerRegistry + ?Sized,
 	Transport: ToronTransport + ?Sized,
 {
-	catalog: Arc<dyn Catalog>,
+	catalog: Arc<dyn CtasCatalog>,
 	registry: Arc<Registry>,
 	memory: Arc<MemoryManager>,
 	transport: Arc<Transport>,
@@ -332,7 +332,7 @@ where
 	Transport: ToronTransport + ?Sized,
 {
 	pub fn new(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		registry: Arc<Registry>,
 		memory: Arc<MemoryManager>,
 		transport: Arc<Transport>,
@@ -354,7 +354,7 @@ where
 	}
 
 	pub fn with_context(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		registry: Arc<Registry>,
 		memory: Arc<MemoryManager>,
 		transport: Arc<Transport>,
@@ -377,7 +377,7 @@ where
 	}
 
 	pub fn with_writer(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		registry: Arc<Registry>,
 		memory: Arc<MemoryManager>,
 		transport: Arc<Transport>,
@@ -401,7 +401,7 @@ where
 
 	#[allow(clippy::too_many_arguments)]
 	pub fn with_writer_and_deleter(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		registry: Arc<Registry>,
 		memory: Arc<MemoryManager>,
 		transport: Arc<Transport>,
@@ -431,7 +431,7 @@ where
 
 	#[allow(clippy::too_many_arguments)]
 	pub fn with_writer_deleter_and_admin(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		registry: Arc<Registry>,
 		memory: Arc<MemoryManager>,
 		transport: Arc<Transport>,
@@ -457,7 +457,7 @@ where
 
 	#[allow(clippy::too_many_arguments)]
 	pub fn with_context_writer_and_deleter(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		registry: Arc<Registry>,
 		memory: Arc<MemoryManager>,
 		transport: Arc<Transport>,
@@ -483,7 +483,7 @@ where
 
 	#[allow(clippy::too_many_arguments)]
 	pub fn with_context_writer_deleter_and_admin(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		registry: Arc<Registry>,
 		memory: Arc<MemoryManager>,
 		transport: Arc<Transport>,
@@ -669,7 +669,7 @@ where
 		let batch_sent = Arc::new(AtomicBool::new(false));
 		let cancel_remote = self.remote_cancel_spawner();
 		let driver_cancel_remote = cancel_remote.clone();
-		let catalog = Arc::clone(&self.catalog).scoped(context.tenant_id);
+		let catalog = Arc::clone(&self.catalog).scoped_ctas(context.tenant_id);
 		let registry = Arc::clone(&self.registry);
 		let memory = Arc::clone(&self.memory);
 		let transport = Arc::clone(&self.transport);
@@ -875,7 +875,7 @@ where
 	) -> Result<Option<wendelon_client::CtasSagaEntry>, QueryError> {
 		self.catalog
 			.clone()
-			.scoped(tenant_id)
+			.scoped_ctas(tenant_id)
 			.resolve_ctas_saga(wendelon_client::CtasOperationId::new(
 				*operation_query_id.get().as_bytes(),
 			))
@@ -893,7 +893,7 @@ where
 	) -> Result<Option<wendelon_client::CtasChain>, QueryError> {
 		self.catalog
 			.clone()
-			.scoped(tenant_id)
+			.scoped_ctas(tenant_id)
 			.resolve_pd_ctas(*operation_query_id.get().as_bytes())
 			.await
 			.map_err(QueryError::Catalog)
@@ -1004,7 +1004,7 @@ where
 		let batch_sent = Arc::new(AtomicBool::new(false));
 		let cancel_remote = self.remote_cancel_spawner();
 		let driver_cancel_remote = cancel_remote.clone();
-		let catalog = Arc::clone(&self.catalog).scoped(context.tenant_id);
+		let catalog = Arc::clone(&self.catalog).scoped_ctas(context.tenant_id);
 		let registry = Arc::clone(&self.registry);
 		let memory = Arc::clone(&self.memory);
 		let transport = Arc::clone(&self.transport);
@@ -1132,7 +1132,7 @@ where
 
 	async fn execute_explain_analyze_distributed(
 		&self,
-		catalog: &dyn Catalog,
+		catalog: &dyn CtasCatalog,
 		input: &LogicalPlan,
 		context: &ExecutionContext,
 		query_budget: QueryBudget,
@@ -1176,7 +1176,7 @@ where
 		receipt: &mut Option<MaterializationReceipt>,
 	) -> Result<Vec<RecordBatch>, QueryError> {
 		let planner_config = distributed_planner_config(self.config.clone());
-		let catalog = Arc::clone(&self.catalog).scoped(context.tenant_id);
+		let catalog = Arc::clone(&self.catalog).scoped_ctas(context.tenant_id);
 		if let LogicalPlan::ExplainAnalyze { input } = plan {
 			return self
 				.execute_explain_analyze_distributed(
@@ -1363,7 +1363,7 @@ where
 		receipt: &mut Option<MaterializationReceipt>,
 	) -> Result<Vec<RecordBatch>, QueryError> {
 		let planner_config = distributed_planner_config(planner_config);
-		let catalog = Arc::clone(&self.catalog).scoped(context.tenant_id);
+		let catalog = Arc::clone(&self.catalog).scoped_ctas(context.tenant_id);
 		if let LogicalPlan::ExplainAnalyze { input } = plan {
 			return self
 				.execute_explain_analyze_distributed(
@@ -1757,7 +1757,7 @@ where
 
 async fn run_streaming_read_driver<Registry, Transport>(
 	plan: LogicalPlan,
-	catalog: Arc<dyn Catalog>,
+	catalog: Arc<dyn CtasCatalog>,
 	registry: Arc<Registry>,
 	memory: Arc<MemoryManager>,
 	transport: Arc<Transport>,
@@ -2773,7 +2773,7 @@ fn descriptor_evolved_table_id(error: &QueryError) -> Option<TableId> {
 }
 
 async fn invalidate_descriptor_evolution(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	error: &QueryError,
 ) -> Result<Option<InvalidatedDescriptor>, QueryError> {
 	let Some(table_id) = descriptor_evolved_table_id(error) else {
@@ -2786,7 +2786,7 @@ async fn invalidate_descriptor_evolution(
 }
 
 async fn invalidate_descriptor_evolution_on_error(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	error: &QueryError,
 ) -> Result<(), QueryError> {
 	if descriptor_evolved_table_id(error).is_some() {
@@ -2796,7 +2796,7 @@ async fn invalidate_descriptor_evolution_on_error(
 }
 
 async fn reject_replacement_object(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	invalidated: &[InvalidatedDescriptor],
 ) -> Result<(), QueryError> {
 	for stale in invalidated {
@@ -2823,7 +2823,7 @@ async fn reject_replacement_object(
 }
 
 async fn execute_catalog_plan(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	admin: &dyn StorageAdmin,
 	context: &ExecutionContext,
 	bound: &ExecutionPlan,
@@ -2901,7 +2901,7 @@ async fn execute_catalog_plan(
 ///
 /// Replacing a table that does not exist is not destructive and stays allowed.
 async fn refuse_destructive_or_replace(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	name: &crate::catalog::TableRef,
 ) -> Result<(), QueryError> {
 	match catalog.resolve_table_local(name).await {
@@ -2922,7 +2922,7 @@ async fn refuse_destructive_or_replace(
 }
 
 async fn drop_existing_table_with_storage_admin(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	admin: &dyn StorageAdmin,
 	context: &ExecutionContext,
 	name: &crate::catalog::TableRef,
@@ -3099,7 +3099,7 @@ async fn discard_losing_provisional_storage(
 }
 
 async fn ctas_publication_conflict_is_proven(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	entry: &wendelon_client::CtasSagaEntry,
 ) -> Result<bool, QueryError> {
 	let name = crate::catalog::TableRef::with_schema(
@@ -3212,7 +3212,7 @@ fn derive_ctas_chunk_write_id(
 }
 
 async fn release_ctas_chain_pins(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	writer: &dyn StorageWrite,
 	context: &ExecutionContext,
 	entry: &wendelon_client::CtasSagaEntry,
@@ -3235,7 +3235,7 @@ async fn release_ctas_chain_pins(
 }
 
 async fn finish_ctas_after_rows_committed(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	writer: &dyn StorageWrite,
 	admin: &dyn StorageAdmin,
 	context: &ExecutionContext,
@@ -3376,7 +3376,7 @@ async fn finish_ctas_after_rows_committed(
 }
 
 async fn resume_ctas_saga(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	writer: &dyn StorageWrite,
 	admin: &dyn StorageAdmin,
 	context: &ExecutionContext,
@@ -3549,7 +3549,7 @@ async fn resume_ctas_saga(
 }
 
 async fn execute_write_plan_with_source(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	writer: &dyn StorageWrite,
 	deleter: &dyn StorageDeleteRows,
 	admin: &dyn StorageAdmin,
@@ -4110,7 +4110,7 @@ async fn execute_write_plan_with_source(
 
 /// Wendelon ADR 0120: one CTAS statement under ParentDecisions.
 struct PdCtasStatement<'a> {
-	catalog: &'a dyn Catalog,
+	catalog: &'a dyn CtasCatalog,
 	source_executor: &'a dyn MutationSourceExecutor,
 	logical_types: &'a crate::ir::LogicalTypeRegistry,
 	table: &'a crate::catalog::TableRef,
@@ -4214,7 +4214,7 @@ async fn execute_pd_ctas(statement: PdCtasStatement<'_>) -> Result<Vec<RecordBat
 /// The operation is declared: the same statement adopts its status (it never
 /// runs again); another statement under the id is refused.
 async fn pd_ctas_adopt(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	chain: wendelon_client::CtasChain,
 	fingerprint: [u8; 32],
 	table: &crate::catalog::TableRef,
@@ -4244,7 +4244,7 @@ async fn pd_ctas_adopt(
 /// The target name was bound by another statement (at Begin, or as a conflict at
 /// Publish): judged on its binding now.
 async fn pd_ctas_name_bound(
-	catalog: &dyn Catalog,
+	catalog: &dyn CtasCatalog,
 	table: &crate::catalog::TableRef,
 	schema: &arrow::datatypes::SchemaRef,
 	if_not_exists: bool,
@@ -4414,7 +4414,7 @@ fn derive_delete_candidate_plan(bound: &ExecutionPlan) -> Result<ExecutionPlan, 
 }
 
 pub struct QueryCoordinator {
-	catalog: Arc<dyn Catalog>,
+	catalog: Arc<dyn CtasCatalog>,
 	executor: Executor,
 	config: PlannerConfig,
 	writer: Arc<dyn StorageWrite>,
@@ -4424,7 +4424,7 @@ pub struct QueryCoordinator {
 }
 
 impl QueryCoordinator {
-	pub fn new(catalog: Arc<dyn Catalog>, executor: Executor, config: PlannerConfig) -> Self {
+	pub fn new(catalog: Arc<dyn CtasCatalog>, executor: Executor, config: PlannerConfig) -> Self {
 		Self::with_writer_deleter_and_admin(
 			catalog,
 			executor,
@@ -4436,7 +4436,7 @@ impl QueryCoordinator {
 	}
 
 	pub fn with_writer(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		executor: Executor,
 		config: PlannerConfig,
 		writer: Arc<dyn StorageWrite>,
@@ -4452,7 +4452,7 @@ impl QueryCoordinator {
 	}
 
 	pub fn with_writer_and_deleter(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		executor: Executor,
 		config: PlannerConfig,
 		writer: Arc<dyn StorageWrite>,
@@ -4480,7 +4480,7 @@ impl QueryCoordinator {
 	}
 
 	pub fn with_writer_deleter_and_admin(
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		executor: Executor,
 		config: PlannerConfig,
 		writer: Arc<dyn StorageWrite>,
@@ -4519,7 +4519,7 @@ impl QueryCoordinator {
 					.to_string(),
 			});
 		}
-		let catalog = Arc::clone(&self.catalog).scoped(context.tenant_id);
+		let catalog = Arc::clone(&self.catalog).scoped_ctas(context.tenant_id);
 		let bound = bind_with_statement_timestamp(
 			plan,
 			catalog.as_ref(),
@@ -4558,7 +4558,7 @@ impl QueryCoordinator {
 			.context()
 			.for_statement_with_clock(self.statement_clock.as_ref());
 		let statement_timestamp_nanos = statement_context.statement_timestamp_nanos;
-		let catalog = Arc::clone(&self.catalog).scoped(statement_context.tenant_id);
+		let catalog = Arc::clone(&self.catalog).scoped_ctas(statement_context.tenant_id);
 		if let LogicalPlan::ExplainAnalyze { input } = plan {
 			return self
 				.execute_explain_analyze(catalog.as_ref(), input, morsel, &statement_context)
@@ -4721,7 +4721,7 @@ impl QueryCoordinator {
 			.executor
 			.context()
 			.for_statement_with_clock(self.statement_clock.as_ref());
-		let catalog = Arc::clone(&self.catalog).scoped(statement_context.tenant_id);
+		let catalog = Arc::clone(&self.catalog).scoped_ctas(statement_context.tenant_id);
 		let statement_timestamp_nanos = statement_context.statement_timestamp_nanos;
 		let bound = bind_with_statement_timestamp(
 			plan,
@@ -4740,7 +4740,7 @@ impl QueryCoordinator {
 
 	async fn execute_write_plan(
 		&self,
-		catalog: &dyn Catalog,
+		catalog: &dyn CtasCatalog,
 		bound: &ExecutionPlan,
 	) -> Result<Vec<RecordBatch>, QueryError> {
 		// The public local coordinator can execute multiple logical statements through
@@ -4754,7 +4754,7 @@ impl QueryCoordinator {
 
 	async fn execute_write_plan_with_operation_id(
 		&self,
-		catalog: &dyn Catalog,
+		catalog: &dyn CtasCatalog,
 		bound: &ExecutionPlan,
 		operation_id: wendelon::schema::ClientWriteId,
 	) -> Result<Vec<RecordBatch>, QueryError> {
@@ -4781,7 +4781,7 @@ impl QueryCoordinator {
 
 	async fn execute_explain_analyze(
 		&self,
-		catalog: &dyn Catalog,
+		catalog: &dyn CtasCatalog,
 		input: &LogicalPlan,
 		morsel: Option<(MorselId, u32)>,
 		statement_context: &ExecutionContext,
@@ -4888,7 +4888,7 @@ mod tests {
 		);
 	}
 
-	use crate::catalog::{DescriptorRefreshMetrics, MockCatalog, TableBinding, TableRef};
+	use crate::catalog::{Catalog, DescriptorRefreshMetrics, MockCatalog, TableBinding, TableRef};
 	use crate::distributed::budget::{BudgetDimension, ByteCount, DurationMillis, TenantBudget};
 	use crate::distributed::identity::{
 		AttemptId, LeaseEpoch, StageId, StreamSeq, TaskId, TaskIdentity, WorkerId,
@@ -8051,6 +8051,13 @@ mod tests {
 			Err(CatalogError::AdminFailed {
 				message: "RefreshingCatalog does not drop tables".to_string(),
 			})
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl CtasCatalog for RefreshingCatalog {
+		fn scoped_ctas(self: Arc<Self>, _tenant_id: TenantId) -> Arc<dyn CtasCatalog> {
+			self
 		}
 	}
 

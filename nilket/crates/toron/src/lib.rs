@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod cli;
 pub mod config;
 pub mod coordinator;
+pub mod ctas_catalog;
 pub mod daemon;
 mod date32;
 pub mod distributed;
@@ -55,8 +56,9 @@ mod tests {
 
 	use crate::binder::{JoinStrategyDecisionReason, PlannerConfig, bind, bind_with_trace};
 	use crate::catalog::{
-		Catalog, ColumnHeavyHitterFact, ColumnRangeDistributionFact, DistinctCountFact,
-		MockCatalog, RangeDistributionBucket, RangeFact, TableOptimizerFacts, WendelonCatalog,
+		Catalog, ColumnHeavyHitterFact, ColumnRangeDistributionFact, CtasCatalog,
+		DistinctCountFact, MockCatalog, RangeDistributionBucket, RangeFact, TableOptimizerFacts,
+		WendelonCatalog,
 	};
 	use crate::coordinator::DistributedQueryCoordinator;
 	use crate::distributed::budget::{BudgetDimension, ByteCount, QueryBudget, TaskBudget};
@@ -4022,7 +4024,7 @@ mod tests {
 	}
 
 	struct SkewedJoinFixture {
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		storage: Arc<dyn StorageScan>,
 		actual_hot_rows: usize,
 	}
@@ -4185,7 +4187,7 @@ mod tests {
 	const GROUP_TOP_K_NDV: u64 = 101;
 
 	struct MultiKeyGroupTopKFixture {
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		storage: Arc<dyn StorageScan>,
 		actual_rows: usize,
 	}
@@ -4801,7 +4803,7 @@ mod tests {
 	const RANGE_SKEW_UNIFORM_ESTIMATE: u64 = 101;
 
 	struct RangeSkewJoinFixture {
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		storage: Arc<dyn StorageScan>,
 		actual_range_rows: usize,
 	}
@@ -5477,7 +5479,7 @@ mod tests {
 
 	async fn run_local_join_query_with_catalog_config(
 		plan: LogicalPlan,
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		planner_config: PlannerConfig,
 	) -> Vec<RecordBatch> {
 		let bound = bind(&plan, catalog.as_ref(), &planner_config)
@@ -5492,7 +5494,7 @@ mod tests {
 	async fn run_distributed_join_query_with_catalog_config(
 		plan: LogicalPlan,
 		connections: usize,
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		planner_config: PlannerConfig,
 	) -> Vec<RecordBatch> {
 		run_distributed_join_query_with_catalog_config_and_budget(
@@ -5524,7 +5526,7 @@ mod tests {
 	async fn run_distributed_join_query_with_catalog_config_and_budget(
 		plan: LogicalPlan,
 		_connections: usize,
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		planner_config: PlannerConfig,
 		query_budget: QueryBudget,
 	) -> Result<Vec<RecordBatch>, QueryError> {
@@ -5600,7 +5602,7 @@ mod tests {
 
 	async fn run_distributed_join_query_with_catalog_config_budget_storage_and_replay_signal(
 		plan: LogicalPlan,
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		planner_config: PlannerConfig,
 		query_budget: QueryBudget,
 		storage: Arc<dyn StorageScan>,
@@ -5672,7 +5674,7 @@ mod tests {
 
 	async fn run_distributed_attempts_with_replay_signal(
 		plan: LogicalPlan,
-		catalog: Arc<dyn Catalog>,
+		catalog: Arc<dyn CtasCatalog>,
 		registry: Arc<StaticWorkerRegistry>,
 		memory: Arc<MemoryManager>,
 		mut planner_config: PlannerConfig,
