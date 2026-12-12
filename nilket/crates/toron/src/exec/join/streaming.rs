@@ -23425,7 +23425,7 @@ impl Executor {
 
 		let mut remaining = req.row_limit;
 
-		let _span = crate::telemetry::storage_scan_span(&req);
+		let _span = crate::scan_trace::storage_scan_span(&req);
 
 		let runtime_baseline_bytes = inner_runtimes
 			.iter()

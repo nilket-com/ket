@@ -58,7 +58,8 @@ pub(crate) fn scan_stream_collection_localized() {
 		.into_iter()
 		.filter(|(path, _, line)| {
 			let relative = path.strip_prefix(&manifest_dir).unwrap_or(path);
-			if relative == Path::new("src/coordinator.rs") || relative == Path::new("src/error.rs")
+			if relative == Path::new("src/scan_metering.rs")
+				|| relative == Path::new("src/error.rs")
 			{
 				return false;
 			}
@@ -70,8 +71,23 @@ pub(crate) fn scan_stream_collection_localized() {
 
 	assert!(
 		offenders.is_empty(),
-		"ScanStream collection outside coordinator boundary:\n{}",
+		"ScanStream collection outside the scan_metering boundary:\n{}",
 		format_offenders(&manifest_dir, &offenders)
+	);
+	// ADR 0758: the one collection site is scan_metering::materialize_scan_stream, which the
+	// executor and the coordinator both call. It moved there from coordinator.rs.
+	let metering = std::fs::read_to_string(manifest_dir.join("src/scan_metering.rs"))
+		.expect("read scan_metering source");
+	assert_eq!(
+		metering
+			.lines()
+			.filter(|line| {
+				line.contains("ScanStream::collect")
+					|| line.contains(".batches.collect()")
+					|| line.contains(&try_collect_marker)
+			})
+			.count(),
+		1
 	);
 }
 

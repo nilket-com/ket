@@ -1,6 +1,6 @@
 use std::io::{Error, ErrorKind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
 use observability::telemetry as shared_telemetry;
@@ -34,21 +34,23 @@ use crate::distributed::identity::{QueryId, TaskIdentity};
 use crate::distributed::task::{TaskSpec, TaskTelemetry};
 use crate::error::{QueryError, TaskFailureKind};
 use crate::network::observability::MetricsRegistry;
-use crate::storage::{ScanRequest, TraceContext};
+pub(crate) use crate::scan_trace::storage_scan_trace_context;
+pub use crate::scan_trace::{
+	enabled, hex_span_id, hex_trace_id, storage_scan_span, trace_id_for_query,
+};
+use crate::scan_trace::{set_enabled, span_id_from_hash};
+use crate::storage::TraceContext;
 
 pub const TORON_LOG: &str = "TORON_LOG";
 pub const OTLP_SCOPE_NAME: &str = "toron.traces";
 pub const TORON_DROPPED_SPAN_METRIC: &str = "toron_otlp_spans_dropped_total";
 
 const DEFAULT_LOG_FILTER: &str = "info";
-const TRACE_ID_DOMAIN: &[u8] = b"toron.trace.v1";
 const QUERY_SPAN_DOMAIN: &[u8] = b"toron.query.span.v1";
 const DISPATCH_SPAN_DOMAIN: &[u8] = b"toron.dispatch.span.v1";
 const TASK_SPAN_DOMAIN: &[u8] = b"toron.task.span.v1";
-const STORAGE_SCAN_SPAN_DOMAIN: &[u8] = b"toron.storage.scan.span.v1";
 const TRACE_SAMPLING_DENOMINATOR: u64 = 1_000_000;
 
-static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
 static SAMPLING_RATE_PER_MILLION: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +85,7 @@ impl TelemetryHandle {
 	}
 
 	pub async fn shutdown(self) -> std::io::Result<()> {
-		TELEMETRY_ENABLED.store(false, Ordering::Relaxed);
+		set_enabled(false);
 		SAMPLING_RATE_PER_MILLION.store(0, Ordering::Relaxed);
 		#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
 		if let Some(handle) = self.shutdown {
@@ -110,7 +112,7 @@ pub fn install_global(
 			format!("global tracing subscriber already installed: {err}"),
 		)
 	})?;
-	TELEMETRY_ENABLED.store(true, Ordering::Relaxed);
+	set_enabled(true);
 	SAMPLING_RATE_PER_MILLION.store(
 		trace_cfg
 			.map(|cfg| cfg.sampling_rate_per_million)
@@ -306,10 +308,6 @@ impl shared_telemetry::TelemetryWarningHook for ToronTelemetryWarningHook {
 	}
 }
 
-pub fn enabled() -> bool {
-	TELEMETRY_ENABLED.load(Ordering::Relaxed)
-}
-
 pub fn query_trace_context(query_id: QueryId) -> QueryTraceContext {
 	let trace_id = trace_id_for_query(query_id);
 	let sampled =
@@ -450,30 +448,6 @@ fn unsampled_task_span(spec: &TaskSpec) -> Span {
 	)
 }
 
-pub fn storage_scan_span(request: &ScanRequest) -> Span {
-	let Some(parent) = request.trace_context else {
-		return unsampled_span(
-			"toron.storage.scan",
-			request.query_id,
-			storage_scan_span_id(request),
-		);
-	};
-	child_span(
-		"toron.storage.scan",
-		parent.trace_id,
-		storage_scan_span_id(request),
-		parent.span_id,
-		true,
-	)
-}
-
-pub(crate) fn storage_scan_trace_context(request: &ScanRequest) -> Option<TraceContext> {
-	request.trace_context.map(|parent| TraceContext {
-		trace_id: parent.trace_id,
-		span_id: storage_scan_span_id(request),
-	})
-}
-
 fn child_span(
 	name: &'static str,
 	trace_id: [u8; 16],
@@ -504,14 +478,6 @@ fn child_span(
 			otel.sampled = sampled,
 			toron.error_class = field::Empty,
 		),
-		"toron.storage.scan" => tracing::info_span!(
-			"toron.storage.scan",
-			otel.trace_id = %trace_id,
-			otel.parent_span_id = %parent_span_id,
-			otel.span_id = %span_id,
-			otel.sampled = sampled,
-			toron.error_class = field::Empty,
-		),
 		_ => unreachable!("unknown telemetry child span name"),
 	}
 }
@@ -526,13 +492,6 @@ fn unsampled_span(name: &'static str, query_id: QueryId, span_id: [u8; 8]) -> Sp
 	match name {
 		"toron.dispatch" => tracing::info_span!(
 			"toron.dispatch",
-			otel.trace_id = %trace_id,
-			otel.span_id = %span_id,
-			otel.sampled = false,
-			toron.error_class = field::Empty,
-		),
-		"toron.storage.scan" => tracing::info_span!(
-			"toron.storage.scan",
 			otel.trace_id = %trace_id,
 			otel.span_id = %span_id,
 			otel.sampled = false,
@@ -699,15 +658,6 @@ fn worker_count_bucket(worker_count: u32) -> &'static str {
 	}
 }
 
-pub fn trace_id_for_query(query_id: QueryId) -> [u8; 16] {
-	let mut hasher = blake3::Hasher::new();
-	hasher.update(TRACE_ID_DOMAIN);
-	hasher.update(query_id.get().as_bytes());
-	let mut trace_id = [0u8; 16];
-	trace_id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-	nonzero_trace_id(trace_id)
-}
-
 pub fn head_sample(trace_id: [u8; 16], sampling_rate_per_million: u32) -> bool {
 	match sampling_rate_per_million {
 		0 => false,
@@ -750,18 +700,6 @@ fn task_span_id(identity: TaskIdentity) -> [u8; 8] {
 	task_identity_span_id(TASK_SPAN_DOMAIN, identity)
 }
 
-fn storage_scan_span_id(request: &ScanRequest) -> [u8; 8] {
-	let mut hasher = blake3::Hasher::new();
-	hasher.update(STORAGE_SCAN_SPAN_DOMAIN);
-	hasher.update(request.query_id.get().as_bytes());
-	hasher.update(&request.table_id.0.to_be_bytes());
-	if let Some((morsel, worker_count)) = request.morsel {
-		hasher.update(&morsel.0.to_be_bytes());
-		hasher.update(&worker_count.to_be_bytes());
-	}
-	span_id_from_hash(hasher)
-}
-
 fn task_identity_span_id(domain: &[u8], identity: TaskIdentity) -> [u8; 8] {
 	let mut hasher = blake3::Hasher::new();
 	hasher.update(domain);
@@ -770,51 +708,6 @@ fn task_identity_span_id(domain: &[u8], identity: TaskIdentity) -> [u8; 8] {
 	hasher.update(&identity.task_id.get().to_be_bytes());
 	hasher.update(&identity.attempt_id.get().to_be_bytes());
 	span_id_from_hash(hasher)
-}
-
-fn span_id_from_hash(hasher: blake3::Hasher) -> [u8; 8] {
-	let mut span_id = [0u8; 8];
-	span_id.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
-	nonzero_span_id(span_id)
-}
-
-fn nonzero_trace_id(mut trace_id: [u8; 16]) -> [u8; 16] {
-	if trace_id.iter().all(|byte| *byte == 0) {
-		trace_id[15] = 1;
-	}
-	trace_id
-}
-
-fn nonzero_span_id(mut span_id: [u8; 8]) -> [u8; 8] {
-	if span_id.iter().all(|byte| *byte == 0) {
-		span_id[7] = 1;
-	}
-	span_id
-}
-
-pub fn hex_trace_id(trace_id: &[u8; 16]) -> String {
-	hex_bytes(trace_id)
-}
-
-pub fn hex_span_id(span_id: &[u8; 8]) -> String {
-	hex_bytes(span_id)
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-	let mut out = String::with_capacity(bytes.len() * 2);
-	for byte in bytes {
-		out.push(hex_digit(byte >> 4));
-		out.push(hex_digit(byte & 0x0f));
-	}
-	out
-}
-
-fn hex_digit(nibble: u8) -> char {
-	match nibble {
-		0..=9 => char::from(b'0' + nibble),
-		10..=15 => char::from(b'a' + nibble - 10),
-		_ => unreachable!("nibble is masked to 4 bits"),
-	}
 }
 
 #[cfg(test)]

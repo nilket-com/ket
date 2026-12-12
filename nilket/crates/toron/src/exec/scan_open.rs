@@ -24,7 +24,7 @@ impl Executor {
 		&self,
 		req: ScanRequest,
 	) -> Result<crate::scan_metering::MeteredScanStream, crate::error::StorageError> {
-		let span = crate::telemetry::storage_scan_span(&req);
+		let span = crate::scan_trace::storage_scan_span(&req);
 		self.context
 			.scan_meter
 			.open(self.storage.scan(req).instrument(span))

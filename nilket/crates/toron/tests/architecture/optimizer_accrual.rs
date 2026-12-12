@@ -2387,9 +2387,12 @@ fn assert_adapter_selects_replication_unsupported_by_status() {
 #[test]
 pub(crate) fn adr207_no_otlp_optimizer_metric_expansion() {
 	let telemetry = source("src/telemetry.rs");
+	let scan_trace = source("src/scan_trace.rs");
 
-	assert!(!telemetry.contains("optimizer_evidence"));
-	assert!(!telemetry.contains("OptimizerRuntimeEvidence"));
+	for source in [&telemetry, &scan_trace] {
+		assert!(!source.contains("optimizer_evidence"));
+		assert!(!source.contains("OptimizerRuntimeEvidence"));
+	}
 }
 
 #[test]

@@ -679,7 +679,7 @@ mod tests {
 				let stream_collection = line.contains(&try_collect_marker)
 					|| line.contains(&scan_stream_collect_marker)
 					|| line.contains(&batches_collect_marker);
-				if stream_collection && relative != Path::new("src/coordinator.rs") {
+				if stream_collection && relative != Path::new("src/scan_metering.rs") {
 					offenders.push(format!(
 						"{}:{}: {}",
 						relative.display(),
@@ -692,8 +692,23 @@ mod tests {
 
 		assert!(
 			offenders.is_empty(),
-			"ScanStream collection outside coordinator:\n{}",
+			"ScanStream collection outside scan_metering:\n{}",
 			offenders.join("\n")
+		);
+		// ADR 0758: the one collection site is scan_metering::materialize_scan_stream, which the
+		// executor and the coordinator both call. It moved there from coordinator.rs.
+		let metering = std::fs::read_to_string(manifest_dir.join("src/scan_metering.rs"))
+			.expect("read scan_metering source");
+		assert_eq!(
+			metering
+				.lines()
+				.filter(|line| {
+					line.contains(&try_collect_marker)
+						|| line.contains(&scan_stream_collect_marker)
+						|| line.contains(&batches_collect_marker)
+				})
+				.count(),
+			1
 		);
 	}
 

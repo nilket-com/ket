@@ -32,9 +32,9 @@ pub(crate) async fn materialize_delete_candidate_batches(
 	}
 	// Delete-candidate materialization is an admin read, not a timed child, so it
 	// carries no receipt and meters nothing (ADR 551).
-	super::materialize_scan_stream(crate::scan_metering::MeteredScanStream::unmetered(
-		storage.scan(scan_request).await?,
-	))
+	crate::scan_metering::materialize_scan_stream(
+		crate::scan_metering::MeteredScanStream::unmetered(storage.scan(scan_request).await?),
+	)
 	.await
 }
 

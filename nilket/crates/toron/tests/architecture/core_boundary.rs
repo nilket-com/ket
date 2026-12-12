@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::support::*;
 
 const CORE_DIRS: [&str; 4] = ["ir/", "binder/", "sql_planner/", "exec/"];
-const CORE_FILES: [&str; 24] = [
+const CORE_FILES: [&str; 25] = [
 	"ir.rs",
 	"binder.rs",
 	"sql_planner.rs",
@@ -29,6 +29,7 @@ const CORE_FILES: [&str; 24] = [
 	"temporal_format.rs",
 	"similar_to.rs",
 	"scan_metering.rs",
+	"scan_trace.rs",
 	"phase_ledger.rs",
 	"pbc.rs",
 	"catalog.rs",

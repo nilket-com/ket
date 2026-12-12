@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::record_batch::RecordBatch;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 
 mod delete;
 mod write;
@@ -143,12 +143,6 @@ fn retain_task_telemetry_report(
 	if let Ok(mut retained) = retention.lock() {
 		retained.insert(query_id, report);
 	}
-}
-
-pub(crate) async fn materialize_scan_stream(
-	stream: crate::scan_metering::MeteredScanStream,
-) -> Result<Vec<RecordBatch>, StorageError> {
-	stream.try_collect().await
 }
 
 /// ADR 628 B1.C: seals the query's outcome in its reliance ledger, before any error delivery or

@@ -8221,9 +8221,15 @@ fn adr074_no_toron_production_change() {
 		toron_storage.contains("wendelon_client::TableQueryTraceContext"),
 		"Toron must consume Wendelon's ADR 074 carrier type directly"
 	);
+	// ADR 0758: Toron's seam is defined in its core scan_trace.rs and re-exported by telemetry.rs.
+	let toron_scan_trace = read_workspace("crates/toron/src/scan_trace.rs");
 	assert!(
-		toron_telemetry.contains("pub(crate) fn storage_scan_trace_context("),
+		toron_scan_trace.contains("pub(crate) fn storage_scan_trace_context("),
 		"Toron must derive the storage-scan parent through its local telemetry seam"
+	);
+	assert!(
+		toron_telemetry.contains("pub(crate) use crate::scan_trace::storage_scan_trace_context;"),
+		"Toron's telemetry module re-exports the storage-scan parent seam"
 	);
 
 	let client = read_workspace("crates/wendelon/crates/wendelon-client/src/lib.rs");

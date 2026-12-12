@@ -25,6 +25,7 @@ pub mod planner;
 pub mod quic;
 pub mod rune_engine;
 pub mod scan_metering;
+mod scan_trace;
 pub mod server;
 pub mod sql_planner;
 pub mod sql_wire;

@@ -16,6 +16,7 @@ use crate::ir::{
 };
 use crate::timestamp::{parse_explicit_timestamptz, utc_timestamp_data_type};
 use arrow::datatypes::{DataType, TimeUnit};
+use boson::TemporalInterval as LoweredIntervalLiteral;
 use nilket_primitives::integration::compute::{
 	LogicalTypePhysical, LogicalTypeRefinementComparisonOp, LogicalTypeRefinementPredicate,
 	LogicalTypeRefinementValue, LogicalTypeUnit, UnitOffset, UnitQuantityKind, UnitScale,
@@ -42,7 +43,6 @@ use sqlparser::parser::Parser;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use toron_client::TemporalInterval as LoweredIntervalLiteral;
 
 fn unsupported(message: impl Into<String>) -> FrontendError {
 	FrontendError::Unsupported {

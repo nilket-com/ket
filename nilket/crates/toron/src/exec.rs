@@ -471,7 +471,7 @@ impl Executor {
 						deadline: self.context.deadline,
 					};
 					let stream = self.open_scan(req).await?;
-					Ok(crate::coordinator::materialize_scan_stream(stream).await?)
+					Ok(crate::scan_metering::materialize_scan_stream(stream).await?)
 				}
 				LogicalPlan::ScanNamed { .. } => Err(ExecutionError::NotImplemented {
 					feature: "unbound named scan execution",

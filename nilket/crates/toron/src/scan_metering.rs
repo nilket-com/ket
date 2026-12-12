@@ -24,8 +24,8 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use arrow::record_batch::RecordBatch;
-use futures::Stream;
 use futures::stream::BoxStream;
+use futures::{Stream, TryStreamExt};
 
 use crate::error::StorageError;
 use crate::storage::{ScanOrigin, ScanStream};
@@ -576,6 +576,12 @@ impl Stream for MeteredScanStream {
 			}
 		}
 	}
+}
+
+pub(crate) async fn materialize_scan_stream(
+	stream: MeteredScanStream,
+) -> Result<Vec<RecordBatch>, StorageError> {
+	stream.try_collect().await
 }
 
 #[cfg(test)]
