@@ -1,13 +1,13 @@
-//! The toron-core boundary as a ratchet. Every path that leaves a core-assigned file for a
-//! non-core file, or for a crate the core denylist bars, is listed in
-//! core_boundary_crossings.tsv; the guard fails on an unlisted crossing and on a listed one
-//! that no longer occurs, so the list only shrinks until the core files import only core.
+//! The toron-core boundary, closed at its facade (ADR 0765). A core file reaches a non-core file,
+//! or a crate the core denylist bars, only inside a facade statement: a root-level `pub use` that
+//! core_boundary_facade.tsv lists and FACADE_CEILING allows. Core files mount only core files and
+//! name no facade export outside its statement, and every source file is either core or listed in
+//! ADAPTER_FILES.
 //!
-//! The rule matches the packet's independent scanner (core_crossings.py) line for line: a
-//! crossing is a `crate::`, `super::` or `self::` path that resolves to a non-core file, or a
+//! A crossing is a `crate::`, `super::` or `self::` path that resolves to a non-core file, or a
 //! path rooted at a denylisted crate, in a `use` tree or inline, with comments stripped. It is
 //! `test` inside a `#[cfg(test)]` item or module, or in a file a `#[cfg(test)] mod name;`
-//! declares; a test row never matches a production occurrence.
+//! declares. The packet's scanners (core_crossings.py and f1_guard.py) apply the same rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,7 +65,91 @@ const PATH_ROOTS: [&str; 11] = [
 	"tls_pki",
 	"observability",
 ];
-const CROSSINGS_LIST: &str = "tests/architecture/core_boundary_crossings.tsv";
+/// ADR 0765 D4: the files that are not core, by name; with the core list, every source file has one
+/// class.
+const ADAPTER_FILES: [&str; 49] = [
+	"audit.rs",
+	"bin/toron_fixture_worker.rs",
+	"cli.rs",
+	"cli/maintenance.rs",
+	"cli/pki.rs",
+	"config.rs",
+	"coordinator.rs",
+	"coordinator/binder_tests.rs",
+	"coordinator/delete.rs",
+	"coordinator/write.rs",
+	"coordinator_adr629_tests.rs",
+	"ctas_catalog.rs",
+	"daemon.rs",
+	"distributed/arrow_ipc.rs",
+	"distributed/cancellation.rs",
+	"distributed/context.rs",
+	"distributed/fragment.rs",
+	"distributed/mod.rs",
+	"distributed/namespace_lifecycle.rs",
+	"distributed/partition_store.rs",
+	"distributed/query_reliance.rs",
+	"distributed/recovery.rs",
+	"distributed/scheduler.rs",
+	"distributed/task.rs",
+	"distributed/task_state.rs",
+	"distributed/worker_registry.rs",
+	"error/distributed.rs",
+	"lib.rs",
+	"network/connection.rs",
+	"network/mod.rs",
+	"network/observability.rs",
+	"network/observability_http.rs",
+	"network/tls.rs",
+	"query_error.rs",
+	"quic.rs",
+	"server/memory.rs",
+	"server/mod.rs",
+	"server/spill.rs",
+	"server/transport.rs",
+	"sql_wire.rs",
+	"telemetry.rs",
+	"test_support/test_dir.rs",
+	"wendelon_catalog.rs",
+	"wendelon_evidence_store.rs",
+	"wendelon_evidence_store/wire_tests.rs",
+	"wendelon_storage.rs",
+	"wendelon_storage_error.rs",
+	"wendelon_storage_error/test_errors.rs",
+	"wire.rs",
+];
+const FACADE_LIST: &str = "tests/architecture/core_boundary_facade.tsv";
+/// ADR 0765 D1: the facade statements as approved. The list may hold each at most once.
+const FACADE_CEILING: [(&str, &str); 7] = [
+	(
+		"binder.rs",
+		"pub use crate::wendelon_evidence_store::DurableEvidenceBinding;",
+	),
+	(
+		"catalog.rs",
+		"pub use crate::ctas_catalog::{CtasCatalog,CtasProvisionOutcome,CtasProvisionRequest,PdCtasOutcome,PdCtasRequest};",
+	),
+	(
+		"catalog.rs",
+		"pub use crate::wendelon_catalog::{DescriptorSyncMetricSnapshot,DescriptorSyncMetrics,FinalizedDropCompletion,PD_CTAS_RENEW_EVERY,WendelonCatalog,WendelonDescriptorRegistry};",
+	),
+	(
+		"error.rs",
+		"pub use crate::query_error::distributed::{EstablishmentFailure,PartitionMissingReason,RuntimeError,TaskFailureKind};",
+	),
+	("error.rs", "pub use crate::query_error::distributed;"),
+	(
+		"error.rs",
+		"pub use crate::query_error::{QueryError,task_failure_error_class,worker_task_error_class};",
+	),
+	(
+		"storage.rs",
+		"pub use crate::wendelon_storage::{WendelonStorageAdmin,WendelonStorageDeleteRows,WendelonStorageScan,WendelonStorageWrite};",
+	),
+];
+
+/// A facade row: the file and its statement, normalised.
+type Row = (String, String);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Crossing {
@@ -129,8 +213,9 @@ fn skip_spaces(bytes: &[u8], mut at: usize) -> usize {
 	at
 }
 
-/// Where the rest of a declaration may start after an optional `pub` or `pub(word)` and its
-/// whitespace: with the visibility first, then without it.
+/// Where the rest of a declaration may start after an optional `pub` or `pub(…)` (on one line, with
+/// no `)` inside, as `pub(in crate::exec)`) and its whitespace: with the visibility first, then
+/// without it.
 fn after_optional_pub(bytes: &[u8], at: usize) -> Vec<usize> {
 	let mut starts = Vec::new();
 	if bytes[at..].starts_with(b"pub") {
@@ -138,7 +223,7 @@ fn after_optional_pub(bytes: &[u8], at: usize) -> Vec<usize> {
 		if bytes.get(cursor) == Some(&b'(') {
 			let word = bytes[cursor + 1..]
 				.iter()
-				.take_while(|byte| byte.is_ascii_lowercase())
+				.take_while(|byte| **byte != b')' && **byte != b'\n')
 				.count();
 			if word > 0 && bytes.get(cursor + 1 + word) == Some(&b')') {
 				let after = cursor + 2 + word;
@@ -262,20 +347,11 @@ fn blank_literals(line: &str) -> String {
 }
 
 fn mod_block_name(stripped: &str) -> Option<String> {
-	let bytes = stripped.as_bytes();
-	for start in after_optional_pub(bytes, 0) {
-		if !bytes[start..].starts_with(b"mod")
-			|| !bytes.get(start + 3).is_some_and(|b| is_space(*b))
-		{
-			continue;
-		}
-		let name_at = skip_spaces(bytes, start + 3);
-		let len = ident_len(bytes, name_at);
-		if len > 0 && bytes.get(skip_spaces(bytes, name_at + len)) == Some(&b'{') {
-			return Some(stripped[name_at..name_at + len].to_owned());
-		}
+	// Read as D2 reads declarations, so same-line attributes (`#[allow(…)] mod x {`) keep the name.
+	match declaration(stripped, 0) {
+		Some((_, name, false)) => Some(name),
+		_ => None,
 	}
-	None
 }
 
 /// `use` statements as (start, end, tree): the statement starts a line and ends at its `;`.
@@ -338,7 +414,7 @@ fn normalize_tree(tree: &str) -> String {
 	] {
 		tree = tree.replace(spaced, tight);
 	}
-	tree.trim_start_matches(':').to_owned()
+	tree.trim_start_matches(':').replace(",}", "}")
 }
 
 fn split_top(group: &str) -> Vec<String> {
@@ -364,30 +440,103 @@ fn split_top(group: &str) -> Vec<String> {
 }
 
 fn expand_use(prefix: &[String], tree: &str) -> Vec<Vec<String>> {
+	expand_use_named(prefix, tree)
+		.into_iter()
+		.map(|(segments, _)| segments)
+		.collect()
+}
+
+/// A use tree's paths, each with the name it brings into scope: its alias, or its last segment.
+fn expand_use_named(prefix: &[String], tree: &str) -> Vec<(Vec<String>, String)> {
 	if tree.is_empty() {
 		return Vec::new();
 	}
 	if tree.starts_with('{') {
 		return split_top(tree.get(1..tree.len().saturating_sub(1)).unwrap_or(""))
 			.iter()
-			.flat_map(|part| expand_use(prefix, part))
+			.flat_map(|part| expand_use_named(prefix, part))
 			.collect();
 	}
 	if let Some(split) = tree.find("::{") {
 		let mut longer = prefix.to_vec();
 		longer.extend(tree[..split].split("::").map(str::to_owned));
-		return expand_use(&longer, &format!("{{{}", &tree[split + 3..]));
+		return expand_use_named(&longer, &format!("{{{}", &tree[split + 3..]));
 	}
 	let mut leaf = tree;
-	if let Some(alias) = leaf.rfind(" as ") {
-		let name = &leaf[alias + 4..];
+	let mut alias = None;
+	if let Some(at) = leaf.rfind(" as ") {
+		let name = &leaf[at + 4..];
 		if ident_len(name.as_bytes(), 0) == name.len() && !name.is_empty() {
-			leaf = &leaf[..alias];
+			alias = Some(name.to_owned());
+			leaf = &leaf[..at];
 		}
 	}
 	let mut segments = prefix.to_vec();
 	segments.extend(leaf.trim().split("::").map(str::to_owned));
-	vec![segments]
+	let name = alias.unwrap_or_else(|| segments.last().cloned().unwrap_or_default());
+	vec![(segments, name)]
+}
+
+/// Paths written outside the `use` statements, rooted at one of `roots`, each with where it starts.
+fn inline_paths(
+	clean: &str,
+	roots: &[&str],
+	statements: &[(usize, usize, String)],
+) -> Vec<(usize, Vec<String>)> {
+	let bytes = clean.as_bytes();
+	let mut out = Vec::new();
+	let mut at = 0;
+	while at < bytes.len() {
+		let boundary = at == 0 || !(is_ident_byte(bytes[at - 1]) || bytes[at - 1] == b':');
+		let mut matched = None;
+		if boundary {
+			for root in roots {
+				if !bytes[at..].starts_with(root.as_bytes()) {
+					continue;
+				}
+				let mut cursor = at + root.len();
+				let mut segments = vec![(*root).to_owned()];
+				while bytes[cursor..].starts_with(b"::") && ident_len(bytes, cursor + 2) > 0 {
+					let len = ident_len(bytes, cursor + 2);
+					segments.push(clean[cursor + 2..cursor + 2 + len].to_owned());
+					cursor += 2 + len;
+				}
+				if segments.len() > 1 {
+					matched = Some((segments, cursor));
+					break;
+				}
+			}
+		}
+		match matched {
+			Some((segments, end)) => {
+				if !statements
+					.iter()
+					.any(|(start, stop, _)| *start <= at && at < *stop)
+				{
+					out.push((at, segments));
+				}
+				at = end;
+			}
+			None => at += 1,
+		}
+	}
+	out
+}
+
+/// One source line's place: its inline modules, whether it is test, and the brace depth before it.
+struct LineContext {
+	inline: Vec<String>,
+	is_test: bool,
+	depth: i64,
+}
+
+/// A core file's scan: its text with comments stripped, each line's place, its `use` statements
+/// and each crossing with where it occurs.
+struct FileScan {
+	clean: String,
+	lines: Vec<LineContext>,
+	uses: Vec<(usize, usize, String)>,
+	crossings: Vec<(Crossing, usize)>,
 }
 
 struct Tree {
@@ -401,9 +550,9 @@ impl Tree {
 		Self { files, test_files }
 	}
 
-	fn resolve(&self, segments: &[String], here: &[String]) -> Option<String> {
-		let root = segments[0].as_str();
-		let (module, rest): (Vec<String>, &[String]) = match root {
+	/// The deepest file a `crate::`, `super::` or `self::` path reaches, and the segments after it.
+	fn locate(&self, segments: &[String], here: &[String]) -> Option<(String, Vec<String>)> {
+		let (module, rest): (Vec<String>, &[String]) = match segments[0].as_str() {
 			"crate" => (Vec::new(), &segments[1..]),
 			"super" | "self" => {
 				let mut module = here.to_vec();
@@ -416,7 +565,6 @@ impl Tree {
 				}
 				(module, rest)
 			}
-			_ if FORBIDDEN_EXTERNAL.contains(&root) => return Some(format!("extern:{root}")),
 			_ => return None,
 		};
 		let mut best = None;
@@ -434,19 +582,37 @@ impl Tree {
 			};
 			for file in [as_file, format!("{joined}/mod.rs")] {
 				if self.files.contains_key(&file) {
-					best = Some(file);
+					best = Some((file, rest[take..].to_vec()));
 				}
 			}
 		}
-		best.filter(|file| !is_core(file))
+		best
+	}
+
+	fn resolve(&self, segments: &[String], here: &[String]) -> Option<String> {
+		let root = segments[0].as_str();
+		if FORBIDDEN_EXTERNAL.contains(&root) {
+			return Some(format!("extern:{root}"));
+		}
+		self.locate(segments, here)
+			.map(|(file, _)| file)
+			.filter(|file| !is_core(file))
 	}
 
 	fn scan_file(&self, rel: &str, text: &str) -> Vec<Crossing> {
+		self.scan_detail(rel, text)
+			.crossings
+			.into_iter()
+			.map(|(crossing, _)| crossing)
+			.collect()
+	}
+
+	fn scan_detail(&self, rel: &str, text: &str) -> FileScan {
 		let clean = strip_comments(text);
 		let file_test = self.test_files.contains(rel);
 		let file_module = module_of(rel);
 
-		let mut context = Vec::new();
+		let mut lines = Vec::new();
 		let mut depth: i64 = 0;
 		let mut frames: Vec<(Option<String>, i64, bool)> = Vec::new();
 		let mut pending_test = false;
@@ -457,11 +623,11 @@ impl Tree {
 			if stripped.starts_with("#[cfg(test)]") {
 				pending_test = true;
 			}
-			let inline = frames
-				.iter()
-				.filter_map(|frame| frame.0.clone())
-				.collect::<Vec<_>>();
-			context.push((inline, inside_test || pending_test));
+			lines.push(LineContext {
+				inline: frames.iter().filter_map(|frame| frame.0.clone()).collect(),
+				is_test: inside_test || pending_test,
+				depth,
+			});
 			let opens = bare.matches('{').count() as i64;
 			let closes = bare.matches('}').count() as i64;
 			if opens > closes {
@@ -476,68 +642,47 @@ impl Tree {
 			}
 		}
 
-		let line_of = |at: usize| clean[..at].matches('\n').count();
-		let mut found = Vec::new();
+		let newlines = clean
+			.match_indices('\n')
+			.map(|(at, _)| at)
+			.collect::<Vec<_>>();
+		let line_of = |at: usize| newlines.partition_point(|newline| *newline < at);
+		let mut crossings = Vec::new();
 		let mut record = |segments: Vec<String>, at: usize| {
-			let (inline, is_test) = &context[line_of(at)];
+			let context = &lines[line_of(at)];
 			let here = file_module
 				.iter()
-				.chain(inline)
+				.chain(&context.inline)
 				.cloned()
 				.collect::<Vec<_>>();
 			if let Some(target) = self.resolve(&segments, &here) {
-				found.push(Crossing {
-					file: rel.to_owned(),
-					kind: if *is_test { "test" } else { "prod" },
-					target,
-					path: segments.join("::"),
-				});
+				crossings.push((
+					Crossing {
+						file: rel.to_owned(),
+						kind: if context.is_test { "test" } else { "prod" },
+						target,
+						path: segments.join("::"),
+					},
+					at,
+				));
 			}
 		};
 
-		let statements = use_statements(&clean);
-		for (start, _, tree) in &statements {
+		let uses = use_statements(&clean);
+		for (start, _, tree) in &uses {
 			for segments in expand_use(&[], &normalize_tree(tree)) {
 				record(segments, *start);
 			}
 		}
-		let bytes = clean.as_bytes();
-		let mut at = 0;
-		while at < bytes.len() {
-			let boundary = at == 0 || !(is_ident_byte(bytes[at - 1]) || bytes[at - 1] == b':');
-			let in_use = statements
-				.iter()
-				.any(|(start, end, _)| *start <= at && at < *end);
-			let mut matched = None;
-			if boundary {
-				for root in PATH_ROOTS {
-					if !bytes[at..].starts_with(root.as_bytes()) {
-						continue;
-					}
-					let mut cursor = at + root.len();
-					let mut segments = vec![root.to_owned()];
-					while bytes[cursor..].starts_with(b"::") && ident_len(bytes, cursor + 2) > 0 {
-						let len = ident_len(bytes, cursor + 2);
-						segments.push(clean[cursor + 2..cursor + 2 + len].to_owned());
-						cursor += 2 + len;
-					}
-					if segments.len() > 1 {
-						matched = Some((segments, cursor));
-						break;
-					}
-				}
-			}
-			match matched {
-				Some((segments, end)) => {
-					if !in_use {
-						record(segments, at);
-					}
-					at = end;
-				}
-				None => at += 1,
-			}
+		for (at, segments) in inline_paths(&clean, &PATH_ROOTS, &uses) {
+			record(segments, at);
 		}
-		found
+		FileScan {
+			clean,
+			lines,
+			uses,
+			crossings,
+		}
 	}
 
 	fn scan(&self) -> BTreeSet<Crossing> {
@@ -665,52 +810,720 @@ fn src_tree() -> BTreeMap<String, String> {
 		.collect()
 }
 
-fn listed_crossings() -> BTreeSet<Crossing> {
-	let list = std::fs::read_to_string(manifest_dir().join(CROSSINGS_LIST))
-		.expect("read the core boundary crossing list");
+fn listed_facade() -> Vec<Row> {
+	let list = std::fs::read_to_string(manifest_dir().join(FACADE_LIST))
+		.expect("read the core boundary facade list");
 	list.lines()
 		.filter(|line| !line.is_empty())
 		.map(|line| {
-			let fields = line.split('\t').collect::<Vec<_>>();
-			assert_eq!(fields.len(), 4, "malformed crossing row: {line}");
-			let kind = match fields[1] {
-				"prod" => "prod",
-				"test" => "test",
-				other => panic!("crossing kind must be prod or test, got {other}: {line}"),
-			};
-			Crossing {
-				file: fields[0].to_owned(),
-				kind,
-				target: fields[2].to_owned(),
-				path: fields[3].to_owned(),
-			}
+			let (file, statement) = line
+				.split_once('\t')
+				.unwrap_or_else(|| panic!("malformed facade row: {line}"));
+			assert!(!statement.contains('\t'), "malformed facade row: {line}");
+			(file.to_owned(), statement.to_owned())
 		})
 		.collect()
 }
 
-fn rows(crossings: &BTreeSet<&Crossing>) -> String {
-	crossings
-		.iter()
-		.map(|crossing| crossing.row())
-		.collect::<Vec<_>>()
-		.join("\n")
+/// The file lib.rs mounts from tests/support: core, virtual, and a leaf. No core `mod` may mount
+/// it, and it mounts nothing (ADR 0765 D2).
+const VIRTUAL_FILE: &str = "fixture_file.rs";
+
+/// One past the string literal whose opening quote is at `at`, or None if it does not close.
+fn string_end(bytes: &[u8], at: usize) -> Option<usize> {
+	let mut cursor = at + 1;
+	while cursor < bytes.len() {
+		match bytes[cursor] {
+			b'\\' => cursor += 2,
+			b'"' => return Some(cursor + 1),
+			_ => cursor += 1,
+		}
+	}
+	None
 }
 
+/// Whether a raw string literal (`r"…"`, `r#"…"#`) starts at `at`.
+fn raw_string_start(bytes: &[u8], at: usize) -> bool {
+	if bytes[at] != b'r' || (at > 0 && is_ident_byte(bytes[at - 1])) {
+		return false;
+	}
+	let hashes = bytes[at + 1..]
+		.iter()
+		.take_while(|byte| **byte == b'#')
+		.count();
+	bytes.get(at + 1 + hashes) == Some(&b'"')
+}
+
+/// One past the raw string literal starting at `at`, or None if it does not close.
+fn raw_string_end(bytes: &[u8], at: usize) -> Option<usize> {
+	let hashes = bytes[at + 1..]
+		.iter()
+		.take_while(|byte| **byte == b'#')
+		.count();
+	let open = at + 1 + hashes;
+	let mut close = vec![b'"'];
+	close.extend(std::iter::repeat_n(b'#', hashes));
+	bytes[open + 1..]
+		.windows(close.len())
+		.position(|window| window == close.as_slice())
+		.map(|offset| open + 1 + offset + close.len())
+}
+
+/// One past the `]` closing the `[` at `open`, skipping string and raw string literals; None if
+/// it does not close.
+fn bracket_end(bytes: &[u8], open: usize) -> Option<usize> {
+	let mut depth = 0usize;
+	let mut at = open;
+	while at < bytes.len() {
+		match bytes[at] {
+			b'"' => at = string_end(bytes, at)?,
+			b'r' if raw_string_start(bytes, at) => at = raw_string_end(bytes, at)?,
+			b'[' => {
+				depth += 1;
+				at += 1;
+			}
+			b']' => {
+				depth -= 1;
+				at += 1;
+				if depth == 0 {
+					return Some(at);
+				}
+			}
+			_ => at += 1,
+		}
+	}
+	None
+}
+
+/// `at` moved past spaces and tabs.
+fn skip_blanks(bytes: &[u8], mut at: usize) -> usize {
+	while bytes
+		.get(at)
+		.is_some_and(|byte| *byte == b' ' || *byte == b'\t')
+	{
+		at += 1;
+	}
+	at
+}
+
+/// Outer attributes: each `#[…]` that starts a line (after indentation) or follows another on
+/// its line, bracket-balanced across lines.
+fn attribute_spans(clean: &str) -> Vec<(usize, usize)> {
+	let bytes = clean.as_bytes();
+	let starts = std::iter::once(0).chain(clean.match_indices('\n').map(|(at, _)| at + 1));
+	let mut spans = Vec::new();
+	let mut resume = 0;
+	for line_start in starts {
+		if line_start < resume {
+			continue;
+		}
+		let mut at = skip_blanks(bytes, line_start);
+		while bytes[at..].starts_with(b"#[") {
+			let Some(end) = bracket_end(bytes, at + 1) else {
+				break;
+			};
+			spans.push((at, end));
+			resume = end;
+			at = skip_blanks(bytes, end);
+		}
+	}
+	spans
+}
+
+/// The `[vis] mod NAME;` (a mount) or `[vis] mod NAME {` (inline) declaration on the line that
+/// starts at `line_start`, after any attributes on that line: where its visibility or `mod`
+/// starts, its name, and whether it is a mount.
+fn declaration(clean: &str, line_start: usize) -> Option<(usize, String, bool)> {
+	let bytes = clean.as_bytes();
+	let mut at = skip_blanks(bytes, line_start);
+	while bytes[at..].starts_with(b"#[") {
+		let end = bracket_end(bytes, at + 1)?;
+		if bytes[at..end].contains(&b'\n') {
+			return None;
+		}
+		at = skip_blanks(bytes, end);
+	}
+	let start = at;
+	if bytes[at..].starts_with(b"pub")
+		&& !bytes.get(at + 3).is_some_and(|byte| is_ident_byte(*byte))
+	{
+		let mut cursor = at + 3;
+		if bytes.get(cursor) == Some(&b'(') {
+			let close = cursor + bytes[cursor..].iter().position(|byte| *byte == b')')?;
+			if bytes[cursor..close].contains(&b'\n') {
+				return None;
+			}
+			cursor = close + 1;
+		}
+		if !matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+			return None;
+		}
+		at = skip_blanks(bytes, cursor);
+	}
+	if !bytes[at..].starts_with(b"mod") || !matches!(bytes.get(at + 3), Some(b' ' | b'\t')) {
+		return None;
+	}
+	let name_at = skip_blanks(bytes, at + 3);
+	let len = ident_len(bytes, name_at);
+	if len == 0 {
+		return None;
+	}
+	let name = clean[name_at..name_at + len].to_owned();
+	match bytes.get(skip_blanks(bytes, name_at + len)) {
+		Some(b';') => Some((start, name, true)),
+		Some(b'{') => Some((start, name, false)),
+		_ => None,
+	}
+}
+
+/// The attribute spans attached to the item that starts at `item`: each ends where only
+/// whitespace (comments are already stripped) separates it from the next.
+fn attached(spans: &[(usize, usize)], item: usize, bytes: &[u8]) -> Vec<(usize, usize)> {
+	let mut out = Vec::new();
+	let mut at = item;
+	loop {
+		let mut before = at;
+		while before > 0 && is_space(bytes[before - 1]) {
+			before -= 1;
+		}
+		match spans.iter().find(|(_, end)| *end == before) {
+			Some(&span) => {
+				out.push(span);
+				at = span.0;
+			}
+			None => return out,
+		}
+	}
+}
+
+/// Whether `path` appears in the attribute outside its string literals.
+fn names_path(attribute: &str) -> bool {
+	let bytes = attribute.as_bytes();
+	let mut bare = Vec::new();
+	let mut at = 0;
+	while at < bytes.len() {
+		let end = if bytes[at] == b'"' {
+			Some(string_end(bytes, at))
+		} else if bytes[at] == b'r' && raw_string_start(bytes, at) {
+			Some(raw_string_end(bytes, at))
+		} else {
+			None
+		};
+		match end {
+			Some(end) => {
+				bare.extend_from_slice(b"\"\"");
+				at = end.unwrap_or(bytes.len());
+			}
+			None => {
+				bare.push(bytes[at]);
+				at += 1;
+			}
+		}
+	}
+	let mut at = 0;
+	while at < bare.len() {
+		let len = ident_len(&bare, at);
+		if len > 0 && (at == 0 || !is_ident_byte(bare[at - 1])) && bare[at..at + len] == *b"path" {
+			return true;
+		}
+		at += len.max(1);
+	}
+	false
+}
+
+/// The value of an attribute that is exactly `#[path = "…"]`, its string plain (no escape), or
+/// None.
+fn path_value(attribute: &str) -> Option<&str> {
+	let bytes = attribute.as_bytes();
+	let skip = |mut at: usize| {
+		while bytes.get(at).is_some_and(|byte| is_space(*byte)) {
+			at += 1;
+		}
+		at
+	};
+	if !attribute.starts_with("#[") || !attribute.ends_with(']') {
+		return None;
+	}
+	let mut at = skip(2);
+	if !bytes[at..].starts_with(b"path") {
+		return None;
+	}
+	at = skip(at + 4);
+	if bytes.get(at) != Some(&b'=') {
+		return None;
+	}
+	at = skip(at + 1);
+	if bytes.get(at) != Some(&b'"') {
+		return None;
+	}
+	let close = at + 1 + bytes[at + 1..].iter().position(|byte| *byte == b'"')?;
+	let value = &attribute[at + 1..close];
+	(!value.contains('\\') && skip(close + 1) == bytes.len() - 1).then_some(value)
+}
+
+/// How many `mod` keywords a line (comments stripped, literals blanked) holds.
+fn mod_tokens(masked: &str) -> usize {
+	let bytes = masked.as_bytes();
+	let mut count = 0;
+	let mut at = 0;
+	while at < bytes.len() {
+		let len = ident_len(bytes, at);
+		if len > 0 && (at == 0 || !is_ident_byte(bytes[at - 1])) && bytes[at..at + len] == *b"mod" {
+			count += 1;
+		}
+		at += len.max(1);
+	}
+	count
+}
+
+/// Whether a line (comments stripped, literals blanked) invokes `include!`.
+fn has_include(masked: &str) -> bool {
+	let bytes = masked.as_bytes();
+	masked.match_indices("include").any(|(at, _)| {
+		(at == 0 || !is_ident_byte(bytes[at - 1]))
+			&& bytes.get(skip_spaces(bytes, at + "include".len())) == Some(&b'!')
+	})
+}
+
+/// `path` with `.` and `..` resolved, or None when it is absolute or leaves the source root.
+fn normalize_relative(path: &str) -> Option<String> {
+	if path.starts_with('/') {
+		return None;
+	}
+	let mut parts: Vec<&str> = Vec::new();
+	for part in path.split('/') {
+		match part {
+			"" | "." => {}
+			".." => {
+				parts.pop()?;
+			}
+			_ => parts.push(part),
+		}
+	}
+	Some(parts.join("/"))
+}
+
+/// The file Rust reads for `mod name;` in `rel` inside the inline modules `inline` (ADR 0765 D2),
+/// or the reason there is none.
+fn mod_target(
+	files: &BTreeMap<String, String>,
+	rel: &str,
+	inline: &[String],
+	name: &str,
+	path: Option<&str>,
+) -> String {
+	if path.is_some_and(|path| path.starts_with('/')) {
+		return "<out of tree>".to_owned();
+	}
+	let (dir, file) = rel.rsplit_once('/').unwrap_or(("", rel));
+	let stem = &file[..file.len() - 3];
+	let mut nested = vec![dir.to_owned()];
+	if stem != "mod" && rel != "lib.rs" {
+		nested.push(stem.to_owned());
+	}
+	nested.extend(inline.iter().cloned());
+	let join = |parts: &[String]| {
+		parts
+			.iter()
+			.filter(|part| !part.is_empty())
+			.cloned()
+			.collect::<Vec<_>>()
+			.join("/")
+	};
+	let candidates = match path {
+		Some(path) if inline.is_empty() => vec![join(&[dir.to_owned(), path.to_owned()])],
+		Some(path) => vec![join(&[join(&nested), path.to_owned()])],
+		None => vec![
+			join(&[join(&nested), format!("{name}.rs")]),
+			join(&[join(&nested), name.to_owned(), "mod.rs".to_owned()]),
+		],
+	};
+	let mut resolved = Vec::new();
+	for candidate in candidates {
+		match normalize_relative(&candidate) {
+			Some(path) => resolved.push(path),
+			None => return "<out of tree>".to_owned(),
+		}
+	}
+	let hits = resolved
+		.into_iter()
+		.filter(|path| files.contains_key(path) && *path != VIRTUAL_FILE)
+		.collect::<Vec<_>>();
+	match hits.as_slice() {
+		[one] => one.clone(),
+		[] => "<unresolved>".to_owned(),
+		_ => "<ambiguous>".to_owned(),
+	}
+}
+
+/// What ADR 0765's rules find in a tree, by rule; a rule passes when its list is empty.
+#[derive(Debug)]
+struct Findings {
+	facade: Vec<String>,
+	mounts: Vec<String>,
+	names: Vec<String>,
+	classes: Vec<String>,
+}
+
+impl Findings {
+	fn failing(&self) -> Vec<&'static str> {
+		[
+			("facade", &self.facade),
+			("mounts", &self.mounts),
+			("names", &self.names),
+			("classes", &self.classes),
+		]
+		.into_iter()
+		.filter(|(_, found)| !found.is_empty())
+		.map(|(rule, _)| rule)
+		.collect()
+	}
+
+	fn all(&self) -> Vec<&String> {
+		[&self.facade, &self.mounts, &self.names, &self.classes]
+			.into_iter()
+			.flatten()
+			.collect()
+	}
+}
+
+/// ADR 0765's four rules over `files`, with `listed` as the facade list and `adapter` as the adapter
+/// file list.
+fn findings(files: BTreeMap<String, String>, listed: &[Row], adapter: &[&str]) -> Findings {
+	let tree = Tree::new(files);
+	let mut scans = BTreeMap::new();
+	let mut spans: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+	let mut facades: Vec<Row> = Vec::new();
+	let mut facade = Vec::new();
+	// D1: a crossing occurs only inside a facade statement, and the statements are the list.
+	for (rel, text) in tree.files.iter().filter(|(rel, _)| is_core(rel)) {
+		let scan = tree.scan_detail(rel, text);
+		let newlines = scan
+			.clean
+			.match_indices('\n')
+			.map(|(at, _)| at)
+			.collect::<Vec<_>>();
+		let attributes = attribute_spans(&scan.clean);
+		let mut file_spans = Vec::new();
+		for (start, end, use_tree) in &scan.uses {
+			let context = &scan.lines[newlines.partition_point(|newline| newline < start)];
+			let head = scan.clean[*start..*end].trim_start();
+			if !context.inline.is_empty()
+				|| context.is_test
+				|| context.depth != 0
+				// An attached attribute, on its line or before it across blank lines and comments.
+				|| !attached(
+					&attributes,
+					skip_blanks(scan.clean.as_bytes(), *start),
+					scan.clean.as_bytes(),
+				)
+				.is_empty()
+				|| !head.starts_with("pub use ")
+				|| !scan
+					.crossings
+					.iter()
+					.any(|(_, at)| start <= at && at < end)
+			{
+				continue;
+			}
+			file_spans.push((*start, *end));
+			facades.push((
+				rel.clone(),
+				format!("pub use {};", normalize_tree(use_tree)),
+			));
+		}
+		for (crossing, at) in &scan.crossings {
+			if !file_spans
+				.iter()
+				.any(|(start, end)| start <= at && at < end)
+			{
+				facade.push(format!("unexcepted {}", crossing.row()));
+			}
+		}
+		spans.insert(rel.clone(), file_spans);
+		scans.insert(rel.clone(), scan);
+	}
+	facades.sort();
+	let mut listed = listed.to_vec();
+	listed.sort();
+	let count = |rows: &[Row], row: &Row| rows.iter().filter(|other| *other == row).count();
+	for row in facades.iter().chain(&listed).collect::<BTreeSet<_>>() {
+		let (found, list) = (count(&facades, row), count(&listed, row));
+		let ceiling = FACADE_CEILING
+			.iter()
+			.filter(|(file, statement)| *file == row.0 && *statement == row.1)
+			.count();
+		if found > list {
+			facade.push(format!("unlisted {}\t{}", row.0, row.1));
+		}
+		if list > found {
+			facade.push(format!("stale {}\t{}", row.0, row.1));
+		}
+		if list > ceiling {
+			facade.push(format!("over ceiling {}\t{}", row.0, row.1));
+		}
+	}
+
+	// D2: every `mod` keyword in a core file starts a one-line declaration; a mount's attached
+	// attributes name its path plainly or not at all; it resolves to a core file; the virtual
+	// fixture_file.rs mounts nothing and is mounted by none; no core file uses include!.
+	let mut mounts = Vec::new();
+	for (rel, scan) in &scans {
+		let bytes = scan.clean.as_bytes();
+		let attributes = attribute_spans(&scan.clean);
+		let mut line_start = 0;
+		for (index, line) in scan.clean.split('\n').enumerate() {
+			let start = line_start;
+			line_start += line.len() + 1;
+			let number = index + 1;
+			let masked = blank_literals(line);
+			if has_include(&masked) {
+				mounts.push(format!("{rel}:{number}: include!"));
+			}
+			let declared = declaration(&scan.clean, start);
+			if mod_tokens(&masked) != usize::from(declared.is_some()) {
+				mounts.push(format!("{rel}:{number}: unrecognised mod"));
+				continue;
+			}
+			let Some((item, name, mount)) = declared else {
+				continue;
+			};
+			if !mount {
+				// A path attribute on an inline module redirects its child mounts: none may carry one.
+				if attached(&attributes, item, bytes)
+					.iter()
+					.any(|(from, to)| names_path(&scan.clean[*from..*to]))
+				{
+					mounts.push(format!(
+						"{rel}:{number}: mod {name} {{ with a path attribute"
+					));
+				}
+				continue;
+			}
+			if rel.as_str() == VIRTUAL_FILE {
+				mounts.push(format!(
+					"{rel}:{number}: mod {name} in the virtual {VIRTUAL_FILE}"
+				));
+				continue;
+			}
+			let mut paths = Vec::new();
+			let mut unparsed = false;
+			for (from, to) in attached(&attributes, item, bytes) {
+				let attribute = &scan.clean[from..to];
+				if names_path(attribute) {
+					match path_value(attribute) {
+						Some(value) => paths.push(value),
+						None => unparsed = true,
+					}
+				}
+			}
+			let inline = &scan.lines[index].inline;
+			let target = if unparsed || paths.len() > 1 {
+				"<unparsed path attribute>".to_owned()
+			} else if !paths.is_empty() && !inline.is_empty() {
+				"<path in an inline module>".to_owned()
+			} else {
+				mod_target(&tree.files, rel, inline, &name, paths.first().copied())
+			};
+			if !tree.files.contains_key(&target) || target == VIRTUAL_FILE || !is_core(&target) {
+				mounts.push(format!("{rel}:{number}: mod {name} -> {target}"));
+			}
+		}
+	}
+
+	// D3: no core file names a facade export outside the facade statements.
+	let mut exports: BTreeMap<String, Vec<(Vec<String>, String)>> = BTreeMap::new();
+	for (rel, statement) in &facades {
+		let use_tree = &statement["pub use ".len()..statement.len() - 1];
+		exports
+			.entry(rel.clone())
+			.or_default()
+			.extend(expand_use_named(&[], use_tree));
+	}
+	let mut items = BTreeSet::new();
+	let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+	// Module or item is decided by the ceiling's paths, so removing a statement never turns a
+	// module into an item.
+	for (rel, file_exports) in &exports {
+		let ceiling_paths = FACADE_CEILING
+			.iter()
+			.filter(|(file, _)| *file == rel.as_str())
+			.flat_map(|(_, statement)| {
+				expand_use_named(&[], &statement["pub use ".len()..statement.len() - 1])
+			})
+			.map(|(segments, _)| segments.join("::"))
+			.collect::<Vec<_>>();
+		for (segments, name) in file_exports {
+			let prefix = format!("{}::", segments.join("::"));
+			if ceiling_paths.iter().any(|path| path.starts_with(&prefix)) {
+				modules.entry(name.clone()).or_default().insert(rel.clone());
+			} else {
+				items.insert(name.clone());
+			}
+		}
+	}
+	let mut names = Vec::new();
+	for (rel, scan) in &scans {
+		let mut blanked = scan.clean.clone().into_bytes();
+		for (start, end) in &spans[rel] {
+			for byte in &mut blanked[*start..*end] {
+				if *byte != b'\n' {
+					*byte = b' ';
+				}
+			}
+		}
+		let masked = String::from_utf8(blanked)
+			.expect("blanking keeps UTF-8")
+			.split('\n')
+			.map(blank_literals)
+			.collect::<Vec<_>>()
+			.join("\n");
+		let newlines = masked
+			.match_indices('\n')
+			.map(|(at, _)| at)
+			.collect::<Vec<_>>();
+		let line_number = |at: usize| newlines.partition_point(|newline| *newline < at) + 1;
+		let bytes = masked.as_bytes();
+		let mut at = 0;
+		while at < bytes.len() {
+			let len = ident_len(bytes, at);
+			if len == 0 || (at > 0 && is_ident_byte(bytes[at - 1])) {
+				at += len.max(1);
+				continue;
+			}
+			let name = &masked[at..at + len];
+			if items.contains(name) {
+				names.push(format!("{rel}:{}: item {name}", line_number(at)));
+			} else if modules.contains_key(name)
+				&& !masked[..at].ends_with("::")
+				&& masked[at + len..].starts_with("::")
+			{
+				names.push(format!(
+					"{rel}:{}: module {name} as a path root",
+					line_number(at)
+				));
+			}
+			at += len;
+		}
+		for (name, owners) in &modules {
+			for owner in owners {
+				let module = module_of(owner).last().cloned().unwrap_or_default();
+				let literal = format!("{module}::{name}");
+				for (found, _) in masked.match_indices(&literal) {
+					let before = found == 0 || !is_ident_byte(bytes[found - 1]);
+					let after = bytes
+						.get(found + literal.len())
+						.is_none_or(|byte| !is_ident_byte(*byte));
+					if before && after {
+						names.push(format!("{rel}:{}: {literal}", line_number(found)));
+					}
+				}
+			}
+		}
+		let statements = use_statements(&masked);
+		let mut paths = Vec::new();
+		for (start, _, use_tree) in &statements {
+			for segments in expand_use(&[], &normalize_tree(use_tree)) {
+				paths.push((*start, segments));
+			}
+		}
+		paths.extend(inline_paths(
+			&masked,
+			&["crate", "super", "self"],
+			&statements,
+		));
+		for (at, segments) in paths {
+			let here = module_of(rel)
+				.into_iter()
+				.chain(scan.lines[line_number(at) - 1].inline.iter().cloned())
+				.collect::<Vec<_>>();
+			let Some((file, rest)) = tree.locate(&segments, &here) else {
+				continue;
+			};
+			let (Some(next), Some(file_exports)) = (rest.first(), exports.get(&file)) else {
+				continue;
+			};
+			if file_exports.iter().any(|(_, name)| name == next) {
+				names.push(format!(
+					"{rel}:{}: path {} -> {file} {next}",
+					line_number(at),
+					segments.join("::")
+				));
+			}
+		}
+	}
+
+	// D4: every source file is core or adapter, not both.
+	let mut classes = Vec::new();
+	for rel in tree.files.keys().filter(|rel| *rel != "fixture_file.rs") {
+		let (core, listed) = (is_core(rel), adapter.contains(&rel.as_str()));
+		if core && listed {
+			classes.push(format!("both {rel}"));
+		}
+		if !core && !listed {
+			classes.push(format!("neither {rel}"));
+		}
+	}
+	for rel in adapter {
+		if !tree.files.contains_key(*rel) {
+			classes.push(format!("missing {rel}"));
+		}
+	}
+	if !is_core("fixture_file.rs") || adapter.contains(&"fixture_file.rs") {
+		classes.push("fixture_file.rs is not core alone".to_owned());
+	}
+	if adapter.iter().collect::<BTreeSet<_>>().len() != adapter.len() {
+		classes.push("the adapter list repeats a file".to_owned());
+	}
+	Findings {
+		facade,
+		mounts,
+		names,
+		classes,
+	}
+}
+
+/// ADR 0765 D1: core reaches non-core files and denylisted crates only through the listed facade.
 #[test]
 pub(crate) fn core_files_import_only_core() {
-	let found = Tree::new(toron_source_tree()).scan();
-	let listed = listed_crossings();
-	let unlisted = found.difference(&listed).collect::<BTreeSet<_>>();
-	let stale = listed.difference(&found).collect::<BTreeSet<_>>();
+	let found = findings(toron_source_tree(), &listed_facade(), &ADAPTER_FILES);
 	assert!(
-		unlisted.is_empty(),
-		"core files gained crossings that {CROSSINGS_LIST} does not list:\n{}",
-		rows(&unlisted)
+		found.facade.is_empty(),
+		"core files cross the boundary outside the facade, or {FACADE_LIST} does not match it:\n{}",
+		found.facade.join("\n")
 	);
+}
+
+/// ADR 0765 D2.
+#[test]
+pub(crate) fn core_files_mount_only_core() {
+	let found = findings(toron_source_tree(), &listed_facade(), &ADAPTER_FILES);
 	assert!(
-		stale.is_empty(),
-		"{CROSSINGS_LIST} lists crossings that no longer occur; remove them:\n{}",
-		rows(&stale)
+		found.mounts.is_empty(),
+		"core files mount files that are not core:\n{}",
+		found.mounts.join("\n")
+	);
+}
+
+/// ADR 0765 D3.
+#[test]
+pub(crate) fn core_files_name_no_facade_export() {
+	let found = findings(toron_source_tree(), &listed_facade(), &ADAPTER_FILES);
+	assert!(
+		found.names.is_empty(),
+		"core files name facade exports outside the facade statements:\n{}",
+		found.names.join("\n")
+	);
+}
+
+/// ADR 0765 D4 (ADR 0748:197).
+#[test]
+pub(crate) fn every_source_file_has_one_class() {
+	let found = findings(toron_source_tree(), &listed_facade(), &ADAPTER_FILES);
+	assert!(
+		found.classes.is_empty(),
+		"source files without exactly one class:\n{}",
+		found.classes.join("\n")
 	);
 }
 
@@ -718,7 +1531,6 @@ pub(crate) fn core_files_import_only_core() {
 pub(crate) fn core_boundary_guard_catches_each_control() {
 	let real = toron_source_tree();
 	let base = Tree::new(real.clone()).scan();
-	let listed = listed_crossings();
 	let crossing = |file: &str, kind: &'static str, target: &str, path: &str| Crossing {
 		file: file.to_owned(),
 		kind,
@@ -870,20 +1682,6 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		)],
 	);
 
-	// A listed crossing deleted from its source leaves the list stale.
-	let prod_row = listed
-		.iter()
-		.find(|row| row.kind == "prod" && real[&row.file].contains(&row.path))
-		.expect("a listed production crossing written in full");
-	let without = altered(&prod_row.file, &|text| {
-		text.replace(&prod_row.path, "core_boundary_control_removed")
-	});
-	assert!(
-		!without.contains(prod_row) && listed.difference(&without).any(|row| row == prod_row),
-		"a deleted crossing must leave its listed row stale: {}",
-		prod_row.row()
-	);
-
 	// ADR 0760: the fixture support is scanned as a core file; it is test-only, so its rows are test.
 	assert_adds(
 		"an added crate::coordinator import in the fixture support",
@@ -931,6 +1729,477 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 			)
 		}),
 		Vec::new(),
+	);
+
+	// ADR 0765: the facade, mount, name and class rules. The tree passes as it is, and each control
+	// fails only its own rule, with the finding stated.
+	let rows = listed_facade();
+	assert_eq!(
+		findings(real.clone(), &rows, &ADAPTER_FILES).failing(),
+		Vec::<&str>::new()
+	);
+	let edited = |file: &str, edit: &dyn Fn(&str) -> String| {
+		let mut files = real.clone();
+		let text = edit(&files[file]);
+		files.insert(file.to_owned(), text);
+		files
+	};
+	let assert_fails = |name: &str,
+	                    files: BTreeMap<String, String>,
+	                    rows: &[Row],
+	                    adapter: &[&str],
+	                    rule: &str,
+	                    finding: &str| {
+		let found = findings(files, rows, adapter);
+		assert_eq!(
+			found.failing(),
+			vec![rule],
+			"control not caught by its rule alone: {name}: {found:?}"
+		);
+		assert!(
+			found.all().iter().any(|line| line.contains(finding)),
+			"control not caught as stated: {name}: {found:?}"
+		);
+	};
+	let evidence = "pub use crate::wendelon_evidence_store::DurableEvidenceBinding;";
+	let added = "pub use crate::coordinator::CoreBoundaryControl;";
+	assert_fails(
+		"an unlisted facade-shaped statement",
+		edited("exec.rs", &|text| format!("{added}\n{text}")),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		&format!("unlisted exec.rs\t{added}"),
+	);
+	assert_fails(
+		"a listed statement altered",
+		edited("storage.rs", &|text| {
+			let admin = if text.contains("WendelonStorageAdmin, ") {
+				"WendelonStorageAdmin, "
+			} else {
+				"WendelonStorageAdmin,"
+			};
+			text.replacen(admin, "", 1)
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		"stale storage.rs\tpub use crate::wendelon_storage::{WendelonStorageAdmin,",
+	);
+	for (name, statement) in [
+		(
+			"a private use crossing",
+			"use crate::coordinator::CoreBoundaryControl;",
+		),
+		(
+			"a pub(crate) use crossing",
+			"pub(crate) use crate::coordinator::CoreBoundaryControl;",
+		),
+	] {
+		assert_fails(
+			name,
+			edited("exec.rs", &|text| format!("{statement}\n{text}")),
+			&rows,
+			&ADAPTER_FILES,
+			"facade",
+			"unexcepted exec.rs\tprod\tcoordinator.rs\tcrate::coordinator::CoreBoundaryControl",
+		);
+	}
+	assert_fails(
+		"an inline path crossing",
+		edited("exec.rs", &|text| {
+			format!(
+				"{text}\nfn core_boundary_control() -> crate::distributed::fragment::CoreBoundaryControl {{\n\ttodo!()\n}}\n"
+			)
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		"unexcepted exec.rs\tprod\tdistributed/fragment.rs\tcrate::distributed::fragment::CoreBoundaryControl",
+	);
+	assert_fails(
+		"a listed statement moved into an inline module",
+		edited("binder.rs", &|text| {
+			text.replacen(
+				&format!("{evidence}\n"),
+				&format!("mod core_boundary_control {{\n{evidence}\n}}\n"),
+				1,
+			)
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		&format!("stale binder.rs\t{evidence}"),
+	);
+	assert_fails(
+		"a listed statement gated by #[cfg]",
+		edited("binder.rs", &|text| {
+			text.replacen(
+				&format!("{evidence}\n"),
+				&format!("#[cfg(feature = \"core_boundary_control\")]\n{evidence}\n"),
+				1,
+			)
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		"unexcepted binder.rs\tprod\twendelon_evidence_store.rs\tcrate::wendelon_evidence_store::DurableEvidenceBinding",
+	);
+	let mut with_added = rows.clone();
+	with_added.push(("exec.rs".to_owned(), added.to_owned()));
+	assert_fails(
+		"a statement added to the source and to the list together",
+		edited("exec.rs", &|text| format!("{added}\n{text}")),
+		&with_added,
+		&ADAPTER_FILES,
+		"facade",
+		&format!("over ceiling exec.rs\t{added}"),
+	);
+	let mut with_twice = rows.clone();
+	with_twice.push(("binder.rs".to_owned(), evidence.to_owned()));
+	assert_fails(
+		"a listed statement duplicated in the source and in the list",
+		edited("binder.rs", &|text| {
+			text.replacen(
+				&format!("{evidence}\n"),
+				&format!("{evidence}\n{evidence}\n"),
+				1,
+			)
+		}),
+		&with_twice,
+		&ADAPTER_FILES,
+		"facade",
+		&format!("over ceiling binder.rs\t{evidence}"),
+	);
+	assert_fails(
+		"a listed statement deleted from its source leaves its row stale",
+		edited("binder.rs", &|text| {
+			text.replacen(&format!("{evidence}\n"), "", 1)
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		&format!("stale binder.rs\t{evidence}"),
+	);
+	assert_fails(
+		"the facade module through a grouped alias",
+		edited("exec.rs", &|text| {
+			format!("use crate::error::{{distributed as core_boundary_control}};\n{text}")
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		"unexcepted exec.rs\tprod\terror/distributed.rs\tcrate::error::distributed",
+	);
+	assert_fails(
+		"the facade module through self:: in error.rs",
+		edited("error.rs", &|text| {
+			format!(
+				"{text}\nfn core_boundary_control(_: self::distributed::CoreBoundaryControl) {{}}\n"
+			)
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		"unexcepted error.rs\tprod\terror/distributed.rs\tself::distributed::CoreBoundaryControl",
+	);
+	for (name, mount, finding) in [
+		(
+			"a core #[path] mount of a non-core file",
+			"#[path = \"coordinator.rs\"]\nmod core_boundary_control;",
+			"mod core_boundary_control -> coordinator.rs",
+		),
+		(
+			"a core #[path] mount outside the source tree",
+			"#[path = \"../tests/support/wait_events.rs\"]\nmod core_boundary_control;",
+			"mod core_boundary_control -> <out of tree>",
+		),
+		(
+			"a core mod with no file",
+			"mod core_boundary_control;",
+			"mod core_boundary_control -> <unresolved>",
+		),
+	] {
+		assert_fails(
+			name,
+			edited("exec.rs", &|text| format!("{text}\n{mount}\n")),
+			&rows,
+			&ADAPTER_FILES,
+			"mounts",
+			finding,
+		);
+	}
+	// ADR 0764's pin, retired into the name rule.
+	assert_fails(
+		"WendelonCatalog through the catalog facade",
+		edited("binder/tests.rs", &|text| {
+			format!("use crate::catalog::WendelonCatalog;\n{text}")
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"names",
+		"binder/tests.rs:1: item WendelonCatalog",
+	);
+	assert_fails(
+		"the facade module as a bare path root in error.rs",
+		edited("error.rs", &|text| {
+			format!("{text}\nfn core_boundary_control(_: distributed::RuntimeError) {{}}\n")
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"names",
+		"module distributed as a path root",
+	);
+	assert_fails(
+		"the facade module through its facade path",
+		edited("exec.rs", &|text| {
+			format!(
+				"{text}\nuse crate::error;\nfn core_boundary_control(_: error::distributed::TaskFailureKind) {{}}\n"
+			)
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"names",
+		": error::distributed",
+	);
+	assert_fails(
+		"a facade item named in a core body",
+		edited("exec.rs", &|text| {
+			format!("{text}\nfn core_boundary_control() -> Option<QueryError> {{\n\tNone\n}}\n")
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"names",
+		"item QueryError",
+	);
+	// Plan r2 (Codex 47636, Gemini 47644): attributes attached across blank lines, comments and
+	// lines of a multi-line attribute; path forms that cannot be read fail closed; pub(in …); the
+	// virtual fixture_file.rs; include!.
+	let execution = "#[path = \"ir/execution.rs\"]\npub mod execution;\n";
+	assert_eq!(real["ir.rs"].matches(execution).count(), 1);
+	let ir_mount = |attributes: &str| {
+		edited("ir.rs", &|text| {
+			text.replacen(execution, &format!("{attributes}pub mod execution;\n"), 1)
+		})
+	};
+	assert_fails(
+		"a multi-line #[cfg] before a listed statement",
+		edited("binder.rs", &|text| {
+			text.replacen(
+				&format!("{evidence}\n"),
+				&format!("#[cfg(\n\tfeature = \"core_boundary_control\"\n)]\n{evidence}\n"),
+				1,
+			)
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		"unexcepted binder.rs\tprod\twendelon_evidence_store.rs\tcrate::wendelon_evidence_store::DurableEvidenceBinding",
+	);
+	assert_fails(
+		"a pub(in) use crossing",
+		edited("exec.rs", &|text| {
+			format!("pub(in crate::exec) use crate::{{coordinator::CoreBoundaryControl}};\n{text}")
+		}),
+		&rows,
+		&ADAPTER_FILES,
+		"facade",
+		"unexcepted exec.rs\tprod\tcoordinator.rs\tcrate::coordinator::CoreBoundaryControl",
+	);
+	for (name, attributes, finding) in [
+		(
+			"a #[path] separated from its mod by a blank line",
+			"#[path = \"query_error.rs\"]\n\n",
+			"mod execution -> query_error.rs",
+		),
+		(
+			"a #[path] separated from its mod by a comment line",
+			"#[path = \"query_error.rs\"]\n// core_boundary_control\n",
+			"mod execution -> query_error.rs",
+		),
+		(
+			"a multi-line #[path]",
+			"#[path =\n\t\"query_error.rs\"\n]\n",
+			"mod execution -> query_error.rs",
+		),
+		(
+			"a #[path] before a multi-line #[cfg]",
+			"#[path = \"query_error.rs\"]\n#[cfg(\n\tall()\n)]\n",
+			"mod execution -> query_error.rs",
+		),
+		(
+			"a raw-string #[path]",
+			"#[path = r\"query_error.rs\"]\n",
+			"mod execution -> <unparsed path attribute>",
+		),
+		(
+			"a conditional #[path]",
+			"#[cfg_attr(test, path = \"query_error.rs\")]\n",
+			"mod execution -> <unparsed path attribute>",
+		),
+	] {
+		assert_fails(
+			name,
+			ir_mount(attributes),
+			&rows,
+			&ADAPTER_FILES,
+			"mounts",
+			finding,
+		);
+	}
+	for (name, file, appended, finding) in [
+		(
+			"a pub(in) mod with a #[path]",
+			"exec.rs",
+			"\n#[path = \"coordinator.rs\"]\npub(in crate::exec) mod pub_in_control;\n",
+			"mod pub_in_control -> coordinator.rs",
+		),
+		(
+			"a mod split across lines",
+			"exec.rs",
+			"\nmod\ncore_boundary_control;\n",
+			"unrecognised mod",
+		),
+		(
+			"a mod in the virtual fixture_file.rs",
+			"fixture_file.rs",
+			"\n#[path = \"../../src/coordinator.rs\"]\nmod adapter;\n",
+			"mod adapter in the virtual fixture_file.rs",
+		),
+		(
+			"a core #[path] to the virtual fixture_file.rs",
+			"ir.rs",
+			"\n#[path = \"fixture_file.rs\"]\nmod fixture_file_control;\n",
+			"mod fixture_file_control -> <unresolved>",
+		),
+		(
+			"a #[path] mount inside an inline module",
+			"exec.rs",
+			"\nmod inline_control {\n\t#[path = \"exec/join.rs\"]\n\tmod nested;\n}\n",
+			"mod nested -> <path in an inline module>",
+		),
+		(
+			"a #[path] mount inside an inline module with a same-line attribute",
+			"exec.rs",
+			"\n#[allow(dead_code)] mod inline_control {\n\t#[path = \"exec/join.rs\"]\n\tmod nested;\n}\n",
+			"mod nested -> <path in an inline module>",
+		),
+		(
+			"include! in a core file",
+			"exec.rs",
+			"\ninclude!(\"coordinator.rs\");\n",
+			"include!",
+		),
+	] {
+		assert_fails(
+			name,
+			edited(file, &|text| format!("{text}{appended}")),
+			&rows,
+			&ADAPTER_FILES,
+			"mounts",
+			finding,
+		);
+	}
+	assert_eq!(real["exec.rs"].matches("\nmod join;\n").count(), 1);
+	for (name, inline) in [
+		(
+			"a #[path] on an inline module",
+			"\n#[path = \"server\"]\nmod join {\n\tmod spill;\n}\n",
+		),
+		(
+			"a cfg_attr path on an inline module",
+			"\n#[cfg_attr(all(), path = \"server\")]\nmod join {\n\tmod spill;\n}\n",
+		),
+	] {
+		assert_fails(
+			name,
+			edited("exec.rs", &|text| text.replacen("\nmod join;\n", inline, 1)),
+			&rows,
+			&ADAPTER_FILES,
+			"mounts",
+			"mod join { with a path attribute",
+		);
+	}
+	let mut unclassified = real.clone();
+	unclassified.insert("core_boundary_control.rs".to_owned(), "\n".to_owned());
+	assert_fails(
+		"an unclassified source file",
+		unclassified,
+		&rows,
+		&ADAPTER_FILES,
+		"classes",
+		"neither core_boundary_control.rs",
+	);
+	let mut without_quic = real.clone();
+	without_quic.remove("quic.rs");
+	assert_fails(
+		"an adapter file that does not exist",
+		without_quic,
+		&rows,
+		&ADAPTER_FILES,
+		"classes",
+		"missing quic.rs",
+	);
+	let mut both = ADAPTER_FILES.to_vec();
+	both.push("exec.rs");
+	assert_fails(
+		"a file in both classes",
+		real.clone(),
+		&rows,
+		&both,
+		"classes",
+		"both exec.rs",
+	);
+	assert_eq!(
+		findings(
+			edited("exec.rs", &|text| {
+				format!(
+					"{text}\n// WendelonCatalog crate::coordinator::X\nconst _CORE_BOUNDARY_CONTROL: &str = \"QueryError error::distributed\";\n"
+				)
+			}),
+			&rows,
+			&ADAPTER_FILES
+		)
+		.failing(),
+		Vec::<&str>::new(),
+		"names in comments and literals name nothing"
+	);
+	assert_eq!(
+		findings(
+			ir_mount("#[path = \"ir/execution.rs\"]\n\n"),
+			&rows,
+			&ADAPTER_FILES
+		)
+		.failing(),
+		Vec::<&str>::new(),
+		"a blank line between a #[path] and its mod keeps the core target"
+	);
+	let shrunk_row = FACADE_CEILING
+		.iter()
+		.filter(|(file, statement)| *file == "error.rs" && statement.contains("distributed::{"))
+		.collect::<Vec<_>>();
+	assert_eq!(shrunk_row.len(), 1);
+	let error = &real["error.rs"];
+	let start = error
+		.find("pub use crate::query_error::distributed::{")
+		.expect("the distributed facade statement");
+	let end = start + error[start..].find(';').expect("its end") + 2;
+	let mut shrunk = real.clone();
+	shrunk.insert(
+		"error.rs".to_owned(),
+		format!("{}{}", &error[..start], &error[end..]),
+	);
+	let shrunk_rows = rows
+		.iter()
+		.filter(|(file, statement)| {
+			!(file.as_str() == shrunk_row[0].0 && statement.as_str() == shrunk_row[0].1)
+		})
+		.cloned()
+		.collect::<Vec<_>>();
+	assert_eq!(
+		findings(shrunk, &shrunk_rows, &ADAPTER_FILES).failing(),
+		Vec::<&str>::new(),
+		"the facade shrunk by error.rs's distributed::{{...}} statement passes"
 	);
 }
 
@@ -1007,24 +2276,5 @@ pub(crate) fn error_classification_lives_in_core_error_module() {
 	assert_eq!(
 		error_imports,
 		["pub use crate::error::{task_failure_error_class, worker_task_error_class};"]
-	);
-}
-
-/// ADR 0764: the binder's tests build their catalogs with MockCatalog, not with the adapter's
-/// WendelonCatalog through catalog.rs's re-export, an edge the crossing scan does not see.
-/// F1 (ADR 0765) subsumes this with its facade-use rule.
-#[test]
-pub(crate) fn binder_tests_name_no_adapter_catalog() {
-	let names_adapter_catalog = |text: &str| text.contains("WendelonCatalog");
-	let binder_tests = std::fs::read_to_string(manifest_dir().join("src/binder/tests.rs"))
-		.expect("read binder test source");
-	assert!(
-		!names_adapter_catalog(&binder_tests),
-		"src/binder/tests.rs names WendelonCatalog"
-	);
-	let control = format!("use crate::catalog::WendelonCatalog;\n{binder_tests}");
-	assert!(
-		names_adapter_catalog(&control),
-		"control not caught: a WendelonCatalog import"
 	);
 }
