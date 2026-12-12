@@ -2562,7 +2562,10 @@ fn map_wendelon_admin_error(table: &TableRef, error: ClientError) -> CatalogErro
 mod tests {
 	use super::*;
 	use crate::binder::{PlannerConfig, bind};
-	use crate::catalog::{DistinctCountFact, RangeDistributionBucket, TableOptimizerFacts};
+	use crate::catalog::{
+		DescriptorColumnNdvFact, DistinctCountFact, MockCatalog, RangeDistributionBucket,
+		TableOptimizerFacts,
+	};
 	use crate::distributed::budget::{ByteCount, TenantBudget};
 	use crate::distributed::task_telemetry::RowCount;
 	use crate::ir::{
@@ -4658,6 +4661,268 @@ mod tests {
 			namespace,
 			table_name,
 			&schema,
+			RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+			LocalityPolicy::default_table_spread(),
+			SchemaEvolutionPolicy::AdditiveOnly,
+		)
+		.expect("descriptor")
+	}
+
+	/// ADR 0764: binder/tests.rs builds its descriptor-sidecar catalogs with
+	/// `MockCatalog::from_descriptors_with_optimizer_facts` in place of this adapter's constructor
+	/// of the same name. For two distinct tables and no descriptor-sync client the two give the
+	/// same bindings, misses, logical types and descriptor snapshot: with no facts, with facts that
+	/// match the descriptor, and with facts whose schema generation alone, or physical descriptor
+	/// fingerprint alone, does not.
+	#[tokio::test]
+	async fn mock_fixture_catalog_matches_the_adapter_catalog() {
+		let orders = differential_descriptor(0xD1, 7, "orders", false);
+		let customers = differential_descriptor(0xD2, 9, "customers", true);
+		assert_ne!(
+			orders.physical_descriptor_fingerprint, customers.physical_descriptor_fingerprint,
+			"the fingerprint case needs a fingerprint the orders descriptor does not have"
+		);
+		let matching = differential_facts(&orders);
+		let cases = [
+			("no facts", None, false),
+			("matching facts", Some(matching.clone()), true),
+			(
+				"another schema generation",
+				Some(DescriptorOptimizerFacts {
+					schema_generation: orders.schema_generation + 1,
+					..matching.clone()
+				}),
+				false,
+			),
+			(
+				"another physical descriptor fingerprint",
+				Some(DescriptorOptimizerFacts {
+					physical_descriptor_fingerprint: customers.physical_descriptor_fingerprint,
+					..matching.clone()
+				}),
+				false,
+			),
+		];
+		for (case, orders_facts, orders_facts_survive) in cases {
+			let descriptors = || {
+				[
+					(TableId(1), orders.clone(), orders_facts.clone()),
+					(
+						TableId(2),
+						customers.clone(),
+						Some(differential_facts(&customers)),
+					),
+				]
+			};
+			let adapter = WendelonCatalog::from_descriptors_with_optimizer_facts(descriptors())
+				.expect("adapter catalog");
+			let mock = MockCatalog::from_descriptors_with_optimizer_facts(descriptors())
+				.expect("mock catalog");
+
+			for (table_id, descriptor) in [(TableId(1), &orders), (TableId(2), &customers)] {
+				let qualified =
+					TableRef::with_schema(&descriptor.namespace, &descriptor.table_name);
+				let unqualified = TableRef::new(&descriptor.table_name);
+				for table in [&qualified, &unqualified] {
+					assert_same_binding(
+						case,
+						&adapter
+							.resolve_table(table)
+							.await
+							.expect("adapter resolves"),
+						&mock.resolve_table(table).await.expect("mock resolves"),
+					);
+					assert_same_binding(
+						case,
+						&adapter
+							.resolve_table_local(table)
+							.await
+							.expect("adapter resolves locally"),
+						&mock
+							.resolve_table_local(table)
+							.await
+							.expect("mock resolves locally"),
+					);
+				}
+				assert_same_binding(
+					case,
+					&adapter
+						.resolve_table_id(table_id)
+						.await
+						.expect("adapter resolves the id"),
+					&mock
+						.resolve_table_id(table_id)
+						.await
+						.expect("mock resolves the id"),
+				);
+			}
+
+			let orders_binding = adapter
+				.resolve_table_id(TableId(1))
+				.await
+				.expect("adapter resolves orders");
+			if orders_facts_survive {
+				assert_differential_facts(case, &orders_binding.optimizer_facts);
+			} else {
+				assert_eq!(
+					orders_binding.optimizer_facts,
+					TableOptimizerFacts::default(),
+					"{case}: the orders facts fall back to the default"
+				);
+			}
+			let customers_binding = adapter
+				.resolve_table_id(TableId(2))
+				.await
+				.expect("adapter resolves customers");
+			assert_differential_facts(case, &customers_binding.optimizer_facts);
+
+			let missing = TableRef::new("missing");
+			assert_eq!(
+				miss(adapter.resolve_table(&missing).await),
+				miss(mock.resolve_table(&missing).await),
+				"{case}: a missing name"
+			);
+			assert_eq!(
+				miss(adapter.resolve_table_local(&missing).await),
+				miss(mock.resolve_table_local(&missing).await),
+				"{case}: a missing name, locally"
+			);
+			assert_eq!(
+				miss(adapter.resolve_table_id(TableId(3)).await),
+				miss(mock.resolve_table_id(TableId(3)).await),
+				"{case}: a missing table id"
+			);
+			assert_eq!(
+				miss(
+					adapter
+						.resolve_durable_logical_type_by_name("missing")
+						.await
+				),
+				miss(mock.resolve_durable_logical_type_by_name("missing").await),
+				"{case}: a missing logical type"
+			);
+			assert_eq!(
+				adapter.logical_type_registry(),
+				mock.logical_type_registry(),
+				"{case}: logical types"
+			);
+			assert_eq!(
+				adapter
+					.refreshed_logical_type_registry()
+					.await
+					.expect("adapter logical types"),
+				mock.refreshed_logical_type_registry()
+					.await
+					.expect("mock logical types"),
+				"{case}: refreshed logical types"
+			);
+			let snapshot = adapter
+				.refreshed_table_schema_descriptors()
+				.await
+				.expect("adapter descriptors");
+			assert_eq!(snapshot.len(), 2, "{case}: both descriptors");
+			assert_eq!(
+				snapshot,
+				mock.refreshed_table_schema_descriptors()
+					.await
+					.expect("mock descriptors"),
+				"{case}: the descriptor snapshot"
+			);
+		}
+	}
+
+	/// The error a lookup that must miss returns, in its Debug form (CatalogError has no PartialEq).
+	fn miss<T>(result: Result<T, CatalogError>) -> String {
+		match result {
+			Ok(_) => panic!("the lookup resolved"),
+			Err(error) => format!("{error:?}"),
+		}
+	}
+
+	fn assert_same_binding(case: &str, adapter: &TableBinding, mock: &TableBinding) {
+		assert_eq!(
+			adapter.local_table_id, mock.local_table_id,
+			"{case}: local_table_id"
+		);
+		assert_eq!(adapter.table, mock.table, "{case}: table");
+		assert_eq!(
+			adapter.schema_generation, mock.schema_generation,
+			"{case}: schema_generation"
+		);
+		assert_eq!(adapter.fingerprint, mock.fingerprint, "{case}: fingerprint");
+		assert_eq!(adapter.schema, mock.schema, "{case}: schema");
+		assert_eq!(
+			adapter.row_identity, mock.row_identity,
+			"{case}: row_identity"
+		);
+		assert_eq!(
+			adapter.pbc_eligible_columns, mock.pbc_eligible_columns,
+			"{case}: pbc_eligible_columns"
+		);
+		assert_eq!(
+			adapter.primary_key_columns, mock.primary_key_columns,
+			"{case}: primary_key_columns"
+		);
+		assert_eq!(
+			adapter.optimizer_facts, mock.optimizer_facts,
+			"{case}: optimizer_facts"
+		);
+		assert_eq!(
+			adapter.unique_key_proofs(),
+			mock.unique_key_proofs(),
+			"{case}: unique_key_proofs"
+		);
+	}
+
+	fn assert_differential_facts(case: &str, facts: &TableOptimizerFacts) {
+		assert_eq!(
+			facts.byte_upper_bound,
+			Some(ByteCount::new(4096)),
+			"{case}: the byte bound survives"
+		);
+		assert_eq!(
+			facts.row_upper_bound,
+			Some(RowCount::new(64)),
+			"{case}: the row bound survives"
+		);
+		assert_eq!(
+			facts.column_ndv.get(&ColumnOrdinal(2)),
+			Some(&DistinctCountFact::Exact(5)),
+			"{case}: the column NDV survives"
+		);
+	}
+
+	fn differential_facts(descriptor: &TableSchemaDescriptor) -> DescriptorOptimizerFacts {
+		DescriptorOptimizerFacts {
+			column_ndv: vec![DescriptorColumnNdvFact {
+				column_ordinal: ColumnOrdinal(2),
+				distinct_count: DistinctCountFact::Exact(5),
+			}],
+			..descriptor_optimizer_facts(descriptor, Some(4096), Some(64))
+		}
+	}
+
+	fn differential_descriptor(
+		id_byte: u8,
+		generation: u64,
+		table_name: &str,
+		with_segment: bool,
+	) -> TableSchemaDescriptor {
+		let mut fields = vec![
+			Field::new("id", DataType::Int64, false),
+			Field::new("amount", DataType::Int32, true),
+			Field::new("region", DataType::Utf8, true),
+		];
+		if with_segment {
+			fields.push(Field::new("segment", DataType::Utf8, true));
+		}
+
+		TableSchemaDescriptor::new(
+			TableObjectId::new([id_byte; 16]),
+			generation,
+			"bench",
+			table_name,
+			&Schema::new(fields),
 			RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
 			LocalityPolicy::default_table_spread(),
 			SchemaEvolutionPolicy::AdditiveOnly,

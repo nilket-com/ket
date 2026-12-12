@@ -1,7 +1,7 @@
 use super::*;
 use crate::catalog::{
 	DescriptorColumnNdvFact, DescriptorColumnRangeDistributionFact, DescriptorColumnRangeFact,
-	DescriptorOptimizerFacts, MockCatalog, RangeDistributionBucket, RangeFact, WendelonCatalog,
+	DescriptorOptimizerFacts, MockCatalog, RangeDistributionBucket, RangeFact,
 };
 use crate::distributed::identity::QueryId;
 use crate::ir::{BoundBinaryOp, BoundExprNode, QueryProfileHint, ScalarValue, SessionId, TableId};
@@ -20800,7 +20800,7 @@ fn descriptor_sidecar_join_catalog(
 	orders_byte_upper_bound: Option<u64>,
 	customers_byte_upper_bound: Option<u64>,
 	customers_row_upper_bound: Option<u64>,
-) -> WendelonCatalog {
+) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customer_ndv(
 		orders_byte_upper_bound,
 		customers_byte_upper_bound,
@@ -20814,7 +20814,7 @@ fn descriptor_sidecar_join_catalog_with_customer_ndv(
 	customers_byte_upper_bound: Option<u64>,
 	customers_row_upper_bound: Option<u64>,
 	column_ndv: Vec<(ColumnOrdinal, DistinctCountFact)>,
-) -> WendelonCatalog {
+) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customers_schema_and_ndv(
 		orders_byte_upper_bound,
 		customers_byte_upper_bound,
@@ -20830,7 +20830,7 @@ fn descriptor_sidecar_join_catalog_with_customer_ndv(
 fn descriptor_sidecar_join_catalog_with_customer_range(
 	customers_row_upper_bound: Option<u64>,
 	column_range: Vec<(ColumnOrdinal, RangeFact)>,
-) -> WendelonCatalog {
+) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customers_schema_ndv_and_range(
 		Some(64 * 1024 * 1024),
 		None,
@@ -20847,7 +20847,7 @@ fn descriptor_sidecar_join_catalog_with_customer_range(
 fn descriptor_sidecar_join_catalog_with_customer_range_distribution(
 	column_range: Vec<(ColumnOrdinal, RangeFact)>,
 	column_range_distributions: Vec<(ColumnOrdinal, ColumnRangeDistributionFact)>,
-) -> WendelonCatalog {
+) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customers_schema_ndv_range_distributions_and_heavy_hitters(
 		Some(64 * 1024 * 1024),
 		None,
@@ -20863,7 +20863,7 @@ fn descriptor_sidecar_join_catalog_with_customer_range_distribution(
 	)
 }
 
-fn descriptor_sidecar_join_catalog_with_customer_score_range(range: RangeFact) -> WendelonCatalog {
+fn descriptor_sidecar_join_catalog_with_customer_score_range(range: RangeFact) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customers_schema_ndv_and_range(
 		Some(64 * 1024 * 1024),
 		None,
@@ -20877,7 +20877,7 @@ fn descriptor_sidecar_join_catalog_with_customer_score_range(range: RangeFact) -
 	)
 }
 
-fn descriptor_sidecar_join_catalog_with_customer_date_range(range: RangeFact) -> WendelonCatalog {
+fn descriptor_sidecar_join_catalog_with_customer_date_range(range: RangeFact) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customers_schema_ndv_and_range(
 		Some(64 * 1024 * 1024),
 		None,
@@ -20891,9 +20891,7 @@ fn descriptor_sidecar_join_catalog_with_customer_date_range(range: RangeFact) ->
 	)
 }
 
-fn descriptor_sidecar_join_catalog_with_customer_timestamp_range(
-	range: RangeFact,
-) -> WendelonCatalog {
+fn descriptor_sidecar_join_catalog_with_customer_timestamp_range(range: RangeFact) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customers_schema_ndv_and_range(
 		Some(64 * 1024 * 1024),
 		None,
@@ -20943,7 +20941,7 @@ fn descriptor_sidecar_join_catalog_with_customers_schema_and_ndv(
 	customers_row_upper_bound: Option<u64>,
 	customers_schema: Schema,
 	column_ndv: Vec<(ColumnOrdinal, DistinctCountFact)>,
-) -> WendelonCatalog {
+) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customers_schema_ndv_and_range(
 		orders_byte_upper_bound,
 		customers_byte_upper_bound,
@@ -20961,7 +20959,7 @@ fn descriptor_sidecar_join_catalog_with_customers_schema_ndv_and_range(
 	customers_schema: Schema,
 	column_ndv: Vec<(ColumnOrdinal, DistinctCountFact)>,
 	column_range: Vec<(ColumnOrdinal, RangeFact)>,
-) -> WendelonCatalog {
+) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customers_schema_ndv_range_and_heavy_hitters(
 		orders_byte_upper_bound,
 		customers_byte_upper_bound,
@@ -20981,7 +20979,7 @@ fn descriptor_sidecar_join_catalog_with_customers_schema_ndv_range_and_heavy_hit
 	column_ndv: Vec<(ColumnOrdinal, DistinctCountFact)>,
 	column_range: Vec<(ColumnOrdinal, RangeFact)>,
 	column_heavy_hitters: Vec<(ColumnOrdinal, ColumnHeavyHitterFact)>,
-) -> WendelonCatalog {
+) -> MockCatalog {
 	descriptor_sidecar_join_catalog_with_customers_schema_ndv_range_distributions_and_heavy_hitters(
 		orders_byte_upper_bound,
 		customers_byte_upper_bound,
@@ -21003,7 +21001,7 @@ fn descriptor_sidecar_join_catalog_with_customers_schema_ndv_range_distributions
 	column_range: Vec<(ColumnOrdinal, RangeFact)>,
 	column_range_distributions: Vec<(ColumnOrdinal, ColumnRangeDistributionFact)>,
 	column_heavy_hitters: Vec<(ColumnOrdinal, ColumnHeavyHitterFact)>,
-) -> WendelonCatalog {
+) -> MockCatalog {
 	let orders = named_descriptor(
 		1,
 		"orders",
@@ -21013,7 +21011,7 @@ fn descriptor_sidecar_join_catalog_with_customers_schema_ndv_range_distributions
 		]),
 	);
 	let customers = named_descriptor(2, "customers", customers_schema);
-	WendelonCatalog::from_descriptors_with_optimizer_facts([
+	MockCatalog::from_descriptors_with_optimizer_facts([
 		(
 			TableId(1),
 			orders.clone(),

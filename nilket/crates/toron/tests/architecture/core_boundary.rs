@@ -1009,3 +1009,22 @@ pub(crate) fn error_classification_lives_in_core_error_module() {
 		["pub use crate::error::{task_failure_error_class, worker_task_error_class};"]
 	);
 }
+
+/// ADR 0764: the binder's tests build their catalogs with MockCatalog, not with the adapter's
+/// WendelonCatalog through catalog.rs's re-export, an edge the crossing scan does not see.
+/// F1 (ADR 0765) subsumes this with its facade-use rule.
+#[test]
+pub(crate) fn binder_tests_name_no_adapter_catalog() {
+	let names_adapter_catalog = |text: &str| text.contains("WendelonCatalog");
+	let binder_tests = std::fs::read_to_string(manifest_dir().join("src/binder/tests.rs"))
+		.expect("read binder test source");
+	assert!(
+		!names_adapter_catalog(&binder_tests),
+		"src/binder/tests.rs names WendelonCatalog"
+	);
+	let control = format!("use crate::catalog::WendelonCatalog;\n{binder_tests}");
+	assert!(
+		names_adapter_catalog(&control),
+		"control not caught: a WendelonCatalog import"
+	);
+}

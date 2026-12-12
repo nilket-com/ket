@@ -1287,6 +1287,32 @@ impl MockCatalog {
 		Self::default()
 	}
 
+	/// A tenant-1 catalog holding `descriptors` (ADR 0764). Each is registered with
+	/// [`Self::register_descriptor`], under its qualified and its unqualified name, and its
+	/// optimizer facts are seeded when their schema generation and physical descriptor fingerprint
+	/// match the descriptor's, and left at the default otherwise. For distinct tables this mirrors
+	/// the adapter's `from_descriptors_with_optimizer_facts`; unlike it, a repeated name or table
+	/// id replaces the earlier entry instead of failing.
+	pub fn from_descriptors_with_optimizer_facts(
+		descriptors: impl IntoIterator<
+			Item = (
+				TableId,
+				nilket_primitives::schema::TableSchemaDescriptor,
+				Option<DescriptorOptimizerFacts>,
+			),
+		>,
+	) -> Result<Self, CatalogError> {
+		let mut catalog = Self::new();
+		for (table_id, descriptor, optimizer_facts) in descriptors {
+			let optimizer_facts = optimizer_facts
+				.map(|facts| facts.for_descriptor(&descriptor))
+				.unwrap_or_default();
+			catalog.register_descriptor(table_id, descriptor)?;
+			catalog.seed_optimizer_facts_for_table_id(table_id, optimizer_facts)?;
+		}
+		Ok(catalog)
+	}
+
 	/// The published attachment for `name`, if any (ADR 572 test observability).
 	pub fn materialization_certificate(&self, name: &TableRef) -> Option<Vec<u8>> {
 		let inner = self.inner.read().expect("MockCatalog lock poisoned");
