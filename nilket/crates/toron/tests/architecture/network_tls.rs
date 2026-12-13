@@ -9,8 +9,7 @@ use super::{
 
 #[test]
 pub(crate) fn adr044_toron_tls_config_surface_exists_and_is_optional() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	for required in [
 		"pub tls: Option<TlsConfig>",
@@ -31,8 +30,7 @@ pub(crate) fn adr044_toron_tls_config_surface_exists_and_is_optional() {
 
 #[test]
 pub(crate) fn adr044_tls_policy_uses_exact_san_admission_per_listener() {
-	let tls = std::fs::read_to_string(manifest_dir().join("src/network/tls.rs"))
-		.expect("read TLS policy");
+	let tls = std::fs::read_to_string(toron_src("src/network/tls.rs")).expect("read TLS policy");
 
 	for required in [
 		"pub enum ListenerRole",
@@ -62,9 +60,9 @@ pub(crate) fn adr044_tls_policy_uses_exact_san_admission_per_listener() {
 
 #[test]
 pub(crate) fn adr044_daemon_selects_authenticated_quic_only_for_non_loopback_tls_listeners() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
-	let transport = std::fs::read_to_string(manifest_dir().join("src/server/transport.rs"))
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
+	let transport = std::fs::read_to_string(toron_src("src/server/transport.rs"))
 		.expect("read Toron transport source");
 
 	assert!(daemon.contains("ListenerPolicy::load"));
@@ -82,8 +80,7 @@ pub(crate) fn adr044_daemon_selects_authenticated_quic_only_for_non_loopback_tls
 
 #[test]
 pub(crate) fn adr044_sql_cli_remote_tls_flags_do_not_add_nilket_runtime_dependencies() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	let nilket_manifest =
 		std::fs::read_to_string(workspace_root_dir().join("crates/nilket/Cargo.toml"))
 			.expect("read nilket manifest");
@@ -132,7 +129,7 @@ pub(crate) fn adr044_does_not_change_sql_wire_or_add_token_auth_models() {
 		"src/network/tls.rs",
 		"src/server/transport.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir().join(path)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(path)).expect("read source");
 		for forbidden in [
 			"TORON_SQL_TOKEN",
 			"Authorization",
@@ -230,8 +227,7 @@ pub(crate) fn adr044_san_admission_is_exact_shape_per_listener() {
 
 #[test]
 pub(crate) fn adr044_loopback_diagnostic_text_is_brand_clean_and_stable() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	for required in [
 		"worker listener requires authenticated transport for non-loopback bind address",
@@ -256,8 +252,8 @@ pub(crate) fn adr044_loopback_diagnostic_text_is_brand_clean_and_stable() {
 
 #[test]
 pub(crate) fn adr044_tenant_id_remains_server_stamped() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 	let wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
 
@@ -275,8 +271,8 @@ pub(crate) fn adr044_tenant_id_remains_server_stamped() {
 
 #[test]
 pub(crate) fn adr044_ready_lines_are_unchanged() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert_eq!(
 		daemon
@@ -294,8 +290,7 @@ pub(crate) fn adr044_ready_lines_are_unchanged() {
 
 #[test]
 pub(crate) fn adr045_observability_section_is_optional_for_backward_compat() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	for required in [
 		"pub struct ObservabilityConfig",
@@ -316,8 +311,7 @@ pub(crate) fn adr045_observability_section_is_optional_for_backward_compat() {
 
 #[test]
 pub(crate) fn adr045_health_listener_is_loopback_only_always() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(config.contains("OBSERVABILITY_HEALTH_LOOPBACK_DIAGNOSTIC"));
 	assert!(config.contains("!health.ip().is_loopback()"));
@@ -326,10 +320,9 @@ pub(crate) fn adr045_health_listener_is_loopback_only_always() {
 
 #[test]
 pub(crate) fn adr045_ready_and_metrics_require_tls_when_configured() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert!(config.contains("OBSERVABILITY_REQUIRES_TLS_DIAGNOSTIC"));
 	assert!(config.contains("if !tls_present"));
@@ -381,12 +374,11 @@ pub(crate) fn adr045_monitor_san_prefix_admission_is_per_listener() {
 
 #[test]
 pub(crate) fn adr045_observability_listeners_use_hand_rolled_http_no_hyper_no_axum() {
-	let manifest_dir = manifest_dir();
 	for path in [
 		"src/network/observability.rs",
 		"src/network/observability_http.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir.join(path)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(path)).expect("read source");
 		assert!(source.contains("read_request"));
 		assert!(source.contains("write_response"));
 		for forbidden in [
@@ -410,9 +402,8 @@ pub(crate) fn adr045_observability_listeners_use_hand_rolled_http_no_hyper_no_ax
 
 #[test]
 pub(crate) fn adr045_metrics_uses_prometheus_text_format_no_histograms() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability source");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability source");
 	let adr045_observability = observability
 		// ADR 543's branded shuffle lifecycle family is a later aggregate-only
 		// extension, not part of ADR 045's initial stable metric set.
@@ -439,7 +430,7 @@ pub(crate) fn adr045_no_revocation_no_audit_no_traces_in_observability() {
 		"src/network/observability_http.rs",
 		"src/network/tls.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir().join(path)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(path)).expect("read source");
 		for forbidden in [
 			"RevocationSnapshot",
 			"CRL",
@@ -463,8 +454,8 @@ pub(crate) fn adr045_no_revocation_no_audit_no_traces_in_observability() {
 
 #[test]
 pub(crate) fn adr045_observability_ready_line_is_appended_not_replaced() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	let ready = daemon
 		.find("println!(\"READY {}\", daemon.handle().worker_endpoint);")
@@ -481,12 +472,10 @@ pub(crate) fn adr045_observability_ready_line_is_appended_not_replaced() {
 
 #[test]
 pub(crate) fn adr045_one_tls_material_set_per_daemon_still_holds() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
-	let tls = std::fs::read_to_string(manifest_dir().join("src/network/tls.rs"))
-		.expect("read TLS source");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
+	let tls = std::fs::read_to_string(toron_src("src/network/tls.rs")).expect("read TLS source");
 
 	assert_eq!(config.matches("tls: Option<RawTlsConfig>").count(), 1);
 	assert_eq!(config.matches("pub tls: Option<TlsConfig>").count(), 1);
@@ -509,9 +498,8 @@ pub(crate) fn adr045_one_tls_material_set_per_daemon_still_holds() {
 
 #[test]
 pub(crate) fn adr045_initial_metric_set_is_functional_brand_clean_and_stable() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability source");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability source");
 	let adr045_observability = observability
 		// ADR 543's branded shuffle lifecycle family is a later aggregate-only
 		// extension, not part of ADR 045's initial stable metric set.
@@ -561,9 +549,8 @@ pub(crate) fn adr045_initial_metric_set_is_functional_brand_clean_and_stable() {
 
 #[test]
 pub(crate) fn adr045_ready_snapshot_excludes_high_cardinality_identity_fields() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability source");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability source");
 
 	for required in [
 		"pub struct ReadinessSnapshot",
@@ -613,11 +600,10 @@ pub(crate) fn adr045_ready_snapshot_excludes_high_cardinality_identity_fields() 
 
 #[test]
 pub(crate) fn adr045_observability_http_has_per_request_read_timeout() {
-	let http = std::fs::read_to_string(manifest_dir().join("src/network/observability_http.rs"))
+	let http = std::fs::read_to_string(toron_src("src/network/observability_http.rs"))
 		.expect("read observability HTTP source");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability source");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability source");
 
 	assert!(http.contains("pub const READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);"));
 	assert!(http.contains("MAX_REQUEST_HEADER_BYTES"));
@@ -641,8 +627,7 @@ pub(crate) fn adr045_new_observability_types_are_brand_clean_and_no_v1_suffix() 
 
 #[test]
 pub(crate) fn adr046_toron_inspect_is_not_reserved() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	assert!(cli.contains("[verb, rest @ ..] if verb == \"inspect\" => run_inspect(rest)"));
 	assert!(cli.contains("fn run_inspect(args: &[String]) -> ExitCode"));
@@ -652,8 +637,7 @@ pub(crate) fn adr046_toron_inspect_is_not_reserved() {
 
 #[test]
 pub(crate) fn adr046_toron_inspect_is_client_only() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	let inspect_body = brace_blocks_after_marker(&cli, "async fn fetch_ready_with_tcp_connect")
 		.into_iter()
 		.next()
@@ -685,8 +669,7 @@ pub(crate) fn adr046_toron_inspect_is_client_only() {
 
 #[test]
 pub(crate) fn adr046_toron_inspect_dials_ready_endpoint() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	let inspect_body = brace_blocks_after_marker(&cli, "async fn fetch_ready_with_tcp_connect")
 		.into_iter()
 		.next()
@@ -713,8 +696,7 @@ pub(crate) fn adr046_toron_inspect_dials_ready_endpoint() {
 
 #[test]
 pub(crate) fn adr046_toron_inspect_endpoint_precedence_flag_env_default() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	let parse_body = brace_blocks_after_marker(&cli, "fn parse_inspect_args")
 		.into_iter()
 		.next()
@@ -730,8 +712,7 @@ pub(crate) fn adr046_toron_inspect_endpoint_precedence_flag_env_default() {
 
 #[test]
 pub(crate) fn adr046_toron_inspect_requires_all_four_tls_flags_together() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	let parse_body = brace_blocks_after_marker(&cli, "fn parse_inspect_args")
 		.into_iter()
 		.next()
@@ -748,8 +729,7 @@ pub(crate) fn adr046_toron_inspect_requires_all_four_tls_flags_together() {
 		assert!(parse_body.contains(required), "missing {required}");
 	}
 	assert!(!parse_body.contains("endpoint.ip().is_loopback()"));
-	let tls = std::fs::read_to_string(manifest_dir().join("src/network/tls.rs"))
-		.expect("read TLS source");
+	let tls = std::fs::read_to_string(toron_src("src/network/tls.rs")).expect("read TLS source");
 
 	assert!(tls.contains("canonical_monitor_dns_name"));
 	assert!(tls.contains("\"monitor\""));
@@ -759,8 +739,7 @@ pub(crate) fn adr046_toron_inspect_requires_all_four_tls_flags_together() {
 
 #[test]
 pub(crate) fn adr046_toron_inspect_renders_text_by_default_json_with_flag() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	let render_body = brace_blocks_after_marker(&cli, "fn render_readiness_text")
 		.into_iter()
 		.next()
@@ -809,9 +788,8 @@ pub(crate) fn adr046_toron_inspect_renders_text_by_default_json_with_flag() {
 	assert!(!run_body.contains("pretty"));
 	assert!(!run_body.contains("envelope"));
 
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability source");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability source");
 	assert!(observability.contains("serde::Deserialize"));
 	assert!(cli.contains("serde_json::from_slice"));
 	assert!(!observability.contains("deny_unknown_fields"));
@@ -820,8 +798,7 @@ pub(crate) fn adr046_toron_inspect_renders_text_by_default_json_with_flag() {
 
 #[test]
 pub(crate) fn adr046_toron_inspect_exit_codes_are_pinned_to_0_1_2() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	let run_body = brace_blocks_after_marker(&cli, "async fn run_inspect_async")
 		.into_iter()
 		.next()
@@ -836,8 +813,7 @@ pub(crate) fn adr046_toron_inspect_exit_codes_are_pinned_to_0_1_2() {
 
 #[test]
 pub(crate) fn adr046_inspect_handles_only_200_and_503_status_codes() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	let inspect_body = brace_blocks_after_marker(&cli, "async fn fetch_ready_with_tcp_connect")
 		.into_iter()
 		.next()
@@ -852,8 +828,7 @@ pub(crate) fn adr046_inspect_handles_only_200_and_503_status_codes() {
 
 #[test]
 pub(crate) fn adr046_inspect_has_tcp_connect_timeout() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	assert!(cli.contains("pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);"));
 	assert!(cli.contains("tokio::time::timeout(connect_timeout, connect)"));
@@ -863,11 +838,9 @@ pub(crate) fn adr046_inspect_has_tcp_connect_timeout() {
 
 #[test]
 pub(crate) fn adr046_no_new_daemon_wire_surface_in_observability_module() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability source");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability source");
 	let sql_wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
 
@@ -921,8 +894,8 @@ pub(crate) fn adr047_tls_pki_has_no_quinn_no_tokio_no_tracing_deps() {
 
 #[test]
 pub(crate) fn adr047_toron_tls_module_consumes_tls_pki_substrate() {
-	let tls = std::fs::read_to_string(manifest_dir().join("src/network/tls.rs"))
-		.expect("read Toron TLS source");
+	let tls =
+		std::fs::read_to_string(toron_src("src/network/tls.rs")).expect("read Toron TLS source");
 
 	for required in [
 		"use tls_pki::",
@@ -1098,7 +1071,7 @@ pub(crate) fn adr047_byte_identical_post_extraction_with_prior_cycle_guards() {
 #[test]
 pub(crate) fn adr047_toron_der_and_cbor_parsing_delegates_to_tls_pki() {
 	let manifest_dir = manifest_dir();
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			line.contains("DerReader")
@@ -1270,7 +1243,7 @@ pub(crate) fn adr048_observability_http_public_surface_is_small() {
 
 #[test]
 pub(crate) fn adr048_toron_observability_http_module_is_shim_only() {
-	let http = std::fs::read_to_string(manifest_dir().join("src/network/observability_http.rs"))
+	let http = std::fs::read_to_string(toron_src("src/network/observability_http.rs"))
 		.expect("read observability HTTP shim");
 
 	assert!(http.contains("pub const READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);"));
@@ -1299,11 +1272,9 @@ pub(crate) fn adr048_toron_observability_http_module_is_shim_only() {
 
 #[test]
 pub(crate) fn adr048_toron_observability_and_inspect_use_shared_http_helper() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability source");
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	assert!(observability.contains("observability_http::parse_request_line"));
 	assert!(cli.contains("observability_http::write_request"));
@@ -1312,9 +1283,8 @@ pub(crate) fn adr048_toron_observability_and_inspect_use_shared_http_helper() {
 
 #[test]
 pub(crate) fn adr048_no_new_toron_observability_routes() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability source");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability source");
 
 	for required in [
 		"pub const HEALTH_PATH: &str = \"/health\";",
@@ -1435,7 +1405,7 @@ pub(crate) fn adr048_new_observability_http_types_are_brand_clean_and_no_v1_suff
 pub(crate) fn adr046_inspect_uses_hand_rolled_http_no_http_crate_no_hyper_no_reqwest() {
 	let cargo =
 		std::fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("read Cargo.toml");
-	let http = std::fs::read_to_string(manifest_dir().join("src/network/observability_http.rs"))
+	let http = std::fs::read_to_string(toron_src("src/network/observability_http.rs"))
 		.expect("read observability HTTP source");
 
 	for forbidden in [
@@ -1501,12 +1471,10 @@ pub(crate) fn adr046_new_inspect_types_are_brand_clean_and_no_v1_suffix() {
 
 #[test]
 pub(crate) fn adr044_remote_static_worker_requires_tls_and_san_binding() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let transport = std::fs::read_to_string(manifest_dir().join("src/server/transport.rs"))
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let transport = std::fs::read_to_string(toron_src("src/server/transport.rs"))
 		.expect("read Toron transport source");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(config.contains("NON_LOOPBACK_STATIC_WORKER_DIAGNOSTIC"));
 	assert!(config.contains("!endpoint.ip().is_loopback() && tls.is_none()"));
@@ -1522,10 +1490,9 @@ pub(crate) fn adr044_remote_static_worker_requires_tls_and_san_binding() {
 
 #[test]
 pub(crate) fn adr044_one_tls_material_set_per_daemon() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert!(config.contains("tls: Option<RawTlsConfig>"));
 	assert!(config.contains("pub tls: Option<TlsConfig>"));
@@ -1591,7 +1558,7 @@ pub(crate) fn adr044_no_spiffe_svid_or_uri_san_identity_model() {
 		"src/daemon.rs",
 		"src/server/transport.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir().join(path)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(path)).expect("read source");
 		for forbidden in [
 			"SPIFFE",
 			"spiffe",
@@ -1628,7 +1595,7 @@ pub(crate) fn adr044_new_tls_policy_names_are_brand_clean_and_no_v1_suffix() {
 
 #[test]
 pub(crate) fn adr0577_every_toron_quic_endpoint_installs_the_liveness_policy() {
-	let quic = std::fs::read_to_string(manifest_dir().join("src/quic.rs")).expect("read quic");
+	let quic = std::fs::read_to_string(toron_src("src/quic.rs")).expect("read quic");
 	let client = std::fs::read_to_string(
 		manifest_dir()
 			.parent()
@@ -1654,14 +1621,13 @@ pub(crate) fn adr0577_every_toron_quic_endpoint_installs_the_liveness_policy() {
 	// worker client connect through the same pair. The daemon call sites are
 	// enumerated below so a later narrowing to one role fails here instead of
 	// quietly returning the other to quinn's default.
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	assert!(
 		daemon.contains("QuicEndpoint::bind_loopback(worker_bind_endpoint)")
 			&& daemon.contains("ListenerRole::WorkerTask"),
 		"the worker task listener must still bind through the shared constructors"
 	);
-	let transport = std::fs::read_to_string(manifest_dir().join("src/server/transport.rs"))
+	let transport = std::fs::read_to_string(toron_src("src/server/transport.rs"))
 		.expect("read worker transport");
 	assert!(
 		transport.contains("QuicEndpoint::client_loopback()")

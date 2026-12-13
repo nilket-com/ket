@@ -332,7 +332,7 @@ pub(crate) fn adr118_no_ir_sql_rune_pbc_change() {
 		"src/rune_engine.rs",
 		"src/pbc.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir().join(relative))
+		let source = std::fs::read_to_string(toron_crate_path(relative))
 			.unwrap_or_else(|err| panic!("read {relative}: {err}"));
 		assert!(
 			!source.contains("table_query_stream"),
@@ -377,13 +377,13 @@ pub(crate) fn adr014_runtime_filter_descriptor_is_kind_tagged_without_bloom_oute
 #[test]
 pub(crate) fn adr014_runtime_filter_descriptor_literals_name_kind() {
 	let manifest_dir = manifest_dir();
-	let source_paths = [
-		manifest_dir.join("src"),
+	let mut source_paths = toron_src_trees("src");
+	source_paths.extend([
 		manifest_dir.join("tests"),
 		// ADR 0749: the runtime filter moved whole to nilket-primitives.
 		wendelon_manifest_dir().join("../nilket-primitives/src/schema/runtime_filter.rs"),
 		wendelon_manifest_dir().join("src/network/data_server.rs"),
-	];
+	]);
 	let mut offenders = Vec::new();
 	for path in source_paths {
 		let files = if path.is_dir() {
@@ -426,7 +426,7 @@ pub(crate) fn adr014_runtime_filter_contract_has_no_version_suffixed_types() {
 		["RuntimeFilterExactSet", "V"].concat(),
 		["RuntimeFilterFragment", "V"].concat(),
 	];
-	let mut offenders = source_lines(&manifest_dir.join("src"));
+	let mut offenders = toron_source_lines("src");
 	offenders.extend(source_lines(&manifest_dir.join("tests")));
 	offenders.extend(source_lines(&wendelon_manifest_dir().join("src/schema")));
 	offenders.retain(|(_, _, line)| markers.iter().any(|marker| line.contains(marker)));
@@ -440,8 +440,8 @@ pub(crate) fn adr014_runtime_filter_contract_has_no_version_suffixed_types() {
 
 #[test]
 pub(crate) fn adr014_sql_in_absence_guard_is_retargeted_after_adr074() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let source =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 
 	assert!(source.contains("SqlExpr::InList"));
 	assert!(source.contains("Expr::InList"));
@@ -465,9 +465,9 @@ pub(crate) fn adr014_sql_in_absence_guard_is_retargeted_after_adr074() {
 
 #[test]
 pub(crate) fn adr074_in_list_is_first_class_expr_and_bound_node() {
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read ir");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read ir");
 	let execution_ir =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec ir");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec ir");
 	let binder = binder_source();
 
 	assert!(ir.contains("InList {"));
@@ -480,7 +480,7 @@ pub(crate) fn adr074_in_list_is_first_class_expr_and_bound_node() {
 
 #[test]
 pub(crate) fn adr074_in_list_compiles_to_existing_op_in_list_opcode() {
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc");
 
 	assert!(pbc.contains("OP_IN_LIST"));
 	assert!(pbc.contains("bytecode.push(OP_IN_LIST)"));
@@ -500,7 +500,7 @@ pub(crate) fn adr074_in_list_adds_no_new_wendelon_pbc_opcode() {
 
 #[test]
 pub(crate) fn adr074_in_list_negation_uses_existing_not_opcode() {
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc");
 
 	assert!(pbc.contains("OP_NOT"));
 	assert!(pbc.contains("if *negated"));
@@ -523,7 +523,7 @@ pub(crate) fn adr074_in_list_residual_eval_is_implemented_without_new_wendelon_s
 
 #[test]
 pub(crate) fn adr074_in_list_pushdown_eligible_iff_members_eligible() {
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read ir");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read ir");
 
 	assert!(ir.contains("Self::InList { expr, list, .. }"));
 	assert!(ir.contains("expr.is_pbc_pushdown_eligible()"));
@@ -532,8 +532,7 @@ pub(crate) fn adr074_in_list_pushdown_eligible_iff_members_eligible() {
 
 #[test]
 pub(crate) fn adr074_in_list_has_static_item_limit() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 
 	assert!(planner.contains("const MAX_IN_LIST_ITEMS: usize = 32;"));
 	assert!(planner.contains("list.len() > MAX_IN_LIST_ITEMS"));
@@ -542,12 +541,11 @@ pub(crate) fn adr074_in_list_has_static_item_limit() {
 
 #[test]
 pub(crate) fn adr074_between_desugars_with_no_new_ir_or_opcode() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read ir");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read ir");
 	let execution_ir =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec ir");
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec ir");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc");
 
 	assert!(planner.contains("SqlExpr::Between"));
 	assert!(planner.contains("fn lower_between"));
@@ -561,8 +559,7 @@ pub(crate) fn adr074_between_desugars_with_no_new_ir_or_opcode() {
 
 #[test]
 pub(crate) fn adr074_similar_rlike_case_subquery_in_remain_unsupported() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 
 	// ADR 570 admitted SIMILAR TO; it left this reject list through its own
 	// decision, which is how a marker is allowed to leave.
@@ -579,13 +576,12 @@ pub(crate) fn adr074_similar_rlike_case_subquery_in_remain_unsupported() {
 
 #[test]
 pub(crate) fn adr075_like_ilike_are_first_class_residual_only_predicates() {
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read ir");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read ir");
 	let execution_ir =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec ir");
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec ir");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let binder = binder_source();
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc");
 	let exec = exec_source();
 
 	assert!(ir.contains("Like {"));
@@ -610,21 +606,20 @@ pub(crate) fn adr075_like_ilike_are_first_class_residual_only_predicates() {
 
 #[test]
 pub(crate) fn adr305_substring_is_literal_bounded_and_residual_only() {
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read ir");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read ir");
 	let execution_ir =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec ir");
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec ir");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let binder = binder_source();
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc");
 	let exec = exec_source();
 
 	// ADR 553 migrated SUBSTRING into the scalar-function registry. The
 	// invariant this guard protects is unchanged — literal-bounded, residual
 	// only, never a PBC opcode — but it now lives in the registration and its
 	// signature rule rather than in a dedicated Expr variant.
-	let registry = std::fs::read_to_string(manifest_dir().join("src/ir/scalar_function.rs"))
-		.expect("read registry");
+	let registry =
+		std::fs::read_to_string(toron_src("src/ir/scalar_function.rs")).expect("read registry");
 	assert!(
 		!ir.contains("Substring {"),
 		"SUBSTRING is no longer an Expr variant"
@@ -648,14 +643,12 @@ pub(crate) fn adr305_substring_is_literal_bounded_and_residual_only() {
 
 #[test]
 pub(crate) fn adr108_case_is_residual_bound_expression() {
-	let manifest_dir = manifest_dir();
-	let ir = std::fs::read_to_string(manifest_dir.join("src/ir.rs")).expect("read ir");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read ir");
 	let execution_ir =
-		std::fs::read_to_string(manifest_dir.join("src/ir/execution.rs")).expect("read exec ir");
-	let planner =
-		std::fs::read_to_string(manifest_dir.join("src/sql_planner.rs")).expect("read planner");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec ir");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let binder = binder_source();
-	let pbc = std::fs::read_to_string(manifest_dir.join("src/pbc.rs")).expect("read pbc");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc");
 	let exec = exec_source();
 	let storage = toron_storage_source();
 	let wendelon_offenders = source_lines(&wendelon_manifest_dir().join("src"))
@@ -745,7 +738,7 @@ pub(crate) fn adr075_partial_pushdown_splits_bound_top_level_and_only() {
 pub(crate) fn adr075_partial_pushdown_covers_select_update_delete_scan_sites() {
 	let binder = binder_source();
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let predicate_test =
 		std::fs::read_to_string(manifest_dir().join("tests/predicate_widening_test.rs"))
 			.expect("read predicate tests");
@@ -1146,10 +1139,10 @@ pub(crate) fn adr094_minimal_residual_preserves_078_kleene_gate() {
 pub(crate) fn adr094_no_new_ir_sql_pbc_wendelon_surface() {
 	let manifest =
 		std::fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("read manifest");
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read ir");
-	let execution_ir = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
-		.expect("read execution ir");
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read ir");
+	let execution_ir =
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read execution ir");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc");
 	let wendelon_pbc = wendelon_source_with_moved_items("src/schema/pbc.rs");
 
 	for source in [&ir, &execution_ir] {
@@ -1177,7 +1170,7 @@ pub(crate) fn adr094_no_new_ir_sql_pbc_wendelon_surface() {
 		"src/coordinator/write.rs",
 		"src/exec.rs",
 	]) {
-		let source = std::fs::read_to_string(manifest_dir().join(relative)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(relative)).expect("read source");
 		for marker in [
 			"ResidualMinimization",
 			"MinimalResidual",
@@ -1194,7 +1187,7 @@ pub(crate) fn adr094_no_new_ir_sql_pbc_wendelon_surface() {
 pub(crate) fn adr078_no_new_sql_surface_pbc_opcode_wendelon_wire_storage_or_dependency_change() {
 	let manifest =
 		std::fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("read manifest");
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc");
 	let wendelon_pbc = wendelon_source_with_moved_items("src/schema/pbc.rs");
 
 	assert!(!manifest.lines().any(|line| {
@@ -1218,7 +1211,7 @@ pub(crate) fn adr078_no_new_sql_surface_pbc_opcode_wendelon_wire_storage_or_depe
 		"src/distributed/task.rs",
 		"src/distributed/task_telemetry.rs",
 	]) {
-		let path = manifest_dir().join(relative);
+		let path = toron_crate_path(relative);
 		if !path.exists() {
 			continue;
 		}
@@ -1259,8 +1252,7 @@ pub(crate) fn adr078_prior_074_075_predicate_guards_continue_to_pass() {
 
 #[test]
 pub(crate) fn adr074_alter_table_remains_unsupported() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let plan_body = brace_blocks_after_marker(&planner, "pub fn plan")
 		.into_iter()
 		.next()
@@ -1309,7 +1301,7 @@ pub(crate) fn adr074_no_wendelon_storage_wire_worker_audit_or_telemetry_change()
 		"src/distributed/task.rs",
 		"src/distributed/task_telemetry.rs",
 	]) {
-		let path = manifest_dir().join(relative);
+		let path = toron_crate_path(relative);
 		if !path.exists() {
 			continue;
 		}
@@ -1336,10 +1328,10 @@ pub(crate) fn adr074_nilket_root_stays_runtime_free() {
 #[test]
 pub(crate) fn adr074_new_surface_is_brand_clean_and_has_no_v1_suffix() {
 	let sources = [
-		manifest_dir().join("src/ir.rs"),
-		manifest_dir().join("src/ir/execution.rs"),
-		manifest_dir().join("src/sql_planner.rs"),
-		manifest_dir().join("src/pbc.rs"),
+		toron_src("src/ir.rs"),
+		toron_src("src/ir/execution.rs"),
+		toron_src("src/sql_planner.rs"),
+		toron_src("src/pbc.rs"),
 	];
 	for path in sources {
 		let source = std::fs::read_to_string(&path).expect("read source");
@@ -2403,7 +2395,7 @@ pub(crate) fn adr097_no_wendelon_096_contract_pbc_executor_storage_or_wire_chang
 }
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 fn first_block(source: &str, marker: &str) -> String {

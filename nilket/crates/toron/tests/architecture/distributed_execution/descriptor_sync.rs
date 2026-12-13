@@ -12,8 +12,7 @@ use super::{
 
 #[test]
 pub(crate) fn adr051_descriptor_bootstrap_entries_are_tenant_explicit() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(config.contains("pub struct DescriptorBootstrap"));
 	assert!(config.contains("pub struct DescriptorBootstrapEntry"));
@@ -35,8 +34,7 @@ pub(crate) fn adr051_descriptor_bootstrap_uses_brand_clean_names() {
 
 #[test]
 pub(crate) fn adr051_descriptor_bootstrap_rejects_missing_tenant_and_table_id() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config test");
 
@@ -56,7 +54,7 @@ pub(crate) fn adr051_descriptor_bootstrap_rejects_missing_tenant_and_table_id() 
 #[test]
 pub(crate) fn adr051_descriptor_bootstrap_rejects_zero_tenant_and_table_id() {
 	let source = [
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config"),
+		std::fs::read_to_string(toron_src("src/config.rs")).expect("read config"),
 		toron_catalog_source(),
 		std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 			.expect("read config test"),
@@ -115,8 +113,7 @@ pub(crate) fn adr051_descriptor_bootstrap_allows_duplicate_keys_across_tenants()
 
 #[test]
 pub(crate) fn adr051_loader_returns_tenant_table_descriptor_records() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(config.contains("pub fn load_descriptor_bootstrap"));
 	assert!(config.contains("pub fn load_descriptor_bootstrap_with_optimizer_facts"));
@@ -128,8 +125,7 @@ pub(crate) fn adr051_loader_returns_tenant_table_descriptor_records() {
 
 #[test]
 pub(crate) fn adr051_daemon_uses_tenant_explicit_registry_constructor() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let startup = brace_blocks_after_marker(&daemon, "async fn start_with_client")
 		.into_iter()
 		.next()
@@ -143,8 +139,7 @@ pub(crate) fn adr051_daemon_uses_tenant_explicit_registry_constructor() {
 
 #[test]
 pub(crate) fn adr051_daemon_bootstrap_does_not_default_to_node_tenant() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let startup = brace_blocks_after_marker(&daemon, "async fn start_with_client")
 		.into_iter()
 		.next()
@@ -174,8 +169,7 @@ pub(crate) fn adr051_registry_constructor_is_atomic_for_bootstrap() {
 
 #[test]
 pub(crate) fn adr051_descriptor_identity_fields_are_preserved() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 	let catalog = toron_catalog_source();
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config test");
@@ -196,9 +190,8 @@ pub(crate) fn adr051_descriptor_identity_fields_are_preserved() {
 pub(crate) fn adr051_no_sql_wire_or_tenant_source_changes() {
 	let wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let cli = std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	assert!(!wire.contains("tenant_id"));
 	assert!(!wire.contains("TenantRoute"));
@@ -211,8 +204,8 @@ pub(crate) fn adr051_no_sql_wire_or_tenant_source_changes() {
 #[test]
 pub(crate) fn adr051_no_live_descriptor_sync_or_reload() {
 	let source = [
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon"),
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config"),
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon"),
+		std::fs::read_to_string(toron_src("src/config.rs")).expect("read config"),
 	]
 	.join("\n");
 
@@ -233,9 +226,8 @@ pub(crate) fn adr051_no_live_descriptor_sync_or_reload() {
 
 #[test]
 pub(crate) fn adr051_no_per_tenant_metric_labels() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	assert!(observability.contains("descriptors_loaded"));
 	assert_bounded_resource_tenant_labels_only(&observability);
@@ -292,7 +284,7 @@ pub(crate) fn adr051_nilket_root_remains_runtime_free() {
 
 #[test]
 pub(crate) fn adr051_fixture_worker_source_unchanged() {
-	let fixture = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let fixture = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker source");
 
 	assert!(!fixture.contains("DescriptorBootstrap"));
@@ -435,10 +427,9 @@ pub(crate) fn adr053_singleflight_waiters_do_not_consume_sync_budget() {
 
 #[test]
 pub(crate) fn adr053_descriptor_sync_budget_is_nonzero_configured() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config tests");
 
@@ -455,9 +446,8 @@ pub(crate) fn adr053_descriptor_sync_budget_is_nonzero_configured() {
 #[test]
 pub(crate) fn adr053_sync_budget_rejection_maps_resource_exhausted() {
 	let catalog = toron_catalog_source();
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let error = std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let error = std::fs::read_to_string(toron_src("src/error.rs")).expect("read error");
 
 	assert!(error.contains("ResourceExhausted { message: String }"));
 	assert!(catalog.contains("tenant descriptor sync limit exhausted"));
@@ -516,7 +506,7 @@ pub(crate) fn adr053_runtime_sync_does_not_call_from_tenant_descriptors() {
 
 #[test]
 pub(crate) fn adr053_no_background_watch_reload_inventory_or_negative_cache() {
-	let source = source_lines(&manifest_dir().join("src"))
+	let source = toron_source_lines("src")
 		.into_iter()
 		.map(|(_, _, line)| line)
 		.collect::<Vec<_>>()
@@ -572,8 +562,8 @@ pub(crate) fn adr053_resolve_table_id_and_storage_do_not_trigger_descriptor_sync
 #[test]
 pub(crate) fn adr053_descriptor_evolved_does_not_add_direct_sync_path() {
 	let storage = toron_storage_source();
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let select_loop = brace_blocks_after_marker(&coordinator, "pub async fn execute_query")
 		.into_iter()
 		.last()
@@ -600,9 +590,8 @@ pub(crate) fn adr053_descriptor_evolved_does_not_add_direct_sync_path() {
 
 #[test]
 pub(crate) fn adr053_catalog_liveness_metrics_have_no_tenant_or_table_labels() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -629,8 +618,8 @@ pub(crate) fn adr053_catalog_liveness_metrics_have_no_tenant_or_table_labels() {
 #[test]
 pub(crate) fn adr053_retry_is_internal_to_resolve_table_not_coordinator() {
 	let catalog = toron_catalog_source();
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let resolve_table = wendelon_catalog_method_body(&catalog, "async fn resolve_table");
 
 	assert!(resolve_table.contains("resolve_table_after_local_miss"));
@@ -640,8 +629,8 @@ pub(crate) fn adr053_retry_is_internal_to_resolve_table_not_coordinator() {
 
 #[test]
 pub(crate) fn adr054_descriptor_evolved_carries_local_table_id() {
-	let error = std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error");
-	let distributed = std::fs::read_to_string(manifest_dir().join("src/error/distributed.rs"))
+	let error = std::fs::read_to_string(toron_src("src/error.rs")).expect("read error");
+	let distributed = std::fs::read_to_string(toron_src("src/error/distributed.rs"))
 		.expect("read distributed error");
 
 	assert!(error.contains("DescriptorEvolved { table_id: TableId }"));
@@ -652,10 +641,9 @@ pub(crate) fn adr054_descriptor_evolved_carries_local_table_id() {
 
 #[test]
 pub(crate) fn adr054_wendelon_evolved_error_mapped_with_request_context() {
-	let error = std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error");
-	let client_mapping =
-		std::fs::read_to_string(manifest_dir().join("src/wendelon_storage_error.rs"))
-			.expect("read client error mapping");
+	let error = std::fs::read_to_string(toron_src("src/error.rs")).expect("read error");
+	let client_mapping = std::fs::read_to_string(toron_src("src/wendelon_storage_error.rs"))
+		.expect("read client error mapping");
 	let storage = toron_storage_source();
 
 	assert!(
@@ -673,8 +661,8 @@ pub(crate) fn adr054_wendelon_evolved_error_mapped_with_request_context() {
 
 #[test]
 pub(crate) fn adr054_trigger_is_descriptor_evolved_only() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let helper = brace_blocks_after_marker(&coordinator, "fn descriptor_evolved_table_id")
 		.into_iter()
 		.next()
@@ -730,8 +718,8 @@ pub(crate) fn adr054_invalidation_is_tenant_scoped_and_idempotent() {
 
 #[test]
 pub(crate) fn adr054_select_retry_reuses_adr053_bind_miss_sync() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let catalog = toron_catalog_source();
 
 	assert!(coordinator.contains("invalidate_descriptor_evolution(catalog.as_ref(), &error)"));
@@ -756,8 +744,8 @@ pub(crate) fn adr054_no_force_refresh_resolve_table_flag() {
 
 #[test]
 pub(crate) fn adr054_invalidation_is_path_agnostic_select_write_delete() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	assert!(coordinator.contains("fn invalidate_descriptor_evolution_on_error"));
 	assert!(coordinator.contains("execute_write_plan_with_source("));
@@ -768,8 +756,8 @@ pub(crate) fn adr054_invalidation_is_path_agnostic_select_write_delete() {
 
 #[test]
 pub(crate) fn adr054_writes_invalidate_but_do_not_retry() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let write_helper = brace_blocks_after_marker(
 		&coordinator,
 		"async fn execute_write_plan_with_operation_id(",
@@ -786,8 +774,8 @@ pub(crate) fn adr054_writes_invalidate_but_do_not_retry() {
 
 #[test]
 pub(crate) fn adr054_replacement_object_returns_schema_instability() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let guard = brace_blocks_after_marker(&coordinator, "async fn reject_replacement_object")
 		.into_iter()
 		.next()
@@ -807,8 +795,8 @@ pub(crate) fn adr054_replacement_object_returns_schema_instability() {
 
 #[test]
 pub(crate) fn adr054_second_evolution_returns_schema_instability() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	assert!(coordinator.contains("retried_descriptor_evolution"));
 	assert!(coordinator.contains("Err(QueryError::SchemaInstability)"));
@@ -820,7 +808,7 @@ pub(crate) fn adr054_second_evolution_returns_schema_instability() {
 
 #[test]
 pub(crate) fn adr054_no_ttl_reaper_watch_inventory_or_push() {
-	let source = source_lines(&manifest_dir().join("src"))
+	let source = toron_source_lines("src")
 		.into_iter()
 		.map(|(_, _, line)| line)
 		.collect::<Vec<_>>()
@@ -844,7 +832,7 @@ pub(crate) fn adr054_no_ttl_reaper_watch_inventory_or_push() {
 
 #[test]
 pub(crate) fn adr054_no_new_descriptor_refresh_budget_or_governance_knob() {
-	let source = source_lines(&manifest_dir().join("src"))
+	let source = toron_source_lines("src")
 		.into_iter()
 		.map(|(_, _, line)| line)
 		.collect::<Vec<_>>()
@@ -861,8 +849,7 @@ pub(crate) fn adr054_no_new_descriptor_refresh_budget_or_governance_knob() {
 
 #[test]
 pub(crate) fn adr054_no_wendelon_server_or_sql_wire_change() {
-	let toron_wire =
-		std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read toron wire");
+	let toron_wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read toron wire");
 	let wendelon_source = source_files(&wendelon_manifest_dir().join("src"))
 		.into_iter()
 		.map(|path| std::fs::read_to_string(path).expect("read Wendelon source"))
@@ -876,9 +863,8 @@ pub(crate) fn adr054_no_wendelon_server_or_sql_wire_change() {
 
 #[test]
 pub(crate) fn adr054_refresh_metrics_are_aggregate_only() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -938,7 +924,7 @@ pub(crate) fn adr054_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr054_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	assert!(!worker.contains("DescriptorEvolved"));
@@ -948,7 +934,7 @@ pub(crate) fn adr054_fixture_worker_source_unchanged() {
 
 #[test]
 pub(crate) fn adr054_new_surface_is_brand_clean_and_has_no_v1_suffix() {
-	let source = source_lines(&manifest_dir().join("src"))
+	let source = toron_source_lines("src")
 		.into_iter()
 		.map(|(_, _, line)| line)
 		.collect::<Vec<_>>()
@@ -987,7 +973,7 @@ pub(crate) fn adr053_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr053_toron_fixture_worker_source_unchanged() {
-	let fixture = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let fixture = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker source");
 
 	for forbidden in [

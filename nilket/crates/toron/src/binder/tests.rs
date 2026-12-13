@@ -27895,8 +27895,8 @@ fn ctas_intent_fingerprint_bytes_are_pinned() {
 			.map(|(case, ..)| (*case, Outcome::Ok))
 			.collect::<Vec<_>>();
 		FixtureFile::new(
-			env!("CARGO_MANIFEST_DIR"),
-			env!("CARGO_PKG_NAME"),
+			concat!(env!("CARGO_MANIFEST_DIR"), "/../toron"),
+			"toron",
 			"behaviour/ctas_intent_fingerprint.txt",
 			&declared,
 		)

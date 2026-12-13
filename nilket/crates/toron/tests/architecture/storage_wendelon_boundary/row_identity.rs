@@ -12,8 +12,8 @@ use super::{
 
 #[test]
 pub(crate) fn adr036_synthetic_identity_still_not_sql_visible() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let binder = binder_source();
 
 	for source in [&planner, &binder] {
@@ -25,7 +25,7 @@ pub(crate) fn adr036_synthetic_identity_still_not_sql_visible() {
 
 #[test]
 pub(crate) fn adr037_task_execution_context_has_exact_field_set() {
-	let context = std::fs::read_to_string(manifest_dir().join("src/distributed/context.rs"))
+	let context = std::fs::read_to_string(toron_src("src/distributed/context.rs"))
 		.expect("read distributed context source");
 	let task_context = brace_blocks_after_marker(&context, "pub struct TaskExecutionContext")
 		.into_iter()
@@ -60,8 +60,7 @@ pub(crate) fn adr037_task_execution_context_has_exact_field_set() {
 
 #[test]
 pub(crate) fn adr037_task_spec_carries_task_execution_context() {
-	let task =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/task.rs")).expect("task");
+	let task = std::fs::read_to_string(toron_src("src/distributed/task.rs")).expect("task");
 	let task_spec = brace_blocks_after_marker(&task, "pub struct TaskSpec")
 		.into_iter()
 		.next()
@@ -74,16 +73,16 @@ pub(crate) fn adr037_task_spec_carries_task_execution_context() {
 
 #[test]
 pub(crate) fn adr037_distributed_context_module_is_wired() {
-	let module =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/mod.rs")).expect("mod");
+	let module = std::fs::read_to_string(toron_src_owned(Owner::Toron, "src/distributed/mod.rs"))
+		.expect("mod");
 
 	assert!(module.contains("pub mod context;"));
 }
 
 #[test]
 pub(crate) fn adr037_fragment_config_carries_task_context() {
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
-		.expect("fragmenter");
+	let fragmenter =
+		std::fs::read_to_string(toron_src("src/distributed/fragment.rs")).expect("fragmenter");
 	let config = brace_blocks_after_marker(&fragmenter, "pub struct FragmentPlanConfig")
 		.into_iter()
 		.next()
@@ -100,8 +99,8 @@ pub(crate) fn adr037_fragment_config_carries_task_context() {
 
 #[test]
 pub(crate) fn adr037_fragmenter_stamps_every_task_spec_with_context() {
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
-		.expect("fragmenter");
+	let fragmenter =
+		std::fs::read_to_string(toron_src("src/distributed/fragment.rs")).expect("fragmenter");
 	let task_specs = fragmenter.matches("TaskSpec {").count();
 	let stamped = fragmenter.matches("context: config.task_context").count();
 
@@ -114,7 +113,7 @@ pub(crate) fn adr037_fragmenter_stamps_every_task_spec_with_context() {
 
 #[test]
 pub(crate) fn adr037_worker_context_comes_from_task_spec_not_local_test() {
-	let server = std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("server");
 	let execute_task_wrapper =
 		brace_blocks_after_marker(&server, "async fn execute_task_local_with_telemetry")
 			.into_iter()
@@ -143,7 +142,7 @@ pub(crate) fn adr037_worker_context_comes_from_task_spec_not_local_test() {
 
 #[test]
 pub(crate) fn adr037_task_context_derives_from_execution_context_without_query_id() {
-	let context = std::fs::read_to_string(manifest_dir().join("src/distributed/context.rs"))
+	let context = std::fs::read_to_string(toron_src("src/distributed/context.rs"))
 		.expect("distributed context");
 	let from_execution = brace_blocks_after_marker(&context, "pub fn from_execution_context")
 		.into_iter()
@@ -161,7 +160,7 @@ pub(crate) fn adr037_task_context_derives_from_execution_context_without_query_i
 #[test]
 pub(crate) fn adr037_distributed_coordinator_is_context_and_sink_bearing() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let struct_body =
 		brace_blocks_after_marker(&coordinator, "pub struct DistributedQueryCoordinator")
 			.into_iter()
@@ -178,7 +177,7 @@ pub(crate) fn adr037_distributed_coordinator_is_context_and_sink_bearing() {
 #[test]
 pub(crate) fn adr037_distributed_coordinator_exposes_write_sink_constructors() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 
 	assert!(coordinator.contains("pub fn with_context("));
 	assert!(coordinator.contains("pub fn with_writer("));
@@ -191,7 +190,7 @@ pub(crate) fn adr037_distributed_coordinator_exposes_write_sink_constructors() {
 #[test]
 pub(crate) fn adr037_distributed_dml_routes_to_shared_driver() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let execute_query =
 		brace_blocks_after_marker(&coordinator, "async fn execute_query_with_admission")
 			.into_iter()
@@ -214,7 +213,7 @@ pub(crate) fn adr037_distributed_dml_routes_to_shared_driver() {
 #[test]
 pub(crate) fn adr037_distributed_read_executor_wraps_fragment_scheduler() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let distributed_source = brace_blocks_after_marker(
 		&coordinator,
 		"impl<Registry, Transport> MutationSourceExecutor",
@@ -234,7 +233,7 @@ pub(crate) fn adr037_distributed_read_executor_wraps_fragment_scheduler() {
 #[test]
 pub(crate) fn adr037_distributed_fragment_config_uses_execution_context() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let fragment_config = brace_blocks_after_marker(&coordinator, "fn fragment_config")
 		.into_iter()
 		.next()
@@ -251,7 +250,7 @@ pub(crate) fn adr037_distributed_fragment_config_uses_execution_context() {
 #[test]
 pub(crate) fn adr037_mutation_source_executor_is_async_trait() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 
 	assert!(coordinator.contains("#[async_trait::async_trait]\ntrait MutationSourceExecutor"));
 	assert!(coordinator.contains("async fn execute_read_plan"));
@@ -261,7 +260,7 @@ pub(crate) fn adr037_mutation_source_executor_is_async_trait() {
 #[test]
 pub(crate) fn adr037_local_mutation_source_wraps_executor() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let local_source = brace_blocks_after_marker(
 		&coordinator,
 		"impl MutationSourceExecutor for LocalMutationSourceExecutor",
@@ -278,7 +277,7 @@ pub(crate) fn adr037_local_mutation_source_wraps_executor() {
 #[test]
 pub(crate) fn adr037_local_delete_candidate_execution_clears_runtime_filter() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let local_source = brace_blocks_after_marker(
 		&coordinator,
 		"impl MutationSourceExecutor for LocalMutationSourceExecutor",
@@ -295,7 +294,7 @@ pub(crate) fn adr037_local_delete_candidate_execution_clears_runtime_filter() {
 #[test]
 pub(crate) fn adr037_shared_driver_handles_all_mutation_variants() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let shared = brace_blocks_after_marker(&coordinator, "async fn execute_write_plan_with_source")
 		.into_iter()
 		.next()
@@ -315,7 +314,7 @@ pub(crate) fn adr037_shared_driver_handles_all_mutation_variants() {
 #[test]
 pub(crate) fn adr037_insert_values_does_not_execute_source_plan() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let shared = brace_blocks_after_marker(&coordinator, "async fn execute_write_plan_with_source")
 		.into_iter()
 		.next()
@@ -336,7 +335,7 @@ pub(crate) fn adr037_insert_values_does_not_execute_source_plan() {
 #[test]
 pub(crate) fn adr037_delete_candidate_plan_sets_row_identity_append() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let derive = brace_blocks_after_marker(&coordinator, "fn derive_delete_candidate_plan")
 		.into_iter()
 		.next()
@@ -351,7 +350,7 @@ pub(crate) fn adr037_delete_candidate_plan_sets_row_identity_append() {
 #[test]
 pub(crate) fn adr037_delete_candidate_plan_wraps_residual_filter() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let derive = brace_blocks_after_marker(&coordinator, "fn derive_delete_candidate_plan")
 		.into_iter()
 		.next()
@@ -366,7 +365,7 @@ pub(crate) fn adr037_delete_candidate_plan_wraps_residual_filter() {
 #[test]
 pub(crate) fn adr037_execution_scan_carries_row_identity_field() {
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("execution ir");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("execution ir");
 	let scan = brace_blocks_after_marker(&execution, "Scan {")
 		.into_iter()
 		.next()
@@ -379,7 +378,7 @@ pub(crate) fn adr037_execution_scan_carries_row_identity_field() {
 #[test]
 pub(crate) fn adr037_scan_schema_appends_identity_only_when_requested() {
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("execution ir");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("execution ir");
 	let helper = brace_blocks_after_marker(&execution, "fn scan_output_schema")
 		.into_iter()
 		.next()
@@ -406,7 +405,7 @@ pub(crate) fn adr037_binder_default_scans_use_no_row_identity() {
 
 #[test]
 pub(crate) fn adr037_executor_threads_scan_row_identity_to_storage() {
-	let exec = std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("exec");
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("exec");
 	let execute_bound = brace_blocks_after_marker(&exec, "fn execute_bound_node")
 		.into_iter()
 		.next()
@@ -425,8 +424,8 @@ pub(crate) fn adr037_executor_threads_scan_row_identity_to_storage() {
 
 #[test]
 pub(crate) fn adr037_shuffle_input_scans_do_not_request_row_identity() {
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
-		.expect("fragmenter");
+	let fragmenter =
+		std::fs::read_to_string(toron_src("src/distributed/fragment.rs")).expect("fragmenter");
 	let shuffle_scan = brace_blocks_after_marker(&fragmenter, "fn shuffle_input_scan")
 		.into_iter()
 		.next()
@@ -438,8 +437,8 @@ pub(crate) fn adr037_shuffle_input_scans_do_not_request_row_identity() {
 
 #[test]
 pub(crate) fn adr037_fragmenter_still_rejects_raw_mutation_plans() {
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
-		.expect("fragmenter");
+	let fragmenter =
+		std::fs::read_to_string(toron_src("src/distributed/fragment.rs")).expect("fragmenter");
 	let fragment_plan = brace_blocks_after_marker(&fragmenter, "pub fn fragment_plan")
 		.into_iter()
 		.next()
@@ -461,7 +460,7 @@ pub(crate) fn adr037_fragmenter_still_rejects_raw_mutation_plans() {
 #[test]
 pub(crate) fn adr037_old_distributed_dml_reject_strings_are_removed() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 
 	for removed in [
 		"distributed INSERT execution is not wired",
@@ -507,7 +506,7 @@ pub(crate) fn adr035_scan_request_uses_row_identity_enum() {
 
 #[test]
 pub(crate) fn adr035_no_include_row_key_id_bool() {
-	for (path, line, text) in source_lines(&manifest_dir().join("src")) {
+	for (path, line, text) in toron_source_lines("src") {
 		assert!(
 			!text.contains("include_row_key_id: bool"),
 			"ADR 035 must use RowIdentityProjection, not a bool: {}:{line}",
@@ -591,10 +590,9 @@ pub(crate) fn adr035_storage_write_trait_unchanged() {
 
 #[test]
 pub(crate) fn adr035_no_blake3_or_hash_identity_generation_in_toron() {
-	let manifest_dir = manifest_dir();
 	let sources = with_storage_adapter([
-		manifest_dir.join("src/storage.rs"),
-		manifest_dir.join("src/coordinator/delete.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/coordinator/delete.rs"),
 	]);
 
 	for source_path in sources {
@@ -632,9 +630,9 @@ pub(crate) fn adr035_identity_scan_rejects_user_projection() {
 
 #[test]
 pub(crate) fn adr035_coordinator_delete_module_exists() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
-	let delete = std::fs::read_to_string(manifest_dir().join("src/coordinator/delete.rs"))
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
+	let delete = std::fs::read_to_string(toron_src("src/coordinator/delete.rs"))
 		.expect("read delete coordinator source");
 
 	assert!(coordinator.contains("mod delete;"));
@@ -643,7 +641,7 @@ pub(crate) fn adr035_coordinator_delete_module_exists() {
 
 #[test]
 pub(crate) fn adr035_materializer_validates_identity_column_shape() {
-	let delete = std::fs::read_to_string(manifest_dir().join("src/coordinator/delete.rs"))
+	let delete = std::fs::read_to_string(toron_src("src/coordinator/delete.rs"))
 		.expect("read delete coordinator source");
 
 	assert!(delete.contains("STORAGE_ROW_KEY_ID_COLUMN"));
@@ -653,8 +651,7 @@ pub(crate) fn adr035_materializer_validates_identity_column_shape() {
 
 #[test]
 pub(crate) fn adr035_select_scan_uses_row_identity_none() {
-	let exec =
-		std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read exec source");
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("read exec source");
 	let scan_requests = brace_blocks_after_marker(&exec, "ScanRequest {");
 	assert!(
 		!scan_requests.is_empty(),
@@ -671,9 +668,9 @@ pub(crate) fn adr035_select_scan_uses_row_identity_none() {
 
 #[test]
 pub(crate) fn adr062_create_table_row_identity_type_is_toron_local() {
-	let logical = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR");
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec IR");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec IR");
 
 	assert!(logical.contains("pub enum CreateTableRowIdentity"));
 	assert!(logical.contains("AppendOnly"));
@@ -684,7 +681,7 @@ pub(crate) fn adr062_create_table_row_identity_type_is_toron_local() {
 
 #[test]
 pub(crate) fn adr062_logical_create_table_carries_row_identity() {
-	let logical = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR");
 	let create = brace_blocks_after_marker(&logical, "CreateTable {")
 		.into_iter()
 		.next()
@@ -697,7 +694,7 @@ pub(crate) fn adr062_logical_create_table_carries_row_identity() {
 #[test]
 pub(crate) fn adr062_execution_create_table_carries_row_identity() {
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec IR");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec IR");
 	let create = brace_blocks_after_marker(&execution, "CreateTable {")
 		.into_iter()
 		.next()
@@ -801,11 +798,10 @@ pub(crate) fn adr062_sql_planner_rejects_unsupported_primary_key_types() {
 
 #[test]
 pub(crate) fn adr062_ctas_has_no_primary_key_identity_surface() {
-	let logical = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR");
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec IR");
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec IR");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 
 	for source in [&logical, &execution] {
 		let ctas = brace_blocks_after_marker(source, "CreateTableAsSelect {")
@@ -842,16 +838,14 @@ pub(crate) fn adr062_no_pk_create_remains_append_only() {
 
 #[test]
 pub(crate) fn adr062_update_surface_is_present_under_pk_update_contract_after_adr063() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
-	let logical = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR");
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec IR");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec IR");
 	let binder = binder_source();
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
-		.expect("read fragmenter");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let fragmenter =
+		std::fs::read_to_string(toron_src("src/distributed/fragment.rs")).expect("read fragmenter");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(planner.contains("Statement::Update(update) => self.lower_update(update)"));
 	assert!(logical.contains("Update {"));
@@ -865,11 +859,10 @@ pub(crate) fn adr062_update_surface_is_present_under_pk_update_contract_after_ad
 
 #[test]
 pub(crate) fn adr062_returning_surface_is_retargeted_after_adr064() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
-	let logical = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR");
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec IR");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec IR");
 
 	assert!(planner.contains("fn lower_returning_projection"));
 	assert!(logical.contains("enum ReturningProjection"));
@@ -910,7 +903,7 @@ pub(crate) fn adr062_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr062_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	for forbidden in [
@@ -984,8 +977,8 @@ pub(crate) fn adr063_binder_rejects_primary_key_assignment() {
 
 #[test]
 pub(crate) fn adr035_synthetic_names_remain_rejected_in_sql() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let binder = binder_source();
 
 	for source in [&planner, &binder] {

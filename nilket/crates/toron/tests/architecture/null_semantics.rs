@@ -2,14 +2,12 @@ use super::support::*;
 
 #[test]
 pub(crate) fn adr109_conditional_sugar_desugars_to_case() {
-	let manifest_dir = manifest_dir();
-	let ir = std::fs::read_to_string(manifest_dir.join("src/ir.rs")).expect("read ir");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read ir");
 	let execution_ir =
-		std::fs::read_to_string(manifest_dir.join("src/ir/execution.rs")).expect("read exec ir");
-	let planner =
-		std::fs::read_to_string(manifest_dir.join("src/sql_planner.rs")).expect("read planner");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec ir");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let binder = binder_source();
-	let pbc = std::fs::read_to_string(manifest_dir.join("src/pbc.rs")).expect("read pbc");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc");
 	let exec = exec_source();
 
 	let lower_expr = brace_blocks_after_marker(&planner, "fn lower_expr")
@@ -301,5 +299,5 @@ pub(crate) fn adr114_contextless_null_projection_is_result_position_only() {
 }
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read source")
 }

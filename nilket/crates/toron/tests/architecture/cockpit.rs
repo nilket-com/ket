@@ -1,7 +1,7 @@
 use super::support::*;
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 fn first_block(source: &str, marker: &str) -> String {
@@ -169,14 +169,14 @@ pub(crate) fn adr174_no_runtime_storage_or_producer_surface() {
 		"ScanFilterPushdownEvidence",
 	];
 	let mut offenders = Vec::new();
-	for path in with_wendelon_adapters([
-		manifest.join("src/ir.rs"),
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/catalog.rs"),
-		manifest.join("src/distributed"),
-	]) {
+	for path in with_wendelon_adapters(toron_src_paths(&[
+		"src/ir.rs",
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/catalog.rs",
+		"src/distributed",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -358,14 +358,14 @@ pub(crate) fn adr175_no_runtime_storage_or_producer_surface() {
 		"spent_column_name",
 	];
 	let mut offenders = Vec::new();
-	for path in with_wendelon_adapters([
-		manifest.join("src/ir.rs"),
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/catalog.rs"),
-		manifest.join("src/distributed"),
-	]) {
+	for path in with_wendelon_adapters(toron_src_paths(&[
+		"src/ir.rs",
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/catalog.rs",
+		"src/distributed",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()

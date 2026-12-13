@@ -18,7 +18,7 @@ const ADR228_OPTIMIZER_READOUTS: [(&str, &str); 8] = [
 ];
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 fn rune_engine_source() -> String {
@@ -226,7 +226,7 @@ pub(crate) fn adr228_no_runtime_evidence_or_policy_surface_change() {
 		"src/exec.rs",
 		"src/wire.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir().join(source_file))
+		let source = std::fs::read_to_string(toron_crate_path(source_file))
 			.unwrap_or_else(|_| panic!("read {source_file}"));
 		assert!(
 			!source.contains("optimizer_readout"),

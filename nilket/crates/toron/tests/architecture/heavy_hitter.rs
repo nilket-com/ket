@@ -5,7 +5,7 @@ fn catalog_source() -> String {
 }
 
 fn lib_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read lib source")
+	std::fs::read_to_string(toron_src_owned(Owner::Toron, "src/lib.rs")).expect("read lib source")
 }
 
 fn wendelon_schema_table_source() -> String {
@@ -91,7 +91,7 @@ pub(crate) fn adr156_incomplete_absence_is_unknown_not_zero() {
 
 #[test]
 pub(crate) fn adr156_no_count_min_or_approx_frequency_consumer() {
-	let offenders = source_lines(&manifest_dir().join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.chain(source_lines(&wendelon_manifest_dir().join("src")))
 		.filter(|(_, _, line)| {
@@ -164,7 +164,7 @@ pub(crate) fn adr155_heavy_hitter_is_estimate_only_consumer() {
 
 #[test]
 pub(crate) fn adr155_no_wendelon_heavy_hitter_producer_or_count_min() {
-	let count_min_offenders = source_lines(&manifest_dir().join("src"))
+	let count_min_offenders = toron_source_lines("src")
 		.into_iter()
 		.chain(source_lines(&wendelon_manifest_dir().join("src")))
 		.filter(|(_, _, line)| {

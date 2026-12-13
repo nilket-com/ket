@@ -4,7 +4,7 @@
 use super::support::*;
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 /// The test-only import runtime_evidence.rs keeps for its tests and its test_checks child, directly after
@@ -109,7 +109,6 @@ fn evidence_seam_violations(source: &str) -> Vec<String> {
 
 #[test]
 pub(crate) fn evidence_store_seam_keeps_runtime_evidence_off_the_client() {
-	let manifest = manifest_dir();
 	let runtime_evidence = source("src/binder/runtime_evidence.rs");
 	let violations = evidence_seam_violations(&runtime_evidence);
 	assert!(
@@ -120,19 +119,15 @@ pub(crate) fn evidence_store_seam_keeps_runtime_evidence_off_the_client() {
 
 	// Only the adapter calls the client's counter facade; runtime_evidence.rs calls the
 	// store (checked above).
-	let callers = source_files(&manifest.join("src"))
+	let mut callers = toron_source_files("src")
 		.into_iter()
 		.filter(|path| {
 			let text = std::fs::read_to_string(path).expect("read Toron source");
 			text.contains("counter_fetch_add(") || text.contains("counter_read(")
 		})
-		.map(|path| {
-			path.strip_prefix(&manifest)
-				.expect("source under manifest")
-				.to_string_lossy()
-				.replace('\\', "/")
-		})
+		.map(|path| toron_owner(&path).1.to_string_lossy().replace('\\', "/"))
 		.collect::<Vec<_>>();
+	callers.sort();
 	assert_eq!(
 		callers,
 		[

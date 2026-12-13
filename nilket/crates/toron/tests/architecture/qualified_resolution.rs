@@ -3,21 +3,19 @@
 use super::support::*;
 
 fn planner_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source")
+	std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source")
 }
 
 fn rune_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read Rune engine source")
+	std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read Rune engine source")
 }
 
 fn error_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error source")
+	std::fs::read_to_string(toron_src("src/error.rs")).expect("read error source")
 }
 
 fn ir_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source")
+	std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source")
 }
 
 #[test]
@@ -157,10 +155,7 @@ pub(crate) fn adr121_column_ref_remains_the_only_qualified_column_ir() {
 
 #[test]
 pub(crate) fn adr121_no_executor_pbc_wendelon_change() {
-	for path in [
-		manifest_dir().join("src/exec.rs"),
-		manifest_dir().join("src/pbc.rs"),
-	] {
+	for path in [toron_src("src/exec.rs"), toron_src("src/pbc.rs")] {
 		let source = std::fs::read_to_string(&path).expect("read Toron source");
 		assert!(
 			!source.contains("ADR 121") && !source.contains("adr121"),

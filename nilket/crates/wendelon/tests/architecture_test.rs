@@ -6930,9 +6930,45 @@ fn read_workspace(path: &str) -> String {
 	})
 }
 
+/// ADR 0768 (ADR 0748 S4-A-III): the crate that holds a Toron source file. Until S4-B moves the core files into
+/// toron-core both owners are crates/toron. S4-B switches the Core arm and toron_workspace_roots.
+#[derive(Clone, Copy)]
+enum ToronOwner {
+	Core,
+	Toron,
+}
+
+/// ADR 0768: a Toron source file's workspace-relative path under its owner; `rel` is "src/...".
+fn toron_workspace_rel(owner: ToronOwner, rel: &str) -> String {
+	let krate = match owner {
+		ToronOwner::Core | ToronOwner::Toron => "crates/toron",
+	};
+	format!("{krate}/{rel}")
+}
+
+/// ADR 0768: Toron's source roots; each must exist.
+fn toron_workspace_roots() -> Vec<PathBuf> {
+	let roots = vec![workspace_root().join("crates/toron/src")];
+	for root in &roots {
+		assert!(
+			root.is_dir(),
+			"Toron source root {} is missing",
+			root.display()
+		);
+	}
+	roots
+}
+
+/// ADR 0768: walk_dir over every Toron source root.
+fn walk_toron(callback: &mut impl FnMut(&Path)) {
+	for root in toron_workspace_roots() {
+		walk_dir(&root, callback);
+	}
+}
+
 /// ADR 0754: Toron's storage module followed by the Wendelon storage adapter split out of it.
 fn toron_storage_and_adapter_source() -> String {
-	let mut source = read_workspace("crates/toron/src/storage.rs");
+	let mut source = read_workspace(&toron_workspace_rel(ToronOwner::Core, "src/storage.rs"));
 	source.push('\n');
 	source.push_str(&read_workspace("crates/toron/src/wendelon_storage.rs"));
 	source
@@ -6941,7 +6977,7 @@ fn toron_storage_and_adapter_source() -> String {
 /// ADR 0755/0756: Toron's catalog module followed by the Wendelon catalog adapter and the CTAS
 /// catalog capability split out of it.
 fn toron_catalog_and_adapter_source() -> String {
-	let mut source = read_workspace("crates/toron/src/catalog.rs");
+	let mut source = read_workspace(&toron_workspace_rel(ToronOwner::Core, "src/catalog.rs"));
 	source.push('\n');
 	source.push_str(&read_workspace("crates/toron/src/wendelon_catalog.rs"));
 	source.push('\n');
@@ -7597,7 +7633,7 @@ fn adr073_table_query_cancel_is_wendelon_home_producer_only() {
 	assert!(adr060.contains("No Wendelon/transport change"));
 
 	let mut toron_hits = Vec::new();
-	walk_dir(&workspace_root().join("crates/toron/src"), &mut |path| {
+	walk_toron(&mut |path| {
 		if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
 			return;
 		}
@@ -7897,7 +7933,7 @@ fn adr073_toron_storage_scan_consumer_claim_is_retargeted_by_adr060() {
 	assert!(cancellation.contains("DownstreamAttemptRegistry"));
 
 	let mut violations = Vec::new();
-	walk_dir(&workspace_root().join("crates/toron/src"), &mut |path| {
+	walk_toron(&mut |path| {
 		if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
 			return;
 		}
@@ -8222,7 +8258,8 @@ fn adr074_no_toron_production_change() {
 		"Toron must consume Wendelon's ADR 074 carrier type directly"
 	);
 	// ADR 0758: Toron's seam is defined in its core scan_trace.rs and re-exported by telemetry.rs.
-	let toron_scan_trace = read_workspace("crates/toron/src/scan_trace.rs");
+	let toron_scan_trace =
+		read_workspace(&toron_workspace_rel(ToronOwner::Core, "src/scan_trace.rs"));
 	assert!(
 		toron_scan_trace.contains("pub fn storage_scan_trace_context("),
 		"Toron must derive the storage-scan parent through its local telemetry seam"
@@ -8268,7 +8305,7 @@ fn adr074_no_toron_production_change() {
 #[test]
 fn adr074_toron_consumer_population_is_owned_by_adr069() {
 	let mut violations = Vec::new();
-	walk_dir(&workspace_root().join("crates/toron/src"), &mut |path| {
+	walk_toron(&mut |path| {
 		if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
 			return;
 		}
@@ -9200,13 +9237,12 @@ fn adr075_no_toron_production_change() {
 	// production drift outside that named later-ADR integration. Toron ADR 0750
 	// moves the client call behind EvidenceStore into Toron's Wendelon adapter;
 	// runtime_evidence.rs keeps the name as the store's method.
-	let toron_src = workspace_root().join("crates/toron/src");
 	let allowed = [
-		"crates/toron/src/binder/runtime_evidence.rs",
-		"crates/toron/src/wendelon_evidence_store.rs",
+		toron_workspace_rel(ToronOwner::Core, "src/binder/runtime_evidence.rs"),
+		toron_workspace_rel(ToronOwner::Toron, "src/wendelon_evidence_store.rs"),
 	];
 	let mut offenders = Vec::new();
-	walk_dir(&toron_src, &mut |path| {
+	walk_toron(&mut |path| {
 		if path.extension().and_then(|e| e.to_str()) == Some("rs") {
 			let body = fs::read_to_string(path).unwrap_or_default();
 			if body.contains("counter_fetch_add") || body.contains("COUNTER_ADD_REQ") {
@@ -9214,7 +9250,10 @@ fn adr075_no_toron_production_change() {
 					.strip_prefix(workspace_root())
 					.unwrap_or(path)
 					.to_string_lossy();
-				if !allowed.iter().any(|allowed| *allowed == rel.as_ref()) {
+				if !allowed
+					.iter()
+					.any(|allowed| allowed.as_str() == rel.as_ref())
+				{
 					offenders.push(rel.to_string());
 				}
 			}
@@ -9524,9 +9563,8 @@ fn adr076_no_new_wire_operations() {
 
 #[test]
 fn adr076_no_toron_production_change() {
-	let toron_src = workspace_root().join("crates/toron/src");
 	let mut offenders = Vec::new();
-	walk_dir(&toron_src, &mut |path| {
+	walk_toron(&mut |path| {
 		if path.extension().and_then(|e| e.to_str()) == Some("rs") {
 			let body = fs::read_to_string(path).unwrap_or_default();
 			if body.contains("CounterFinalizationWitness")

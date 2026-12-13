@@ -279,8 +279,7 @@ pub(crate) fn adr065_kafka_sink_remains_feature_gated() {
 pub(crate) fn adr065_toron_audit_consumption_keeps_shared_substrate_policy_free() {
 	let manifest =
 		std::fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("read Toron manifest");
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read Toron config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read Toron config");
 	let shared = observability_audit_source_text();
 	assert!(manifest.contains("features = [\"http\", \"audit\"]"));
 	assert!(config.contains("[audit]"));
@@ -348,7 +347,7 @@ pub(crate) fn adr065_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr065_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 	assert!(!worker.contains("observability"));
 	assert!(!worker.contains("audit"));
@@ -395,8 +394,7 @@ pub(crate) fn adr065_prior_adr045_to_064_guards_continue_to_pass_except_adr048_r
 pub(crate) fn adr066_toron_consumes_observability_audit_without_kafka_default() {
 	let manifest =
 		std::fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("read Toron manifest");
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	assert!(manifest.contains("observability = { path = \"../observability\""));
 	assert!(manifest.contains("default-features = false"));
@@ -409,8 +407,7 @@ pub(crate) fn adr066_toron_consumes_observability_audit_without_kafka_default() 
 
 #[test]
 pub(crate) fn adr066_audit_config_is_default_disabled_and_enabled_requires_identity_path_queue() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(config.contains("pub enum AuditConfig"));
 	assert!(config.contains("Disabled"));
@@ -432,8 +429,7 @@ pub(crate) fn adr066_audit_config_is_default_disabled_and_enabled_requires_ident
 
 #[test]
 pub(crate) fn adr066_toron_audit_node_id_is_typed_and_not_uuid_or_bare_numeric() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config tests");
 
@@ -446,8 +442,7 @@ pub(crate) fn adr066_toron_audit_node_id_is_typed_and_not_uuid_or_bare_numeric()
 
 #[test]
 pub(crate) fn adr066_audit_payload_is_toron_owned_and_typed() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	for required in [
 		"pub enum ToronAuditOperation",
@@ -469,8 +464,7 @@ pub(crate) fn adr066_audit_payload_is_toron_owned_and_typed() {
 
 #[test]
 pub(crate) fn adr066_event_taxonomy_covers_lifecycle_edge_denial_and_query_outcomes() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	for operation in [
 		"toron.lifecycle.startup",
@@ -495,8 +489,7 @@ pub(crate) fn adr066_event_taxonomy_covers_lifecycle_edge_denial_and_query_outco
 
 #[test]
 pub(crate) fn adr066_emitter_is_bounded_try_send_fail_open() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	assert!(audit.contains("tokio::sync::{mpsc, oneshot}"));
 	assert!(audit.contains("mpsc::channel(config.queue_capacity.get())"));
@@ -510,11 +503,9 @@ pub(crate) fn adr066_emitter_is_bounded_try_send_fail_open() {
 
 #[test]
 pub(crate) fn adr066_disabled_audit_has_no_metrics_or_readiness_effect() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability test");
@@ -532,8 +523,7 @@ pub(crate) fn adr066_disabled_audit_has_no_metrics_or_readiness_effect() {
 
 #[test]
 pub(crate) fn adr066_readiness_degrades_only_on_local_chain_open_or_write_failure() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	assert!(audit.contains("audit_local_chain_unavailable"));
 	assert!(audit.contains("audit_local_chain_write_failed"));
@@ -552,8 +542,7 @@ pub(crate) fn adr066_readiness_degrades_only_on_local_chain_open_or_write_failur
 
 #[test]
 pub(crate) fn adr066_sql_edge_denials_emit_audit_without_sql_frame_drift() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
 
@@ -577,8 +566,7 @@ pub(crate) fn adr066_sql_edge_denials_emit_audit_without_sql_frame_drift() {
 
 #[test]
 pub(crate) fn adr066_query_outcomes_emit_after_outcome_is_known() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	for required in [
 		"QueryCompleted",
@@ -604,10 +592,8 @@ pub(crate) fn adr066_query_outcomes_emit_after_outcome_is_known() {
 
 #[test]
 pub(crate) fn adr066_audit_payload_privacy_has_only_bounded_fields() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	for allowed in [
 		"event_class",
@@ -654,9 +640,8 @@ pub(crate) fn adr066_audit_payload_privacy_has_only_bounded_fields() {
 
 #[test]
 pub(crate) fn adr066_audit_metrics_are_aggregate_and_identity_free() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let tests =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -691,8 +676,7 @@ pub(crate) fn adr066_audit_metrics_are_aggregate_and_identity_free() {
 
 #[test]
 pub(crate) fn adr066_security_unrecorded_counts_queue_closed_and_sink_errors() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	for required in [
 		"ToronAuditSecurityEventUnrecordedReason",
@@ -712,8 +696,7 @@ pub(crate) fn adr066_security_unrecorded_counts_queue_closed_and_sink_errors() {
 
 #[test]
 pub(crate) fn adr066_archive_and_syslog_are_optional_but_kafka_is_not_configured_by_toron() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(config.contains("archive: Option<RawAuditArchiveConfig>"));
 	assert!(config.contains("syslog: Option<RawAuditSyslogConfig>"));
@@ -755,7 +738,7 @@ pub(crate) fn adr066_no_wendelon_nilket_fixture_worker_or_sql_wire_runtime_chang
 	let nilket_manifest =
 		std::fs::read_to_string(workspace_root_dir().join("crates/nilket/Cargo.toml"))
 			.expect("read nilket manifest");
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	assert!(!sql_wire.contains("Audit"));
@@ -774,8 +757,7 @@ pub(crate) fn adr066_fixtures_cover_config_metrics_emitter_and_sql_paths() {
 			.expect("read observability tests");
 	let sql_test = std::fs::read_to_string(manifest_dir().join("tests/sql_listener_test.rs"))
 		.expect("read SQL listener tests");
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	for fixture in [
 		"audit_config_enabled_accepts_toron_node_id_and_resolves_paths",
@@ -811,7 +793,7 @@ pub(crate) fn adr066_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr066_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	assert!(!worker.contains("ToronAudit"));
@@ -834,8 +816,7 @@ pub(crate) fn adr066_new_surface_is_brand_clean_and_has_no_v1_suffix() {
 			"shared observability surface contains forbidden Toron/V1 token {forbidden}"
 		);
 	}
-	let toron_audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let toron_audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 	assert!(!toron_audit.contains("V1"));
 }
 
@@ -855,8 +836,7 @@ pub(crate) fn adr066_prior_adr045_to_065_guards_continue_to_pass_except_audit_fe
 
 #[test]
 pub(crate) fn adr071_toron_audit_event_classes_include_task_lifecycle_and_observability_access() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	for required in [
 		"TaskLifecycle",
@@ -871,8 +851,7 @@ pub(crate) fn adr071_toron_audit_event_classes_include_task_lifecycle_and_observ
 
 #[test]
 pub(crate) fn adr071_toron_audit_operations_include_worker_task_and_observability_access() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	for operation in [
 		"toron.worker.task.started",
@@ -888,8 +867,7 @@ pub(crate) fn adr071_toron_audit_operations_include_worker_task_and_observabilit
 
 #[test]
 pub(crate) fn adr071_worker_task_audit_uses_toron_audit_emitter() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(server.contains("audit: ToronAuditEmitter"));
 	assert!(server.contains("WorkerTaskAuditRecorder"));
@@ -901,8 +879,7 @@ pub(crate) fn adr071_worker_task_audit_uses_toron_audit_emitter() {
 
 #[test]
 pub(crate) fn adr071_worker_task_started_after_decode_route_register_and_accept() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let start_task = server
 		.split("MessageKind::StartTask =>")
 		.nth(1)
@@ -929,8 +906,7 @@ pub(crate) fn adr071_worker_task_started_after_decode_route_register_and_accept(
 
 #[test]
 pub(crate) fn adr071_worker_task_audit_emits_exactly_one_terminal_event() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let recorder = brace_blocks_after_marker(&server, "impl<'a> WorkerTaskAuditRecorder")
 		.into_iter()
 		.next()
@@ -952,8 +928,7 @@ pub(crate) fn adr071_worker_task_audit_emits_exactly_one_terminal_event() {
 
 #[test]
 pub(crate) fn adr071_worker_task_audit_fields_are_bounded() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	for allowed in [
 		"with_parameter(\"query_id\"",
@@ -975,8 +950,7 @@ pub(crate) fn adr071_worker_task_audit_fields_are_bounded() {
 #[test]
 pub(crate) fn adr071_worker_task_audit_has_no_sql_plan_table_descriptor_value_payload_or_raw_error()
 {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	for forbidden in [
 		"with_parameter(\"sql",
@@ -1004,7 +978,7 @@ pub(crate) fn adr071_worker_task_audit_has_no_sql_plan_table_descriptor_value_pa
 
 #[test]
 pub(crate) fn adr071_worker_task_audit_does_not_change_task_wire_protocol() {
-	let wire = std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire");
+	let wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire");
 
 	for forbidden in [
 		"WorkerTaskStarted",
@@ -1019,10 +993,8 @@ pub(crate) fn adr071_worker_task_audit_does_not_change_task_wire_protocol() {
 
 #[test]
 pub(crate) fn adr071_worker_audit_is_disabled_by_default_handle() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	assert!(server.contains("audit: ToronAuditEmitter::disabled()"));
 	assert!(server.contains("pub fn with_audit_emitter"));
@@ -1031,9 +1003,8 @@ pub(crate) fn adr071_worker_audit_is_disabled_by_default_handle() {
 
 #[test]
 pub(crate) fn adr071_observability_ready_metrics_audit_is_in_toron_network_layer() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	assert!(observability.contains("ToronAuditEmitter"));
 	assert!(observability.contains("ObservabilityReadyAccess"));
@@ -1045,9 +1016,8 @@ pub(crate) fn adr071_observability_ready_metrics_audit_is_in_toron_network_layer
 
 #[test]
 pub(crate) fn adr071_observability_health_listener_remains_unaudited() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let health = brace_blocks_after_marker(&observability, "async fn handle_health_connection")
 		.into_iter()
 		.next()
@@ -1061,12 +1031,10 @@ pub(crate) fn adr071_observability_health_listener_remains_unaudited() {
 
 #[test]
 pub(crate) fn adr071_observability_access_records_admitted_monitor_principal_only() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
-	let tls = std::fs::read_to_string(manifest_dir().join("src/network/tls.rs")).expect("read tls");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
+	let tls = std::fs::read_to_string(toron_src("src/network/tls.rs")).expect("read tls");
 
 	assert!(tls.contains("accepted_observability_monitor_principal"));
 	assert!(tls.contains("ListenerRole::Observability"));
@@ -1079,11 +1047,9 @@ pub(crate) fn adr071_observability_access_records_admitted_monitor_principal_onl
 
 #[test]
 pub(crate) fn adr071_observability_access_has_no_raw_san_dn_ip_or_certificate_material() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let source = format!("{audit}\n{observability}");
 
 	for forbidden in [
@@ -1130,13 +1096,10 @@ pub(crate) fn adr071_shared_observability_crates_remain_policy_free() {
 
 #[test]
 pub(crate) fn adr071_audit_emission_preserves_try_send_fail_open_no_request_failure() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	assert!(audit.contains("tx.try_send(event)"));
 	assert!(audit.contains("TrySendError::Full"));
@@ -1151,10 +1114,8 @@ pub(crate) fn adr071_audit_emission_preserves_try_send_fail_open_no_request_fail
 
 #[test]
 pub(crate) fn adr071_fail_open_default_preserves_no_audit_request_failure_path_after_adr072() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 	let record = brace_blocks_after_marker(&audit, "pub fn record(&self")
 		.into_iter()
 		.next()
@@ -1176,9 +1137,8 @@ pub(crate) fn adr071_fail_open_default_preserves_no_audit_request_failure_path_a
 
 #[test]
 pub(crate) fn adr071_runtime_worker_audit_allowed_fixture_worker_stays_audit_free() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
-	let fixture = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
+	let fixture = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	assert!(server.contains("audit: ToronAuditEmitter"));
@@ -1189,8 +1149,7 @@ pub(crate) fn adr071_runtime_worker_audit_allowed_fixture_worker_stays_audit_fre
 
 #[test]
 pub(crate) fn adr071_worker_node_id_matches_toron_n_u32() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	assert!(audit.contains("const TORON_NODE_ID_PREFIX: &str = \"toron-n-\""));
 	assert!(audit.contains("parse_toron_audit_node_numeric"));
@@ -1201,8 +1160,7 @@ pub(crate) fn adr071_worker_node_id_matches_toron_n_u32() {
 pub(crate) fn adr071_no_wendelon_nilket_sql_wire_storage_or_worker_wire_change() {
 	let sql_wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let worker_wire =
-		std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire");
+	let worker_wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire");
 	let storage = toron_storage_source();
 	let wendelon_source = source_files(&wendelon_manifest_dir().join("src"))
 		.into_iter()
@@ -1251,8 +1209,7 @@ pub(crate) fn adr071_prior_adr065_066_audit_guards_continue_to_pass_except_worke
 
 #[test]
 pub(crate) fn adr072_audit_fail_closed_is_opt_in_default_false() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(config.contains("# fail_closed = false"));
 	assert!(config.contains("pub fail_closed: bool"));
@@ -1263,8 +1220,7 @@ pub(crate) fn adr072_audit_fail_closed_is_opt_in_default_false() {
 
 #[test]
 pub(crate) fn adr072_fail_closed_false_is_behavior_equivalent_to_071() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 	let sql_test = std::fs::read_to_string(manifest_dir().join("tests/sql_listener_test.rs"))
 		.expect("read SQL listener tests");
 	let observability_test =
@@ -1286,8 +1242,7 @@ pub(crate) fn adr072_fail_closed_false_is_behavior_equivalent_to_071() {
 
 #[test]
 pub(crate) fn adr072_fail_closed_true_requires_audit_enabled() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config tests");
 
@@ -1299,8 +1254,7 @@ pub(crate) fn adr072_fail_closed_true_requires_audit_enabled() {
 
 #[test]
 pub(crate) fn adr072_fail_closed_ack_timeout_is_bounded_and_nonzero() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config tests");
 
@@ -1313,8 +1267,7 @@ pub(crate) fn adr072_fail_closed_ack_timeout_is_bounded_and_nonzero() {
 
 #[test]
 pub(crate) fn adr072_record_remains_try_send_fail_open() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 	let record = brace_blocks_after_marker(&audit, "pub fn record(&self")
 		.into_iter()
 		.next()
@@ -1333,8 +1286,7 @@ pub(crate) fn adr072_record_remains_try_send_fail_open() {
 
 #[test]
 pub(crate) fn adr072_record_required_is_mode_aware() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 	let required = brace_blocks_after_marker(&audit, "pub async fn record_required")
 		.into_iter()
 		.next()
@@ -1351,8 +1303,7 @@ pub(crate) fn adr072_record_required_is_mode_aware() {
 
 #[test]
 pub(crate) fn adr072_required_audit_uses_worker_ack() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	assert!(audit.contains("required_ack: Option<oneshot::Sender<Result<(), AuditUnavailable>>>"));
 	assert!(audit.contains("let (ack_tx, ack_rx) = oneshot::channel();"));
@@ -1362,8 +1313,7 @@ pub(crate) fn adr072_required_audit_uses_worker_ack() {
 
 #[test]
 pub(crate) fn adr072_required_ack_means_local_chain_written_and_fsynced() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 	let shared_audit = observability_audit_source_text();
 	let worker = brace_blocks_after_marker(&audit, "async fn run_audit_worker")
 		.into_iter()
@@ -1378,8 +1328,7 @@ pub(crate) fn adr072_required_ack_means_local_chain_written_and_fsynced() {
 
 #[test]
 pub(crate) fn adr072_required_ack_uses_oneshot_after_sink_emit_returns() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 	let worker = brace_blocks_after_marker(&audit, "async fn run_audit_worker")
 		.into_iter()
 		.next()
@@ -1393,8 +1342,7 @@ pub(crate) fn adr072_required_ack_uses_oneshot_after_sink_emit_returns() {
 
 #[test]
 pub(crate) fn adr072_security_relevant_is_eligibility_not_global_control_flow() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 	let required = brace_blocks_after_marker(&audit, "pub async fn record_required")
 		.into_iter()
 		.next()
@@ -1410,13 +1358,10 @@ pub(crate) fn adr072_security_relevant_is_eligibility_not_global_control_flow() 
 
 #[test]
 pub(crate) fn adr072_required_call_sites_match_surface_table() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	for operation in [
 		"SqlRequestFrameTooLarge",
@@ -1446,8 +1391,7 @@ pub(crate) fn adr072_required_call_sites_match_surface_table() {
 
 #[test]
 pub(crate) fn adr072_audit_sink_failure_is_never_required() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 	let required = brace_blocks_after_marker(&audit, "pub async fn record_required")
 		.into_iter()
 		.next()
@@ -1461,8 +1405,7 @@ pub(crate) fn adr072_audit_sink_failure_is_never_required() {
 
 #[test]
 pub(crate) fn adr072_query_results_are_not_streamed_before_required_terminal_audit() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let sql_test = std::fs::read_to_string(manifest_dir().join("tests/sql_listener_test.rs"))
 		.expect("read SQL listener tests");
 	let fail_closed = daemon
@@ -1489,8 +1432,7 @@ pub(crate) fn adr072_query_results_are_not_streamed_before_required_terminal_aud
 
 #[test]
 pub(crate) fn adr072_worker_started_required_before_task_execution() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let start_task = server
 		.split("MessageKind::StartTask =>")
 		.nth(1)
@@ -1512,8 +1454,7 @@ pub(crate) fn adr072_worker_started_required_before_task_execution() {
 
 #[test]
 pub(crate) fn adr072_required_queue_full_closed_sink_error_or_timeout_rejects() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	for required in [
 		"AuditUnavailableReason::QueueFull",
@@ -1534,15 +1475,11 @@ pub(crate) fn adr072_required_queue_full_closed_sink_error_or_timeout_rejects() 
 
 #[test]
 pub(crate) fn adr072_audit_unavailable_errors_are_bounded_oracle_safe() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	for label in [
 		"queue_full",
@@ -1563,10 +1500,9 @@ pub(crate) fn adr072_audit_unavailable_errors_are_bounded_oracle_safe() {
 pub(crate) fn adr072_no_new_sql_error_or_task_failure_enum_variant() {
 	let sql_wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let task_errors = std::fs::read_to_string(manifest_dir().join("src/error/distributed.rs"))
-		.expect("read task errors");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let task_errors =
+		std::fs::read_to_string(toron_src("src/error/distributed.rs")).expect("read task errors");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(!sql_wire.contains("AuditUnavailable"));
 	assert!(!task_errors.contains("AuditUnavailable"));
@@ -1578,10 +1514,8 @@ pub(crate) fn adr072_no_new_sql_error_or_task_failure_enum_variant() {
 pub(crate) fn adr072_response_gating_not_side_effect_gating_documented() {
 	let adr = std::fs::read_to_string(manifest_dir().join("plans/adr/0072_audit_fail_closed.md"))
 		.expect("read ADR 072");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(adr.contains("response-gating"));
 	assert!(adr.contains("not side-effect rollback"));
@@ -1591,8 +1525,7 @@ pub(crate) fn adr072_response_gating_not_side_effect_gating_documented() {
 
 #[test]
 pub(crate) fn adr072_fail_closed_degrades_readiness_for_security_relevant_surfaces() {
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read Toron audit");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read Toron audit");
 
 	assert!(audit.contains("audit_local_chain_unavailable"));
 	assert!(audit.contains("audit_local_chain_write_failed"));
@@ -1604,8 +1537,7 @@ pub(crate) fn adr072_fail_closed_degrades_readiness_for_security_relevant_surfac
 pub(crate) fn adr072_no_wendelon_storage_sql_wire_worker_wire_or_shared_substrate_change() {
 	let sql_wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let worker_wire =
-		std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read worker wire");
+	let worker_wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read worker wire");
 	let storage = toron_storage_source();
 	let shared = observability_audit_source_text();
 	let wendelon_source = source_files(&wendelon_manifest_dir().join("src"))

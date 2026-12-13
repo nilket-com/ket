@@ -5,12 +5,11 @@ fn catalog_source() -> String {
 }
 
 fn fragment_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
-		.expect("read fragment source")
+	std::fs::read_to_string(toron_src("src/distributed/fragment.rs")).expect("read fragment source")
 }
 
 fn lib_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read lib source")
+	std::fs::read_to_string(toron_src_owned(Owner::Toron, "src/lib.rs")).expect("read lib source")
 }
 
 fn wendelon_optimizer_facts_source() -> String {
@@ -320,7 +319,7 @@ pub(crate) fn adr163_multi_key_defers_heavy_hitter() {
 #[test]
 pub(crate) fn adr163_no_wendelon_tuple_top_k_surface() {
 	let manifest_dir = manifest_dir();
-	let mut offenders = source_lines(&manifest_dir.join("src"));
+	let mut offenders = toron_source_lines("src");
 	offenders.extend(source_lines(&wendelon_manifest_dir().join("src")));
 	let offenders = offenders
 		.into_iter()
@@ -413,7 +412,7 @@ pub(crate) fn adr164_exact_or_decline_not_approximate_merge() {
 #[test]
 pub(crate) fn adr164_group_top_k_sketch_is_wendelon_private() {
 	let manifest_dir = manifest_dir();
-	let toron_offenders = source_lines(&manifest_dir.join("src"))
+	let toron_offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			line.contains("SpaceSaving<Vec<Vec<u8>>>")
@@ -529,7 +528,7 @@ pub(crate) fn adr165_group_ndv_cap_is_raising_only() {
 #[test]
 pub(crate) fn adr165_group_ndv_registers_are_wendelon_private() {
 	let manifest_dir = manifest_dir();
-	let toron_offenders = source_lines(&manifest_dir.join("src"))
+	let toron_offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			line.contains("ColumnStatsGroupNdvPayload")
@@ -583,7 +582,7 @@ pub(crate) fn adr165_group_ndv_names_are_brand_clean_and_unsuffixed() {
 	let table = wendelon_schema_table_source();
 	let optimizer_facts = wendelon_optimizer_facts_source();
 	let manifest_dir = manifest_dir();
-	let toron_offenders = source_lines(&manifest_dir.join("src"))
+	let toron_offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			line.contains("GroupNdvV1")
@@ -781,7 +780,7 @@ pub(crate) fn adr131_build_side_still_requires_single_base_hard_bytes() {
 #[test]
 pub(crate) fn adr160_no_theta_minhash_or_join_intersection_fact() {
 	let manifest_dir = manifest_dir();
-	let mut offenders = source_lines(&manifest_dir.join("src"));
+	let mut offenders = toron_source_lines("src");
 	offenders.extend(source_lines(&wendelon_manifest_dir().join("src")));
 	let offenders = offenders
 		.into_iter()

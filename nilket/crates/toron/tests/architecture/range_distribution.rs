@@ -5,8 +5,7 @@ fn catalog_source() -> String {
 }
 
 fn execution_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
-		.expect("read execution IR source")
+	std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read execution IR source")
 }
 
 fn wendelon_optimizer_facts_source() -> String {
@@ -118,7 +117,7 @@ pub(crate) fn adr158_range_distribution_is_estimate_channel_only() {
 
 #[test]
 pub(crate) fn adr158_range_distribution_names_are_brand_clean() {
-	let mut lines = source_lines(&manifest_dir().join("src"));
+	let mut lines = toron_source_lines("src");
 	lines.extend(source_lines(&wendelon_manifest_dir().join("src")));
 	let offenders = lines
 		.into_iter()

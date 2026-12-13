@@ -4,21 +4,19 @@ use super::sql_planner_surface::*;
 use super::support::*;
 
 fn rune_engine_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read rune engine source")
+	std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read rune engine source")
 }
 
 fn sql_planner_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source")
+	std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source")
 }
 
 fn ir_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source")
+	std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source")
 }
 
 fn lib_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read lib source")
+	std::fs::read_to_string(toron_src_owned(Owner::Toron, "src/lib.rs")).expect("read lib source")
 }
 
 fn catalog_source() -> String {
@@ -26,7 +24,7 @@ fn catalog_source() -> String {
 }
 
 fn pbc_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read PBC source")
+	std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read PBC source")
 }
 
 fn rune_relation_handles_test_source() -> String {
@@ -230,12 +228,12 @@ pub(crate) fn adr079_no_rune_local_optimizer_binder_or_executor() {
 #[test]
 pub(crate) fn adr079_no_worker_side_rune_udf_surface() {
 	let manifest_dir = manifest_dir();
-	let worker_roots = [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
-	];
+	let worker_roots = toron_src_paths(&[
+		"src/exec.rs",
+		"src/distributed",
+		"src/server",
+		"src/wire.rs",
+	]);
 	let offenders = worker_roots
 		.iter()
 		.flat_map(|root| {
@@ -287,7 +285,7 @@ pub(crate) fn adr079_no_new_wendelon_wire_storage_pbc_opcode_or_dependency() {
 	assert!(!manifest.contains("syn ="));
 
 	for source_file in with_storage_adapter(["src/wire.rs", "src/storage.rs", "src/pbc.rs"]) {
-		let source = std::fs::read_to_string(manifest_dir().join(source_file))
+		let source = std::fs::read_to_string(toron_crate_path(source_file))
 			.unwrap_or_else(|_| panic!("read {source_file}"));
 		assert!(!source.contains("ctx.sql"));
 		assert!(!source.contains("plan_relation"));
@@ -323,8 +321,8 @@ pub(crate) fn adr080_rune_named_expr_is_host_surface_only() {
 	let rune = rune_engine_source();
 	let named = source_block(&rune, "pub struct RuneNamedExpr");
 	let manifest_dir = manifest_dir();
-	let rune_engine = manifest_dir.join("src/rune_engine.rs");
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let rune_engine = toron_src("src/rune_engine.rs");
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(path, _, line)| path != &rune_engine && line.contains("RuneNamedExpr"))
 		.collect::<Vec<_>>();
@@ -887,22 +885,18 @@ pub(crate) fn adr084_rune_arithmetic_methods_are_registered() {
 
 #[test]
 pub(crate) fn adr085_rune_datatype_is_host_surface_only() {
-	let manifest_dir = manifest_dir();
 	let rune = rune_engine_source();
 	assert!(rune.contains("pub struct RuneDataType"));
 	assert!(rune.contains("data_type: DataType"));
 
-	let offenders = source_files(&manifest_dir.join("src"))
+	let offenders = toron_source_files("src")
 		.into_iter()
 		.filter(|path| path.file_name().and_then(|name| name.to_str()) != Some("rune_engine.rs"))
 		.filter_map(|path| {
 			let source = std::fs::read_to_string(&path).expect("read production source");
-			source.contains("RuneDataType").then(|| {
-				path.strip_prefix(&manifest_dir)
-					.unwrap_or(&path)
-					.display()
-					.to_string()
-			})
+			source
+				.contains("RuneDataType")
+				.then(|| toron_display(&path))
 		})
 		.collect::<Vec<_>>();
 
@@ -1321,7 +1315,7 @@ pub(crate) fn adr101_no_cross_ring_surface() {
 		"src/wire.rs",
 		"../toron-client/src/protocol.rs",
 	]) {
-		let source = std::fs::read_to_string(manifest_dir.join(source_file))
+		let source = std::fs::read_to_string(toron_crate_path(source_file))
 			.unwrap_or_else(|_| panic!("read {source_file}"));
 		for marker in ["not_like", "not_ilike", "RuneExpr"] {
 			assert!(
@@ -1845,7 +1839,7 @@ pub(crate) fn adr125_no_executor_fragmenter_binder_pbc_wendelon_change() {
 		("src/exec.rs", exec_source()),
 		(
 			"src/pbc.rs",
-			std::fs::read_to_string(manifest_dir.join("src/pbc.rs")).expect("read Toron source"),
+			std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read Toron source"),
 		),
 		("src/binder.rs + src/binder/", binder_source()),
 	] {
@@ -1855,7 +1849,7 @@ pub(crate) fn adr125_no_executor_fragmenter_binder_pbc_wendelon_change() {
 		);
 	}
 
-	let mut offenders = source_lines(&manifest_dir.join("src/distributed"))
+	let mut offenders = toron_source_lines("src/distributed")
 		.into_iter()
 		.filter(|(_, _, line)| line.contains("ADR 125") || line.contains("adr125"))
 		.collect::<Vec<_>>();
@@ -1929,7 +1923,7 @@ pub(crate) fn adr128_broadcast_hints_do_not_touch_execution_substrate() {
 		("src/exec.rs", exec_source()),
 		(
 			"src/pbc.rs",
-			std::fs::read_to_string(manifest_dir.join("src/pbc.rs")).expect("read Toron source"),
+			std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read Toron source"),
 		),
 		("src/binder.rs + src/binder/", binder_source()),
 	] {
@@ -1939,7 +1933,7 @@ pub(crate) fn adr128_broadcast_hints_do_not_touch_execution_substrate() {
 		);
 	}
 
-	let mut offenders = source_lines(&manifest_dir.join("src/distributed"))
+	let mut offenders = toron_source_lines("src/distributed")
 		.into_iter()
 		.filter(|(_, _, line)| line.contains("ADR 128") || line.contains("adr128"))
 		.collect::<Vec<_>>();
@@ -1973,7 +1967,7 @@ pub(crate) fn adr129_table_binding_carries_optimizer_facts() {
 pub(crate) fn adr129_logical_join_has_strategy_intent_execution_join_concrete() {
 	let ir = ir_source();
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec IR");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec IR");
 	let logical_plan = source_block(&ir, "pub enum LogicalPlan");
 	let execution_plan = source_block(&execution, "pub enum ExecutionPlan");
 
@@ -1999,7 +1993,7 @@ pub(crate) fn adr129_auto_resolves_only_in_binder() {
 	assert!(binder.contains("JoinStrategyIntent::Auto"));
 	assert!(!exec.contains("JoinStrategyIntent"));
 
-	let offenders = source_lines(&manifest_dir.join("src/distributed"))
+	let offenders = toron_source_lines("src/distributed")
 		.into_iter()
 		.filter(|(_, _, line)| line.contains("JoinStrategyIntent"))
 		.collect::<Vec<_>>();
@@ -2070,9 +2064,9 @@ pub(crate) fn adr129_row_facts_carried_but_not_scheduled_on() {
 
 	let mut offenders = Vec::new();
 	for path in [
-		manifest_dir.join("src/distributed/fragment.rs"),
-		manifest_dir.join("src/distributed/scheduler.rs"),
-		manifest_dir.join("src/server/mod.rs"),
+		toron_src("src/distributed/fragment.rs"),
+		toron_src("src/distributed/scheduler.rs"),
+		toron_src("src/server/mod.rs"),
 	] {
 		let source = std::fs::read_to_string(&path).expect("read execution substrate source");
 		offenders.extend(
@@ -2101,11 +2095,7 @@ pub(crate) fn adr129_no_executor_fragmenter_scheduler_wendelon_change() {
 		"TableOptimizerFacts",
 	];
 	let mut offenders = Vec::new();
-	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/server"),
-	] {
+	for path in toron_src_paths(&["src/exec.rs", "src/distributed", "src/server"]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -2140,7 +2130,7 @@ pub(crate) fn adr130_right_build_is_binder_physical_rewrite_not_new_strategy() {
 	let binder = binder_source();
 	let ir = ir_source();
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec IR");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec IR");
 	let bind_scoped_join = source_block(&binder, "fn bind_scoped_join");
 	let join_strategy = source_block(&ir, "pub enum JoinStrategy");
 	let execution_plan = source_block(&execution, "pub enum ExecutionPlan");
@@ -2300,13 +2290,13 @@ pub(crate) fn adr131_no_executor_fragmenter_scheduler_wire_or_wendelon_change() 
 		"ProbeNotScanLinear",
 	];
 	let mut offenders = Vec::new();
-	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
-		manifest_dir.join("../toron-client/src/protocol.rs"),
-	] {
+	for path in toron_src_paths(&[
+		"src/exec.rs",
+		"src/distributed",
+		"src/server",
+		"src/wire.rs",
+		"../toron-client/src/protocol.rs",
+	]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -2341,10 +2331,10 @@ pub(crate) fn adr130_no_fragmenter_executor_wire_change() {
 	let manifest_dir = manifest_dir();
 
 	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/distributed/fragment.rs"),
-		manifest_dir.join("src/distributed/scheduler.rs"),
-		manifest_dir.join("src/wire.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/distributed/fragment.rs"),
+		toron_src("src/distributed/scheduler.rs"),
+		toron_src("src/wire.rs"),
 		manifest_dir.join("../toron-client/src/protocol.rs"),
 	] {
 		let offenders = std::fs::read_to_string(&path)
@@ -2445,10 +2435,7 @@ pub(crate) fn adr122_behavior_gates_cover_rune_join() {
 #[test]
 pub(crate) fn adr122_no_executor_pbc_wendelon_or_scheduler_change() {
 	let manifest_dir = manifest_dir();
-	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/pbc.rs"),
-	] {
+	for path in [toron_src("src/exec.rs"), toron_src("src/pbc.rs")] {
 		let source = std::fs::read_to_string(&path).expect("read Toron source");
 		assert!(
 			!source.contains("ADR 122")
@@ -2460,7 +2447,7 @@ pub(crate) fn adr122_no_executor_pbc_wendelon_or_scheduler_change() {
 		);
 	}
 
-	let mut offenders = source_lines(&manifest_dir.join("src/distributed"))
+	let mut offenders = toron_source_lines("src/distributed")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			line.contains("ADR 122")

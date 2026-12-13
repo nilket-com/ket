@@ -1,8 +1,10 @@
-use super::support::{manifest_dir, source_files, wendelon_source_with_moved_items};
+use super::support::{
+	manifest_dir, toron_crate_path, toron_source_files, toron_src, wendelon_source_with_moved_items,
+};
 
 #[test]
 pub(crate) fn adr083_task_execution_context_has_no_default_quantile_seed() {
-	let context = std::fs::read_to_string(manifest_dir().join("src/distributed/context.rs"))
+	let context = std::fs::read_to_string(toron_src("src/distributed/context.rs"))
 		.expect("read task execution context source");
 	let constructor = context
 		.split_once("pub const fn new(")
@@ -38,7 +40,7 @@ pub(crate) fn adr083_task_execution_context_has_no_default_quantile_seed() {
 
 #[test]
 pub(crate) fn adr083_fragment_plan_construction_requires_real_execution_context() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let constructor = fragment
 		.split_once("pub fn new(")
@@ -59,8 +61,8 @@ pub(crate) fn adr083_fragment_plan_construction_requires_real_execution_context(
 		.0;
 	assert!(test_constructor.contains("TaskExecutionContext::local_test()"));
 
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 	// ADR 628 B1.C: the boundary is the test module itself; test-only items (a cfg(test) hook field)
 	// may appear earlier in the production source.
 	let production = coordinator
@@ -77,7 +79,7 @@ pub(crate) fn adr083_fragment_plan_construction_requires_real_execution_context(
 	assert!(!tpch.contains("FragmentPlanConfig::new_for_test("));
 	assert!(!tpch.contains(".with_task_context("));
 
-	let test_convenience_calls = source_files(&manifest_dir().join("src"))
+	let test_convenience_calls = toron_source_files("src")
 		.into_iter()
 		.flat_map(|path| {
 			std::fs::read_to_string(&path)
@@ -98,7 +100,7 @@ pub(crate) fn adr083_fragment_plan_construction_requires_real_execution_context(
 
 #[test]
 pub(crate) fn adr546_quantile_has_one_stable_authoritative_execution_path() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/aggregate_kernel.rs"))
+	let catalog = std::fs::read_to_string(toron_src("src/aggregate_kernel.rs"))
 		.expect("read aggregate catalog source");
 	// ADR 561: the mapping is total, so the quantile arm carries no Option.
 	assert!(
@@ -111,7 +113,7 @@ pub(crate) fn adr546_quantile_has_one_stable_authoritative_execution_path() {
 	assert!(catalog.contains("spec.experimental && spec.sql_name == upper"));
 	assert!(!catalog.contains("\"APPROX_QUANTILE\" => Some(\"APPROX_QUANTILE\")"));
 
-	let aggregate = std::fs::read_to_string(manifest_dir().join("src/exec/aggregate.rs"))
+	let aggregate = std::fs::read_to_string(toron_src("src/exec/aggregate.rs"))
 		.expect("read aggregate executor source");
 	assert!(aggregate.contains("KllSketch::new_with_randomness"));
 	assert!(aggregate.contains(".query_quantile(quantile.q)"));
@@ -123,7 +125,7 @@ pub(crate) fn adr546_quantile_has_one_stable_authoritative_execution_path() {
 		"aggregate paths must consume the coordinator seed, not mint local randomness"
 	);
 
-	let streaming = std::fs::read_to_string(manifest_dir().join("src/exec/join/streaming.rs"))
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read streaming join executor source");
 	assert_eq!(
 		streaming
@@ -133,12 +135,12 @@ pub(crate) fn adr546_quantile_has_one_stable_authoritative_execution_path() {
 		"both streaming-join global aggregate paths must retain the execution seed and admission"
 	);
 
-	let legacy = std::fs::read_to_string(manifest_dir().join("src/exec.rs"))
-		.expect("read legacy executor source");
+	let legacy =
+		std::fs::read_to_string(toron_src("src/exec.rs")).expect("read legacy executor source");
 	assert!(!legacy.contains("retained_values"));
 	assert!(legacy.contains("APPROX_QUANTILE requires the bound aggregate executor"));
 
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	assert!(fragmenter.contains("distribute_quantile_state_allowance(&mut stages)"));
 	assert!(fragmenter.contains("const EXECUTION_CAP: usize = 1_024"));
@@ -175,7 +177,7 @@ pub(crate) fn adr547_tukey_relation_does_not_create_a_plot_specific_database_sur
 	]
 	.into_iter()
 	.map(|relative| {
-		std::fs::read_to_string(manifest_dir().join(relative))
+		std::fs::read_to_string(toron_crate_path(relative))
 			.unwrap_or_else(|error| panic!("read {relative}: {error}"))
 	})
 	.collect::<String>()

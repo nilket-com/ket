@@ -1,7 +1,7 @@
 use super::support::*;
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 fn first_block(source: &str, marker: &str) -> String {
@@ -142,10 +142,10 @@ pub(crate) fn adr178_reuses_join_constructor_and_restores_declared_output_shape(
 #[test]
 pub(crate) fn adr178_no_optimizer_shell_or_planproperties_contract() {
 	let manifest = manifest_dir();
-	assert!(!manifest.join("src/optimizer.rs").exists());
-	assert!(!manifest.join("src/optimizer").exists());
+	assert!(toron_src_absent("src/optimizer.rs"));
+	assert!(toron_src_absent("src/optimizer"));
 
-	let src = source_lines(&manifest.join("src"));
+	let src = toron_source_lines("src");
 	let offenders = src
 		.into_iter()
 		.filter(|(_, _, line)| {
@@ -181,11 +181,11 @@ pub(crate) fn adr178_no_executor_fragment_storage_or_wendelon_change() {
 	];
 	let mut offenders = Vec::new();
 	for path in with_wendelon_adapters([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed/fragment.rs"),
-		manifest.join("src/catalog.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/distributed/fragment.rs"),
+		toron_src("src/catalog.rs"),
 	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
@@ -363,12 +363,12 @@ pub(crate) fn adr179_no_star_order_vocabulary_in_exec() {
 	];
 	let mut offenders = Vec::new();
 	for path in [
-		manifest.join("src/exec.rs"),
-		manifest.join("src/distributed/task.rs"),
-		manifest.join("src/distributed/task_telemetry.rs"),
-		manifest.join("src/distributed/fragment.rs"),
-		manifest.join("src/distributed/scheduler.rs"),
-		manifest.join("src/server/mod.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/distributed/task.rs"),
+		toron_src("src/distributed/task_telemetry.rs"),
+		toron_src("src/distributed/fragment.rs"),
+		toron_src("src/distributed/scheduler.rs"),
+		toron_src("src/server/mod.rs"),
 	] {
 		offenders.extend(
 			source_lines_for_path(&path)
@@ -385,7 +385,6 @@ pub(crate) fn adr179_no_star_order_vocabulary_in_exec() {
 
 #[test]
 pub(crate) fn adr179_no_fragment_or_wendelon_storage_pbc_change() {
-	let manifest = manifest_dir();
 	let fragment = source("src/distributed/fragment.rs");
 	let markers = [
 		"JoinRuntimeObservation",
@@ -396,9 +395,9 @@ pub(crate) fn adr179_no_fragment_or_wendelon_storage_pbc_change() {
 	];
 	let mut offenders = Vec::new();
 	for path in with_wendelon_adapters([
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/catalog.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/catalog.rs"),
 	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
@@ -548,7 +547,6 @@ pub(crate) fn adr180_runtime_correlation_remains_replay_id_keyed() {
 
 #[test]
 pub(crate) fn adr180_no_exec_or_fragment_change() {
-	let manifest = manifest_dir();
 	let markers = [
 		"join_order_verdict",
 		"StarOrderVerdict",
@@ -560,15 +558,15 @@ pub(crate) fn adr180_no_exec_or_fragment_change() {
 	];
 	let mut offenders = Vec::new();
 	for path in with_wendelon_adapters([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/distributed/task.rs"),
-		manifest.join("src/distributed/task_telemetry.rs"),
-		manifest.join("src/distributed/fragment.rs"),
-		manifest.join("src/distributed/scheduler.rs"),
-		manifest.join("src/server/mod.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/catalog.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/distributed/task.rs"),
+		toron_src("src/distributed/task_telemetry.rs"),
+		toron_src("src/distributed/fragment.rs"),
+		toron_src("src/distributed/scheduler.rs"),
+		toron_src("src/server/mod.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/catalog.rs"),
 	]) {
 		offenders.extend(
 			source_lines_for_path(&path)
@@ -696,7 +694,6 @@ pub(crate) fn adr181_reorder_is_strategy_invariant() {
 
 #[test]
 pub(crate) fn adr181_hash_star_order_is_binder_only() {
-	let manifest = manifest_dir();
 	let markers = [
 		"StarOrderStrategy",
 		"MixedStrategyStar",
@@ -705,15 +702,15 @@ pub(crate) fn adr181_hash_star_order_is_binder_only() {
 		"strategy=hash_partitioned",
 	];
 	let mut offenders = Vec::new();
-	for path in with_wendelon_adapters([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/catalog.rs"),
-		manifest.join("src/coordinator.rs"),
-		manifest.join("src/sql_planner.rs"),
-		manifest.join("src/distributed"),
-	]) {
+	for path in with_wendelon_adapters(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/catalog.rs",
+		"src/coordinator.rs",
+		"src/sql_planner.rs",
+		"src/distributed",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -981,22 +978,21 @@ pub(crate) fn adr183_snowflake_runtime_is_observational() {
 
 #[test]
 pub(crate) fn adr183_no_executor_fragment_costmodel_or_wendelon_change() {
-	let manifest = manifest_dir();
 	let markers = [
 		"join_order_snowflake_runtime",
 		"optimizer_analyze_snowflake_runtime",
 		"flatten_snowflake_dimensions",
 	];
 	let mut offenders = Vec::new();
-	for path in with_wendelon_adapters([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/catalog.rs"),
-		manifest.join("src/coordinator.rs"),
-		manifest.join("src/sql_planner.rs"),
-		manifest.join("src/distributed"),
-	]) {
+	for path in with_wendelon_adapters(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/catalog.rs",
+		"src/coordinator.rs",
+		"src/sql_planner.rs",
+		"src/distributed",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1155,7 +1151,6 @@ pub(crate) fn adr184_snowflake_verdict_is_observational() {
 
 #[test]
 pub(crate) fn adr184_no_executor_fragment_costmodel_or_wendelon_change() {
-	let manifest = manifest_dir();
 	let markers = [
 		"join_order_snowflake_verdict",
 		"SnowflakeOrderVerdict",
@@ -1163,15 +1158,15 @@ pub(crate) fn adr184_no_executor_fragment_costmodel_or_wendelon_change() {
 		"MeasuredOrderRerank",
 	];
 	let mut offenders = Vec::new();
-	for path in with_wendelon_adapters([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/catalog.rs"),
-		manifest.join("src/coordinator.rs"),
-		manifest.join("src/sql_planner.rs"),
-		manifest.join("src/distributed"),
-	]) {
+	for path in with_wendelon_adapters(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/catalog.rs",
+		"src/coordinator.rs",
+		"src/sql_planner.rs",
+		"src/distributed",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1271,7 +1266,6 @@ pub(crate) fn adr185_actuated_root_reports_as_star() {
 
 #[test]
 pub(crate) fn adr185_no_executor_fragment_costmodel_or_wendelon_change() {
-	let manifest = manifest_dir();
 	let markers = [
 		"SnowflakeStarTree",
 		"bind_snowflake_dimension",
@@ -1280,16 +1274,16 @@ pub(crate) fn adr185_no_executor_fragment_costmodel_or_wendelon_change() {
 		"preferred_hash_snowflake",
 	];
 	let mut offenders = Vec::new();
-	for path in with_wendelon_adapters([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/catalog.rs"),
-		manifest.join("src/coordinator.rs"),
-		manifest.join("src/sql_planner.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("src/distributed/fragment.rs"),
-	]) {
+	for path in with_wendelon_adapters(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/catalog.rs",
+		"src/coordinator.rs",
+		"src/sql_planner.rs",
+		"src/distributed",
+		"src/distributed/fragment.rs",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1401,22 +1395,21 @@ pub(crate) fn adr186_branch_helpers_do_not_rebind_synthesized_logical_joins() {
 
 #[test]
 pub(crate) fn adr182_no_executor_fragment_costmodel_or_wendelon_change() {
-	let manifest = manifest_dir();
 	let markers = [
 		"SnowflakeOrder",
 		"analyze_snowflake",
 		"join_order_snowflake",
 	];
 	let mut offenders = Vec::new();
-	for path in with_wendelon_adapters([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/catalog.rs"),
-		manifest.join("src/coordinator.rs"),
-		manifest.join("src/sql_planner.rs"),
-		manifest.join("src/distributed"),
-	]) {
+	for path in with_wendelon_adapters(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/catalog.rs",
+		"src/coordinator.rs",
+		"src/sql_planner.rs",
+		"src/distributed",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1467,10 +1460,10 @@ pub(crate) fn adr181_no_optimizer_shell() {
 #[test]
 pub(crate) fn adr179_no_optimizer_shell() {
 	let manifest = manifest_dir();
-	assert!(!manifest.join("src/optimizer.rs").exists());
-	assert!(!manifest.join("src/optimizer").exists());
+	assert!(toron_src_absent("src/optimizer.rs"));
+	assert!(toron_src_absent("src/optimizer"));
 
-	let src = source_lines(&manifest.join("src"));
+	let src = toron_source_lines("src");
 	let offenders = src
 		.into_iter()
 		.filter(|(_, _, line)| {
@@ -1583,8 +1576,8 @@ pub(crate) fn adr192_no_storage_wendelon_or_wire_surface() {
 	];
 	let mut offenders = Vec::new();
 	for path in with_storage_adapter([
-		manifest.join("src/storage.rs"),
-		manifest.join("src/wire.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/wire.rs"),
 		manifest.join("../wendelon/src"),
 	]) {
 		offenders.extend(
@@ -1768,9 +1761,9 @@ pub(crate) fn adr194_galaxy_substrate_is_binder_only() {
 	];
 	let mut offenders = Vec::new();
 	for path in with_storage_adapter([
-		manifest.join("src/storage.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/wire.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/wire.rs"),
 		manifest.join("../wendelon/src"),
 	]) {
 		offenders.extend(
@@ -1854,9 +1847,9 @@ pub(crate) fn adr195_galaxy_runtime_is_binder_only() {
 	let markers = ["join_order_galaxy_runtime", "galaxy_analyze_rows"];
 	let mut offenders = Vec::new();
 	for path in with_storage_adapter([
-		manifest.join("src/storage.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/wire.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/wire.rs"),
 		manifest.join("../wendelon/src"),
 	]) {
 		offenders.extend(
@@ -1953,9 +1946,9 @@ pub(crate) fn adr196_no_fragmenter_executor_or_actuation_and_binder_only() {
 	let markers = ["BridgeOrderEvidence", "analyze_bridge", "join_order_bridge"];
 	let mut offenders = Vec::new();
 	for path in with_storage_adapter([
-		manifest.join("src/storage.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/wire.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/wire.rs"),
 		manifest.join("../wendelon/src"),
 	]) {
 		offenders.extend(
@@ -2047,11 +2040,11 @@ pub(crate) fn adr197_graph_order_is_binder_only() {
 	];
 	let mut offenders = Vec::new();
 	for path in with_storage_adapter([
-		manifest.join("src/distributed/fragment.rs"),
-		manifest.join("src/exec.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/wire.rs"),
+		toron_src("src/distributed/fragment.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/wire.rs"),
 		manifest.join("../wendelon/src"),
 	]) {
 		offenders.extend(
@@ -2104,11 +2097,11 @@ pub(crate) fn adr202_galaxy_actuation_is_binder_only() {
 	let markers = ["reroot_galaxy_join_tree", "galaxy_leaf_label"];
 	let mut offenders = Vec::new();
 	for path in with_storage_adapter([
-		manifest.join("src/distributed/fragment.rs"),
-		manifest.join("src/exec.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/wire.rs"),
+		toron_src("src/distributed/fragment.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/wire.rs"),
 		manifest.join("../wendelon/src"),
 	]) {
 		offenders.extend(
@@ -2256,11 +2249,11 @@ pub(crate) fn adr205_chain_actuation_is_binder_only() {
 	];
 	let mut offenders = Vec::new();
 	for path in with_storage_adapter([
-		manifest.join("src/distributed/fragment.rs"),
-		manifest.join("src/exec.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/wire.rs"),
+		toron_src("src/distributed/fragment.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/wire.rs"),
 		manifest.join("../wendelon/src"),
 	]) {
 		offenders.extend(
@@ -2440,11 +2433,11 @@ pub(crate) fn adr200_graph_actuation_is_binder_only() {
 	];
 	let mut offenders = Vec::new();
 	for path in with_storage_adapter([
-		manifest.join("src/distributed/fragment.rs"),
-		manifest.join("src/exec.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/wire.rs"),
+		toron_src("src/distributed/fragment.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/wire.rs"),
 		manifest.join("../wendelon/src"),
 	]) {
 		offenders.extend(

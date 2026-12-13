@@ -8,7 +8,7 @@
 //! undrained partition. This guard pins the wiring, not the policy — Phase 0 changes no
 //! publication behavior.
 
-use super::support::manifest_dir;
+use super::support::{toron_crate_path, toron_src};
 
 /// Every site that hands the admission cap to a `DistributedScheduler` must hand the same
 /// expression to the `FragmentPlanConfig` fragmented for that scheduler. The two wirings
@@ -23,7 +23,7 @@ fn adr536_fragment_and_scheduler_receive_the_same_admission_cap() {
 	let mut violations = Vec::new();
 
 	for relative in sources {
-		let path = manifest_dir().join(relative);
+		let path = toron_crate_path(relative);
 		let source = std::fs::read_to_string(&path)
 			.unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
 
@@ -105,9 +105,9 @@ fn adr536_admission_cap_default_is_unbounded_and_floors_at_one() {
 /// still passed.
 #[test]
 fn adr537_runtime_filter_target_is_carried_not_reconstructed() {
-	let scheduler = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let scheduler = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragment source");
 
 	// 1. The reconstruction helper stays deleted — the one-line path back to pairing a

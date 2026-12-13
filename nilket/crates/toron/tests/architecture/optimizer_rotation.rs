@@ -1,7 +1,7 @@
 use super::support::*;
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 fn first_block(source: &str, marker: &str) -> String {
@@ -528,19 +528,15 @@ pub(crate) fn adr219_no_new_durable_key_counter_table_kind_or_decision_matrix() 
 #[test]
 pub(crate) fn adr219_no_executor_fragmenter_wire_or_wendelon_surface() {
 	let manifest = manifest_dir();
-	let offenders = [
-		manifest.join("src/exec.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]
-	.into_iter()
-	.flat_map(|path| source_lines_for_path(&path))
-	.filter(|(_, _, line)| {
-		line.contains("try_bind_preserved_outer_star_actuation")
-			|| line.contains("PreservedOuterOrderingGate")
-			|| line.contains("preserved_outer_ordering")
-	})
-	.collect::<Vec<_>>();
+	let offenders = toron_src_paths(&["src/exec.rs", "src/distributed", "../wendelon/src"])
+		.into_iter()
+		.flat_map(|path| source_lines_for_path(&path))
+		.filter(|(_, _, line)| {
+			line.contains("try_bind_preserved_outer_star_actuation")
+				|| line.contains("PreservedOuterOrderingGate")
+				|| line.contains("preserved_outer_ordering")
+		})
+		.collect::<Vec<_>>();
 
 	assert!(
 		offenders.is_empty(),

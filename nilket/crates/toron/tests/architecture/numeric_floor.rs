@@ -2,20 +2,18 @@ use super::support::*;
 
 #[test]
 pub(crate) fn adr545_floor_is_a_closed_typed_scalar_path() {
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source");
-	let execution_ir = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source");
+	let execution_ir = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
-	let scalar_functions =
-		std::fs::read_to_string(manifest_dir().join("src/ir/scalar_function.rs"))
-			.expect("read scalar-function registry source");
-	let scalar_binder =
-		std::fs::read_to_string(manifest_dir().join("src/binder/scalar_function.rs"))
-			.expect("read scalar-function binder source");
-	let evaluator = std::fs::read_to_string(manifest_dir().join("src/exec/expr.rs"))
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
+	let scalar_functions = std::fs::read_to_string(toron_src("src/ir/scalar_function.rs"))
+		.expect("read scalar-function registry source");
+	let scalar_binder = std::fs::read_to_string(toron_src("src/binder/scalar_function.rs"))
+		.expect("read scalar-function binder source");
+	let evaluator = std::fs::read_to_string(toron_src("src/exec/expr.rs"))
 		.expect("read expression evaluator source");
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read PBC source");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read PBC source");
 
 	assert!(!ir.contains("Floor(Box<Expr>)"));
 	assert!(!execution_ir.contains("Floor {\n\t\tinput: BoundExprId"));
@@ -47,8 +45,8 @@ pub(crate) fn adr545_floor_is_a_closed_typed_scalar_path() {
 
 #[test]
 pub(crate) fn adr545_alias_first_bucketing_does_not_widen_computed_grouping() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let group_tests = std::fs::read_to_string(manifest_dir().join("tests/group_by_test.rs"))
 		.expect("read group-by tests");
 	let lower_group_by = brace_blocks_after_marker(&planner, "fn lower_group_by_key(expr:")

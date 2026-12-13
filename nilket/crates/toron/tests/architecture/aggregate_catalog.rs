@@ -8,11 +8,12 @@ use super::support::*;
 
 #[test]
 pub(crate) fn adr561_aggregate_catalog_is_the_single_classification_seam() {
-	let lib = std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read lib source");
+	let lib = std::fs::read_to_string(toron_src_owned(Owner::Core, "src/lib.rs"))
+		.expect("read lib source");
 	assert!(lib.contains("mod aggregate_kernel;"));
 	assert!(!lib.contains("pub mod aggregate_kernel"));
 
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/aggregate_kernel.rs"))
+	let catalog = std::fs::read_to_string(toron_src("src/aggregate_kernel.rs"))
 		.expect("read aggregate catalog source");
 	assert!(catalog.contains("debug_assert_eq!(spec.kind, kernel);"));
 	// Stop at the enum's own closing brace: the impl block that follows lists
@@ -138,8 +139,8 @@ pub(crate) fn adr561_aggregate_catalog_is_the_single_classification_seam() {
 	);
 	// Every entry's Rune spelling is registered with the engine; the field has
 	// no runtime reader, so this scan is its enforcement.
-	let rune_source = std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read rune engine source");
+	let rune_source =
+		std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read rune engine source");
 	for row in stable_rows.split("rune_name: \"").skip(1) {
 		let rune_name = row.split('"').next().expect("rune name literal");
 		// ADR 571: double-underscore names are the engine's internal namespace
@@ -161,7 +162,7 @@ pub(crate) fn adr561_aggregate_catalog_is_the_single_classification_seam() {
 
 #[test]
 pub(crate) fn adr028_experimental_kernels_excluded_from_grouped_signatures() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/aggregate_kernel.rs"))
+	let catalog = std::fs::read_to_string(toron_src("src/aggregate_kernel.rs"))
 		.expect("read aggregate catalog source");
 	let mapping = brace_blocks_after_marker(&catalog, "fn stable_kernel_for_function")
 		.into_iter()
@@ -180,8 +181,8 @@ pub(crate) fn adr028_experimental_kernels_excluded_from_grouped_signatures() {
 			"AggregateFunction::ApproxQuantile(_) => StableAggregateKernel::ApproxQuantile"
 		)
 	);
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let signature = brace_blocks_after_marker(&planner, "fn grouped_aggregate_signature")
 		.into_iter()
 		.next()
@@ -199,7 +200,7 @@ pub(crate) fn adr028_experimental_kernels_excluded_from_grouped_signatures() {
 
 #[test]
 pub(crate) fn adr563_refused_quantile_names_are_an_exact_set() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/aggregate_kernel.rs"))
+	let catalog = std::fs::read_to_string(toron_src("src/aggregate_kernel.rs"))
 		.expect("read aggregate catalog source");
 	let refused = brace_blocks_after_marker(&catalog, "fn refused_aggregate_sql_name")
 		.into_iter()
@@ -232,7 +233,7 @@ pub(crate) fn adr563_refused_quantile_names_are_an_exact_set() {
 	// The directive must name the honest alternative, or it is a bare refusal.
 	assert_eq!(refused.matches("APPROX_QUANTILE").count(), 2);
 
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(planner.contains("refused_aggregate_message(&f.name)"));
 }

@@ -335,9 +335,8 @@ pub(crate) fn adr067_metrics_http_exporter_is_not_moved_as_otlp() {
 pub(crate) fn adr067_no_toron_telemetry_config_or_exporter_yet() {
 	let manifest =
 		std::fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("read Toron manifest");
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read Toron config");
-	let source = source_files(&manifest_dir().join("src"))
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read Toron config");
+	let source = toron_source_files("src")
 		.into_iter()
 		.map(|path| std::fs::read_to_string(path).expect("read Toron source"))
 		.collect::<Vec<_>>()
@@ -353,7 +352,7 @@ pub(crate) fn adr067_no_toron_telemetry_config_or_exporter_yet() {
 pub(crate) fn adr067_no_audit_http_sql_wire_worker_or_storage_behavior_change() {
 	let sql_wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 	let storage = toron_storage_source();
 	assert!(!sql_wire.contains("Otlp"));
@@ -393,7 +392,7 @@ pub(crate) fn adr067_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr067_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 	assert!(!worker.contains("observability"));
 	assert!(!worker.contains("Otlp"));
@@ -466,10 +465,8 @@ pub(crate) fn adr068_toron_otlp_features_delegate_to_observability() {
 
 #[test]
 pub(crate) fn adr068_observability_telemetry_config_is_default_absent_noop() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read Toron config");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read Toron config");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source");
 	assert!(config.contains("pub telemetry: Option<TelemetryConfig>"));
 	assert!(config.contains("telemetry: None"));
 	assert!(config.contains("# [observability.telemetry]"));
@@ -478,8 +475,7 @@ pub(crate) fn adr068_observability_telemetry_config_is_default_absent_noop() {
 
 #[test]
 pub(crate) fn adr068_telemetry_config_uses_toron_raw_config_surface() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read Toron config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read Toron config");
 	assert!(config.contains("struct RawTelemetryConfig"));
 	assert!(config.contains("fn normalize_telemetry_config("));
 	assert!(config.contains("fn normalize_telemetry_protocol("));
@@ -488,10 +484,9 @@ pub(crate) fn adr068_telemetry_config_uses_toron_raw_config_surface() {
 
 #[test]
 pub(crate) fn adr068_enabled_telemetry_requires_successful_subscriber_install() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source");
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	assert!(daemon.contains("config.observability.telemetry.is_some()"));
 	assert!(daemon.contains("Some(crate::telemetry::install_global("));
 	assert!(daemon.contains("Arc::clone(&metrics)"));
@@ -501,13 +496,13 @@ pub(crate) fn adr068_enabled_telemetry_requires_successful_subscriber_install() 
 
 #[test]
 pub(crate) fn adr068_toron_telemetry_wrapper_uses_observability_telemetry() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	assert!(telemetry.contains("use observability::telemetry as shared_telemetry;"));
 	assert!(telemetry.contains("shared_telemetry::OtlpTraceLayer::new"));
 	assert!(telemetry.contains("shared_trace_config"));
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	for source in [&telemetry, &scan_trace] {
 		assert!(!source.contains("mod otlp"));
 		assert!(!source.contains("fn encode_export_trace_service_request"));
@@ -517,8 +512,8 @@ pub(crate) fn adr068_toron_telemetry_wrapper_uses_observability_telemetry() {
 #[test]
 pub(crate) fn adr068_toron_policy_literals_are_ring_owned() {
 	let shared = observability_telemetry_source_text();
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	for literal in [
 		"TORON_LOG",
 		"toron.traces",
@@ -534,8 +529,8 @@ pub(crate) fn adr068_toron_policy_literals_are_ring_owned() {
 
 #[test]
 pub(crate) fn adr068_toron_node_id_matches_toron_n_u32_identity() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	assert!(telemetry.contains("parse_toron_audit_node_numeric(&audit.node_id)"));
 	assert!(telemetry.contains("parsed != audit.node_numeric_id"));
 	assert!(telemetry.contains("\"toron.node_id\""));
@@ -543,12 +538,12 @@ pub(crate) fn adr068_toron_node_id_matches_toron_n_u32_identity() {
 
 #[test]
 pub(crate) fn adr068_trace_id_is_derived_blake3_not_literal_query_id() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	// ADR 0758: the trace identity and the storage-scan span live in the core scan_trace.rs, which
 	// telemetry.rs re-exports.
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	assert!(scan_trace.contains("const TRACE_ID_DOMAIN: &[u8] = b\"toron.trace.v1\";"));
 	assert!(scan_trace.contains("let mut hasher = blake3::Hasher::new();"));
 	assert!(scan_trace.contains("hasher.update(query_id.get().as_bytes())"));
@@ -563,12 +558,12 @@ pub(crate) fn adr068_trace_id_is_derived_blake3_not_literal_query_id() {
 
 #[test]
 pub(crate) fn adr068_query_id_is_not_exported_as_span_attribute() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	// ADR 0758: the trace identity and the storage-scan span live in the core scan_trace.rs, which
 	// telemetry.rs re-exports.
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	for source in [&telemetry, &scan_trace] {
 		let production = source.split("#[cfg(test)]").next().unwrap_or(source);
 		for forbidden in ["query_id =", "toron.query_id", "query.id", "query_id = %"] {
@@ -582,8 +577,8 @@ pub(crate) fn adr068_query_id_is_not_exported_as_span_attribute() {
 
 #[test]
 pub(crate) fn adr068_sampling_is_head_based_deterministic_and_query_root_only() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	let production = telemetry.split("#[cfg(test)]").next().unwrap_or(&telemetry);
 	assert!(telemetry.contains("pub fn head_sample("));
 	assert!(telemetry.contains("u64::from_be_bytes"));
@@ -591,8 +586,8 @@ pub(crate) fn adr068_sampling_is_head_based_deterministic_and_query_root_only() 
 	assert_eq!(production.matches("head_sample(").count(), 2);
 	assert!(telemetry.contains("pub fn query_trace_context(query_id: QueryId)"));
 	// ADR 0758: the core scan_trace.rs builds the scan span but never samples.
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	assert!(!scan_trace.contains("head_sample("));
 }
 
@@ -608,10 +603,9 @@ pub(crate) fn adr068_explicit_sampled_field_is_authoritative() {
 
 #[test]
 pub(crate) fn adr068_worker_never_resamples_absent_trace_context() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	assert!(telemetry.contains("fn unsampled_task_span"));
 	assert!(telemetry.contains("otel.sampled = false"));
 	assert!(server.contains("crate::telemetry::task_trace_context(spec)"));
@@ -636,12 +630,11 @@ pub(crate) fn adr068_external_context_fields_are_shared_ring_neutral_and_strippe
 
 #[test]
 pub(crate) fn adr068_propagation_uses_task_execution_context_trace_context() {
-	let context = std::fs::read_to_string(manifest_dir().join("src/distributed/context.rs"))
+	let context = std::fs::read_to_string(toron_src("src/distributed/context.rs"))
 		.expect("read context source");
-	let scheduler = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let scheduler = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	assert!(context.contains("pub trace_context: Option<TraceContext>"));
 	assert!(context.contains("context.trace_context"));
 	assert!(scheduler.contains("spec.context.trace_context = Some(trace_context);"));
@@ -650,12 +643,11 @@ pub(crate) fn adr068_propagation_uses_task_execution_context_trace_context() {
 
 #[test]
 pub(crate) fn adr068_taskspec_trace_is_not_a_live_carrier() {
-	let task = std::fs::read_to_string(manifest_dir().join("src/distributed/task.rs"))
-		.expect("read task source");
-	let scheduler = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let task =
+		std::fs::read_to_string(toron_src("src/distributed/task.rs")).expect("read task source");
+	let scheduler = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	assert!(task.contains("pub trace: Option<TraceContext>"));
 	assert!(!scheduler.contains(".trace ="));
 	assert!(!server.contains("spec.trace"));
@@ -663,12 +655,12 @@ pub(crate) fn adr068_taskspec_trace_is_not_a_live_carrier() {
 
 #[test]
 pub(crate) fn adr068_boundary_span_ids_are_toron_derived_nonzero() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	// ADR 0758: the trace identity and the storage-scan span live in the core scan_trace.rs, which
 	// telemetry.rs re-exports.
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	for domain in [
 		"QUERY_SPAN_DOMAIN",
 		"DISPATCH_SPAN_DOMAIN",
@@ -687,8 +679,8 @@ pub(crate) fn adr068_boundary_span_ids_are_toron_derived_nonzero() {
 
 #[test]
 pub(crate) fn adr068_worker_task_spans_attach_raw_task_telemetry_with_bounded_labels() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	assert!(telemetry.contains("pub fn record_task_telemetry"));
 	for field in [
 		"toron.task.pulled_shuffle_bytes",
@@ -707,38 +699,37 @@ pub(crate) fn adr068_worker_task_spans_attach_raw_task_telemetry_with_bounded_la
 #[test]
 pub(crate) fn adr068_error_status_and_bounded_error_class_on_failed_spans() {
 	let shared = observability_telemetry_source_text();
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	assert!(shared.contains("metadata.level() == &tracing::Level::ERROR"));
 	assert!(shared.contains("state.status_code = SpanStatusCode::Error"));
 	assert!(telemetry.contains("toron.error_class"));
 	assert!(telemetry.contains("fn query_error_class("));
 	assert!(telemetry.contains("fn task_failure_class("));
 	assert!(!telemetry.contains("error = %"));
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	assert!(scan_trace.contains("toron.error_class"));
 	assert!(!scan_trace.contains("error = %"));
 }
 
 #[test]
 pub(crate) fn adr068_storage_scan_spans_do_not_change_storage_results() {
-	let exec =
-		std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read exec source");
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("read exec source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	// ADR 551 carved the metered open into `exec/scan_open.rs`, so the span is
 	// applied there. The invariant is unchanged: the span still wraps the storage
 	// call and still returns its result untouched.
-	let scan_open = std::fs::read_to_string(manifest_dir().join("src/exec/scan_open.rs"))
-		.expect("read scan_open source");
+	let scan_open =
+		std::fs::read_to_string(toron_src("src/exec/scan_open.rs")).expect("read scan_open source");
 	assert!(scan_open.contains("let span = crate::scan_trace::storage_scan_span(&req);"));
 	assert!(scan_open.contains("self.storage.scan(req).instrument(span)"));
 	let _ = &exec;
 	// ADR 0758: the scan span is built in the core scan_trace.rs, under the target it had in
 	// telemetry.rs. Its tests build a whole ScanRequest, so the field checks read its production code.
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	let scan_trace_production = scan_trace
 		.split("#[cfg(test)]")
 		.next()
@@ -779,12 +770,12 @@ pub(crate) fn adr068_wendelon_table_query_trace_carrier_is_owned_by_wendelon_adr
 #[test]
 pub(crate) fn adr069_wendelon_trace_consumer_is_toron_only() {
 	let storage = toron_storage_source();
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	assert!(storage.contains("fn wendelon_table_query_trace_context("));
 	assert!(storage.contains("wendelon_client::TableQueryTraceContext"));
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	assert!(scan_trace.contains("pub fn storage_scan_trace_context("));
 	assert!(telemetry.contains("pub(crate) use crate::scan_trace::storage_scan_trace_context;"));
 
@@ -949,12 +940,12 @@ pub(crate) fn adr069_parent_span_id_is_not_request_trace_context_span_id() {
 
 #[test]
 pub(crate) fn adr069_storage_scan_span_id_remains_private_to_telemetry() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	// ADR 0758: the id helper moved with the scan span to the core scan_trace.rs and stays private
 	// there. telemetry.rs neither defines nor names it; it re-exports the trace context built from it.
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	assert!(scan_trace.contains("\nfn storage_scan_span_id(request: &ScanRequest) -> [u8; 8]"));
 	for source in [&telemetry, &scan_trace] {
 		assert!(!source.contains("pub(crate) fn storage_scan_span_id"));
@@ -1163,12 +1154,12 @@ pub(crate) fn adr069_adr068_and_adr074_guards_remain_green() {
 
 #[test]
 pub(crate) fn adr068_no_sql_table_tenant_session_descriptor_peer_queryid_span_attrs() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	// ADR 0758: the trace identity and the storage-scan span live in the core scan_trace.rs, which
 	// telemetry.rs re-exports.
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	for source in [&telemetry, &scan_trace] {
 		let production = source.split("#[cfg(test)]").next().unwrap_or(source);
 		for forbidden in [
@@ -1201,9 +1192,9 @@ pub(crate) fn adr068_toron_otlp_queue_is_bounded_fail_open() {
 
 #[test]
 pub(crate) fn adr068_toron_dropped_span_metric_is_aggregate_only() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
-	let metrics = std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
+	let metrics = std::fs::read_to_string(toron_src("src/network/observability.rs"))
 		.expect("read metrics source");
 	assert!(telemetry.contains("TORON_DROPPED_SPAN_METRIC"));
 	assert!(metrics.contains("# TYPE toron_otlp_spans_dropped_total counter"));
@@ -1213,10 +1204,9 @@ pub(crate) fn adr068_toron_dropped_span_metric_is_aggregate_only() {
 
 #[test]
 pub(crate) fn adr068_toron_shutdown_handle_is_explicit() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source");
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	assert!(daemon.contains("telemetry: Option<crate::telemetry::TelemetryHandle>"));
 	assert!(daemon.contains("telemetry.shutdown()"));
 	assert!(telemetry.contains("pub struct TelemetryHandle"));
@@ -1246,11 +1236,11 @@ pub(crate) fn adr068_fixture_worker_source_unchanged() {
 
 #[test]
 pub(crate) fn adr068_toron_telemetry_surface_is_brand_clean_no_v1() {
-	let telemetry = std::fs::read_to_string(manifest_dir().join("src/telemetry.rs"))
-		.expect("read telemetry source");
+	let telemetry =
+		std::fs::read_to_string(toron_src("src/telemetry.rs")).expect("read telemetry source");
 	let shared = observability_telemetry_source_text();
-	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
-		.expect("read scan trace source");
+	let scan_trace =
+		std::fs::read_to_string(toron_src("src/scan_trace.rs")).expect("read scan trace source");
 	for forbidden in ["TraceContextV1", "TelemetryProfileV1", "OtlpTraceLayerV1"] {
 		assert!(!telemetry.contains(forbidden), "Toron contains {forbidden}");
 		assert!(
@@ -1289,7 +1279,7 @@ pub(crate) fn adr538_no_wall_interval_feeds_two_phase_counters() {
 		"src/exec/join/streaming.rs",
 		"src/server/mod.rs",
 	] {
-		let text = std::fs::read_to_string(manifest_dir().join(file)).expect("read source");
+		let text = std::fs::read_to_string(toron_crate_path(file)).expect("read source");
 		for (offset, _) in text.match_indices("record_task_telemetry(") {
 			let body_end = text[offset..]
 				.find("});")

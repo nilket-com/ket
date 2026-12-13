@@ -1,21 +1,19 @@
 use super::support::*;
 
 fn ir_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source")
+	std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source")
 }
 
 fn planner_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source")
+	std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source")
 }
 
 fn rune_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read Rune engine source")
+	std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read Rune engine source")
 }
 
 fn lib_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read lib source")
+	std::fs::read_to_string(toron_src_owned(Owner::Toron, "src/lib.rs")).expect("read lib source")
 }
 
 fn source_block(source: &str, marker: &str) -> String {
@@ -27,7 +25,7 @@ fn source_block(source: &str, marker: &str) -> String {
 }
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative))
+	std::fs::read_to_string(toron_crate_path(relative))
 		.unwrap_or_else(|err| panic!("read {relative}: {err}"))
 }
 
@@ -510,17 +508,17 @@ pub(crate) fn adr210_no_recognizer_pushdown_strategy_executor_or_wire_widening()
 		"propagated_path",
 	];
 	let mut offenders = Vec::new();
-	for path in [
-		manifest_dir.join("src/sql_planner.rs"),
-		manifest_dir.join("src/rune_engine.rs"),
-		manifest_dir.join("src/binder/join_order.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/ir/execution.rs"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
-		manifest_dir.join("../toron-client/src/protocol.rs"),
-	] {
+	for path in toron_src_paths(&[
+		"src/sql_planner.rs",
+		"src/rune_engine.rs",
+		"src/binder/join_order.rs",
+		"src/distributed",
+		"src/exec.rs",
+		"src/ir/execution.rs",
+		"src/server",
+		"src/wire.rs",
+		"../toron-client/src/protocol.rs",
+	]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -667,16 +665,16 @@ pub(crate) fn adr211_no_fragmenter_executor_wire_runtime_filter_or_recognizer_wi
 		"associated_function(\"broadcast_build\"",
 	];
 	let mut offenders = Vec::new();
-	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/ir/execution.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
-		manifest_dir.join("../toron-client/src/protocol.rs"),
-		manifest_dir.join("src/binder/join_order.rs"),
-		manifest_dir.join("src/binder/selectivity.rs"),
-	] {
+	for path in toron_src_paths(&[
+		"src/exec.rs",
+		"src/ir/execution.rs",
+		"src/distributed",
+		"src/server",
+		"src/wire.rs",
+		"../toron-client/src/protocol.rs",
+		"src/binder/join_order.rs",
+		"src/binder/selectivity.rs",
+	]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -891,16 +889,16 @@ pub(crate) fn adr212_no_executor_fragmenter_wire_runtime_filter_strategy_or_wend
 		"or_cross_side_conjunct_demotes_without_moving",
 	];
 	let mut offenders = Vec::new();
-	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/ir/execution.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
-		manifest_dir.join("../toron-client/src/protocol.rs"),
-		manifest_dir.join("src/binder/join_order.rs"),
-		manifest_dir.join("src/binder/selectivity.rs"),
-	] {
+	for path in toron_src_paths(&[
+		"src/exec.rs",
+		"src/ir/execution.rs",
+		"src/distributed",
+		"src/server",
+		"src/wire.rs",
+		"../toron-client/src/protocol.rs",
+		"src/binder/join_order.rs",
+		"src/binder/selectivity.rs",
+	]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -947,10 +945,10 @@ pub(crate) fn adr209_no_wendelon_wire_executor_semantics_or_strategy_variant() {
 	];
 	let mut offenders = Vec::new();
 	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/ir/execution.rs"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/ir/execution.rs"),
+		toron_src("src/server"),
+		toron_src("src/wire.rs"),
 		manifest_dir.join("../toron-client/src/protocol.rs"),
 	] {
 		if path.is_dir() {

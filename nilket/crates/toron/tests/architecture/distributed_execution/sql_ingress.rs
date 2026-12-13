@@ -12,8 +12,7 @@ use super::{
 
 #[test]
 pub(crate) fn message_kind_retired_morsel_complete() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire source");
+	let source = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire source");
 	let message_kind = source
 		.split("pub enum MessageKind")
 		.nth(1)
@@ -27,8 +26,7 @@ pub(crate) fn message_kind_retired_morsel_complete() {
 
 #[test]
 pub(crate) fn wire_contract_has_no_legacy_toron_message_wrapper() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire source");
+	let source = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire source");
 
 	for forbidden in [
 		"ToronMessage",
@@ -46,8 +44,7 @@ pub(crate) fn wire_contract_has_no_legacy_toron_message_wrapper() {
 
 #[test]
 pub(crate) fn wire_envelope_requires_routable_identity() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire source");
+	let source = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire source");
 	let envelope = source
 		.split("pub struct WireEnvelope")
 		.nth(1)
@@ -69,11 +66,10 @@ pub(crate) fn wire_envelope_requires_routable_identity() {
 #[test]
 pub(crate) fn shuffle_surface_has_no_push_to_peer_path() {
 	let manifest_dir = manifest_dir();
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(path, _, line)| {
-			let relative = path.strip_prefix(&manifest_dir).unwrap_or(path);
-			if relative == Path::new("src/wire.rs") {
+			if toron_is(path, "src/wire.rs") {
 				return false;
 			}
 			line.contains("send_shuffle_data") || line.contains("ShuffleData")
@@ -89,8 +85,7 @@ pub(crate) fn shuffle_surface_has_no_push_to_peer_path() {
 
 #[test]
 pub(crate) fn adr057_sql_handshake_failures_do_not_stop_accept_loop() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let sql_loop = brace_blocks_after_marker(&daemon, "async fn run_sql_accept_loop")
 		.into_iter()
 		.next()
@@ -109,11 +104,10 @@ pub(crate) fn adr057_sql_handshake_failures_do_not_stop_accept_loop() {
 
 #[test]
 pub(crate) fn adr057_sql_connection_limiter_lives_at_sql_accept_edge() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let connection = std::fs::read_to_string(manifest_dir().join("src/network/connection.rs"))
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let connection = std::fs::read_to_string(toron_src("src/network/connection.rs"))
 		.expect("read connection limiter");
-	let server = source_files(&manifest_dir().join("src/server"))
+	let server = toron_source_files("src/server")
 		.into_iter()
 		.map(|path| std::fs::read_to_string(path).expect("read server source"))
 		.collect::<Vec<_>>()
@@ -128,9 +122,8 @@ pub(crate) fn adr057_sql_connection_limiter_lives_at_sql_accept_edge() {
 
 #[test]
 pub(crate) fn adr057_global_cap_uses_quic_incoming_before_handshake() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let quic = std::fs::read_to_string(manifest_dir().join("src/quic.rs")).expect("read quic");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let quic = std::fs::read_to_string(toron_src("src/quic.rs")).expect("read quic");
 	let sql_loop = brace_blocks_after_marker(&daemon, "async fn run_sql_accept_loop")
 		.into_iter()
 		.next()
@@ -148,8 +141,7 @@ pub(crate) fn adr057_global_cap_uses_quic_incoming_before_handshake() {
 
 #[test]
 pub(crate) fn adr057_per_tenant_cap_checks_after_sql_tenant_resolution() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let sql_loop = brace_blocks_after_marker(&daemon, "async fn run_sql_accept_loop")
 		.into_iter()
 		.next()
@@ -167,8 +159,7 @@ pub(crate) fn adr057_per_tenant_cap_checks_after_sql_tenant_resolution() {
 
 #[test]
 pub(crate) fn adr057_loopback_sql_connection_cap_uses_config_tenant() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let sql_tests = std::fs::read_to_string(manifest_dir().join("tests/sql_listener_test.rs"))
 		.expect("read sql listener tests");
 
@@ -178,10 +169,10 @@ pub(crate) fn adr057_loopback_sql_connection_cap_uses_config_tenant() {
 
 #[test]
 pub(crate) fn adr057_connection_limiter_is_not_query_coordinator_or_admission_controller() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(!coordinator.contains("SqlConnectionLimiter"));
 	assert!(!coordinator.contains("ConnectionLimitExceeded"));
@@ -191,7 +182,7 @@ pub(crate) fn adr057_connection_limiter_is_not_query_coordinator_or_admission_co
 
 #[test]
 pub(crate) fn adr057_connection_state_uses_one_lock_not_per_bucket_atomics() {
-	let connection = std::fs::read_to_string(manifest_dir().join("src/network/connection.rs"))
+	let connection = std::fs::read_to_string(toron_src("src/network/connection.rs"))
 		.expect("read connection limiter");
 
 	assert!(connection.contains("state: Mutex<SqlConnectionState>"));
@@ -202,11 +193,10 @@ pub(crate) fn adr057_connection_state_uses_one_lock_not_per_bucket_atomics() {
 
 #[test]
 pub(crate) fn adr057_tenant_connection_keys_are_configured_plus_other() {
-	let connection = std::fs::read_to_string(manifest_dir().join("src/network/connection.rs"))
+	let connection = std::fs::read_to_string(toron_src("src/network/connection.rs"))
 		.expect("read connection limiter");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	assert!(connection.contains("enum TenantConnectionKey"));
 	assert!(connection.contains("Configured(TenantId)"));
@@ -217,10 +207,9 @@ pub(crate) fn adr057_tenant_connection_keys_are_configured_plus_other() {
 
 #[test]
 pub(crate) fn adr057_connection_permits_release_by_raii_no_reaper() {
-	let connection = std::fs::read_to_string(manifest_dir().join("src/network/connection.rs"))
+	let connection = std::fs::read_to_string(toron_src("src/network/connection.rs"))
 		.expect("read connection limiter");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	assert!(connection.contains("impl Drop for Tier1Permit"));
 	assert!(connection.contains("impl Drop for Tier2Permit"));
@@ -231,8 +220,7 @@ pub(crate) fn adr057_connection_permits_release_by_raii_no_reaper() {
 
 #[test]
 pub(crate) fn adr057_tier1_refuses_incoming_without_sql_wire_error() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let sql_loop = brace_blocks_after_marker(&daemon, "async fn run_sql_accept_loop")
 		.into_iter()
 		.next()
@@ -248,8 +236,7 @@ pub(crate) fn adr057_tier1_refuses_incoming_without_sql_wire_error() {
 
 #[test]
 pub(crate) fn adr057_tier2_closes_connection_without_sql_wire_error() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let sql_loop = brace_blocks_after_marker(&daemon, "async fn run_sql_accept_loop")
 		.into_iter()
 		.next()
@@ -265,9 +252,8 @@ pub(crate) fn adr057_tier2_closes_connection_without_sql_wire_error() {
 
 #[test]
 pub(crate) fn adr057_metrics_split_global_aggregate_and_tenant_bounded() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -286,9 +272,8 @@ pub(crate) fn adr057_metrics_split_global_aggregate_and_tenant_bounded() {
 
 #[test]
 pub(crate) fn adr057_general_listener_metrics_remain_tenant_label_free() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	for line in observability.lines().filter(|line| {
 		line.contains("listener_accepts_total") || line.contains("listener_rejects_total")
@@ -303,9 +288,8 @@ pub(crate) fn adr057_general_listener_metrics_remain_tenant_label_free() {
 
 #[test]
 pub(crate) fn adr057_default_disabled_caps_preserve_current_behavior() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let connection = std::fs::read_to_string(manifest_dir().join("src/network/connection.rs"))
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let connection = std::fs::read_to_string(toron_src("src/network/connection.rs"))
 		.expect("read connection limiter");
 
 	assert!(config.contains("max_concurrent_connections: Option<NonZeroU32>"));
@@ -318,9 +302,8 @@ pub(crate) fn adr057_default_disabled_caps_preserve_current_behavior() {
 
 #[test]
 pub(crate) fn adr057_no_worker_transport_or_observability_connection_cap() {
-	let worker_loop =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let server_source = source_files(&manifest_dir().join("src/server"))
+	let worker_loop = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let server_source = toron_source_files("src/server")
 		.into_iter()
 		.map(|path| std::fs::read_to_string(path).expect("read server source"))
 		.collect::<Vec<_>>()
@@ -336,12 +319,11 @@ pub(crate) fn adr057_no_worker_transport_or_observability_connection_cap() {
 
 #[test]
 pub(crate) fn adr057_no_parser_query_rate_queue_borrow_or_cluster_connection_coordination() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 
 	for source in [coordinator.as_str(), budget.as_str(), planner.as_str()] {
 		assert!(!source.contains("SqlConnectionLimiter"));
@@ -351,7 +333,7 @@ pub(crate) fn adr057_no_parser_query_rate_queue_borrow_or_cluster_connection_coo
 
 #[test]
 pub(crate) fn adr057_sql_quic_idle_timeout_not_disabled() {
-	let quic = std::fs::read_to_string(manifest_dir().join("src/quic.rs")).expect("read quic");
+	let quic = std::fs::read_to_string(toron_src("src/quic.rs")).expect("read quic");
 
 	assert!(!quic.contains("max_idle_timeout(None)"));
 	assert!(!quic.contains("keep_alive_interval(None)"));
@@ -361,7 +343,7 @@ pub(crate) fn adr057_sql_quic_idle_timeout_not_disabled() {
 pub(crate) fn adr057_no_wendelon_sql_wire_nilket_or_fixture_worker_change() {
 	let sql_wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let fixture = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let fixture = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 	let nilket_manifest =
 		std::fs::read_to_string(workspace_root_dir().join("crates/nilket/Cargo.toml"))
@@ -412,7 +394,7 @@ pub(crate) fn adr057_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr057_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	assert!(!worker.contains("SqlConnectionLimiter"));
@@ -460,8 +442,7 @@ pub(crate) fn adr058_sql_request_reader_checks_length_before_allocation() {
 
 #[test]
 pub(crate) fn adr058_statement_limit_runs_before_sql_planner() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let handler = brace_blocks_after_marker(&daemon, "async fn handle_sql_connection")
 		.into_iter()
 		.next()
@@ -483,8 +464,7 @@ pub(crate) fn adr058_statement_limit_runs_before_sql_planner() {
 
 #[test]
 pub(crate) fn adr058_request_limits_are_default_on_nonzero_safety_floor() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config tests");
 
@@ -502,8 +482,7 @@ pub(crate) fn adr058_request_limits_are_default_on_nonzero_safety_floor() {
 pub(crate) fn adr058_request_limits_have_hard_ceilings() {
 	let wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config tests");
 
@@ -519,8 +498,7 @@ pub(crate) fn adr058_request_limits_have_hard_ceilings() {
 
 #[test]
 pub(crate) fn adr058_statement_cap_cannot_exceed_request_frame_cap() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config tests");
 
@@ -547,8 +525,7 @@ pub(crate) fn adr058_default_statement_cap_matches_request_cap() {
 
 #[test]
 pub(crate) fn adr058_frame_reject_has_no_sql_error_before_query_id() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let handler = brace_blocks_after_marker(&daemon, "async fn handle_sql_connection")
 		.into_iter()
 		.next()
@@ -577,8 +554,7 @@ pub(crate) fn adr058_frame_reject_has_no_sql_error_before_query_id() {
 
 #[test]
 pub(crate) fn adr058_statement_reject_uses_existing_resource_exhausted() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let handler = brace_blocks_after_marker(&daemon, "async fn handle_sql_connection")
 		.into_iter()
 		.next()
@@ -604,8 +580,7 @@ pub(crate) fn adr058_statement_reject_uses_existing_resource_exhausted() {
 
 #[test]
 pub(crate) fn adr058_cancel_frames_are_not_statement_capped() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let cancel = brace_blocks_after_marker(&daemon, "SqlMessage::Cancel")
 		.into_iter()
 		.next()
@@ -624,9 +599,8 @@ pub(crate) fn adr058_cancel_frames_are_not_statement_capped() {
 
 #[test]
 pub(crate) fn adr058_request_frame_limit_is_server_inbound_only() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let cli = std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read cli");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read cli");
 	let wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
 	let writer = brace_blocks_after_marker(&wire, "pub async fn write_frame")
@@ -705,7 +679,7 @@ pub(crate) fn adr058_no_new_sql_wire_variant_or_protocol_version() {
 
 #[test]
 pub(crate) fn adr058_no_parser_rate_queue_connection_or_cancel_drift() {
-	let source = source_lines(&manifest_dir().join("src"))
+	let source = toron_source_lines("src")
 		.into_iter()
 		.map(|(_, _, line)| line)
 		.collect::<Vec<_>>()
@@ -730,9 +704,8 @@ pub(crate) fn adr058_no_parser_rate_queue_connection_or_cancel_drift() {
 
 #[test]
 pub(crate) fn adr058_request_ingress_metrics_are_bounded_and_text_free() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -765,12 +738,12 @@ pub(crate) fn adr058_request_ingress_metrics_are_bounded_and_text_free() {
 
 #[test]
 pub(crate) fn adr058_no_worker_transport_observability_wendelon_or_nilket_change() {
-	let server_source = source_files(&manifest_dir().join("src/server"))
+	let server_source = toron_source_files("src/server")
 		.into_iter()
 		.map(|path| std::fs::read_to_string(path).expect("read server source"))
 		.collect::<Vec<_>>()
 		.join("\n");
-	let fixture = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let fixture = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 	let nilket_manifest =
 		std::fs::read_to_string(workspace_root_dir().join("crates/nilket/Cargo.toml"))
@@ -831,7 +804,7 @@ pub(crate) fn adr058_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr058_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	assert!(!worker.contains("read_request_frame_bounded"));

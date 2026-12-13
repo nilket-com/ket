@@ -17,7 +17,7 @@ pub(crate) fn adr520_unique_key_proofs_are_proof_grade_and_planner_dark() {
 	let binding = source_block(&catalog, "pub struct TableBinding");
 	let binder = binder_source();
 	let outer_count =
-		std::fs::read_to_string(manifest_dir().join("src/binder/outer_count_preaggregation.rs"))
+		std::fs::read_to_string(toron_src("src/binder/outer_count_preaggregation.rs"))
 			.expect("read outer-count preaggregation source");
 	assert_eq!(
 		binder.matches("unique_key_proof").count(),
@@ -25,10 +25,9 @@ pub(crate) fn adr520_unique_key_proofs_are_proof_grade_and_planner_dark() {
 		"ADR 521 is the binder's only proof consumer"
 	);
 	let binder_without_outer_count = binder.replace(&outer_count, "");
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
-	let exec =
-		std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read executor source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("read executor source");
 	let wendelon_table = wendelon_source_with_moved_items("src/schema/table.rs");
 
 	assert!(provenance.contains("EnforcedConstraint"));

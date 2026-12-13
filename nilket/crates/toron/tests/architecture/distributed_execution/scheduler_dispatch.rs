@@ -12,7 +12,7 @@ use super::{
 
 #[test]
 pub(crate) fn scheduler_dispatch_loop_uses_acceptance_barrier() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
 	let dispatch_loop = source
 		.split("pub async fn dispatch_loop")
@@ -46,11 +46,11 @@ pub(crate) fn g16_no_non_pinned_join_algorithms_in_runtime_paths() {
 		"HashJoin",
 		"BroadcastJoin",
 	];
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(path, _, _)| {
-			let relative = path.strip_prefix(&manifest_dir).unwrap_or(path);
-			relative == Path::new("src/exec.rs") || relative.starts_with("src/distributed")
+			let relative = toron_owner(path).1;
+			toron_is(path, "src/exec.rs") || relative.starts_with("src/distributed")
 		})
 		.filter(|(_, _, line)| forbidden.iter().any(|marker| line.contains(marker)))
 		.collect::<Vec<_>>();
@@ -64,15 +64,14 @@ pub(crate) fn g16_no_non_pinned_join_algorithms_in_runtime_paths() {
 
 #[test]
 pub(crate) fn g17_join_ir_surface_has_single_join_variant_and_two_strategies() {
-	let execution_source = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
-		.expect("read execution IR");
+	let execution_source =
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read execution IR");
 	let execution_plan = execution_source
 		.split("pub enum ExecutionPlan")
 		.nth(1)
 		.and_then(|rest| rest.split("impl ExecutionPlan").next())
 		.expect("ExecutionPlan block");
-	let logical_source =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR");
+	let logical_source = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR");
 	let join_kind = logical_source
 		.split("pub enum JoinKind")
 		.nth(1)
@@ -122,7 +121,7 @@ pub(crate) fn g17_join_ir_surface_has_single_join_variant_and_two_strategies() {
 
 #[test]
 pub(crate) fn g18_scheduler_uses_multi_upstream_stage_barrier() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
 	let barrier = source
 		.split("fn stage_barrier_open")
@@ -137,7 +136,7 @@ pub(crate) fn g18_scheduler_uses_multi_upstream_stage_barrier() {
 
 #[test]
 pub(crate) fn adr119_dispatch_loop_has_in_flight_frontier() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
 	let dispatch_loop = source
 		.split("pub async fn dispatch_loop")
@@ -154,7 +153,7 @@ pub(crate) fn adr119_dispatch_loop_has_in_flight_frontier() {
 
 #[test]
 pub(crate) fn adr119_expected_dependencies_are_pre_manifest() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
 	let readiness = source
 		.split("fn task_ready_for_dispatch")
@@ -171,10 +170,10 @@ pub(crate) fn adr119_expected_dependencies_are_pre_manifest() {
 
 #[test]
 pub(crate) fn adr119_streamable_plan_predicate_is_explicit() {
-	let task_source = std::fs::read_to_string(manifest_dir().join("src/distributed/task.rs"))
-		.expect("read task source");
-	let server_source = std::fs::read_to_string(manifest_dir().join("src/server/mod.rs"))
-		.expect("read server source");
+	let task_source =
+		std::fs::read_to_string(toron_src("src/distributed/task.rs")).expect("read task source");
+	let server_source =
+		std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server source");
 
 	assert!(task_source.contains("pub fn is_streamable_exchange_producer"));
 	assert!(task_source.contains("fn streamable_unary_plan"));
@@ -183,8 +182,8 @@ pub(crate) fn adr119_streamable_plan_predicate_is_explicit() {
 
 #[test]
 pub(crate) fn adr119_live_refs_are_explicit_not_fake_sealed_refs() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/task.rs"))
-		.expect("read task source");
+	let source =
+		std::fs::read_to_string(toron_src("src/distributed/task.rs")).expect("read task source");
 	let live_ref = source
 		.split("pub struct LiveProducerPartitionRef")
 		.nth(1)
@@ -202,7 +201,7 @@ pub(crate) fn adr119_live_refs_are_explicit_not_fake_sealed_refs() {
 
 #[test]
 pub(crate) fn adr119_partition_store_has_open_append_seal_cancel_lifecycle() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store source");
 
 	for method in [
@@ -218,8 +217,7 @@ pub(crate) fn adr119_partition_store_has_open_append_seal_cancel_lifecycle() {
 
 #[test]
 pub(crate) fn adr119_live_exchange_path_does_not_call_bound_exchange() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let live_producer = source
 		.split("async fn execute_live_shuffle_producer")
 		.nth(1)
@@ -239,8 +237,7 @@ pub(crate) fn adr119_live_exchange_path_does_not_call_bound_exchange() {
 
 #[test]
 pub(crate) fn adr119_live_shuffle_input_is_stream_backed_not_vec_override() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let live_storage = source
 		.split("impl StorageScan for LiveInputStorageScan")
 		.nth(1)
@@ -255,8 +252,7 @@ pub(crate) fn adr119_live_shuffle_input_is_stream_backed_not_vec_override() {
 
 #[test]
 pub(crate) fn adr119_live_consumer_path_does_not_call_execute_bound_on_live_scan() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let live_consumer = source
 		.split("async fn execute_live_shuffle_consumer")
 		.nth(1)
@@ -270,8 +266,7 @@ pub(crate) fn adr119_live_consumer_path_does_not_call_execute_bound_on_live_scan
 
 #[test]
 pub(crate) fn adr119_non_streamable_fallback_is_explicit() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let execution = source
 		.split("if is_streamable_final_result(spec)")
 		.nth(1)
@@ -286,7 +281,7 @@ pub(crate) fn adr119_non_streamable_fallback_is_explicit() {
 
 #[test]
 pub(crate) fn adr123_task_ready_for_dispatch_relaxes_for_streamable_both() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
 	let readiness = source
 		.split("fn task_ready_for_dispatch")
@@ -314,8 +309,8 @@ pub(crate) fn adr123_task_ready_for_dispatch_relaxes_for_streamable_both() {
 
 #[test]
 pub(crate) fn adr123_streamable_unary_plan_still_excludes_join() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/task.rs"))
-		.expect("read task source");
+	let source =
+		std::fs::read_to_string(toron_src("src/distributed/task.rs")).expect("read task source");
 	let streamable = source
 		.split("fn streamable_unary_plan")
 		.nth(1)
@@ -326,8 +321,7 @@ pub(crate) fn adr123_streamable_unary_plan_still_excludes_join() {
 
 #[test]
 pub(crate) fn adr123_drive_streamable_plan_still_errors_on_join() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let drive = source
 		.split("fn drive_streamable_plan")
 		.nth(1)
@@ -340,7 +334,7 @@ pub(crate) fn adr123_drive_streamable_plan_still_errors_on_join() {
 
 #[test]
 pub(crate) fn adr123_multi_upstream_barrier_holds_for_non_streamable_both() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
 	let requires = source
 		.split("fn stage_requires_stage_barrier")
@@ -363,8 +357,7 @@ pub(crate) fn adr123_multi_upstream_barrier_holds_for_non_streamable_both() {
 
 #[test]
 pub(crate) fn adr123_worker_bridges_live_refs_to_non_streamable_consumer() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let execution = source
 		.split("if is_streamable_final_result(spec)")
 		.nth(1)
@@ -391,7 +384,7 @@ pub(crate) fn adr123_executor_pbc_wendelon_ir_fragmenter_unchanged() {
 		"src/pbc.rs",
 		"src/distributed/fragment.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir().join(path)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(path)).expect("read source");
 		assert!(!source.contains("ADR 123"), "{path}");
 		assert!(!source.contains("adr123"), "{path}");
 		assert!(!source.contains("ADR 124"), "{path}");
@@ -409,7 +402,7 @@ pub(crate) fn adr123_executor_pbc_wendelon_ir_fragmenter_unchanged() {
 
 #[test]
 pub(crate) fn adr124_live_partition_has_pacing_semaphore_and_farthest_released_index() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let live_partition = source
 		.split("struct LivePartition {")
@@ -423,7 +416,7 @@ pub(crate) fn adr124_live_partition_has_pacing_semaphore_and_farthest_released_i
 
 #[test]
 pub(crate) fn adr124_live_backlog_depth_is_named_constant() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 
 	assert!(source.contains("const LIVE_BACKLOG_DEPTH: usize = 4;"));
@@ -432,7 +425,7 @@ pub(crate) fn adr124_live_backlog_depth_is_named_constant() {
 
 #[test]
 pub(crate) fn adr124_partition_store_append_live_is_async() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 
 	assert!(source.contains("#[async_trait::async_trait]\npub trait PartitionStore"));
@@ -452,7 +445,7 @@ pub(crate) fn adr124_partition_store_append_live_is_async() {
 
 #[test]
 pub(crate) fn adr124_append_live_acquires_owned_permit_forget_on_success() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let in_memory_impl = source
 		.split("impl PartitionStore for InMemoryPartitionStore")
@@ -483,7 +476,7 @@ pub(crate) fn adr124_append_live_acquires_owned_permit_forget_on_success() {
 
 #[test]
 pub(crate) fn adr124_pull_live_releases_only_at_farthest_released_index() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let guard = "if index == live.farthest_released_index";
 	let release = source
@@ -503,7 +496,7 @@ pub(crate) fn adr124_seal_live_materializes_from_chunks() {
 
 #[test]
 pub(crate) fn adr126_seal_live_reassembles_arrow_ipc_not_concat() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let in_memory_impl = source
 		.split("impl PartitionStore for InMemoryPartitionStore")
@@ -524,8 +517,7 @@ pub(crate) fn adr126_seal_live_reassembles_arrow_ipc_not_concat() {
 
 #[test]
 pub(crate) fn adr126_live_append_sink_retains_no_record_batches() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let live_append_sink = source
 		.split("struct LiveAppendStreamableBatchSink")
 		.nth(1)
@@ -538,8 +530,7 @@ pub(crate) fn adr126_live_append_sink_retains_no_record_batches() {
 
 #[test]
 pub(crate) fn adr126_live_producer_does_not_publish_task_output() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let live_producer = source
 		.split("async fn execute_live_shuffle_producer")
 		.nth(1)
@@ -555,7 +546,7 @@ pub(crate) fn adr126_live_producer_does_not_publish_task_output() {
 
 #[test]
 pub(crate) fn adr126_live_open_carries_schema() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let live_partition = source
 		.split("struct LivePartition {")
@@ -571,7 +562,7 @@ pub(crate) fn adr126_live_open_carries_schema() {
 
 #[test]
 pub(crate) fn adr126_seal_live_reserves_sealed_payload() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let in_memory_impl = source
 		.split("impl PartitionStore for InMemoryPartitionStore")
@@ -594,7 +585,7 @@ pub(crate) fn adr126_seal_live_reserves_sealed_payload() {
 
 #[test]
 pub(crate) fn adr124_pull_live_unfolds_by_index_for_replay() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let in_memory_impl = source
 		.split("impl PartitionStore for InMemoryPartitionStore")
@@ -613,7 +604,7 @@ pub(crate) fn adr124_pull_live_unfolds_by_index_for_replay() {
 
 #[test]
 pub(crate) fn adr127_live_partition_tracks_active_readers() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let live_partition = source
 		.split("struct LivePartition {")
@@ -644,7 +635,7 @@ pub(crate) fn adr127_live_partition_tracks_active_readers() {
 
 #[test]
 pub(crate) fn adr127_release_drops_chunks_and_reservations() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let release = source
 		.split("fn release_live_chunks_if_idle")
@@ -676,7 +667,7 @@ pub(crate) fn adr127_release_drops_chunks_and_reservations() {
 
 #[test]
 pub(crate) fn adr127_pull_live_falls_back_to_sealed_payload() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let in_memory_impl = source
 		.split("impl PartitionStore for InMemoryPartitionStore")
@@ -706,7 +697,7 @@ pub(crate) fn adr127_pull_live_falls_back_to_sealed_payload() {
 
 #[test]
 pub(crate) fn adr124_cancel_live_closes_pacing_semaphore() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 	let in_memory_impl = source
 		.split("impl PartitionStore for InMemoryPartitionStore")
@@ -723,8 +714,7 @@ pub(crate) fn adr124_cancel_live_closes_pacing_semaphore() {
 
 #[test]
 pub(crate) fn adr124_live_shuffle_producer_uses_async_append_sink() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let live_producer = source
 		.split("async fn execute_live_shuffle_producer")
 		.nth(1)
@@ -754,7 +744,7 @@ pub(crate) fn adr124_streamable_unary_plan_still_rejects_join() {
 
 #[test]
 pub(crate) fn adr123_streamable_producer_stage_predicate_is_single_task() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
 	let predicate = source
 		.split("fn is_live_publishing_producer_stage")
@@ -771,8 +761,7 @@ pub(crate) fn adr123_streamable_producer_stage_predicate_is_single_task() {
 
 #[test]
 pub(crate) fn adr123_v1_covers_all_eight_hashpartitioned_join_kinds() {
-	let source =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let gate = source
 		.split(
 			"async fn multi_upstream_streamable_both_all_hashpartitioned_kinds_execute_correctly",
@@ -801,8 +790,8 @@ pub(crate) fn adr123_v1_covers_all_eight_hashpartitioned_join_kinds() {
 
 #[test]
 pub(crate) fn adr120_coordinator_has_streaming_cursor_surface() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	assert!(coordinator.contains("pub struct DistributedResultStream"));
 	assert!(coordinator.contains("pub async fn execute_query_stream"));
@@ -812,8 +801,8 @@ pub(crate) fn adr120_coordinator_has_streaming_cursor_surface() {
 
 #[test]
 pub(crate) fn adr120_collecting_execute_is_compatibility_wrapper() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let execute = coordinator
 		.split("pub async fn execute_query_with_context")
 		.nth(1)
@@ -828,8 +817,8 @@ pub(crate) fn adr120_collecting_execute_is_compatibility_wrapper() {
 
 #[test]
 pub(crate) fn adr120_execute_query_stream_uses_background_driver() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let stream_entry = coordinator
 		.split("pub async fn execute_query_stream_with_context")
 		.nth(1)
@@ -849,10 +838,9 @@ pub(crate) fn adr120_execute_query_stream_uses_background_driver() {
 
 #[test]
 pub(crate) fn adr120_worker_streams_final_result_taskbatch_frames() {
-	let task = std::fs::read_to_string(manifest_dir().join("src/distributed/task.rs"))
-		.expect("read task source");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let task =
+		std::fs::read_to_string(toron_src("src/distributed/task.rs")).expect("read task source");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let worker_sink = server
 		.split("struct WorkerTaskBatchSink")
 		.nth(1)
@@ -869,8 +857,7 @@ pub(crate) fn adr120_worker_streams_final_result_taskbatch_frames() {
 
 #[test]
 pub(crate) fn adr120_network_dispatcher_forwards_final_taskbatch_immediately() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let client = server
 		.split("pub async fn execute_task_on_worker_with_telemetry_and_batch_sender")
 		.nth(1)
@@ -892,8 +879,8 @@ pub(crate) fn adr120_network_dispatcher_forwards_final_taskbatch_immediately() {
 
 #[test]
 pub(crate) fn adr120_cursor_drop_cancels_active_query_synchronously() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let drop_impl = coordinator
 		.split("impl Drop for DistributedResultStream")
 		.nth(1)
@@ -908,8 +895,7 @@ pub(crate) fn adr120_cursor_drop_cancels_active_query_synchronously() {
 
 #[test]
 pub(crate) fn adr120_non_streamable_final_result_uses_completion_buffer() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let execution = server
 		.split("if is_streamable_final_result(spec)")
 		.nth(1)
@@ -929,7 +915,6 @@ pub(crate) fn adr120_multi_upstream_barrier_boundary_still_holds() {
 
 #[test]
 pub(crate) fn adr120_no_sql_rune_ir_change() {
-	let manifest_dir = manifest_dir();
 	let forbidden = [
 		"DistributedResultStream",
 		"execute_query_stream",
@@ -945,7 +930,7 @@ pub(crate) fn adr120_no_sql_rune_ir_change() {
 		"src/sql_planner.rs",
 		"../toron-client/src/protocol.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir.join(path)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(path)).expect("read source");
 		for marker in forbidden {
 			assert!(
 				!source.contains(marker),
@@ -957,7 +942,7 @@ pub(crate) fn adr120_no_sql_rune_ir_change() {
 
 #[test]
 pub(crate) fn adr120_no_toron_worker_protocol_widening() {
-	let wire = std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire");
+	let wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire");
 	let message_kind = wire
 		.split("pub enum MessageKind")
 		.nth(1)
@@ -984,12 +969,12 @@ pub(crate) fn adr119_no_wendelon_or_frontend_change() {
 		"live_partition",
 	];
 	let toron_frontend_files = [
-		manifest_dir.join("src/ir.rs"),
-		manifest_dir.join("src/ir/execution.rs"),
-		manifest_dir.join("src/pbc.rs"),
-		manifest_dir.join("src/planner.rs"),
-		manifest_dir.join("src/rune_engine.rs"),
-		manifest_dir.join("src/sql_planner.rs"),
+		toron_src("src/ir.rs"),
+		toron_src("src/ir/execution.rs"),
+		toron_src("src/pbc.rs"),
+		toron_src("src/planner.rs"),
+		toron_src("src/rune_engine.rs"),
+		toron_src("src/sql_planner.rs"),
 		manifest_dir.join("../toron-client/src/protocol.rs"),
 	];
 	let mut offenders = toron_frontend_files
@@ -1018,9 +1003,9 @@ pub(crate) fn adr119_no_wendelon_or_frontend_change() {
 
 #[test]
 pub(crate) fn adr119_consumer_readiness_uses_running_not_advertisement() {
-	let scheduler = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let scheduler = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
-	let task_state = std::fs::read_to_string(manifest_dir().join("src/distributed/task_state.rs"))
+	let task_state = std::fs::read_to_string(toron_src("src/distributed/task_state.rs"))
 		.expect("read task state source");
 
 	assert!(scheduler.contains("live_ref_for_producer"));
@@ -1077,7 +1062,7 @@ pub(crate) fn g19_join_hash_spill_uses_m10_async_file_ops() {
 
 #[test]
 pub(crate) fn broadcast_join_fragmenter_input_shape_is_architecture_guarded() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let broadcast = source
 		.split("fn fragment_broadcast_join_plan")
@@ -1109,7 +1094,7 @@ pub(crate) fn broadcast_join_fragmenter_input_shape_is_architecture_guarded() {
 
 #[test]
 pub(crate) fn adr247_seed_fragmenter_recurses_on_stacked_exchanges() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let base = source
 		.split("fn fragment_base_plan")
@@ -1131,7 +1116,7 @@ pub(crate) fn adr247_seed_fragmenter_recurses_on_stacked_exchanges() {
 
 #[test]
 pub(crate) fn adr247_one_shared_leading_exchange_peel() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 
 	// One shared peel routine, reached by both the post-join leading-exchange dispatch and the
@@ -1161,7 +1146,7 @@ pub(crate) fn adr247_one_shared_leading_exchange_peel() {
 
 #[test]
 pub(crate) fn adr247_multiple_exchange_error_retained_for_unhandled_shapes() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let source = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 
 	// The error variant still exists and is still raised — a union with an exchanged input is a shape
@@ -1186,7 +1171,7 @@ pub(crate) fn adr247_no_new_ir_or_frontend_surface() {
 		"src/sql_planner.rs",
 		"src/rune_engine.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir.join(path)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(path)).expect("read source");
 		assert!(
 			!source.contains("fragment_leading_exchange_plan"),
 			"fragmenter symbol leaked into {path}"

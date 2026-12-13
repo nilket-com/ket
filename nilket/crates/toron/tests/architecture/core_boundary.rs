@@ -13,37 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::support::*;
 
-const CORE_DIRS: [&str; 4] = ["ir/", "binder/", "sql_planner/", "exec/"];
-const CORE_FILES: [&str; 28] = [
-	"ir.rs",
-	"binder.rs",
-	"sql_planner.rs",
-	"planner.rs",
-	"rune_engine.rs",
-	"exec.rs",
-	"aggregate_kernel.rs",
-	"canonical_expression.rs",
-	"cast_support.rs",
-	"date32.rs",
-	"timestamp.rs",
-	"temporal_format.rs",
-	"similar_to.rs",
-	"scan_metering.rs",
-	"scan_trace.rs",
-	"phase_ledger.rs",
-	"pbc.rs",
-	"catalog.rs",
-	"storage.rs",
-	"error.rs",
-	"distributed/budget.rs",
-	"distributed/determinism.rs",
-	"distributed/identity.rs",
-	"distributed/task_telemetry.rs",
-	"distributed/downstream_cancellation.rs",
-	"fixture_file.rs",
-	"adapter_access.rs",
-	"adapter_test_support.rs",
-];
 const FORBIDDEN_EXTERNAL: [&str; 8] = [
 	"wendelon",
 	"wendelon_client",
@@ -2210,7 +2179,7 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 /// toron-core's visibility hides it from the adapter, and until then this guard does.
 #[test]
 pub(crate) fn ctas_reaches_the_extension_slot_only_through_its_accessors() {
-	let ctas = std::fs::read_to_string(manifest_dir().join("src/ctas_catalog.rs"))
+	let ctas = std::fs::read_to_string(toron_src("src/ctas_catalog.rs"))
 		.expect("read the CTAS catalog source");
 	assert!(
 		!ctas.contains(".extension"),
@@ -2236,14 +2205,12 @@ pub(crate) fn fixture_support_uses_only_std() {
 
 #[test]
 pub(crate) fn error_classification_lives_in_core_error_module() {
-	let error =
-		std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error source");
-	let audit =
-		std::fs::read_to_string(manifest_dir().join("src/audit.rs")).expect("read audit source");
+	let error = std::fs::read_to_string(toron_src("src/error.rs")).expect("read error source");
+	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read audit source");
 	// ADR 0763: the query classifiers moved with QueryError to the adapter's query_error.rs; the
 	// seven that classify core errors stay in error.rs, crate-visible for query_error.rs.
-	let query_error = std::fs::read_to_string(manifest_dir().join("src/query_error.rs"))
-		.expect("read query error source");
+	let query_error =
+		std::fs::read_to_string(toron_src("src/query_error.rs")).expect("read query error source");
 	for name in [
 		"execution_error_class",
 		"storage_error_class",

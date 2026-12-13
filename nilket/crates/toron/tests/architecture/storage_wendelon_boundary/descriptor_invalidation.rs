@@ -39,8 +39,7 @@ pub(crate) fn adr038_wendelon_descriptor_registry_shared_by_all_adapters() {
 
 #[test]
 pub(crate) fn adr063_descriptor_evolved_invalidates_without_retry() {
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 	let write_helper = brace_blocks_after_marker(
 		&coordinator,
 		"async fn execute_write_plan_with_operation_id(",
@@ -61,9 +60,9 @@ pub(crate) fn adr063_descriptor_evolved_invalidates_without_retry() {
 #[test]
 pub(crate) fn adr038_drop_does_not_invalidate_bound_plans() {
 	for path in with_wendelon_adapters([
-		manifest_dir().join("src/catalog.rs"),
-		manifest_dir().join("src/storage.rs"),
-		manifest_dir().join("src/coordinator.rs"),
+		toron_src("src/catalog.rs"),
+		toron_src("src/storage.rs"),
+		toron_src("src/coordinator.rs"),
 	]) {
 		let source = std::fs::read_to_string(&path).expect("read source");
 		for forbidden in ["TaskSpec", "plan_cache", "invalidate_plan"] {
@@ -78,8 +77,8 @@ pub(crate) fn adr038_drop_does_not_invalidate_bound_plans() {
 
 #[test]
 pub(crate) fn adr029_select_retry_loop_is_preserved() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 	let query_impl = coordinator
 		.split("impl QueryCoordinator")
 		.nth(1)
@@ -99,9 +98,9 @@ pub(crate) fn adr029_select_retry_loop_is_preserved() {
 
 #[test]
 pub(crate) fn storage_and_adapter_shared_test_helpers_stay_identical() {
-	let storage = std::fs::read_to_string(manifest_dir().join("src/storage.rs"))
-		.expect("read storage source");
-	let adapter = std::fs::read_to_string(manifest_dir().join("src/wendelon_storage.rs"))
+	let storage =
+		std::fs::read_to_string(toron_src("src/storage.rs")).expect("read storage source");
+	let adapter = std::fs::read_to_string(toron_src("src/wendelon_storage.rs"))
 		.expect("read storage adapter source");
 	for helper in [
 		"fn table_scan_request(",
@@ -118,9 +117,9 @@ pub(crate) fn storage_and_adapter_shared_test_helpers_stay_identical() {
 
 #[test]
 pub(crate) fn catalog_and_adapter_shared_test_helpers_stay_identical() {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/catalog.rs"))
-		.expect("read catalog source");
-	let adapter = std::fs::read_to_string(manifest_dir().join("src/wendelon_catalog.rs"))
+	let catalog =
+		std::fs::read_to_string(toron_src("src/catalog.rs")).expect("read catalog source");
+	let adapter = std::fs::read_to_string(toron_src("src/wendelon_catalog.rs"))
 		.expect("read catalog adapter source");
 	for helper in [
 		"fn descriptor() -> TableSchemaDescriptor",

@@ -12,8 +12,8 @@ use super::{
 
 #[test]
 pub(crate) fn adr029_sql_planner_accepts_only_select_and_create_table() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let plan_body = brace_blocks_after_marker(&planner, "pub fn plan")
 		.into_iter()
 		.next()
@@ -40,8 +40,8 @@ pub(crate) fn adr029_sql_planner_accepts_only_select_and_create_table() {
 
 #[test]
 pub(crate) fn adr029_create_table_destructure_is_exhaustive() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let body = brace_blocks_after_marker(&planner, "fn lower_create_table(")
 		.into_iter()
 		.next()
@@ -75,9 +75,8 @@ pub(crate) fn adr029_create_table_destructure_is_exhaustive() {
 
 #[test]
 pub(crate) fn adr029_create_table_ir_surface_is_narrow() {
-	let logical =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR source");
-	let execution = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR source");
+	let execution = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 
 	assert!(logical.contains("pub struct CreateTableSchema"));
@@ -91,8 +90,8 @@ pub(crate) fn adr029_create_table_ir_surface_is_narrow() {
 
 #[test]
 pub(crate) fn adr029_create_table_name_lowering_is_strict() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let body = brace_blocks_after_marker(&planner, "fn lower_ddl_table_name")
 		.into_iter()
 		.next()
@@ -107,8 +106,8 @@ pub(crate) fn adr029_create_table_name_lowering_is_strict() {
 
 #[test]
 pub(crate) fn adr029_create_table_type_lattice_is_ddl_specific() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let body = brace_blocks_after_marker(&planner, "fn lower_create_table_data_type")
 		.into_iter()
 		.next()
@@ -134,8 +133,8 @@ pub(crate) fn adr029_create_table_type_lattice_is_ddl_specific() {
 
 #[test]
 pub(crate) fn adr029_create_table_column_options_are_narrow() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let body = brace_blocks_after_marker(&planner, "fn lower_create_table_column_options")
 		.into_iter()
 		.next()
@@ -166,8 +165,8 @@ pub(crate) fn adr029_create_table_column_options_are_narrow() {
 
 #[test]
 pub(crate) fn adr029_create_table_rejects_storage_synthetic_column_names() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 
 	for marker in [
 		"STORAGE_ROW_HLC_COLUMN",
@@ -187,8 +186,8 @@ pub(crate) fn adr029_create_table_rejects_storage_synthetic_column_names() {
 
 #[test]
 pub(crate) fn adr029_coordinators_intercept_create_table() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 
 	let query_impl = coordinator
 		.split("impl QueryCoordinator")
@@ -238,9 +237,8 @@ pub(crate) fn adr029_coordinators_intercept_create_table() {
 
 #[test]
 pub(crate) fn adr029_executor_and_fragmenter_reject_create_table() {
-	let exec =
-		std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read exec source");
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("read exec source");
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let fragment_plan = brace_blocks_after_marker(&fragmenter, "pub fn fragment_plan")
 		.into_iter()
@@ -259,8 +257,7 @@ pub(crate) fn adr029_executor_and_fragmenter_reject_create_table() {
 
 #[test]
 pub(crate) fn adr033_logical_variant_count_is_13() {
-	let logical =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR source");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR source");
 	let logical_plan = logical
 		.split("pub enum LogicalPlan")
 		.nth(1)
@@ -283,7 +280,7 @@ pub(crate) fn adr033_logical_variant_count_is_13() {
 
 #[test]
 pub(crate) fn adr033_execution_variant_count_is_11() {
-	let execution = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let execution_plan = execution
 		.split("pub enum ExecutionPlan")
@@ -303,7 +300,7 @@ pub(crate) fn adr033_execution_variant_count_is_11() {
 
 #[test]
 pub(crate) fn adr033_execution_ctas_has_no_precreate_identity() {
-	let execution = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let execution_plan = execution
 		.split("pub enum ExecutionPlan")
@@ -340,8 +337,8 @@ pub(crate) fn adr033_execution_ctas_has_no_precreate_identity() {
 
 #[test]
 pub(crate) fn adr033_planner_routes_only_query_create_table_to_ctas() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let lower_create_table = brace_blocks_after_marker(&planner, "fn lower_create_table(")
 		.into_iter()
 		.next()
@@ -361,8 +358,8 @@ pub(crate) fn adr033_planner_routes_only_query_create_table_to_ctas() {
 
 #[test]
 pub(crate) fn adr033_planner_rejects_ctas_column_list_while_allowing_if_not_exists() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let lower_ctas = brace_blocks_after_marker(&planner, "fn lower_create_table_as_select")
 		.into_iter()
 		.next()
@@ -478,8 +475,8 @@ pub(crate) fn adr033_schema_inference_uses_adr029_type_lattice() {
 
 #[test]
 pub(crate) fn adr033_local_coordinator_intercepts_before_retry() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 	let query_impl = coordinator
 		.split("impl QueryCoordinator")
 		.nth(1)
@@ -497,8 +494,8 @@ pub(crate) fn adr033_local_coordinator_intercepts_before_retry() {
 
 #[test]
 pub(crate) fn adr033_coordinator_reads_source_before_create_table() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 	let execute_write =
 		brace_blocks_after_marker(&coordinator, "async fn execute_write_plan_with_source")
 			.into_iter()
@@ -522,8 +519,8 @@ pub(crate) fn adr033_coordinator_reads_source_before_create_table() {
 
 #[test]
 pub(crate) fn adr033_coordinator_uses_create_table_binding_for_write() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 	let execute_write =
 		brace_blocks_after_marker(&coordinator, "async fn execute_write_plan_with_source")
 			.into_iter()
@@ -545,8 +542,8 @@ pub(crate) fn adr033_coordinator_uses_create_table_binding_for_write() {
 
 #[test]
 pub(crate) fn adr033_empty_source_ctas_writes_zero_row_batch() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 	let execute_write =
 		brace_blocks_after_marker(&coordinator, "async fn execute_write_plan_with_source")
 			.into_iter()
@@ -563,9 +560,8 @@ pub(crate) fn adr033_empty_source_ctas_writes_zero_row_batch() {
 	assert!(ctas_arm.contains("None => write::materialize_empty_record_batch(schema)?"));
 	assert!(ctas_arm.contains("write(WriteRequest"));
 
-	let coordinator_write =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator/write.rs"))
-			.expect("read coordinator/write.rs");
+	let coordinator_write = std::fs::read_to_string(toron_src("src/coordinator/write.rs"))
+		.expect("read coordinator/write.rs");
 	let empty_helper =
 		brace_blocks_after_marker(&coordinator_write, "fn materialize_empty_record_batch")
 			.into_iter()
@@ -577,8 +573,8 @@ pub(crate) fn adr033_empty_source_ctas_writes_zero_row_batch() {
 
 #[test]
 pub(crate) fn adr033_distributed_coordinator_routes_before_fragment() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 	let distributed_impl = coordinator
 		.split("impl<Registry, Transport> DistributedQueryCoordinator")
 		.nth(1)
@@ -599,9 +595,8 @@ pub(crate) fn adr033_distributed_coordinator_routes_before_fragment() {
 
 #[test]
 pub(crate) fn adr033_fragmenter_rejects_before_join_or_exchange() {
-	let exec =
-		std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read exec source");
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("read exec source");
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let fragment_plan = brace_blocks_after_marker(&fragmenter, "pub fn fragment_plan")
 		.into_iter()
@@ -626,7 +621,7 @@ pub(crate) fn adr033_fragmenter_rejects_before_join_or_exchange() {
 
 #[test]
 pub(crate) fn adr033_distributed_walkers_treat_ctas_as_leaf() {
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	for (function, marker) in [
 		(
@@ -662,8 +657,7 @@ pub(crate) fn adr033_distributed_walkers_treat_ctas_as_leaf() {
 		assert!(body.contains(marker), "{function} missing {marker}");
 	}
 
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	for (function, marker) in [
 		(
 			"fn join_strategy_label",
@@ -696,9 +690,8 @@ pub(crate) fn adr033_distributed_walkers_treat_ctas_as_leaf() {
 
 #[test]
 pub(crate) fn adr033_does_not_modify_insert_select_empty_contract() {
-	let coordinator_write =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator/write.rs"))
-			.expect("read coordinator/write.rs");
+	let coordinator_write = std::fs::read_to_string(toron_src("src/coordinator/write.rs"))
+		.expect("read coordinator/write.rs");
 	let materialize = brace_blocks_after_marker(
 		&coordinator_write,
 		"fn materialize_write_select_batch_inner",
@@ -725,8 +718,8 @@ pub(crate) fn adr033_does_not_add_plan_arena_dependency() {
 
 #[test]
 pub(crate) fn adr034_sql_planner_accepts_drop_table() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let plan_body = brace_blocks_after_marker(&planner, "pub fn plan")
 		.into_iter()
 		.next()
@@ -746,8 +739,8 @@ pub(crate) fn adr034_sql_planner_accepts_drop_table() {
 
 #[test]
 pub(crate) fn adr034_drop_table_destructure_is_exhaustive() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let body = brace_blocks_after_marker(&planner, "fn lower_drop_table")
 		.into_iter()
 		.next()
@@ -770,8 +763,8 @@ pub(crate) fn adr034_drop_table_destructure_is_exhaustive() {
 
 #[test]
 pub(crate) fn adr034_drop_table_reject_surface_is_narrow() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let body = brace_blocks_after_marker(&planner, "fn lower_drop_table")
 		.into_iter()
 		.next()
@@ -795,8 +788,8 @@ pub(crate) fn adr034_drop_table_reject_surface_is_narrow() {
 
 #[test]
 pub(crate) fn adr034_drop_table_name_lowering_is_ddl_specific() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let helper = brace_blocks_after_marker(&planner, "fn lower_ddl_table_name")
 		.into_iter()
 		.next()
@@ -819,8 +812,7 @@ pub(crate) fn adr034_drop_table_name_lowering_is_ddl_specific() {
 
 #[test]
 pub(crate) fn adr034_logical_variant_count_is_14() {
-	let logical =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR source");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR source");
 	let logical_plan = logical
 		.split("pub enum LogicalPlan")
 		.nth(1)
@@ -841,7 +833,7 @@ pub(crate) fn adr034_logical_variant_count_is_14() {
 
 #[test]
 pub(crate) fn adr034_execution_variant_count_is_12() {
-	let execution = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let execution_plan = execution
 		.split("pub enum ExecutionPlan")
@@ -860,7 +852,7 @@ pub(crate) fn adr034_execution_variant_count_is_12() {
 
 #[test]
 pub(crate) fn adr034_execution_drop_table_has_no_identity_or_box() {
-	let execution = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let execution_plan = execution
 		.split("pub enum ExecutionPlan")
@@ -909,8 +901,8 @@ pub(crate) fn adr034_binder_drop_table_is_pass_through() {
 
 #[test]
 pub(crate) fn adr034_coordinators_intercept_drop_table() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 
 	let query_impl = coordinator
 		.split("impl QueryCoordinator")
@@ -957,9 +949,8 @@ pub(crate) fn adr034_coordinators_intercept_drop_table() {
 
 #[test]
 pub(crate) fn adr034_executor_and_fragmenter_reject_drop_table() {
-	let exec =
-		std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read exec source");
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("read exec source");
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let fragment_plan = brace_blocks_after_marker(&fragmenter, "pub fn fragment_plan")
 		.into_iter()
@@ -983,7 +974,7 @@ pub(crate) fn adr034_executor_and_fragmenter_reject_drop_table() {
 
 #[test]
 pub(crate) fn adr034_distributed_walkers_treat_drop_table_as_leaf() {
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	for function in [
 		"fn first_join",
@@ -1004,8 +995,7 @@ pub(crate) fn adr034_distributed_walkers_treat_drop_table_as_leaf() {
 		);
 	}
 
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	for function in [
 		"fn join_strategy_label",
 		"fn contains_join",
@@ -1026,8 +1016,7 @@ pub(crate) fn adr034_distributed_walkers_treat_drop_table_as_leaf() {
 
 #[test]
 pub(crate) fn adr034_operator_label_is_drop_table() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let operator_kind = brace_blocks_after_marker(&server, "fn operator_kind_label")
 		.into_iter()
 		.next()
@@ -1101,7 +1090,7 @@ pub(crate) fn adr038_drop_table_storage_request_shape_is_context_only() {
 
 #[test]
 pub(crate) fn adr038_execution_drop_table_remains_identity_free() {
-	let execution = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let execution_plan = execution
 		.split("pub enum ExecutionPlan")
@@ -1130,7 +1119,7 @@ pub(crate) fn adr038_execution_drop_table_remains_identity_free() {
 #[test]
 pub(crate) fn adr038_coordinator_resolves_drop_identity_at_execution() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let helper = brace_blocks_after_marker(
 		&coordinator,
 		"async fn drop_existing_table_with_storage_admin",
@@ -1151,7 +1140,7 @@ pub(crate) fn adr038_coordinator_resolves_drop_identity_at_execution() {
 
 #[test]
 pub(crate) fn adr038_fragmenter_drop_table_defensive_reject_remains() {
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let fragment_plan = brace_blocks_after_marker(&fragmenter, "pub fn fragment_plan")
 		.into_iter()
@@ -1188,13 +1177,11 @@ pub(crate) fn adr061_ctas_if_not_exists_is_accepted() {
 
 #[test]
 pub(crate) fn adr061_ctas_ir_carries_if_not_exists() {
-	let logical =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR");
-	let execution = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
-		.expect("read execution IR");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR");
+	let execution =
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read execution IR");
 	let binder = binder_source();
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 
 	for source in [&logical, &execution] {
 		let ctas = brace_blocks_after_marker(source, "CreateTableAsSelect {")
@@ -1232,8 +1219,8 @@ pub(crate) fn adr061_ctas_column_list_remains_rejected() {
 
 #[test]
 pub(crate) fn adr061_ctas_write_is_gated_on_created_outcome() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let execute_write =
 		brace_blocks_after_marker(&coordinator, "async fn execute_write_plan_with_source")
 			.into_iter()
@@ -1260,8 +1247,8 @@ pub(crate) fn adr061_ctas_write_is_gated_on_created_outcome() {
 #[test]
 pub(crate) fn adr061_ctas_binds_source_before_existing_target_skip() {
 	let binder = binder_source();
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let bind_body = brace_blocks_after_marker(&binder, "async fn bind_create_table_as_select")
 		.into_iter()
 		.next()
@@ -1289,8 +1276,8 @@ pub(crate) fn adr061_ctas_binds_source_before_existing_target_skip() {
 #[test]
 pub(crate) fn adr061_ctas_uses_exact_schema_compatibility() {
 	let catalog = toron_catalog_source();
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	assert!(catalog.contains("existing.schema.as_ref() == schema.as_ref()"));
 	assert!(coordinator.contains("existing.schema.as_ref() == schema.as_ref()"));
@@ -1302,11 +1289,11 @@ pub(crate) fn adr061_ctas_uses_exact_schema_compatibility() {
 
 #[test]
 pub(crate) fn adr061_ctas_remains_coordinator_owned_non_fragmentable() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
-		.expect("read fragmenter");
-	let exec = std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read exec");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let fragment =
+		std::fs::read_to_string(toron_src("src/distributed/fragment.rs")).expect("read fragmenter");
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("read exec");
 
 	assert!(coordinator.contains("ExecutionPlan::CreateTableAsSelect"));
 	assert!(coordinator.contains("create_table_with_outcome"));
@@ -1348,7 +1335,7 @@ pub(crate) fn adr061_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr061_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	for forbidden in [
@@ -1400,7 +1387,7 @@ pub(crate) fn adr038_no_background_gc_or_scheduler() {
 	let storage = toron_storage_source();
 	let catalog = toron_catalog_source();
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let storage_admin =
 		brace_blocks_after_marker(&storage, "impl StorageAdmin for InMemoryTableStorage")
 			.into_iter()
@@ -1429,11 +1416,10 @@ pub(crate) fn adr038_no_background_gc_or_scheduler() {
 
 #[test]
 pub(crate) fn adr038_no_dedicated_create_or_replace_sql_surface() {
-	let manifest_dir = manifest_dir();
 	for source in [
-		std::fs::read_to_string(manifest_dir.join("src/ir.rs")).expect("read source"),
-		std::fs::read_to_string(manifest_dir.join("src/ir/execution.rs")).expect("read source"),
-		std::fs::read_to_string(manifest_dir.join("src/sql_planner.rs")).expect("read source"),
+		std::fs::read_to_string(toron_src("src/ir.rs")).expect("read source"),
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read source"),
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read source"),
 		binder_source(),
 	] {
 		assert!(!source.contains("CreateOrReplaceTable"));

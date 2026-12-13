@@ -3,13 +3,13 @@
 use super::support::*;
 
 fn ir_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source")
+	std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source")
 }
 
 /// ADR 561: aggregate logical-type classification lives in the registry, so
 /// these guards read the entry that names itself rather than a binder match.
 fn aggregate_entry_block(kind: &str) -> String {
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/aggregate_kernel.rs"))
+	let catalog = std::fs::read_to_string(toron_src("src/aggregate_kernel.rs"))
 		.expect("read aggregate catalog source");
 	catalog
 		.split(&format!("kind: StableAggregateKernel::{kind},"))
@@ -20,16 +20,15 @@ fn aggregate_entry_block(kind: &str) -> String {
 }
 
 fn execution_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
-		.expect("read execution IR source")
+	std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read execution IR source")
 }
 
 fn pbc_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read pbc source")
+	std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read pbc source")
 }
 
 fn aggregate_kernel_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/aggregate_kernel.rs"))
+	std::fs::read_to_string(toron_src("src/aggregate_kernel.rs"))
 		.expect("read aggregate kernel source")
 }
 
@@ -38,17 +37,15 @@ fn catalog_source() -> String {
 }
 
 fn coordinator_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source")
+	std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source")
 }
 
 fn error_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error source")
+	std::fs::read_to_string(toron_src("src/error.rs")).expect("read error source")
 }
 
 fn rune_engine_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read rune engine source")
+	std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read rune engine source")
 }
 
 fn wendelon_table_source() -> String {
@@ -83,8 +80,7 @@ fn storage_source() -> String {
 }
 
 fn sql_planner_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read sql planner source")
+	std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read sql planner source")
 }
 
 fn source_block(source: &str, marker: &str) -> String {
@@ -2094,12 +2090,12 @@ pub(crate) fn adr099_system_table_walkers_handle_new_variant() {
 	let execution = execution_source();
 	let binder = binder_source();
 	let exec = exec_source();
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragment source");
-	let scheduler = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let scheduler = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
-	let server = std::fs::read_to_string(manifest_dir().join("src/server/mod.rs"))
-		.expect("read server source");
+	let server =
+		std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server source");
 
 	assert!(source_block(&execution, "pub fn schema").contains("Self::SystemTable { schema, .. }"));
 	assert!(source_block(&binder, "fn terminal_exchange").contains("ExecutionPlan::SystemTable"));
@@ -2286,8 +2282,8 @@ pub(crate) fn no_new_v1_suffixed_identifiers() {
 	let allowed = ["TIERED_SLABS_TABLE_V1", "RECORD_VALUE_LEN_V1", "WDV1"];
 	let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
 	let mut offenders = Vec::new();
-	for root in ["src", "../wendelon/src"] {
-		for (path, line_no, line) in source_lines(&manifest.join(root)) {
+	for root in toron_src_paths(&["src", "../wendelon/src"]) {
+		for (path, line_no, line) in source_lines(&root) {
 			let mut scrubbed = line.clone();
 			for token in allowed {
 				scrubbed = scrubbed.replace(token, "");

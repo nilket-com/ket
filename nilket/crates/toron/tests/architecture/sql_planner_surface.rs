@@ -41,8 +41,8 @@ pub(crate) async fn experimental_kernels_are_gated() {
 
 #[test]
 pub(crate) fn lower_query_and_lower_select_have_no_rest_pattern() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let source =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 
 	for function in ["fn lower_query", "fn lower_select"] {
 		let body = source
@@ -59,8 +59,8 @@ pub(crate) fn lower_query_and_lower_select_have_no_rest_pattern() {
 
 #[test]
 pub(crate) fn lower_select_does_not_return_input_from_wildcard_projection_loop() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let source =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let lower_select = source
 		.split("fn lower_select")
 		.nth(1)
@@ -82,11 +82,11 @@ pub(crate) fn lower_select_does_not_return_input_from_wildcard_projection_loop()
 
 #[test]
 pub(crate) fn adr015_grouped_aggregate_ordering_guards_are_narrow() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(!planner.contains("GROUP BY with ORDER BY is not supported"));
 
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let recursive_split_index = fragmenter
 		.find("if let Some(barrier) = global_sort_barrier(&plan)")
@@ -109,14 +109,14 @@ pub(crate) fn adr015_grouped_aggregate_ordering_guards_are_narrow() {
 
 #[test]
 pub(crate) fn aggregate_kernel_catalog_guards_are_narrow() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(!planner.contains("unsupported(\"HAVING is not supported\")"));
 	assert!(planner.contains("HAVING aggregate-call must appear in SELECT list"));
 	assert!(planner.contains("ambiguous HAVING aggregate-call"));
 	assert!(planner.contains("unsupported aggregate function"));
 
-	let execution_source = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution_source = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let filter_disposition = execution_source
 		.split("pub enum FilterDisposition")
@@ -126,7 +126,7 @@ pub(crate) fn aggregate_kernel_catalog_guards_are_narrow() {
 	assert_eq!(enum_variant_count(filter_disposition), 2);
 	assert!(filter_disposition.contains("EvaluateInToron"));
 
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let global_barrier = adr115_source_block(&fragmenter, "fn global_sort_barrier");
 	let base_fragment = adr115_source_block(&fragmenter, "fn fragment_base_plan");
@@ -164,8 +164,8 @@ pub(crate) fn bind_expr_remains_aggregate_free() {
 
 #[test]
 pub(crate) fn adr017_order_by_aggregate_call_guards_are_narrow() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(
 		planner.contains(
 			"ORDER BY <aggregate-call> requires the aggregate to appear in the SELECT list"
@@ -188,7 +188,7 @@ pub(crate) fn adr017_order_by_aggregate_call_guards_are_narrow() {
 	assert!(!bind_expr.contains("AggregateCall"));
 	assert!(!bind_expr.contains("AggregateFunction"));
 
-	let execution_source = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution_source = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let filter_disposition = execution_source
 		.split("pub enum FilterDisposition")
@@ -200,8 +200,8 @@ pub(crate) fn adr017_order_by_aggregate_call_guards_are_narrow() {
 
 #[test]
 pub(crate) fn adr018_scalar_aggregate_having_order_by_guards_are_narrow() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(planner.contains("HAVING requires GROUP BY or an aggregate projection"));
 	assert!(!planner.contains("HAVING without GROUP BY is not supported"));
 	assert!(planner.contains("HAVING aggregate-call must appear in SELECT list"));
@@ -225,7 +225,7 @@ pub(crate) fn adr018_scalar_aggregate_having_order_by_guards_are_narrow() {
 	assert!(!bind_expr.contains("AggregateCall"));
 	assert!(!bind_expr.contains("AggregateFunction"));
 
-	let execution_source = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution_source = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let filter_disposition = execution_source
 		.split("pub enum FilterDisposition")
@@ -237,8 +237,8 @@ pub(crate) fn adr018_scalar_aggregate_having_order_by_guards_are_narrow() {
 
 #[test]
 pub(crate) fn adr023_post_aggregate_projection_guards_are_narrow() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(!planner.contains("GroupedAggregateScope"));
 	assert!(planner.contains("struct AggregateOutputCatalog"));
 	assert!(!planner.contains("GROUP BY projection must list all keys in order before aggregates"));
@@ -252,7 +252,7 @@ pub(crate) fn adr023_post_aggregate_projection_guards_are_narrow() {
 	);
 
 	let logical_source =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR source");
+		std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR source");
 	let project_variant = logical_source
 		.split("Project {")
 		.nth(1)
@@ -260,7 +260,7 @@ pub(crate) fn adr023_post_aggregate_projection_guards_are_narrow() {
 		.expect("LogicalPlan::Project variant");
 	assert!(project_variant.contains("output_names: Vec<Option<String>>"));
 
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragmenter = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let barrier = adr115_source_block(&fragmenter, "fn global_sort_barrier");
 	let barrier_stage = adr115_source_block(&fragmenter, "fn global_sort_barrier_stage");
@@ -275,7 +275,7 @@ pub(crate) fn adr023_post_aggregate_projection_guards_are_narrow() {
 #[test]
 pub(crate) fn adr024_scalar_arithmetic_guards_are_narrow() {
 	let logical_source =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR source");
+		std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR source");
 	for variant in [
 		"Cast(Box<Expr>, DataType)",
 		"TryCast(Box<Expr>, DataType)",
@@ -287,7 +287,7 @@ pub(crate) fn adr024_scalar_arithmetic_guards_are_narrow() {
 		assert!(logical_source.contains(variant), "missing Expr::{variant}");
 	}
 
-	let execution_source = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution_source = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let binary_op = execution_source
 		.split("pub enum BoundBinaryOp")
@@ -316,8 +316,8 @@ pub(crate) fn adr024_scalar_arithmetic_guards_are_narrow() {
 	assert!(execution_source.contains("(Int32, Int64) | (Int64, Int32) | (Int64, Int64)"));
 	assert!(execution_source.contains("(Float32, Float32) => Some(Float32)"));
 
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	for operator in [
 		"BinaryOperator::Plus => Ok(Expr::Add",
 		"BinaryOperator::Minus => Ok(Expr::Sub",
@@ -344,7 +344,7 @@ pub(crate) fn adr024_scalar_arithmetic_guards_are_narrow() {
 		assert!(binder.contains(conversion), "missing cast {conversion}");
 	}
 
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read PBC source");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read PBC source");
 	assert!(pbc.contains("arithmetic, Cast, and TryCast are not PBC-eligible"));
 	assert!(!pbc.contains("OP_ADD"));
 	assert!(!pbc.contains("OP_SUB"));
@@ -362,8 +362,8 @@ pub(crate) fn adr024_scalar_arithmetic_guards_are_narrow() {
 
 #[test]
 pub(crate) fn adr025_sql_cast_lowers_via_planner() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let lower_expr = brace_blocks_after_marker(&planner, "fn lower_expr")
 		.into_iter()
 		.next()
@@ -417,8 +417,8 @@ pub(crate) fn adr025_sql_cast_lowers_via_planner() {
 
 #[test]
 pub(crate) fn adr025_order_by_cast_uses_hidden_sort_projection() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let tail = brace_blocks_after_marker(&planner, "fn apply_order_by_limit_tail")
 		.into_iter()
 		.next()
@@ -475,8 +475,8 @@ pub(crate) fn adr025_order_by_cast_uses_hidden_sort_projection() {
 
 #[test]
 pub(crate) fn adr025_sql_cast_target_type_normalization() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let target_normalizer = brace_blocks_after_marker(&planner, "fn lower_cast_target_type")
 		.into_iter()
 		.next()
@@ -619,7 +619,7 @@ pub(crate) fn adr025_cast_supports_numeric_primitive_lattice() {
 pub(crate) fn adr286_int_decimal_cast_is_internal_comparison_support_only() {
 	let exec = exec_source();
 	let binder = binder_root_source();
-	let arithmetic = std::fs::read_to_string(manifest_dir().join("src/binder/arithmetic.rs"))
+	let arithmetic = std::fs::read_to_string(toron_src("src/binder/arithmetic.rs"))
 		.expect("read arithmetic source");
 	let evaluate_cast = brace_blocks_after_marker(&exec, "fn evaluate_cast")
 		.into_iter()
@@ -659,8 +659,8 @@ pub(crate) fn adr025_cast_failure_returns_kernel_error_with_prefix() {
 
 #[test]
 pub(crate) fn adr026_cast_syntax_doublecolon_and_format_remain_rejected() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let lower_expr = brace_blocks_after_marker(&planner, "fn lower_expr")
 		.into_iter()
 		.next()
@@ -751,7 +751,7 @@ pub(crate) fn adr025_float_to_int_uses_exclusive_upper_bound() {
 #[test]
 pub(crate) fn adr026_try_cast_ir_surface_is_narrow() {
 	let logical_source =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR source");
+		std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR source");
 	assert!(logical_source.contains("TryCast(Box<Expr>, DataType)"));
 	let logical_pbc = brace_blocks_after_marker(&logical_source, "fn is_pbc_pushdown_eligible")
 		.into_iter()
@@ -761,7 +761,7 @@ pub(crate) fn adr026_try_cast_ir_surface_is_narrow() {
 	assert!(logical_pbc.contains("Self::TryCast(_, _)"));
 	assert!(logical_pbc.contains("false"));
 
-	let execution_source = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution_source = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	assert!(execution_source.contains("TryCast {"));
 	assert!(execution_source.contains("target: DataType"));
@@ -780,8 +780,8 @@ pub(crate) fn adr026_try_cast_ir_surface_is_narrow() {
 
 #[test]
 pub(crate) fn adr026_try_cast_lowers_via_planner() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let lower_expr = brace_blocks_after_marker(&planner, "fn lower_expr")
 		.into_iter()
 		.next()
@@ -925,7 +925,7 @@ pub(crate) fn adr026_try_cast_nulls_only_data_domain_failures() {
 
 #[test]
 pub(crate) fn adr026_try_cast_pbc_declines() {
-	let pbc = std::fs::read_to_string(manifest_dir().join("src/pbc.rs")).expect("read PBC source");
+	let pbc = std::fs::read_to_string(toron_src("src/pbc.rs")).expect("read PBC source");
 	assert!(pbc.contains("BoundExprNode::TryCast { .. }"));
 	assert!(pbc.contains("arithmetic, Cast, and TryCast are not PBC-eligible"));
 	assert!(!pbc.contains("OP_CAST"));
@@ -934,8 +934,8 @@ pub(crate) fn adr026_try_cast_pbc_declines() {
 
 #[test]
 pub(crate) fn adr026_try_cast_order_by_uses_hidden_sort_projection() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(!planner.contains("fn expr_contains_cast_family"));
 
 	let sort_gate = brace_blocks_after_marker(&planner, "fn sort_needs_hidden_projection")
@@ -957,8 +957,8 @@ pub(crate) fn adr026_try_cast_order_by_uses_hidden_sort_projection() {
 
 #[test]
 pub(crate) fn adr027_hidden_sort_projection_gate_is_generalized() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 
 	let gate = brace_blocks_after_marker(&planner, "fn sort_needs_hidden_projection")
 		.into_iter()
@@ -972,8 +972,8 @@ pub(crate) fn adr027_hidden_sort_projection_gate_is_generalized() {
 
 #[test]
 pub(crate) fn adr027_hidden_sort_key_refs_are_visible_outputs() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 
 	let validator = brace_blocks_after_marker(&planner, "fn validate_hidden_sort_key_refs")
 		.into_iter()
@@ -1005,8 +1005,8 @@ pub(crate) fn adr027_hidden_sort_key_refs_are_visible_outputs() {
 
 #[test]
 pub(crate) fn adr027_hidden_sort_projection_contract_is_pinned() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 
 	assert!(planner.contains("fn visible_output_names"));
 	assert!(planner.contains("fn has_duplicate_names"));
@@ -1027,8 +1027,8 @@ pub(crate) fn adr027_hidden_sort_projection_contract_is_pinned() {
 
 #[test]
 pub(crate) fn adr028_aggregate_arguments_accept_computed_expressions() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(!planner.contains("aggregate arguments must be simple column references"));
 	assert!(planner.contains("aggregate arguments must not contain aggregate calls"));
 	let validator = brace_blocks_after_marker(&planner, "fn validate_aggregate_argument")
@@ -1041,8 +1041,8 @@ pub(crate) fn adr028_aggregate_arguments_accept_computed_expressions() {
 
 #[test]
 pub(crate) fn adr028_aggregate_signature_uses_planner_private_visitors() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let signature = brace_blocks_after_marker(&planner, "struct GroupedAggregateSignature")
 		.into_iter()
 		.next()
@@ -1075,8 +1075,8 @@ pub(crate) fn adr028_aggregate_signature_uses_planner_private_visitors() {
 
 #[test]
 pub(crate) fn adr028_aggregate_signature_visitors_are_exhaustive() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let hash_body = brace_blocks_after_marker(&planner, "fn hash_expr_structural")
 		.into_iter()
 		.next()
@@ -1119,8 +1119,8 @@ pub(crate) fn adr028_aggregate_signature_visitors_are_exhaustive() {
 
 #[test]
 pub(crate) fn adr028_aggregate_signature_visitors_preserve_float_bits() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let hash_body = brace_blocks_after_marker(&planner, "fn hash_scalar_structural")
 		.into_iter()
 		.next()
@@ -1150,8 +1150,8 @@ pub(crate) fn adr028_aggregate_signature_visitors_preserve_float_bits() {
 
 #[test]
 pub(crate) fn adr028_data_type_structural_eq_is_reflexive() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let eq_body = brace_blocks_after_marker(&planner, "fn data_type_structural_eq")
 		.into_iter()
 		.next()
@@ -1180,8 +1180,8 @@ pub(crate) fn adr028_data_type_structural_eq_is_reflexive() {
 
 #[test]
 pub(crate) fn adr028_aggregate_signature_count_all_is_zero_arg() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let signature = brace_blocks_after_marker(&planner, "fn grouped_aggregate_signature")
 		.into_iter()
 		.next()
@@ -1199,8 +1199,8 @@ pub(crate) fn adr028_aggregate_signature_count_all_is_zero_arg() {
 
 #[test]
 pub(crate) fn adr028_nested_aggregate_rejects_at_sql_walk() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let walker = brace_blocks_after_marker(&planner, "fn reject_nested_aggregate")
 		.into_iter()
 		.next()
@@ -1226,15 +1226,15 @@ pub(crate) fn adr028_nested_aggregate_rejects_at_sql_walk() {
 
 #[test]
 pub(crate) fn adr028_aggregate_output_names_stay_kernel_names() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let output_names = brace_blocks_after_marker(&planner, "fn aggregate_output_name")
 		.into_iter()
 		.next()
 		.expect("aggregate output name")
 		.1;
 	assert!(!output_names.contains("format!"));
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/aggregate_kernel.rs"))
+	let catalog = std::fs::read_to_string(toron_src("src/aggregate_kernel.rs"))
 		.expect("read aggregate catalog source");
 	for name in [
 		"output_name: \"sum\"",
@@ -1263,7 +1263,7 @@ pub(crate) fn adr028_binder_executor_aggregate_args_preserved() {
 
 #[test]
 pub(crate) fn adr028_public_ir_remains_non_eq_non_hash() {
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source");
 	for type_name in ["AggregateFunction", "Expr", "ScalarValue"] {
 		let before_type = ir
 			.split(&format!("pub enum {type_name}"))
@@ -1296,8 +1296,8 @@ pub(crate) fn adr028_public_ir_remains_non_eq_non_hash() {
 
 #[test]
 pub(crate) fn adr019_min_max_aggregate_kernels_guards_are_narrow() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(planner.contains("\"MIN\" => self.lower_min_aggregate"));
 	assert!(planner.contains("\"MAX\" => self.lower_max_aggregate"));
 	assert!(planner.contains("MIN requires one argument"));
@@ -1307,7 +1307,7 @@ pub(crate) fn adr019_min_max_aggregate_kernels_guards_are_narrow() {
 	let binder = binder_source();
 	assert!(binder.contains("expects Int32, Int64, Float32, or Float64 input"));
 
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/aggregate_kernel.rs"))
+	let catalog = std::fs::read_to_string(toron_src("src/aggregate_kernel.rs"))
 		.expect("read aggregate catalog source");
 	assert!(catalog.contains("kind: StableAggregateKernel::Min"));
 	assert!(catalog.contains("kind: StableAggregateKernel::Max"));
@@ -1315,7 +1315,7 @@ pub(crate) fn adr019_min_max_aggregate_kernels_guards_are_narrow() {
 	assert!(catalog.contains("output_rule: AggregateOutputRule::SameAsInput"));
 
 	let aggregate_function_source =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source");
+		std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source");
 	let aggregate_function = aggregate_function_source
 		.split("pub enum AggregateFunction")
 		.nth(1)
@@ -1350,8 +1350,8 @@ pub(crate) fn adr019_min_max_aggregate_kernels_guards_are_narrow() {
 
 #[test]
 pub(crate) fn adr020_avg_aggregate_kernel_guards_are_narrow() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	assert!(planner.contains("\"AVG\" => self.lower_avg_aggregate"));
 	assert!(planner.contains("AVG requires one argument"));
 	assert!(planner.contains("unsupported aggregate function"));
@@ -1359,7 +1359,7 @@ pub(crate) fn adr020_avg_aggregate_kernel_guards_are_narrow() {
 	let binder = binder_source();
 	assert!(binder.contains("AVG expects numeric input"));
 
-	let catalog = std::fs::read_to_string(manifest_dir().join("src/aggregate_kernel.rs"))
+	let catalog = std::fs::read_to_string(toron_src("src/aggregate_kernel.rs"))
 		.expect("read aggregate catalog source");
 	assert!(catalog.contains("kind: StableAggregateKernel::Avg"));
 	assert!(catalog.contains("kind: StableAggregateKernel::Avg"));
@@ -1388,7 +1388,7 @@ pub(crate) fn adr020_avg_aggregate_kernel_guards_are_narrow() {
 
 #[test]
 pub(crate) fn adr070_update_logical_predicate_is_optional() {
-	let logical = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR");
 	let update = brace_blocks_after_marker(&logical, "Update {")
 		.into_iter()
 		.next()
@@ -1413,8 +1413,7 @@ pub(crate) fn adr070_planner_accepts_update_without_where() {
 
 #[test]
 pub(crate) fn adr070_planner_lowers_missing_update_selection_to_none() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let lower_update = brace_blocks_after_marker(&planner, "fn lower_update(&self")
 		.into_iter()
 		.next()
@@ -1502,7 +1501,7 @@ pub(crate) fn adr070_update_without_where_profile_hint_is_scan() {
 		.next()
 		.expect("bind_update_source_for_all_rows")
 		.1;
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR");
 
 	assert!(all_rows.contains("QueryProfileHint::Scan"));
 	assert!(!ir.contains("FullTable"));
@@ -1563,8 +1562,7 @@ pub(crate) fn adr070_update_without_where_preserves_pk_immutability() {
 
 #[test]
 pub(crate) fn adr070_update_returning_composes_with_no_where() {
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 	let update_test = std::fs::read_to_string(manifest_dir().join("tests/update_test.rs"))
 		.expect("read update tests");
 
@@ -1580,9 +1578,8 @@ pub(crate) fn adr070_update_returning_composes_with_no_where() {
 #[test]
 pub(crate) fn adr070_update_remains_coordinator_owned_source_bearing_write() {
 	let execution =
-		std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs")).expect("read exec IR");
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+		std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read exec IR");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 	let update = brace_blocks_after_marker(&execution, "Update {")
 		.into_iter()
 		.next()
@@ -1606,10 +1603,9 @@ pub(crate) fn adr070_update_remains_coordinator_owned_source_bearing_write() {
 
 #[test]
 pub(crate) fn adr070_update_remains_non_fragmentable_and_worker_rejected() {
-	let fragmenter = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
-		.expect("read fragmenter");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let fragmenter =
+		std::fs::read_to_string(toron_src("src/distributed/fragment.rs")).expect("read fragmenter");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let exec = exec_source();
 	let update_test = std::fs::read_to_string(manifest_dir().join("tests/update_test.rs"))
 		.expect("read update tests");
@@ -1624,8 +1620,7 @@ pub(crate) fn adr070_update_remains_non_fragmentable_and_worker_rejected() {
 
 #[test]
 pub(crate) fn adr070_delete_no_where_semantics_unchanged() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let lower_delete = brace_blocks_after_marker(&planner, "fn lower_delete")
 		.into_iter()
 		.next()
@@ -1644,12 +1639,10 @@ pub(crate) fn adr070_delete_no_where_semantics_unchanged() {
 #[test]
 pub(crate) fn adr070_no_transaction_lock_cas_retry_or_safety_knob() {
 	let binder = binder_source();
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 	let bind_update = brace_blocks_after_marker(&binder, "async fn bind_update")
 		.into_iter()
 		.next()
@@ -1759,7 +1752,7 @@ pub(crate) fn adr070_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr070_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	for forbidden in [
@@ -1815,17 +1808,12 @@ pub(crate) fn adr073_sqlparser_is_pinned_to_062() {
 
 #[test]
 pub(crate) fn adr073_sqlparser_ast_is_quarantined_to_sql_planner() {
-	let toron_manifest = manifest_dir();
 	// ADR 544 carves source-preserving lexical splitting beneath the planner. The
 	// directory is part of the same frontend quarantine, not a second consumer.
-	let mut offenders = source_lines(&toron_manifest.join("src"))
+	let mut offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(path, _, _)| {
-			let relative = path
-				.strip_prefix(toron_manifest.join("src"))
-				.unwrap_or(path);
-			relative != Path::new("sql_planner.rs")
-				&& !relative.starts_with(Path::new("sql_planner"))
+			!toron_is(path, "src/sql_planner.rs") && !toron_is_under(path, "src/sql_planner")
 		})
 		.filter(|(_, _, line)| line.contains("sqlparser"))
 		.collect::<Vec<_>>();
@@ -1851,10 +1839,10 @@ pub(crate) fn adr073_sqlparser_ast_is_quarantined_to_sql_planner() {
 #[test]
 pub(crate) fn adr073_no_wendelon_wire_storage_or_ir_leakage() {
 	for path in with_storage_adapter([
-		manifest_dir().join("src/ir.rs"),
-		manifest_dir().join("src/ir/execution.rs"),
+		toron_src("src/ir.rs"),
+		toron_src("src/ir/execution.rs"),
 		manifest_dir().join("../toron-client/src/protocol.rs"),
-		manifest_dir().join("src/storage.rs"),
+		toron_src("src/storage.rs"),
 	]) {
 		let source = std::fs::read_to_string(&path).expect("read source");
 		assert!(
@@ -1867,8 +1855,7 @@ pub(crate) fn adr073_no_wendelon_wire_storage_or_ir_leakage() {
 
 #[test]
 pub(crate) fn adr073_lowered_external_ast_structs_do_not_use_rest_patterns() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 
 	for marker in [
 		"fn lower_update(&self",
@@ -1894,8 +1881,7 @@ pub(crate) fn adr073_lowered_external_ast_structs_do_not_use_rest_patterns() {
 
 #[test]
 pub(crate) fn adr073_semantic_wildcard_arms_only_reject() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let lower_limit = brace_blocks_after_marker(&planner, "fn lower_limit_clause")
 		.into_iter()
 		.next()
@@ -1923,8 +1909,7 @@ pub(crate) fn adr073_semantic_wildcard_arms_only_reject() {
 
 #[test]
 pub(crate) fn adr073_query_limit_clause_preserves_ordered_limit_offset_else_rejects() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let lower_limit = brace_blocks_after_marker(&planner, "fn lower_limit_clause")
 		.into_iter()
 		.next()
@@ -1970,8 +1955,7 @@ pub(crate) fn adr073_query_limit_clause_preserves_ordered_limit_offset_else_reje
 
 #[test]
 pub(crate) fn adr073_insert_values_source_rejects_query_decorations() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let lower_insert = brace_blocks_after_marker(&planner, "fn lower_insert(")
 		.into_iter()
 		.next()
@@ -2005,8 +1989,7 @@ pub(crate) fn adr073_insert_values_source_rejects_query_decorations() {
 
 #[test]
 pub(crate) fn adr073_new_062_select_item_and_expr_variants_are_explicitly_rejected() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 
 	for marker in [
 		"ObjectNamePart",
@@ -2031,8 +2014,7 @@ pub(crate) fn adr073_new_062_select_item_and_expr_variants_are_explicitly_reject
 
 #[test]
 pub(crate) fn adr073_no_new_sql_capability_surface() {
-	let planner =
-		std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs")).expect("read planner");
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
 	let plan_body = brace_blocks_after_marker(&planner, "pub fn plan")
 		.into_iter()
 		.next()
@@ -2128,8 +2110,8 @@ pub(crate) fn adr073_prior_028_029_030_034_036_exhaustive_destructure_guards_pas
 
 #[test]
 pub(crate) fn adr115_derived_query_tail_fence_lifted_only() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let derived = adr115_source_block(&planner, "fn validate_derived_query_shape");
 	let exists = adr115_source_block(&planner, "fn validate_exists_query_shape");
 	let derived_select = adr115_source_block(&planner, "fn validate_derived_select_shape");
@@ -2159,8 +2141,8 @@ pub(crate) fn adr115_derived_query_tail_fence_lifted_only() {
 
 #[test]
 pub(crate) fn adr115_derived_lowering_does_not_delegate_to_lower_query() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let derived = adr115_source_block(&planner, "fn lower_derived_table");
 
 	for required in [
@@ -2180,12 +2162,12 @@ pub(crate) fn adr115_derived_lowering_does_not_delegate_to_lower_query() {
 
 #[test]
 pub(crate) fn adr115_sort_reuses_existing_ir_and_executor() {
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source");
-	let execution_ir = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source");
+	let execution_ir = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let exec = exec_source();
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 
 	assert!(ir.contains("Sort {\n\t\tinput: Box<LogicalPlan>"));
 	assert!(execution_ir.contains("Sort {\n\t\tinput: Box<ExecutionPlan>"));
@@ -2198,10 +2180,9 @@ pub(crate) fn adr115_sort_reuses_existing_ir_and_executor() {
 
 #[test]
 pub(crate) fn adr115_sort_builders_use_single_partition_exchange() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
-	let rune = std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read Rune source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
+	let rune = std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read Rune source");
 	let tail = adr115_source_block(&planner, "fn apply_order_by_limit_tail");
 	let rune_sort = adr115_source_block(&rune, "pub fn sort");
 
@@ -2215,7 +2196,7 @@ pub(crate) fn adr115_sort_builders_use_single_partition_exchange() {
 
 #[test]
 pub(crate) fn adr115_global_sort_barrier_is_a_named_primitive() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let recursive_split = adr115_source_block(&fragment, "fn fragment_execution_plan");
 	let barrier_stage = adr115_source_block(&fragment, "fn global_sort_barrier_stage");
@@ -2231,7 +2212,7 @@ pub(crate) fn adr115_global_sort_barrier_is_a_named_primitive() {
 
 #[test]
 pub(crate) fn adr117_multiple_global_sorts_split_recursively() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let sort_tests = std::fs::read_to_string(manifest_dir().join("tests/sort_ordering_test.rs"))
 		.expect("read sort tests");
@@ -2246,8 +2227,7 @@ pub(crate) fn adr117_multiple_global_sorts_split_recursively() {
 	assert!(!fragment.contains("multiple global sort barriers are not supported in V1"));
 	assert!(!fragment.contains("FragmentError::MultipleGlobalSortBarriers"));
 	// FragmentError is defined in error.rs.
-	let error =
-		std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error source");
+	let error = std::fs::read_to_string(toron_src("src/error.rs")).expect("read error source");
 	assert!(!error.contains("multiple global sort barriers are not supported in V1"));
 	assert!(!error.contains("MultipleGlobalSortBarriers"));
 	assert!(recursive_split.contains("if let Some(barrier) = global_sort_barrier(&plan)"));
@@ -2265,7 +2245,7 @@ pub(crate) fn adr117_multiple_global_sorts_split_recursively() {
 
 #[test]
 pub(crate) fn adr117_terminal_output_is_explicit() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let terminal_output = adr115_source_block(&fragment, "enum FragmentTerminalOutput");
 	let wrap_plan = adr115_source_block(&fragment, "fn wrap_plan");
@@ -2282,7 +2262,7 @@ pub(crate) fn adr117_terminal_output_is_explicit() {
 
 #[test]
 pub(crate) fn adr117_fragment_ids_are_allocated_not_fixed() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let production = fragment
 		.split("#[cfg(test)]")
@@ -2300,7 +2280,7 @@ pub(crate) fn adr117_fragment_ids_are_allocated_not_fixed() {
 
 #[test]
 pub(crate) fn adr117_no_barrier_inside_join_inputs() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let join_fragment = adr115_source_block(&fragment, "fn fragment_hash_join_plan");
 
@@ -2314,7 +2294,7 @@ pub(crate) fn adr117_no_barrier_inside_join_inputs() {
 
 #[test]
 pub(crate) fn adr117_take_is_not_a_sort_barrier() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragmenter source");
 	let barrier = adr115_source_block(&fragment, "fn global_sort_barrier");
 	let count = adr115_source_block(&fragment, "fn global_sort_barrier_count");
@@ -2334,7 +2314,7 @@ pub(crate) fn adr115_no_merge_sort_or_topk_pushdown() {
 		"src/storage.rs",
 	]) {
 		let source =
-			std::fs::read_to_string(manifest_dir().join(path)).unwrap_or_else(|_| panic!("{path}"));
+			std::fs::read_to_string(toron_crate_path(path)).unwrap_or_else(|_| panic!("{path}"));
 		let source = source.replace("column_group_top_k", "");
 		assert!(!source.contains("merge_sort"), "{path} added merge sort");
 		assert!(!source.contains("topk"), "{path} added top-k pushdown");
@@ -2344,14 +2324,13 @@ pub(crate) fn adr115_no_merge_sort_or_topk_pushdown() {
 
 #[test]
 pub(crate) fn adr116_unordered_limit_is_take_not_sort() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
-	let rune = std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read Rune source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
+	let rune = std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read Rune source");
 	let tests = std::fs::read_to_string(manifest_dir().join("tests/sort_ordering_test.rs"))
 		.expect("read sort tests");
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source");
-	let execution_ir = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source");
+	let execution_ir = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let binder = binder_source();
 

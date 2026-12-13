@@ -50,12 +50,7 @@ pub(crate) fn adr176_binder_source_concatenates_submodules() {
 	];
 	let actual = binder_source_files()
 		.into_iter()
-		.map(|path| {
-			path.strip_prefix(&manifest)
-				.expect("binder source file under manifest")
-				.to_string_lossy()
-				.replace('\\', "/")
-		})
+		.map(|path| toron_owner(&path).1.to_string_lossy().replace('\\', "/"))
 		.collect::<Vec<_>>();
 
 	assert_eq!(actual, expected);
@@ -113,9 +108,9 @@ pub(crate) fn adr176_no_scattered_binder_file_reads() {
 #[test]
 pub(crate) fn adr556_statement_clock_capture_is_centralized() {
 	let binder = binder_root_source();
-	let exec = std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read exec");
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("read exec");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	assert_eq!(
 		exec.matches("SystemTime::now()").count(),
@@ -155,9 +150,8 @@ pub(crate) fn adr176_binder_root_excludes_carved_clusters() {
 
 #[test]
 pub(crate) fn adr176_test_module_is_extracted() {
-	let manifest = manifest_dir();
 	let root = binder_root_source();
-	let tests_path = manifest.join("src/binder/tests.rs");
+	let tests_path = toron_src("src/binder/tests.rs");
 
 	assert!(tests_path.exists(), "binder/tests.rs must exist");
 	assert!(root.contains("#[cfg(test)]\npub(crate) mod tests;"));
@@ -169,11 +163,10 @@ pub(crate) fn adr176_test_module_is_extracted() {
 
 #[test]
 pub(crate) fn adr176_semantic_modules_exist() {
-	let manifest = manifest_dir();
 	let root = binder_root_source();
 
 	for module in BINDER_MODULES {
-		let path = manifest.join(format!("src/binder/{module}.rs"));
+		let path = toron_src(&format!("src/binder/{module}.rs"));
 		assert!(path.exists(), "missing binder semantic module {module}");
 		assert!(
 			root.contains(&format!("mod {module};")),

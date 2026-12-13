@@ -12,8 +12,7 @@ use super::{
 #[test]
 pub(crate) fn adr029_catalog_create_table_returns_binding() {
 	let catalog = toron_catalog_source();
-	let error =
-		std::fs::read_to_string(manifest_dir().join("src/error.rs")).expect("read error source");
+	let error = std::fs::read_to_string(toron_src("src/error.rs")).expect("read error source");
 
 	assert!(catalog.contains("async fn create_table("));
 	assert!(catalog.contains(") -> Result<TableBinding, CatalogError>;"));
@@ -30,7 +29,7 @@ pub(crate) fn adr029_mock_catalog_is_interior_mutable() {
 
 	assert!(catalog.contains("inner: Arc<RwLock<MockCatalogInner>>"));
 	// ADR 0766: MockCatalogInner lives in adapter_access.rs; wendelon_catalog.rs has its own next_table_id.
-	let access = std::fs::read_to_string(manifest_dir().join("src/adapter_access.rs"))
+	let access = std::fs::read_to_string(toron_src("src/adapter_access.rs"))
 		.expect("read adapter access source");
 	assert!(access.contains("next_table_id: u64"));
 	assert!(catalog.contains("self.inner.write()"));
@@ -111,7 +110,6 @@ pub(crate) fn adr030_catalog_has_no_insert_method() {
 
 #[test]
 pub(crate) fn adr030_coordinator_insert_uses_wendelon_client_wrapper() {
-	let manifest_dir = manifest_dir();
 	let storage = toron_storage_source();
 	let write_impl =
 		brace_blocks_after_marker(&storage, "impl StorageWrite for WendelonStorageWrite")
@@ -123,7 +121,7 @@ pub(crate) fn adr030_coordinator_insert_uses_wendelon_client_wrapper() {
 	assert!(write_impl.contains("self\n\t\t\t.client\n\t\t\t.table_write("));
 	assert!(write_impl.contains("wendelon_client::WriteOptions"));
 	assert!(!storage.contains("TableWriteRequest {"));
-	for (path, line, text) in source_lines(&manifest_dir.join("src")) {
+	for (path, line, text) in toron_source_lines("src") {
 		assert!(
 			!text.contains("TableWriteRequest {"),
 			"ADR 030 D8: Toron must not construct low-level TableWriteRequest at {}:{}: {}",
@@ -245,7 +243,7 @@ pub(crate) fn adr034_catalog_trait_grows_by_exactly_one_method() {
 #[test]
 pub(crate) fn adr037_ctas_reads_source_before_catalog_create() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let shared = brace_blocks_after_marker(&coordinator, "async fn execute_write_plan_with_source")
 		.into_iter()
 		.next()
@@ -333,7 +331,7 @@ pub(crate) fn adr038_in_memory_storage_admin_removes_table_entry() {
 #[test]
 pub(crate) fn adr038_drop_table_storage_first_catalog_second() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let helper = brace_blocks_after_marker(
 		&coordinator,
 		"async fn drop_existing_table_with_storage_admin",
@@ -383,7 +381,7 @@ pub(crate) fn adr038_wendelon_create_uses_uuid_object_id_not_fingerprint() {
 #[test]
 pub(crate) fn adr038_drop_route_uses_storage_admin_sink_when_configured() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 
 	assert!(coordinator.contains("admin: Arc<dyn StorageAdmin>"));
 	assert!(coordinator.contains("self.admin.as_ref()"));
@@ -482,11 +480,10 @@ pub(crate) fn adr061_catalog_create_exposes_created_outcome() {
 
 #[test]
 pub(crate) fn adr061_no_wendelon_wire_worker_or_sql_protocol_change() {
-	let wire = std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire");
+	let wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire");
 	let sql_wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let wendelon_sources = source_files(&wendelon_manifest_dir().join("src"))
 		.into_iter()
 		.map(|path| std::fs::read_to_string(path).expect("read Wendelon source"))
@@ -524,7 +521,7 @@ pub(crate) fn adr062_wendelon_catalog_maps_primary_key_descriptor() {
 
 #[test]
 pub(crate) fn adr063_logical_update_has_no_wendelon_identity_types() {
-	let logical = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR");
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR");
 	let update = brace_blocks_after_marker(&logical, "Update {")
 		.into_iter()
 		.next()
@@ -572,7 +569,7 @@ pub(crate) fn adr063_no_wendelon_wire_storage_or_descriptor_change() {
 #[test]
 pub(crate) fn adr038_strict_admin_sink_default_is_unsupported_storage_admin() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 
 	assert!(coordinator.contains("UnsupportedStorageAdmin"));
 	assert!(coordinator.contains("Arc::new(UnsupportedStorageAdmin)"));
@@ -622,7 +619,7 @@ pub(crate) fn adr038_no_separate_catalog_cache_after_admin() {
 #[test]
 pub(crate) fn adr038_catalog_drop_table_only_called_from_routing_helper() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let helper = brace_blocks_after_marker(
 		&coordinator,
 		"async fn drop_existing_table_with_storage_admin",
@@ -664,11 +661,11 @@ pub(crate) fn adr035_wendelon_projection_change_is_privileged() {
 
 #[test]
 pub(crate) fn adr0094_materialization_chaining_keeps_one_byte_authority_and_ordered_seams() {
-	let write = std::fs::read_to_string(manifest_dir().join("src/coordinator/write.rs"))
+	let write = std::fs::read_to_string(toron_src("src/coordinator/write.rs"))
 		.expect("read write coordinator");
 	let production_write = write.split("#[cfg(test)]").next().unwrap();
 	assert!(
-		!std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
+		!std::fs::read_to_string(toron_src("src/coordinator.rs"))
 			.unwrap()
 			.contains("MAX_SECTION_BYTES")
 	);
@@ -682,8 +679,8 @@ pub(crate) fn adr0094_materialization_chaining_keeps_one_byte_authority_and_orde
 		"the materialization planner must size through Wendelon's real encoder"
 	);
 
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let execute =
 		brace_blocks_after_marker(&coordinator, "async fn execute_write_plan_with_source")
 			.into_iter()

@@ -1,13 +1,11 @@
-use super::super::support::manifest_dir;
+use super::super::support::toron_src;
 
 #[test]
 pub(crate) fn adr543_receipt_and_lease_bounds_are_pinned_and_share_worker_loss_policy() {
-	let lifecycle =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/namespace_lifecycle.rs"))
-			.expect("read namespace lifecycle");
-	let workers =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/worker_registry.rs"))
-			.expect("read worker registry");
+	let lifecycle = std::fs::read_to_string(toron_src("src/distributed/namespace_lifecycle.rs"))
+		.expect("read namespace lifecycle");
+	let workers = std::fs::read_to_string(toron_src("src/distributed/worker_registry.rs"))
+		.expect("read worker registry");
 
 	for required in [
 		"DEFAULT_RECEIPT_CAPACITY: usize = 4_096",
@@ -27,9 +25,8 @@ pub(crate) fn adr543_receipt_and_lease_bounds_are_pinned_and_share_worker_loss_p
 
 #[test]
 pub(crate) fn adr543_worker_protocol_carries_query_lease_and_retirement_as_typed_exchanges() {
-	let wire = std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	for required in [
 		"QueryLease,",
@@ -60,10 +57,9 @@ pub(crate) fn adr543_worker_protocol_carries_query_lease_and_retirement_as_typed
 
 #[test]
 pub(crate) fn adr543_namespace_creation_is_positive_lease_gated_and_receipt_evidence_based() {
-	let lifecycle =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/namespace_lifecycle.rs"))
-			.expect("read namespace lifecycle");
-	let store = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let lifecycle = std::fs::read_to_string(toron_src("src/distributed/namespace_lifecycle.rs"))
+		.expect("read namespace lifecycle");
+	let store = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
 
 	assert!(lifecycle.contains("pub fn authorize_write"));
@@ -77,11 +73,10 @@ pub(crate) fn adr543_namespace_creation_is_positive_lease_gated_and_receipt_evid
 
 #[test]
 pub(crate) fn adr543_coordinator_owns_growing_census_query_renewal_and_terminal_retirement() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	for required in [
 		"pub fn remote_workers",
@@ -117,9 +112,9 @@ pub(crate) fn adr543_coordinator_owns_growing_census_query_renewal_and_terminal_
 
 #[test]
 pub(crate) fn adr543_cleanup_debt_restart_sweep_and_every_retained_surface_are_observable() {
-	let store = std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
+	let store = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
 		.expect("read partition store");
-	let metrics = std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
+	let metrics = std::fs::read_to_string(toron_src("src/network/observability.rs"))
 		.expect("read observability");
 
 	assert!(!store.contains("let _ = std::fs::remove_file"));
@@ -155,10 +150,8 @@ pub(crate) fn adr543_cleanup_debt_restart_sweep_and_every_retained_surface_are_o
 
 #[test]
 pub(crate) fn adr543_production_worker_uses_managed_store_and_periodic_abandonment_reaper() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(daemon.contains("InMemoryPartitionStore::managed("));
 	assert!(daemon.contains("attach_shuffle_lifecycle"));

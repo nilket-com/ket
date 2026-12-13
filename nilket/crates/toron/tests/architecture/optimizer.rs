@@ -1,30 +1,27 @@
 use super::support::*;
 
 fn ir_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR source")
+	std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR source")
 }
 
 fn execution_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
-		.expect("read execution IR source")
+	std::fs::read_to_string(toron_src("src/ir/execution.rs")).expect("read execution IR source")
 }
 
 fn planner_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source")
+	std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source")
 }
 
 fn rune_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read Rune engine source")
+	std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read Rune engine source")
 }
 
 fn exec_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read executor source")
+	std::fs::read_to_string(toron_src("src/exec.rs")).expect("read executor source")
 }
 
 fn lib_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read lib source")
+	std::fs::read_to_string(toron_src_owned(Owner::Toron, "src/lib.rs")).expect("read lib source")
 }
 
 fn catalog_source() -> String {
@@ -32,16 +29,15 @@ fn catalog_source() -> String {
 }
 
 fn config_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config source")
+	std::fs::read_to_string(toron_src("src/config.rs")).expect("read config source")
 }
 
 fn coordinator_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source")
+	std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source")
 }
 
 fn daemon_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source")
+	std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source")
 }
 
 fn source_block(source: &str, marker: &str) -> String {
@@ -140,8 +136,8 @@ pub(crate) fn adr132_broadcast_inferred_receipt_carries_rejected_side_bytes() {
 #[test]
 pub(crate) fn adr132_no_config_or_public_explain_surface() {
 	let manifest_dir = manifest_dir();
-	let binder_root = manifest_dir.join("src").join("binder.rs");
-	let binder_dir = manifest_dir.join("src/binder");
+	let binder_root = toron_src("src/binder.rs");
+	let binder_dir = toron_src("src/binder");
 	let binder = binder_source();
 	let planner_config = source_block(&binder, "pub struct PlannerConfig");
 
@@ -149,7 +145,7 @@ pub(crate) fn adr132_no_config_or_public_explain_surface() {
 	assert!(!planner_config.contains("rejected_side_bytes"));
 	assert!(!planner_config.contains("right_build_materially_smaller"));
 
-	let mut offenders = source_lines(&manifest_dir.join("src"))
+	let mut offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(path, _, line)| {
 			path != &binder_root
@@ -159,14 +155,16 @@ pub(crate) fn adr132_no_config_or_public_explain_surface() {
 					|| line.contains("right_build_materially_smaller"))
 		})
 		.collect::<Vec<_>>();
-	offenders.extend(source_lines(&manifest_dir.join("src")).into_iter().filter(
-		|(path, _, line)| {
-			path != &binder_root
-				&& !path.starts_with(&binder_dir)
-				&& line.contains("EXPLAIN")
-				&& line.contains("rejected_side_bytes")
-		},
-	));
+	offenders.extend(
+		toron_source_lines("src")
+			.into_iter()
+			.filter(|(path, _, line)| {
+				path != &binder_root
+					&& !path.starts_with(&binder_dir)
+					&& line.contains("EXPLAIN")
+					&& line.contains("rejected_side_bytes")
+			}),
+	);
 	assert!(
 		offenders.is_empty(),
 		"ADR132 receipt/config leaked into public source surface:\n{}",
@@ -183,13 +181,13 @@ pub(crate) fn adr132_no_executor_fragmenter_scheduler_wire_or_wendelon_change() 
 		"rejected_side_bytes",
 	];
 	let mut offenders = Vec::new();
-	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
-		manifest_dir.join("../toron-client/src/protocol.rs"),
-	] {
+	for path in toron_src_paths(&[
+		"src/exec.rs",
+		"src/distributed",
+		"src/server",
+		"src/wire.rs",
+		"../toron-client/src/protocol.rs",
+	]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -222,8 +220,8 @@ pub(crate) fn adr132_no_executor_fragmenter_scheduler_wire_or_wendelon_change() 
 #[test]
 pub(crate) fn adr133_optimizer_trace_is_binder_local() {
 	let manifest_dir = manifest_dir();
-	let binder_root = manifest_dir.join("src").join("binder.rs");
-	let binder_dir = manifest_dir.join("src/binder");
+	let binder_root = toron_src("src/binder.rs");
+	let binder_dir = toron_src("src/binder");
 	let binder = binder_source();
 	let bind_scoped_join = source_block(&binder, "fn bind_scoped_join");
 
@@ -234,7 +232,7 @@ pub(crate) fn adr133_optimizer_trace_is_binder_local() {
 	assert!(bind_scoped_join.contains("target: JoinTraceTarget { join_index }"));
 	assert!(bind_scoped_join.contains("reason: decision.reason"));
 	let markers = ["OptimizerTrace", "DecisionReceipt", "JoinTraceTarget"];
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(path, _, line)| {
 			path != &binder_root
@@ -311,12 +309,12 @@ pub(crate) fn adr133_no_trace_on_execution_plan_or_wire() {
 		"JoinPhysicalPlacement",
 	];
 	let mut offenders = Vec::new();
-	for path in [
-		manifest_dir.join("src/ir/execution.rs"),
-		manifest_dir.join("src/wire.rs"),
-		manifest_dir.join("../toron-client/src/protocol.rs"),
-		manifest_dir.join("src/distributed"),
-	] {
+	for path in toron_src_paths(&[
+		"src/ir/execution.rs",
+		"src/wire.rs",
+		"../toron-client/src/protocol.rs",
+		"src/distributed",
+	]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -593,7 +591,7 @@ pub(crate) fn adr134_reason_types_stay_crate_private_and_off_wire() {
 
 	let mut offenders = Vec::new();
 	for path in [
-		manifest_dir.join("src/wire.rs"),
+		toron_src("src/wire.rs"),
 		manifest_dir.join("../toron-client/src/protocol.rs"),
 	] {
 		let source = std::fs::read_to_string(&path).expect("read wire source");
@@ -640,13 +638,13 @@ pub(crate) fn adr133_no_executor_fragmenter_scheduler_or_wendelon_change() {
 		"JoinPhysicalPlacement",
 	];
 	let mut offenders = Vec::new();
-	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
-		manifest_dir.join("../toron-client/src/protocol.rs"),
-	] {
+	for path in toron_src_paths(&[
+		"src/exec.rs",
+		"src/distributed",
+		"src/server",
+		"src/wire.rs",
+		"../toron-client/src/protocol.rs",
+	]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -897,13 +895,13 @@ pub(crate) fn adr137_no_substrate_or_wire_change() {
 		"filter_includes_primary_key_row_cap",
 	];
 	let mut offenders = Vec::new();
-	for path in [
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
-		manifest_dir.join("../toron-client/src/protocol.rs"),
-	] {
+	for path in toron_src_paths(&[
+		"src/exec.rs",
+		"src/distributed",
+		"src/server",
+		"src/wire.rs",
+		"../toron-client/src/protocol.rs",
+	]) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -994,9 +992,8 @@ pub(crate) fn adr138_estimate_over_counts_encoded_payload_unit() {
 	let per_row = source_block(&binder, "fn per_row_estimate_bytes");
 
 	// ADR 0760: the test that injects the real IPC encoder lives with the adapter.
-	let adapter_tests =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator/binder_tests.rs"))
-			.expect("read the binder adapter tests");
+	let adapter_tests = std::fs::read_to_string(toron_src("src/coordinator/binder_tests.rs"))
+		.expect("read the binder adapter tests");
 	let adapter_test = source_block(
 		&adapter_tests,
 		"fn estimated_size_over_counts_encoded_payload",
@@ -1091,15 +1088,15 @@ pub(crate) fn adr138_no_substrate_or_wire_change() {
 		"RECORD_BATCH_IPC_FRAMING_OVERHEAD_BYTES",
 	];
 	let mut offenders = Vec::new();
-	for path in with_wendelon_adapters([
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/distributed"),
-		manifest_dir.join("src/server"),
-		manifest_dir.join("src/wire.rs"),
-		manifest_dir.join("../toron-client/src/protocol.rs"),
-		manifest_dir.join("src/catalog.rs"),
-		manifest_dir.join("src/config.rs"),
-	]) {
+	for path in with_wendelon_adapters(toron_src_paths(&[
+		"src/exec.rs",
+		"src/distributed",
+		"src/server",
+		"src/wire.rs",
+		"../toron-client/src/protocol.rs",
+		"src/catalog.rs",
+		"src/config.rs",
+	])) {
 		if path.is_dir() {
 			offenders.extend(
 				source_lines(&path)
@@ -1194,7 +1191,7 @@ pub(crate) fn adr139_direct_broadcast_pin_is_terminal() {
 
 #[test]
 pub(crate) fn adr139_broadcast_replication_not_marked_retryable() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
+	let budget = std::fs::read_to_string(toron_src("src/distributed/budget.rs"))
 		.expect("read budget source");
 	let retryable = source_block(&budget, "pub const fn retryable");
 
@@ -1236,7 +1233,7 @@ pub(crate) fn adr139_replay_trigger_classifies_scheduler_error_before_query_erro
 #[test]
 pub(crate) fn adr139_replay_owned_by_coordinator_not_scheduler() {
 	let coordinator = coordinator_source();
-	let scheduler = std::fs::read_to_string(manifest_dir().join("src/distributed/scheduler.rs"))
+	let scheduler = std::fs::read_to_string(toron_src("src/distributed/scheduler.rs"))
 		.expect("read scheduler source");
 
 	assert!(coordinator.contains("retried_broadcast_replay"));
@@ -1341,7 +1338,7 @@ pub(crate) fn adr139_shuffle_bytes_not_a_replay_trigger() {
 
 #[test]
 pub(crate) fn adr139_fragment_namespace_offsets_stage_and_exchange_ids() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragment source");
 	let config = source_block(&fragment, "pub struct FragmentPlanConfig");
 	let allocator_new = source_block(&fragment, "fn new(id_namespace: u32)");
@@ -1359,7 +1356,7 @@ pub(crate) fn adr139_fragment_namespace_offsets_stage_and_exchange_ids() {
 
 #[test]
 pub(crate) fn adr139_attempt_id_not_used_as_replay_namespace() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragment source");
 	let coordinator = coordinator_source();
 	let allocator_new = source_block(&fragment, "fn new(id_namespace: u32)");
@@ -1372,9 +1369,8 @@ pub(crate) fn adr139_attempt_id_not_used_as_replay_namespace() {
 
 #[test]
 pub(crate) fn adr139_partition_payload_size_unit_unchanged() {
-	let partition_store =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/partition_store.rs"))
-			.expect("read partition store source");
+	let partition_store = std::fs::read_to_string(toron_src("src/distributed/partition_store.rs"))
+		.expect("read partition store source");
 	let payload_size = source_block(&partition_store, "pub fn size_bytes");
 
 	assert!(payload_size.contains("ByteCount::from_usize(self.bytes.len())"));
@@ -1438,7 +1434,7 @@ pub(crate) fn adr140_optimizer_receipt_target_uses_join_replay_id() {
 
 #[test]
 pub(crate) fn adr140_fragment_rewrites_preserve_join_replay_metadata() {
-	let fragment = std::fs::read_to_string(manifest_dir().join("src/distributed/fragment.rs"))
+	let fragment = std::fs::read_to_string(toron_src("src/distributed/fragment.rs"))
 		.expect("read fragment source");
 	let join_boundary = source_block(&fragment, "struct JoinBoundary");
 	let hash_fragment = source_block(&fragment, "fn fragment_hash_join_plan");
@@ -1527,8 +1523,7 @@ pub(crate) fn adr140_preserves_139_fences() {
 pub(crate) fn adr140_no_failure_wire_or_shufflebytes_scope_change() {
 	let coordinator = coordinator_source();
 	let trigger = source_block(&coordinator, "fn broadcast_cap_replay_trigger");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let task = task_source_with_telemetry();
 
 	assert!(trigger.contains("BudgetDimension::BroadcastReplication"));
@@ -2125,7 +2120,7 @@ pub(crate) fn adr143_sql_join_filter_pushdown_is_planner_lowering_only() {
 		"join_operator_kind_for_filter_pushdown",
 		"all_inner_join_chain",
 	];
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(path, _, line)| {
 			path.file_name().and_then(|name| name.to_str()) != Some("sql_planner.rs")
@@ -2303,9 +2298,9 @@ pub(crate) fn adr145_no_wendelon_executor_storage_or_chooser_change() {
 	let mut offenders = Vec::new();
 
 	for path in with_storage_adapter([
-		manifest_dir.join("src/exec.rs"),
-		manifest_dir.join("src/coordinator.rs"),
-		manifest_dir.join("src/storage.rs"),
+		toron_src("src/exec.rs"),
+		toron_src("src/coordinator.rs"),
+		toron_src("src/storage.rs"),
 	]) {
 		let source = std::fs::read_to_string(&path).expect("read Toron source");
 		offenders.extend(

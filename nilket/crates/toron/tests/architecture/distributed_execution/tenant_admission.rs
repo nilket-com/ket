@@ -12,9 +12,8 @@ use super::{
 
 #[test]
 pub(crate) fn adr049_sql_tenant_source_is_authenticated_peer_identity() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source");
-	let tls = std::fs::read_to_string(manifest_dir().join("src/network/tls.rs")).expect("read TLS");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source");
+	let tls = std::fs::read_to_string(toron_src("src/network/tls.rs")).expect("read TLS");
 
 	assert!(daemon.contains("SqlTenantSource::AuthenticatedPeer"));
 	assert!(daemon.contains("tenant_source.resolve(&connection)"));
@@ -26,8 +25,7 @@ pub(crate) fn adr049_sql_tenant_source_is_authenticated_peer_identity() {
 
 #[test]
 pub(crate) fn adr049_loopback_sql_retains_config_tenant_fallback() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source");
 
 	assert!(daemon.contains("SqlTenantSource::LoopbackConfig(config.node.tenant_id)"));
 	assert!(daemon.contains("QuicEndpoint::bind_loopback(sql_config.listener_bind)"));
@@ -35,8 +33,7 @@ pub(crate) fn adr049_loopback_sql_retains_config_tenant_fallback() {
 
 #[test]
 pub(crate) fn adr049_remote_sql_never_falls_back_to_config_tenant() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source");
 	let resolve = brace_blocks_after_marker(&daemon, "fn resolve(&self, connection")
 		.into_iter()
 		.next()
@@ -113,8 +110,7 @@ pub(crate) fn adr049_sql_listener_still_rejects_sibling_daemon_identity() {
 
 #[test]
 pub(crate) fn adr049_quic_peer_identity_extracted_before_sql_frame_read() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source");
 	let loop_body = brace_blocks_after_marker(&daemon, "async fn run_sql_accept_loop")
 		.into_iter()
 		.next()
@@ -133,7 +129,7 @@ pub(crate) fn adr049_quic_peer_identity_extracted_before_sql_frame_read() {
 
 #[test]
 pub(crate) fn adr049_peer_kind_client_carries_tenant_id() {
-	let tls = std::fs::read_to_string(manifest_dir().join("src/network/tls.rs")).expect("read TLS");
+	let tls = std::fs::read_to_string(toron_src("src/network/tls.rs")).expect("read TLS");
 	let peer_kind = brace_blocks_after_marker(&tls, "pub enum PeerKind")
 		.into_iter()
 		.next()
@@ -147,8 +143,8 @@ pub(crate) fn adr049_peer_kind_client_carries_tenant_id() {
 
 #[test]
 pub(crate) fn adr049_coordinator_scopes_catalog_before_binding() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let body = brace_blocks_after_marker(&coordinator, "async fn execute_query_with_admission")
 		.into_iter()
 		.next()
@@ -210,11 +206,10 @@ pub(crate) fn adr049_storage_descriptor_lookup_uses_request_tenant() {
 
 #[test]
 pub(crate) fn adr049_task_context_and_storage_requests_preserve_tenant() {
-	let context = std::fs::read_to_string(manifest_dir().join("src/distributed/context.rs"))
+	let context = std::fs::read_to_string(toron_src("src/distributed/context.rs"))
 		.expect("read task context");
-	let exec = std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read exec");
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let exec = std::fs::read_to_string(toron_src("src/exec.rs")).expect("read exec");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 
 	assert!(context.contains("pub tenant_id: TenantId"));
 	assert!(context.contains("context.tenant_id"));
@@ -233,7 +228,7 @@ pub(crate) fn adr049_task_context_and_storage_requests_preserve_tenant() {
 pub(crate) fn adr049_no_sql_wire_tenant_claim_or_message_variant() {
 	let wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let cli = std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI");
 
 	assert!(!wire.contains("tenant_id"));
 	assert!(!wire.contains("TenantRoute"));
@@ -277,9 +272,8 @@ pub(crate) fn adr049_no_new_sql_error_codes() {
 
 #[test]
 pub(crate) fn adr049_no_per_tenant_metric_labels() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	assert_bounded_resource_tenant_labels_only(&observability);
 	assert!(!observability.contains("tenant=\""));
@@ -336,7 +330,7 @@ pub(crate) fn adr049_nilket_root_remains_runtime_free() {
 
 #[test]
 pub(crate) fn adr049_fixture_worker_source_unchanged() {
-	let fixture = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let fixture = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker source");
 
 	assert!(!fixture.contains("tenant_id"));

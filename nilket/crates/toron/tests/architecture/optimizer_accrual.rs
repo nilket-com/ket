@@ -1,7 +1,7 @@
 use super::support::*;
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 fn first_block(source: &str, marker: &str) -> String {
@@ -166,13 +166,13 @@ pub(crate) fn adr187_no_executor_fragment_storage_or_wendelon_change() {
 		"optimizer_decisions",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -189,10 +189,10 @@ pub(crate) fn adr187_no_executor_fragment_storage_or_wendelon_change() {
 #[test]
 pub(crate) fn adr187_no_optimizer_shell_or_planproperties_contract() {
 	let manifest = manifest_dir();
-	assert!(!manifest.join("src/optimizer.rs").exists());
-	assert!(!manifest.join("src/optimizer").exists());
+	assert!(toron_src_absent("src/optimizer.rs"));
+	assert!(toron_src_absent("src/optimizer"));
 
-	let offenders = source_lines(&manifest.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			let trimmed = line.trim_start();
@@ -385,11 +385,11 @@ pub(crate) fn adr216_noop_recorder_still_gates_scratch_decisions() {
 pub(crate) fn adr216_decision_telemetry_is_read_only_no_policy_consumers() {
 	let manifest = manifest_dir();
 	let allowed = [
-		manifest.join("src").join("binder.rs"),
-		manifest.join("src/binder/runtime_evidence.rs"),
-		manifest.join("src/binder/tests.rs"),
+		toron_src("src/binder.rs"),
+		toron_src("src/binder/runtime_evidence.rs"),
+		toron_src("src/binder/tests.rs"),
 	];
-	let offenders = source_lines(&manifest.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(path, _, line)| {
 			line.contains("decision_snapshot()")
@@ -415,13 +415,13 @@ pub(crate) fn adr216_no_executor_fragmenter_storage_wire_or_wendelon_surface() {
 		"decision_snapshot",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -592,13 +592,13 @@ pub(crate) fn adr188_no_storage_or_wendelon_change() {
 		"measured_accrual_sample_rate",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -615,10 +615,10 @@ pub(crate) fn adr188_no_storage_or_wendelon_change() {
 #[test]
 pub(crate) fn adr188_no_optimizer_shell_or_planproperties_contract() {
 	let manifest = manifest_dir();
-	assert!(!manifest.join("src/optimizer.rs").exists());
-	assert!(!manifest.join("src/optimizer").exists());
+	assert!(toron_src_absent("src/optimizer.rs"));
+	assert!(toron_src_absent("src/optimizer"));
 
-	let offenders = source_lines(&manifest.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			let trimmed = line.trim_start();
@@ -763,13 +763,13 @@ pub(crate) fn adr189_no_executor_fragmenter_storage_or_wendelon_change() {
 		"recommend_soft_margin",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -786,10 +786,10 @@ pub(crate) fn adr189_no_executor_fragmenter_storage_or_wendelon_change() {
 #[test]
 pub(crate) fn adr189_no_optimizer_shell_or_planproperties_contract() {
 	let manifest = manifest_dir();
-	assert!(!manifest.join("src/optimizer.rs").exists());
-	assert!(!manifest.join("src/optimizer").exists());
+	assert!(toron_src_absent("src/optimizer.rs"));
+	assert!(toron_src_absent("src/optimizer"));
 
-	let offenders = source_lines(&manifest.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			let trimmed = line.trim_start();
@@ -903,7 +903,7 @@ pub(crate) fn adr190_operator_applied_not_auto() {
 	let manifest = manifest_dir();
 	// The margin step is set only at config construction, never mutated and never written from
 	// the accrual/verdict path.
-	let assignments = source_lines(&manifest.join("src"))
+	let assignments = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| line.contains(".join_order_soft_margin_step ="))
 		.collect::<Vec<_>>();
@@ -920,13 +920,13 @@ pub(crate) fn adr190_no_executor_storage_or_wendelon_change() {
 	let manifest = manifest_dir();
 	let markers = ["join_order_soft_margin_step", "SoftMarginLadderStep"];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1046,7 +1046,7 @@ pub(crate) fn adr191_report_preserves_configured_recommended_and_applied_margins
 #[test]
 pub(crate) fn adr191_retargets_190_operator_applied_not_auto() {
 	let manifest = manifest_dir();
-	let assignments = source_lines(&manifest.join("src"))
+	let assignments = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| line.contains(".join_order_soft_margin_step ="))
 		.collect::<Vec<_>>();
@@ -1081,13 +1081,13 @@ pub(crate) fn adr191_no_executor_fragmenter_storage_or_wendelon_change() {
 		"applied_margin",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1438,14 +1438,14 @@ pub(crate) fn adr213_no_executor_fragmenter_storage_wire_wendelon_or_outer_join_
 		"row_kind",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("src/binder/outer_join_demotion.rs"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"src/binder/outer_join_demotion.rs",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1591,14 +1591,14 @@ pub(crate) fn adr214_no_executor_fragmenter_storage_wire_or_wendelon_change() {
 		"preserved_outer_order",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/wire.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/wire.rs",
+		"src/distributed",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1765,13 +1765,13 @@ pub(crate) fn adr215_no_new_keys_tables_or_config() {
 		"graph_margin_advisory_input",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -1919,7 +1919,7 @@ pub(crate) fn adr207_uses_counter_facade_and_never_retries_ambiguous_delta() {
 	assert!(!drop_ambiguous.contains("counter_fetch_add"));
 	assert!(unsupported.contains("ReplicationUnsupported"));
 
-	let raw_counter_offenders = source_lines(&manifest.join("src"))
+	let raw_counter_offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			line.contains("CounterAddRequest")
@@ -2215,15 +2215,15 @@ pub(crate) fn adr217_readout_has_no_policy_consumers_or_storage_surface() {
 	let manifest = manifest_dir();
 	let markers = ["optimizer_receipt_gate", "optimizer_receipt_gates"];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("src/coordinator.rs"),
-		manifest.join("src/daemon.rs"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"src/coordinator.rs",
+		"src/daemon.rs",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()
@@ -2460,13 +2460,13 @@ pub(crate) fn adr201_verdict_accrual_is_side_effect_only() {
 		"bridge_measured_costs",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/exec.rs"),
-		manifest.join("src/pbc.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/exec.rs",
+		"src/pbc.rs",
+		"src/storage.rs",
+		"src/distributed",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()

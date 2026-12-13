@@ -5,12 +5,11 @@ fn catalog_source() -> String {
 }
 
 fn coordinator_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source")
+	std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source")
 }
 
 fn lib_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read lib source")
+	std::fs::read_to_string(toron_src_owned(Owner::Toron, "src/lib.rs")).expect("read lib source")
 }
 
 fn wendelon_optimizer_facts_source() -> String {

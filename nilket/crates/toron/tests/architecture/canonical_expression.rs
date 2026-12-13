@@ -3,7 +3,7 @@
 use super::support::*;
 
 fn source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/canonical_expression.rs"))
+	std::fs::read_to_string(toron_src("src/canonical_expression.rs"))
 		.expect("read canonical expression lowerer")
 }
 
@@ -33,8 +33,8 @@ pub(crate) fn ket0006_lowering_is_bound_range_only_and_never_a_private_serializa
 
 #[test]
 pub(crate) fn adr0572_certificate_bytes_come_from_the_canonical_encoder_alone() {
-	let rune = std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read the Rune frontend");
+	let rune =
+		std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read the Rune frontend");
 	let verb = rune
 		.split("pub fn materialize(")
 		.nth(1)
@@ -57,8 +57,8 @@ pub(crate) fn adr0572_certificate_bytes_come_from_the_canonical_encoder_alone() 
 		"only the materialize verb authors an attachment"
 	);
 
-	let sql_planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read the SQL planner");
+	let sql_planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read the SQL planner");
 	assert!(
 		sql_planner.contains("materialization_certificate: None")
 			&& !sql_planner.contains("materialization_certificate: Some"),

@@ -12,11 +12,11 @@ use super::{
 
 #[test]
 pub(crate) fn adr544_file_composes_ordered_one_statement_requests_only() {
-	let cli = std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read CLI");
-	let script = std::fs::read_to_string(manifest_dir().join("src/sql_planner/script.rs"))
-		.expect("read splitter");
-	let wire = std::fs::read_to_string(manifest_dir().join("src/sql_wire.rs")).expect("read wire");
-	let ir = std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read IR");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read CLI");
+	let script =
+		std::fs::read_to_string(toron_src("src/sql_planner/script.rs")).expect("read splitter");
+	let wire = std::fs::read_to_string(toron_src("src/sql_wire.rs")).expect("read wire");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read IR");
 
 	assert!(cli.contains("for (statement_index, statement) in statements.iter().enumerate()"));
 	assert!(cli.contains("execute_with_timezone(statement, session_timezone)"));
@@ -40,9 +40,9 @@ pub(crate) fn adr544_file_composes_ordered_one_statement_requests_only() {
 
 #[test]
 pub(crate) fn adr544_file_source_is_bounded_and_borrowed() {
-	let cli = std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read CLI");
-	let script = std::fs::read_to_string(manifest_dir().join("src/sql_planner/script.rs"))
-		.expect("read splitter");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read CLI");
+	let script =
+		std::fs::read_to_string(toron_src("src/sql_planner/script.rs")).expect("read splitter");
 
 	assert!(cli.contains(
 		"const MAX_SQL_FILE_BYTES: usize = toron_client::SQL_STATEMENT_BYTES_HARD_CEILING as usize;"
@@ -57,7 +57,7 @@ pub(crate) fn adr544_file_source_is_bounded_and_borrowed() {
 #[test]
 pub(crate) fn adr544_failing_source_is_confined_to_ephemeral_cli_stderr() {
 	let manifest = manifest_dir();
-	let cli = std::fs::read_to_string(manifest.join("src/cli.rs")).expect("read CLI");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read CLI");
 	let marker = "--- failing SQL ---";
 	assert_eq!(cli.matches(marker).count(), 1);
 	let reporter = brace_blocks_after_marker(&cli, "fn print_sql_file_failure")
@@ -73,9 +73,9 @@ pub(crate) fn adr544_failing_source_is_confined_to_ephemeral_cli_stderr() {
 		);
 	}
 
-	let offenders = source_lines(&manifest.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
-		.filter(|(path, _, line)| path != &manifest.join("src/cli.rs") && line.contains(marker))
+		.filter(|(path, _, line)| path != &toron_src("src/cli.rs") && line.contains(marker))
 		.collect::<Vec<_>>();
 	assert!(
 		offenders.is_empty(),
@@ -86,7 +86,7 @@ pub(crate) fn adr544_failing_source_is_confined_to_ephemeral_cli_stderr() {
 
 #[test]
 pub(crate) fn adr544_help_and_product_fixture_use_direct_file_execution() {
-	let cli = std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read CLI");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read CLI");
 	let evidence = std::fs::read_to_string(
 		manifest_dir()
 			.join("../../../plans/product/impl/0072_percent_of_total_stacking_evidence.md"),

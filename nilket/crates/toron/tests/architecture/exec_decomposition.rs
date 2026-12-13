@@ -74,8 +74,7 @@ pub(crate) fn adr350_exec_root_declares_join_module() {
 
 #[test]
 pub(crate) fn adr350_exec_join_module_exists() {
-	let manifest = manifest_dir();
-	let path = manifest.join("src/exec/join.rs");
+	let path = toron_src("src/exec/join.rs");
 
 	assert!(path.exists(), "missing exec/join.rs semantic module");
 }
@@ -92,8 +91,7 @@ pub(crate) fn adr353_exec_root_declares_aggregate_module() {
 
 #[test]
 pub(crate) fn adr353_exec_aggregate_module_exists() {
-	let manifest = manifest_dir();
-	let path = manifest.join("src/exec/aggregate.rs");
+	let path = toron_src("src/exec/aggregate.rs");
 
 	assert!(
 		path.exists(),
@@ -103,12 +101,11 @@ pub(crate) fn adr353_exec_aggregate_module_exists() {
 
 #[test]
 pub(crate) fn adr435_generic_bound_grouped_fold_has_one_table_owner() {
-	let manifest = manifest_dir();
-	let aggregate = std::fs::read_to_string(manifest.join("src/exec/aggregate.rs"))
+	let aggregate = std::fs::read_to_string(toron_src("src/exec/aggregate.rs"))
 		.expect("read exec aggregate source");
-	let streaming = std::fs::read_to_string(manifest.join("src/exec/join/streaming.rs"))
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read exec streaming source");
-	let group_table_path = manifest.join("src/exec/aggregate/group_table.rs");
+	let group_table_path = toron_src("src/exec/aggregate/group_table.rs");
 
 	assert!(
 		aggregate.contains("mod group_table;"),
@@ -163,14 +160,13 @@ pub(crate) fn adr435_generic_bound_grouped_fold_has_one_table_owner() {
 
 #[test]
 pub(crate) fn adr438_global_fold_join_filter_profile_is_shape_owned_and_off_by_default() {
-	let manifest = manifest_dir();
 	let join =
-		std::fs::read_to_string(manifest.join("src/exec/join.rs")).expect("read exec join source");
-	let aggregate = std::fs::read_to_string(manifest.join("src/exec/aggregate.rs"))
+		std::fs::read_to_string(toron_src("src/exec/join.rs")).expect("read exec join source");
+	let aggregate = std::fs::read_to_string(toron_src("src/exec/aggregate.rs"))
 		.expect("read exec aggregate source");
-	let streaming = std::fs::read_to_string(manifest.join("src/exec/join/streaming.rs"))
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read exec streaming source");
-	let profile_path = manifest.join("src/exec/join/global_fold_profile.rs");
+	let profile_path = toron_src("src/exec/join/global_fold_profile.rs");
 	let profile = std::fs::read_to_string(&profile_path).expect("read ADR 438 profile source");
 
 	assert!(join.contains("mod global_fold_profile;"));
@@ -193,12 +189,11 @@ pub(crate) fn adr438_global_fold_join_filter_profile_is_shape_owned_and_off_by_d
 
 #[test]
 pub(crate) fn adr441_membership_chain_profile_is_post_fence_exclusive_and_query_neutral() {
-	let manifest = manifest_dir();
 	let join =
-		std::fs::read_to_string(manifest.join("src/exec/join.rs")).expect("read exec join source");
-	let streaming = std::fs::read_to_string(manifest.join("src/exec/join/streaming.rs"))
+		std::fs::read_to_string(toron_src("src/exec/join.rs")).expect("read exec join source");
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read exec streaming source");
-	let profile_path = manifest.join("src/exec/join/membership_chain_profile.rs");
+	let profile_path = toron_src("src/exec/join/membership_chain_profile.rs");
 	let profile = std::fs::read_to_string(&profile_path).expect("read ADR 441 profile source");
 
 	assert!(join.contains("mod membership_chain_profile;"));
@@ -241,14 +236,13 @@ pub(crate) fn adr441_membership_chain_profile_is_post_fence_exclusive_and_query_
 
 #[test]
 pub(crate) fn adr443_grouped_chain_profile_covers_the_top_owner_and_preserves_residency() {
-	let manifest = manifest_dir();
 	let join =
-		std::fs::read_to_string(manifest.join("src/exec/join.rs")).expect("read exec join source");
-	let streaming = std::fs::read_to_string(manifest.join("src/exec/join/streaming.rs"))
+		std::fs::read_to_string(toron_src("src/exec/join.rs")).expect("read exec join source");
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read exec streaming source");
-	let profile_path = manifest.join("src/exec/join/grouped_chain_profile.rs");
+	let profile_path = toron_src("src/exec/join/grouped_chain_profile.rs");
 	let profile = std::fs::read_to_string(&profile_path).expect("read ADR 443 profile source");
-	let residency = std::fs::read_to_string(manifest.join("src/exec/join/residency_profile.rs"))
+	let residency = std::fs::read_to_string(toron_src("src/exec/join/residency_profile.rs"))
 		.expect("read ADR 429 residency source");
 
 	assert!(join.contains("mod grouped_chain_profile;"));
@@ -308,14 +302,14 @@ pub(crate) fn adr443_grouped_chain_profile_covers_the_top_owner_and_preserves_re
 pub(crate) fn adr444_grouped_chain_refinement_is_nested_scoped_and_harness_evaluated() {
 	let manifest = manifest_dir();
 	let join =
-		std::fs::read_to_string(manifest.join("src/exec/join.rs")).expect("read exec join source");
-	let streaming = std::fs::read_to_string(manifest.join("src/exec/join/streaming.rs"))
+		std::fs::read_to_string(toron_src("src/exec/join.rs")).expect("read exec join source");
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read exec streaming source");
-	let spill = std::fs::read_to_string(manifest.join("src/exec/join/spill.rs"))
+	let spill = std::fs::read_to_string(toron_src("src/exec/join/spill.rs"))
 		.expect("read exec spill source");
-	let profile = std::fs::read_to_string(manifest.join("src/exec/join/grouped_chain_profile.rs"))
+	let profile = std::fs::read_to_string(toron_src("src/exec/join/grouped_chain_profile.rs"))
 		.expect("read grouped-chain profile source");
-	let residency = std::fs::read_to_string(manifest.join("src/exec/join/residency_profile.rs"))
+	let residency = std::fs::read_to_string(toron_src("src/exec/join/residency_profile.rs"))
 		.expect("read ADR 429 residency source");
 	let evaluator = std::fs::read_to_string(
 		manifest
@@ -390,11 +384,10 @@ pub(crate) fn adr444_grouped_chain_refinement_is_nested_scoped_and_harness_evalu
 
 #[test]
 pub(crate) fn adr439_partitioned_scan_build_opts_into_primitive_index_before_rebuild() {
-	let manifest = manifest_dir();
-	let streaming = std::fs::read_to_string(manifest.join("src/exec/join/streaming.rs"))
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read exec streaming source");
-	let spill = std::fs::read_to_string(manifest.join("src/exec/join/spill.rs"))
-		.expect("read spill source");
+	let spill =
+		std::fs::read_to_string(toron_src("src/exec/join/spill.rs")).expect("read spill source");
 	let owners = brace_blocks_after_marker(
 		&streaming,
 		"async fn try_visit_partitioned_streamed_inner_scan_build_scan_probe_chunks",
@@ -449,8 +442,7 @@ pub(crate) fn adr439_partitioned_scan_build_opts_into_primitive_index_before_reb
 
 #[test]
 pub(crate) fn adr445_page_cache_bypass_is_fenced_to_resident_arm() {
-	let manifest = manifest_dir();
-	let streaming = std::fs::read_to_string(manifest.join("src/exec/join/streaming.rs"))
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read exec streaming source");
 	let owners = brace_blocks_after_marker(
 		&streaming,
@@ -494,7 +486,7 @@ pub(crate) fn adr445_page_cache_bypass_is_fenced_to_resident_arm() {
 			&& !loaded_signature.contains("spilled"),
 		"resident worker must not regain access to the spill build"
 	);
-	let spill = std::fs::read_to_string(manifest.join("src/exec/join/spill.rs"))
+	let spill = std::fs::read_to_string(toron_src("src/exec/join/spill.rs"))
 		.expect("read exec spill source");
 	assert!(spill.contains("pub(in crate::exec) fn disable_page_cache"));
 	assert!(spill.contains("if self.cache_cap == 0 || bytes_len > self.cache_cap"));
@@ -503,8 +495,7 @@ pub(crate) fn adr445_page_cache_bypass_is_fenced_to_resident_arm() {
 
 #[test]
 pub(crate) fn adr446_local_runtime_filter_is_fenced_to_terminal_reservoir() {
-	let manifest = manifest_dir();
-	let streaming = std::fs::read_to_string(manifest.join("src/exec/join/streaming.rs"))
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read exec streaming source");
 	let owners = brace_blocks_after_marker(
 		&streaming,
@@ -533,7 +524,7 @@ pub(crate) fn adr446_local_runtime_filter_is_fenced_to_terminal_reservoir() {
 	assert!(owner.contains("partition_build_keys.first().copied()"));
 	assert!(streaming.contains("!null_safe_keys"));
 
-	let runtime_filter = std::fs::read_to_string(manifest.join("src/exec/runtime_filter.rs"))
+	let runtime_filter = std::fs::read_to_string(toron_src("src/exec/runtime_filter.rs"))
 		.expect("read runtime filter source");
 	assert!(runtime_filter.contains("build_runtime_filter_fragment_for_ordinal"));
 	assert!(
@@ -581,7 +572,7 @@ pub(crate) fn adr447_materiality_floor_is_not_the_regression_threshold() {
 
 #[test]
 pub(crate) fn adr448_runtime_filter_kill_switch_is_default_on_ablation_only() {
-	let streaming = std::fs::read_to_string(manifest_dir().join("src/exec/join/streaming.rs"))
+	let streaming = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs"))
 		.expect("read streaming source");
 	assert!(streaming.contains("LOCAL_RUNTIME_FILTER_ABLATION_ENV"));
 	assert!(streaming.contains("fn local_runtime_filter_enabled_from_env"));
@@ -613,8 +604,7 @@ pub(crate) fn adr354_exec_root_declares_expr_module() {
 
 #[test]
 pub(crate) fn adr354_exec_expr_module_exists() {
-	let manifest = manifest_dir();
-	let path = manifest.join("src/exec/expr.rs");
+	let path = toron_src("src/exec/expr.rs");
 
 	assert!(
 		path.exists(),
@@ -634,8 +624,7 @@ pub(crate) fn adr351_exec_join_root_declares_spill_module() {
 
 #[test]
 pub(crate) fn adr351_exec_join_spill_module_exists() {
-	let manifest = manifest_dir();
-	let path = manifest.join("src/exec/join/spill.rs");
+	let path = toron_src("src/exec/join/spill.rs");
 
 	assert!(path.exists(), "missing exec/join/spill.rs storage module");
 }
@@ -652,8 +641,7 @@ pub(crate) fn adr352_exec_join_root_declares_streaming_module() {
 
 #[test]
 pub(crate) fn adr352_exec_join_streaming_module_exists() {
-	let manifest = manifest_dir();
-	let path = manifest.join("src/exec/join/streaming.rs");
+	let path = toron_src("src/exec/join/streaming.rs");
 
 	assert!(
 		path.exists(),
@@ -812,8 +800,7 @@ pub(crate) fn adr353_exec_root_is_bounded_after_aggregate_carve() {
 /// `Option` argument now precisely so the call sites cannot be guarded on it.
 #[test]
 pub(crate) fn adr554_vocabulary_commits_are_not_guarded_on_the_handle() {
-	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let source = std::fs::read_to_string(manifest_dir.join("src/exec/join/streaming.rs")).unwrap();
+	let source = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs")).unwrap();
 	let calls: Vec<usize> = source
 		.match_indices("commit_stage_vocabulary(")
 		.map(|(index, _)| index)
@@ -858,8 +845,7 @@ pub(crate) fn adr554_vocabulary_commits_are_not_guarded_on_the_handle() {
 /// that never lands in an atlas node.
 #[test]
 pub(crate) fn adr554_every_vocabulary_commit_reaches_the_task_receipt() {
-	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let source = std::fs::read_to_string(manifest_dir.join("src/exec/join/streaming.rs")).unwrap();
+	let source = std::fs::read_to_string(toron_src("src/exec/join/streaming.rs")).unwrap();
 	let calls: Vec<usize> = source
 		.match_indices("commit_stage_vocabulary(")
 		.map(|(index, _)| index)
@@ -894,8 +880,7 @@ pub(crate) fn adr554_every_vocabulary_commit_reaches_the_task_receipt() {
 /// counts drivers against receipts so a new arm fails the build instead.
 #[test]
 pub(crate) fn adr554_every_task_dispatch_arm_records_an_entry_point() {
-	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let source = std::fs::read_to_string(manifest_dir.join("src/server/mod.rs")).unwrap();
+	let source = std::fs::read_to_string(toron_src("src/server/mod.rs")).unwrap();
 	let body = dispatch_chain_body(&source);
 	let drivers = body.matches("drive_streamable_plan(&spec.plan").count()
 		+ body.matches("self.execute_live_shuffle_producer(").count()
@@ -1003,9 +988,8 @@ fn dispatch_chain_body(source: &str) -> &str {
 /// scope here on purpose.
 #[test]
 pub(crate) fn adr554_operator_kind_label_and_node_label_agree() {
-	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let server = std::fs::read_to_string(manifest_dir.join("src/server/mod.rs")).unwrap();
-	let ir = std::fs::read_to_string(manifest_dir.join("src/ir/execution.rs")).unwrap();
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).unwrap();
+	let ir = std::fs::read_to_string(toron_src("src/ir/execution.rs")).unwrap();
 
 	let worker = label_arms(&server, "fn operator_kind_label(", "ExecutionPlan::");
 	let plan = label_arms(&ir, "pub fn node_label(", "Self::");
@@ -1114,7 +1098,8 @@ pub(crate) fn adr350_exec_modules_have_no_query_number_references() {
 
 #[test]
 pub(crate) fn adr350_exec_public_surface_is_still_rooted() {
-	let lib = std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read lib source");
+	let lib = std::fs::read_to_string(toron_src_owned(Owner::Core, "src/lib.rs"))
+		.expect("read lib source");
 	let root = exec_root_source();
 	let exec = exec_source();
 
@@ -1145,11 +1130,10 @@ pub(crate) fn adr514_compact_sizing_scope_is_pinned() {
 	// the shared binder/executor admission constant is untouched. The counts
 	// below pin that scope (definitions plus the single production call plus
 	// the named tests); a new consumer must retarget this guard explicitly.
-	let manifest = manifest_dir();
 	let streaming =
-		std::fs::read_to_string(manifest.join("src/exec/join/streaming.rs")).expect("streaming");
-	let spill = std::fs::read_to_string(manifest.join("src/exec/join/spill.rs")).expect("spill");
-	let ir = std::fs::read_to_string(manifest.join("src/ir.rs")).expect("ir");
+		std::fs::read_to_string(toron_src("src/exec/join/streaming.rs")).expect("streaming");
+	let spill = std::fs::read_to_string(toron_src("src/exec/join/spill.rs")).expect("spill");
+	let ir = std::fs::read_to_string(toron_src("src/ir.rs")).expect("ir");
 
 	assert_eq!(
 		ir.matches("HASH_JOIN_BUILD_ROW_OVERHEAD_BYTES").count(),
@@ -1195,7 +1179,7 @@ pub(crate) fn adr514_compact_sizing_scope_is_pinned() {
 #[test]
 pub(crate) fn adr580_matched_rows_has_one_attributing_writer() {
 	let manifest = manifest_dir();
-	let offenders = source_files(&manifest.join("src"))
+	let offenders = toron_source_files("src")
 		.into_iter()
 		.filter(|path| !path.ends_with("distributed/task_telemetry.rs"))
 		.flat_map(|path| {

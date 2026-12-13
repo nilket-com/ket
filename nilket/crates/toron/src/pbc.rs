@@ -1163,8 +1163,8 @@ mod bytecode_golden_tests {
 				.map(|case| (case.name, case.outcome))
 				.collect::<Vec<_>>();
 			FixtureFile::new(
-				env!("CARGO_MANIFEST_DIR"),
-				env!("CARGO_PKG_NAME"),
+				concat!(env!("CARGO_MANIFEST_DIR"), "/../toron"),
+				"toron",
 				"behaviour/pbc_bytecode.txt",
 				&declared,
 			)

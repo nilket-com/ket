@@ -10,7 +10,7 @@ use super::{
 #[test]
 pub(crate) fn no_eval_time_string_lookup() {
 	let manifest_dir = manifest_dir();
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| line.contains("column_by_name"))
 		.collect::<Vec<_>>();
@@ -27,7 +27,7 @@ pub(crate) fn no_public_result_string_boundaries() {
 	let manifest_dir = manifest_dir();
 	let result_marker = ["Result", "<"].concat();
 	let string_marker = ["String", ">"].concat();
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			line.contains("pub ") && line.contains(&result_marker) && line.contains(&string_marker)
@@ -43,7 +43,7 @@ pub(crate) fn no_public_result_string_boundaries() {
 
 #[test]
 pub(crate) fn bound_expr_node_has_no_string_column_variant() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let source = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 
 	assert!(!source.contains("Column(String)"));
@@ -54,13 +54,10 @@ pub(crate) fn bound_expr_node_has_no_string_column_variant() {
 pub(crate) fn scan_stream_collection_localized() {
 	let manifest_dir = manifest_dir();
 	let try_collect_marker = ["try", "_", "collect"].concat();
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(path, _, line)| {
-			let relative = path.strip_prefix(&manifest_dir).unwrap_or(path);
-			if relative == Path::new("src/scan_metering.rs")
-				|| relative == Path::new("src/error.rs")
-			{
+			if toron_is(path, "src/scan_metering.rs") || toron_is(path, "src/error.rs") {
 				return false;
 			}
 			line.contains("ScanStream::collect")
@@ -76,7 +73,7 @@ pub(crate) fn scan_stream_collection_localized() {
 	);
 	// ADR 0758: the one collection site is scan_metering::materialize_scan_stream, which the
 	// executor and the coordinator both call. It moved there from coordinator.rs.
-	let metering = std::fs::read_to_string(manifest_dir.join("src/scan_metering.rs"))
+	let metering = std::fs::read_to_string(toron_src("src/scan_metering.rs"))
 		.expect("read scan_metering source");
 	assert_eq!(
 		metering
@@ -93,8 +90,8 @@ pub(crate) fn scan_stream_collection_localized() {
 
 #[test]
 pub(crate) fn architecture_guard_rune_context_is_allow_listed() {
-	let source = std::fs::read_to_string(manifest_dir().join("src/rune_engine.rs"))
-		.expect("read rune engine source");
+	let source =
+		std::fs::read_to_string(toron_src("src/rune_engine.rs")).expect("read rune engine source");
 	let default_modules_marker = ["with", "_", "default", "_", "modules"].concat();
 
 	assert!(!source.contains(&default_modules_marker));
@@ -105,7 +102,7 @@ pub(crate) fn architecture_guard_rune_context_is_allow_listed() {
 #[test]
 pub(crate) fn architecture_guards_unchanged_plus_sort_variant() {
 	let logical_source =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR source");
+		std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR source");
 	let logical_plan = logical_source
 		.split("pub enum LogicalPlan")
 		.nth(1)
@@ -132,7 +129,7 @@ pub(crate) fn architecture_guards_unchanged_plus_sort_variant() {
 	assert!(logical_source.contains("pub struct SortExpr"));
 	assert!(logical_source.contains("pub enum InsertLiteral"));
 
-	let execution_source = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let execution_source = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 	let execution_plan = execution_source
 		.split("pub enum ExecutionPlan")
@@ -185,7 +182,7 @@ pub(crate) fn prior_adr04x_architecture_guards_pass_post_http_extraction() {
 				)
 				.expect("read observability listener test")
 				.contains(required)
-				|| std::fs::read_to_string(manifest_dir().join("src/cli.rs"))
+				|| std::fs::read_to_string(toron_src("src/cli.rs"))
 					.expect("read cli source")
 					.contains(required),
 			"ADR 048 preservation fixture {required} must remain present"
@@ -299,7 +296,7 @@ pub(crate) fn adr076_support_helpers_stay_test_local() {
 
 	assert!(support.contains("pub(crate) fn architecture_corpus_source"));
 	assert!(support.contains("pub(crate) struct RecordingStorageScan"));
-	for source_path in source_files(&manifest_dir().join("src")) {
+	for source_path in toron_source_files("src") {
 		let source = std::fs::read_to_string(&source_path).expect("read production source");
 		assert!(
 			!source.contains("architecture_corpus_source"),
@@ -339,7 +336,7 @@ pub(crate) fn adr076_no_production_runtime_or_dependency_change() {
 			"{name} gained a direct syn dependency"
 		);
 	}
-	for path in source_files(&manifest_dir().join("src")) {
+	for path in toron_source_files("src") {
 		let source = std::fs::read_to_string(&path).expect("read production source");
 		assert!(
 			!source.contains("architecture_corpus_source"),
@@ -522,7 +519,7 @@ pub(crate) fn adr462_query_budget_has_no_silent_default() {
 pub(crate) fn adr463_daemon_coordinator_budget_is_config_owned() {
 	// The coordinator budget must flow through the config-owned constructor;
 	// a bare constant at the daemon site would silently orphan the knobs.
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("daemon");
 	assert!(
 		daemon.contains("config.worker.query_budget()"),
 		"daemon coordinator budget must come from ToronWorkerConfig::query_budget()"
@@ -532,7 +529,7 @@ pub(crate) fn adr463_daemon_coordinator_budget_is_config_owned() {
 #[test]
 pub(crate) fn adr542_mutation_producer_census_keeps_ctas_visibly_excluded() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let start = coordinator
 		.find("async fn execute_write_plan_with_source(")
 		.expect("write execution rail");
@@ -577,7 +574,7 @@ pub(crate) fn adr542_mutation_producer_census_keeps_ctas_visibly_excluded() {
 
 #[test]
 pub(crate) fn adr542_resolution_is_a_tenant_scoped_id_lookup_not_statement_replay() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("daemon");
 	let arm_start = daemon
 		.find("SqlMessage::ResolveMutation(request) =>")
 		.expect("mutation resolution SQL arm");
@@ -615,7 +612,7 @@ pub(crate) fn adr542_resolution_is_a_tenant_scoped_id_lookup_not_statement_repla
 	}
 
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let resolve_start = coordinator
 		.find("pub async fn resolve_mutation_outcome(")
 		.expect("coordinator mutation resolution rail");

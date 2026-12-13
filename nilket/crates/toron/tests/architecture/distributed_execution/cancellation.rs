@@ -12,12 +12,11 @@ use super::{
 
 #[test]
 pub(crate) fn adr059_reuses_existing_cancel_wire_and_rejects_control_protocol_drift() {
-	let wire = std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire");
-	let transport = std::fs::read_to_string(manifest_dir().join("src/server/transport.rs"))
-		.expect("read transport");
-	let quic = std::fs::read_to_string(manifest_dir().join("src/quic.rs")).expect("read quic");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire");
+	let transport =
+		std::fs::read_to_string(toron_src("src/server/transport.rs")).expect("read transport");
+	let quic = std::fs::read_to_string(toron_src("src/quic.rs")).expect("read quic");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(wire.contains("CancelTask"));
 	assert!(wire.contains("TaskCancelled"));
@@ -34,8 +33,7 @@ pub(crate) fn adr059_reuses_existing_cancel_wire_and_rejects_control_protocol_dr
 pub(crate) fn adr059_sql_cancel_uses_existing_cancel_frame_not_execute_grammar() {
 	let wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let cancel_branch = brace_blocks_after_marker(&daemon, "SqlMessage::Cancel")
 		.into_iter()
 		.next()
@@ -53,11 +51,9 @@ pub(crate) fn adr059_sql_cancel_uses_existing_cancel_frame_not_execute_grammar()
 
 #[test]
 pub(crate) fn adr059_sql_cancel_is_tenant_scoped_and_not_cross_tenant_oracle() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let cancel_branch = brace_blocks_after_marker(&daemon, "SqlMessage::Cancel")
 		.into_iter()
 		.next()
@@ -77,13 +73,11 @@ pub(crate) fn adr059_sql_cancel_is_tenant_scoped_and_not_cross_tenant_oracle() {
 
 #[test]
 pub(crate) fn adr059_active_query_registry_is_tenant_scoped_and_shared_by_triggers() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	assert!(coordinator.contains("ActiveQueryRegistry"));
 	assert!(cancellation.contains("pub struct ActiveQueryKey"));
@@ -98,11 +92,10 @@ pub(crate) fn adr059_active_query_registry_is_tenant_scoped_and_shared_by_trigge
 
 #[test]
 pub(crate) fn adr059_active_query_registry_is_tenant_scoped_and_raii_removed() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	assert!(cancellation.contains("pub struct ActiveQueryKey"));
 	assert!(cancellation.contains("pub tenant_id: TenantId"));
@@ -118,8 +111,7 @@ pub(crate) fn adr059_active_query_registry_is_tenant_scoped_and_raii_removed() {
 
 #[test]
 pub(crate) fn adr059_timeout_disconnect_and_sql_cancel_share_one_handle() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	for trigger in [
 		"CancellationTrigger::StatementTimeout",
@@ -135,8 +127,7 @@ pub(crate) fn adr059_timeout_disconnect_and_sql_cancel_share_one_handle() {
 
 #[test]
 pub(crate) fn adr059_statement_timeout_fires_cancel_before_returning() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let timeout_pos = daemon
 		.find("_ = &mut timeout_sleep")
 		.expect("timeout branch");
@@ -155,8 +146,7 @@ pub(crate) fn adr059_statement_timeout_fires_cancel_before_returning() {
 
 #[test]
 pub(crate) fn adr059_client_disconnect_before_execute_decode_sends_no_cancel() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let handler = brace_blocks_after_marker(&daemon, "async fn handle_sql_connection")
 		.into_iter()
 		.next()
@@ -181,10 +171,9 @@ pub(crate) fn adr059_client_disconnect_before_execute_decode_sends_no_cancel() {
 
 #[test]
 pub(crate) fn adr059_client_response_does_not_wait_for_remote_cancel_ack() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let timeout_branch = &daemon[daemon
 		.find("CancellationTrigger::StatementTimeout")
 		.expect("timeout trigger")..];
@@ -208,11 +197,9 @@ pub(crate) fn adr059_client_response_does_not_wait_for_remote_cancel_ack() {
 
 #[test]
 pub(crate) fn adr059_worker_cancel_task_is_not_ack_only_and_tombstones_are_bounded() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(cancellation.contains("MAX_PENDING_TASK_CANCELLATIONS"));
 	assert!(cancellation.contains("PENDING_TASK_CANCELLATION_TTL"));
@@ -226,11 +213,10 @@ pub(crate) fn adr059_worker_cancel_task_is_not_ack_only_and_tombstones_are_bound
 
 #[test]
 pub(crate) fn adr059_remote_cancel_uses_existing_cancel_task_wire() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
-	let wire = std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
+	let wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire");
 
 	assert!(wire.contains("CancelTask"));
 	assert!(wire.contains("TaskCancelled"));
@@ -241,11 +227,11 @@ pub(crate) fn adr059_remote_cancel_uses_existing_cancel_task_wire() {
 
 #[test]
 pub(crate) fn adr059_out_of_band_cancel_stream_is_bidirectional_for_ack() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let transport = std::fs::read_to_string(manifest_dir().join("src/server/transport.rs"))
-		.expect("read transport");
-	let quic = std::fs::read_to_string(manifest_dir().join("src/quic.rs")).expect("read quic");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let transport =
+		std::fs::read_to_string(toron_src("src/server/transport.rs")).expect("read transport");
+	let quic = std::fs::read_to_string(toron_src("src/quic.rs")).expect("read quic");
 
 	assert!(transport.contains("bidirectional stream"));
 	assert!(quic.contains("open_bi()"));
@@ -267,10 +253,8 @@ pub(crate) fn adr059_no_control_message_uni_stream_or_control_endpoint() {
 
 #[test]
 pub(crate) fn adr059_worker_handles_cancel_stream_concurrently_with_task_stream() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let worker_loop = brace_blocks_after_marker(
 		&daemon,
 		"async fn run_quic_worker_accept_loop_with_maintenance_interval",
@@ -288,11 +272,9 @@ pub(crate) fn adr059_worker_handles_cancel_stream_concurrently_with_task_stream(
 
 #[test]
 pub(crate) fn adr059_worker_active_registry_keyed_by_task_identity_raii_deregistered() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(cancellation.contains("active: HashMap<TaskIdentity, ActiveTaskState>"));
 	assert!(cancellation.contains("signal: TaskCancellationSignal"));
@@ -303,8 +285,7 @@ pub(crate) fn adr059_worker_active_registry_keyed_by_task_identity_raii_deregist
 
 #[test]
 pub(crate) fn adr059_worker_cancel_task_not_ack_only_and_idempotent() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let cancel_branch = brace_blocks_after_marker(&server, "MessageKind::CancelTask")
 		.into_iter()
 		.next()
@@ -319,11 +300,9 @@ pub(crate) fn adr059_worker_cancel_task_not_ack_only_and_idempotent() {
 
 #[test]
 pub(crate) fn adr059_cancel_before_start_task_tombstones_and_aborts_on_registration() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(cancellation.contains("insert_pending(identity)"));
 	assert!(cancellation.contains("cancelled_before_start"));
@@ -336,9 +315,8 @@ pub(crate) fn adr059_cancel_before_start_task_tombstones_and_aborts_on_registrat
 
 #[test]
 pub(crate) fn adr059_pending_cancel_tombstone_is_bounded_and_evicted() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
 
 	assert!(cancellation.contains("MAX_PENDING_TASK_CANCELLATIONS"));
 	assert!(cancellation.contains("PENDING_TASK_CANCELLATION_TTL"));
@@ -352,11 +330,10 @@ pub(crate) fn adr059_pending_cancel_tombstone_is_bounded_and_evicted() {
 
 #[test]
 pub(crate) fn adr059_remote_cancel_fanout_is_bounded_and_records_aggregate_outcomes() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	assert!(coordinator.contains("MAX_REMOTE_CANCEL_FANOUTS"));
 	assert!(coordinator.contains("Semaphore::new(MAX_REMOTE_CANCEL_FANOUTS)"));
@@ -373,8 +350,8 @@ pub(crate) fn adr059_remote_cancel_fanout_is_bounded_and_records_aggregate_outco
 
 #[test]
 pub(crate) fn adr059_cancel_fanout_is_bounded_background_cleanup() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	assert!(coordinator.contains("MAX_REMOTE_CANCEL_FANOUTS"));
 	assert!(coordinator.contains("cancel_fanout_permits"));
@@ -386,8 +363,7 @@ pub(crate) fn adr059_cancel_fanout_is_bounded_background_cleanup() {
 
 #[test]
 pub(crate) fn adr059_abort_is_drop_at_await_with_pre_publish_suppression() {
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let start_task = brace_blocks_after_marker(&server, "MessageKind::StartTask")
 		.into_iter()
 		.next()
@@ -404,10 +380,9 @@ pub(crate) fn adr059_abort_is_drop_at_await_with_pre_publish_suppression() {
 
 #[test]
 pub(crate) fn adr059_local_cleanup_runs_when_remote_cancel_fails() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 
 	assert!(coordinator.contains("scheduler.cancel_query(context.query_id)"));
 	assert!(coordinator.contains("CancellationOutcome::RemoteError"));
@@ -417,8 +392,8 @@ pub(crate) fn adr059_local_cleanup_runs_when_remote_cancel_fails() {
 
 #[test]
 pub(crate) fn adr059_pre_admission_rejects_emit_no_cancel() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let execute_query =
 		brace_blocks_after_marker(&coordinator, "pub async fn execute_query_with_context")
 			.into_iter()
@@ -442,12 +417,10 @@ pub(crate) fn adr059_pre_admission_rejects_emit_no_cancel() {
 
 #[test]
 pub(crate) fn adr059_wendelon_storage_cancellation_claim_is_retargeted_and_metrics_identity_free() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let adr060 = std::fs::read_to_string(
 		manifest_dir().join("plans/adr/0060_wendelon_table_query_cancellation_consumer.md"),
 	)
@@ -500,7 +473,7 @@ pub(crate) fn adr059_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr059_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	for forbidden in [
@@ -532,12 +505,11 @@ pub(crate) fn adr059_new_surface_is_brand_clean_and_has_no_v1_suffix() {
 
 #[test]
 pub(crate) fn adr060_consumes_wendelon_adr073_without_new_wire() {
-	let wire = std::fs::read_to_string(manifest_dir().join("src/wire.rs")).expect("read wire");
+	let wire = std::fs::read_to_string(toron_src("src/wire.rs")).expect("read wire");
 	let sql_wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
 	let wendelon_client = wendelon_source_with_moved_items("crates/wendelon-client/src/lib.rs");
 
 	assert!(cancellation.contains("WendelonTableQueryAttempt"));
@@ -579,9 +551,8 @@ pub(crate) fn adr060_hook_returns_or_holds_raii_attempt_guard() {
 
 #[test]
 pub(crate) fn adr060_attempt_identity_is_target_tenant_request_id_only() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
 	let attempt = brace_blocks_after_marker(&cancellation, "pub struct WendelonTableQueryAttempt")
 		.into_iter()
 		.next()
@@ -613,11 +584,10 @@ pub(crate) fn adr060_attempt_identity_is_target_tenant_request_id_only() {
 
 #[test]
 pub(crate) fn adr060_no_toron_identity_crosses_wendelon_cancel_wire() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
 	let downstream =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/downstream_cancellation.rs"))
+		std::fs::read_to_string(toron_src("src/distributed/downstream_cancellation.rs"))
 			.expect("read downstream cancellation");
 	// ADR 0751: the Wendelon cancel call is the concrete sender's DownstreamAttemptCancel impl;
 	// the generic fan-out moved to core and holds only the trait object.
@@ -682,9 +652,8 @@ pub(crate) fn adr060_retry_redirect_replaces_attempt_registration() {
 	let core =
 		std::fs::read_to_string(workspace_root_dir().join("crates/wendelon/src/client/core.rs"))
 			.expect("read wendelon client core");
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
 
 	assert!(core.contains("for attempt in 0..DATA_RETRY_BUDGET"));
 	assert!(core.contains("let attempt_guard = match hook.as_deref_mut()"));
@@ -706,9 +675,8 @@ pub(crate) fn adr060_raii_removes_attempt_on_terminal_paths() {
 #[test]
 pub(crate) fn adr060_cancel_is_parent_fired_not_scan_watcher_primary() {
 	let storage = toron_storage_source();
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
 
 	assert!(cancellation.contains("ActiveQueryHandle"));
 	assert!(cancellation.contains("ActiveTaskRegistry"));
@@ -720,10 +688,9 @@ pub(crate) fn adr060_cancel_is_parent_fired_not_scan_watcher_primary() {
 
 #[test]
 pub(crate) fn adr060_coordinator_cancel_triggers_share_downstream_path() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	assert!(coordinator.contains("DownstreamAttemptRegistry::new"));
 	assert!(coordinator.contains("downstream_cancellation_context"));
@@ -738,11 +705,9 @@ pub(crate) fn adr060_coordinator_cancel_triggers_share_downstream_path() {
 
 #[test]
 pub(crate) fn adr060_worker_cancel_task_fires_downstream_before_drop_at_await() {
-	let cancellation =
-		std::fs::read_to_string(manifest_dir().join("src/distributed/cancellation.rs"))
-			.expect("read cancellation");
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
+	let cancellation = std::fs::read_to_string(toron_src("src/distributed/cancellation.rs"))
+		.expect("read cancellation");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
 	let cancel_pos = cancellation
 		.find("DownstreamCancellationTrigger::WorkerCancelTask")
 		.expect("worker downstream cancel");
@@ -757,8 +722,8 @@ pub(crate) fn adr060_worker_cancel_task_fires_downstream_before_drop_at_await() 
 
 #[test]
 pub(crate) fn adr060_pre_admission_rejects_emit_no_wendelon_cancel() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let execute_query =
 		brace_blocks_after_marker(&coordinator, "pub async fn execute_query_with_context")
 			.into_iter()
@@ -793,10 +758,8 @@ pub(crate) fn adr060_already_cancelled_before_scan_sends_no_table_query_req() {
 #[test]
 pub(crate) fn adr060_wendelon_query_cancelled_maps_to_toron_cancelled() {
 	let storage = toron_storage_source();
-	let server =
-		std::fs::read_to_string(manifest_dir().join("src/server/mod.rs")).expect("read server");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let server = std::fs::read_to_string(toron_src("src/server/mod.rs")).expect("read server");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	assert!(storage.contains("QUERY_CANCELLED"));
 	assert!(storage.contains("StorageError::Cancelled"));
@@ -833,9 +796,8 @@ pub(crate) fn adr060_stream_drop_is_fallback_not_primary() {
 
 #[test]
 pub(crate) fn adr060_metrics_are_aggregate_only() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -879,8 +841,8 @@ pub(crate) fn adr060_no_writes_cdc_admin_agg_or_legacy_query_scope() {
 
 #[test]
 pub(crate) fn adr060_no_control_ring_uni_stream_sidecar_or_sql_grammar() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let sql_wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
 
@@ -926,7 +888,7 @@ pub(crate) fn adr060_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr060_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	for forbidden in [

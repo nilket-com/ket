@@ -10,7 +10,7 @@
 use super::support::*;
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative))
+	std::fs::read_to_string(toron_crate_path(relative))
 		.unwrap_or_else(|error| panic!("read {relative}: {error}"))
 }
 

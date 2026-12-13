@@ -2,7 +2,7 @@ use super::support::*;
 use std::collections::BTreeSet;
 
 fn source(path: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(path)).unwrap_or_else(|_| panic!("read {path}"))
+	std::fs::read_to_string(toron_crate_path(path)).unwrap_or_else(|_| panic!("read {path}"))
 }
 
 fn source_block(source: &str, marker: &str) -> String {

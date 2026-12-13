@@ -8,10 +8,10 @@
 //!
 //! These guards prove the door is single and that nothing walks around it.
 
-use super::support::{manifest_dir, toron_storage_source};
+use super::support::{manifest_dir, toron_crate_path, toron_src_trees, toron_storage_source};
 
 fn toron_source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative))
+	std::fs::read_to_string(toron_crate_path(relative))
 		.unwrap_or_else(|error| panic!("{relative} is readable: {error}"))
 }
 
@@ -30,7 +30,9 @@ fn toron_sources() -> Vec<(String, String)> {
 	}
 
 	let mut found = Vec::new();
-	walk(&manifest_dir().join("src"), &mut found);
+	for tree in toron_src_trees("src") {
+		walk(&tree, &mut found);
+	}
 	found
 }
 

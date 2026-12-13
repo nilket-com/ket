@@ -45,7 +45,7 @@ const NON_SCALAR_EXPR_VARIANTS: &[&str] = &[
 ];
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 fn enum_variant_names(enum_body: &str) -> BTreeSet<String> {
@@ -372,8 +372,7 @@ pub(crate) fn adr570_similar_to_matcher_is_non_backtracking_and_capped() {
 
 #[test]
 pub(crate) fn adr0578_the_range_source_owns_exactly_two_physical_shapes() {
-	let scan_open =
-		std::fs::read_to_string(manifest_dir().join("src/exec/scan_open.rs")).expect("read scan");
+	let scan_open = std::fs::read_to_string(toron_src("src/exec/scan_open.rs")).expect("read scan");
 
 	// Two shapes, named, and a typed refusal for anything else. The panic this
 	// record repaired was an `expect` on a schema mismatch, so the absence of

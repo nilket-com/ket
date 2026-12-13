@@ -2393,8 +2393,8 @@ pub(crate) mod tests {
 				.map(|case| (case.as_str(), Outcome::Ok))
 				.collect::<Vec<_>>();
 			FixtureFile::new(
-				env!("CARGO_MANIFEST_DIR"),
-				env!("CARGO_PKG_NAME"),
+				concat!(env!("CARGO_MANIFEST_DIR"), "/../toron"),
+				"toron",
 				"behaviour/counter_key_matrix.txt",
 				&declared,
 			)

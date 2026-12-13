@@ -12,8 +12,7 @@ use super::{
 
 #[test]
 pub(crate) fn adr050_tenant_budget_policy_config_is_node_local() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	for required in [
 		"pub tenant_budgets: TenantBudgetPolicy",
@@ -33,8 +32,7 @@ pub(crate) fn adr050_tenant_budget_policy_config_is_node_local() {
 
 #[test]
 pub(crate) fn adr050_tenant_budget_config_validates_default_duplicates_and_nonzero() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	for required in [
 		"tenant_budgets.default is required",
@@ -53,10 +51,8 @@ pub(crate) fn adr050_tenant_budget_config_validates_default_duplicates_and_nonze
 
 #[test]
 pub(crate) fn adr050_query_memory_governed_by_query_budget_not_memory_manager() {
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
-	let memory =
-		std::fs::read_to_string(manifest_dir().join("src/server/memory.rs")).expect("read memory");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
+	let memory = std::fs::read_to_string(toron_src("src/server/memory.rs")).expect("read memory");
 
 	assert!(coordinator.contains("query_budget_for_base(context.tenant_id, self.query_budget)"));
 	assert!(coordinator.contains("TaskBudget::from_query_budget(query_budget)"));
@@ -67,8 +63,7 @@ pub(crate) fn adr050_query_memory_governed_by_query_budget_not_memory_manager() 
 
 #[test]
 pub(crate) fn adr050_per_query_budget_sourced_by_tenant_at_coordinator() {
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 
 	for required in [
 		"fn admit_query(&self, context: &ExecutionContext)",
@@ -85,10 +80,9 @@ pub(crate) fn adr050_per_query_budget_sourced_by_tenant_at_coordinator() {
 
 #[test]
 pub(crate) fn adr050_aggregate_admission_reserves_and_releases_by_tenant() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 
 	for required in [
 		"pub struct TenantMemoryAccountant",
@@ -111,8 +105,7 @@ pub(crate) fn adr050_aggregate_admission_reserves_and_releases_by_tenant() {
 
 #[test]
 pub(crate) fn adr050_aggregate_admission_rejects_before_bind_or_execution() {
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 	let execute_query =
 		brace_blocks_after_marker(&coordinator, "pub async fn execute_query_with_context")
 			.into_iter()
@@ -137,8 +130,7 @@ pub(crate) fn adr050_aggregate_admission_rejects_before_bind_or_execution() {
 
 #[test]
 pub(crate) fn adr050_budget_exhaustion_maps_to_resource_exhausted() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	for required in [
 		"SqlErrorCode::ResourceExhausted",
@@ -181,12 +173,10 @@ pub(crate) fn adr050_resource_exhausted_is_only_new_sql_error_code() {
 
 #[test]
 pub(crate) fn adr050_default_and_loopback_tenants_use_default_budget() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(budget.contains("pub fn budget_for(&self, tenant_id: TenantId) -> TenantBudget"));
 	assert!(budget.contains(".unwrap_or(self.default)"));
@@ -198,10 +188,9 @@ pub(crate) fn adr050_default_and_loopback_tenants_use_default_budget() {
 #[test]
 pub(crate) fn adr050_memory_only_no_cpu_connection_or_storage_quotas() {
 	let source = [
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config"),
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord"),
-		std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-			.expect("read budget"),
+		std::fs::read_to_string(toron_src("src/config.rs")).expect("read config"),
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord"),
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget"),
 	]
 	.join("\n");
 
@@ -220,9 +209,8 @@ pub(crate) fn adr050_memory_only_no_cpu_connection_or_storage_quotas() {
 
 #[test]
 pub(crate) fn adr050_no_per_tenant_metric_labels() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 
 	assert_bounded_resource_tenant_labels_only(&observability);
 	assert!(!observability.contains("tenant=\""));
@@ -278,7 +266,7 @@ pub(crate) fn adr050_nilket_root_remains_runtime_free() {
 
 #[test]
 pub(crate) fn adr050_fixture_worker_source_unchanged() {
-	let fixture = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let fixture = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker source");
 
 	assert!(!fixture.contains("TenantBudgetPolicy"));
@@ -302,7 +290,7 @@ pub(crate) fn adr050_new_surface_is_brand_clean_and_has_no_v1_suffix() {
 
 #[test]
 pub(crate) fn adr052_tenant_budget_policy_has_concurrency_limit() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
+	let budget = std::fs::read_to_string(toron_src("src/distributed/budget.rs"))
 		.expect("read budget source");
 
 	assert!(budget.contains("max_concurrent_queries: NonZeroU32"));
@@ -313,8 +301,7 @@ pub(crate) fn adr052_tenant_budget_policy_has_concurrency_limit() {
 
 #[test]
 pub(crate) fn adr052_concurrency_config_validates_nonzero() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config source");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config source");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config tests");
 
@@ -327,7 +314,7 @@ pub(crate) fn adr052_concurrency_config_validates_nonzero() {
 
 #[test]
 pub(crate) fn adr052_omitted_config_derives_bounded_concurrency_default() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
+	let budget = std::fs::read_to_string(toron_src("src/distributed/budget.rs"))
 		.expect("read budget source");
 	let config_test = std::fs::read_to_string(manifest_dir().join("tests/config_test.rs"))
 		.expect("read config tests");
@@ -340,7 +327,7 @@ pub(crate) fn adr052_omitted_config_derives_bounded_concurrency_default() {
 
 #[test]
 pub(crate) fn adr052_concurrency_accountant_is_tenant_keyed_and_raii() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
+	let budget = std::fs::read_to_string(toron_src("src/distributed/budget.rs"))
 		.expect("read budget source");
 
 	assert!(budget.contains("pub struct TenantConcurrencyAccountant"));
@@ -354,8 +341,8 @@ pub(crate) fn adr052_concurrency_accountant_is_tenant_keyed_and_raii() {
 
 #[test]
 pub(crate) fn adr052_concurrency_admission_rejects_before_bind_or_execution() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 	let admit = brace_blocks_after_marker(&coordinator, "async fn admit_query")
 		.into_iter()
 		.next()
@@ -371,8 +358,8 @@ pub(crate) fn adr052_concurrency_admission_rejects_before_bind_or_execution() {
 
 #[test]
 pub(crate) fn adr052_admitted_query_holds_memory_and_concurrency_reservations() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 
 	assert!(coordinator.contains("_reservation: AdmissionReservation"));
 	assert!(coordinator.contains("TenantAdmissionController"));
@@ -384,8 +371,7 @@ pub(crate) fn adr052_admitted_query_holds_memory_and_concurrency_reservations() 
 
 #[test]
 pub(crate) fn adr052_concurrency_exhaustion_maps_to_resource_exhausted() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon source");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon source");
 
 	assert!(daemon.contains("ExecutionError::ConcurrencyExhausted"));
 	assert!(daemon.contains("SqlErrorCode::ResourceExhausted"));
@@ -410,8 +396,8 @@ pub(crate) fn adr052_resource_exhausted_reuses_existing_sql_error_code() {
 
 #[test]
 pub(crate) fn adr052_one_tenant_saturated_does_not_block_another() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator source");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
 
 	assert!(coordinator.contains("one_tenant_saturated_does_not_block_another"));
 	assert!(coordinator.contains("one_tenant_concurrency_saturation_does_not_block_another"));
@@ -419,9 +405,8 @@ pub(crate) fn adr052_one_tenant_saturated_does_not_block_another() {
 
 #[test]
 pub(crate) fn adr052_resource_metrics_have_bounded_tenant_labels() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -437,9 +422,8 @@ pub(crate) fn adr052_resource_metrics_have_bounded_tenant_labels() {
 
 #[test]
 pub(crate) fn adr052_general_daemon_metrics_remain_tenant_label_free() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -463,7 +447,7 @@ pub(crate) fn adr052_general_daemon_metrics_remain_tenant_label_free() {
 
 #[test]
 pub(crate) fn adr052_no_cpu_connection_or_storage_quota_surface() {
-	let source = source_lines(&manifest_dir().join("src"))
+	let source = toron_source_lines("src")
 		.into_iter()
 		.map(|(_, _, line)| line)
 		.collect::<Vec<_>>()
@@ -505,7 +489,7 @@ pub(crate) fn adr052_no_wendelon_production_changes() {
 
 #[test]
 pub(crate) fn adr052_no_descriptor_sync_stub_or_runtime_ingestion() {
-	let source = source_lines(&manifest_dir().join("src"))
+	let source = toron_source_lines("src")
 		.into_iter()
 		.map(|(_, _, line)| line)
 		.collect::<Vec<_>>()
@@ -558,7 +542,7 @@ pub(crate) fn adr052_nilket_root_remains_runtime_free() {
 
 #[test]
 pub(crate) fn adr052_fixture_worker_source_unchanged() {
-	let fixture = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let fixture = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker source");
 
 	assert!(!fixture.contains("TenantConcurrencyAccountant"));
@@ -580,8 +564,8 @@ pub(crate) fn adr052_new_surface_is_brand_clean_and_has_no_v1_suffix() {
 
 #[test]
 pub(crate) fn adr055_queue_lives_at_admit_query_before_bind() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 	let execute =
 		brace_blocks_after_marker(&coordinator, "pub async fn execute_query_with_context")
 			.into_iter()
@@ -600,8 +584,8 @@ pub(crate) fn adr055_queue_lives_at_admit_query_before_bind() {
 
 #[test]
 pub(crate) fn adr055_queue_entries_hold_no_plan_descriptor_or_reservation() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 	let waiter = budget
 		.split("struct Waiter")
 		.nth(1)
@@ -629,10 +613,9 @@ pub(crate) fn adr055_queue_entries_hold_no_plan_descriptor_or_reservation() {
 
 #[test]
 pub(crate) fn adr055_omitted_config_preserves_hard_reject() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(budget.contains("let Some(admission) = self.admission else"));
 	assert!(budget.contains("try_grant_owned_legacy_order"));
@@ -645,8 +628,8 @@ pub(crate) fn adr055_omitted_config_preserves_hard_reject() {
 
 #[test]
 pub(crate) fn adr055_no_queue_bypass_when_tenant_has_waiters() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(budget.contains("state.has_waiters(tenant_id)"));
 	assert!(budget.contains("same_tenant_fifo_holds_new_request_cannot_bypass_existing_waiter"));
@@ -655,8 +638,8 @@ pub(crate) fn adr055_no_queue_bypass_when_tenant_has_waiters() {
 
 #[test]
 pub(crate) fn adr055_borrowing_uses_explicit_shared_pool_only() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	for required in [
 		"shared_memory",
@@ -674,8 +657,8 @@ pub(crate) fn adr055_borrowing_uses_explicit_shared_pool_only() {
 
 #[test]
 pub(crate) fn adr055_no_borrow_from_other_tenant_owned_budget() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(budget.contains("tenant_a_cannot_consume_tenant_b_owned_budget"));
 	assert!(budget.contains("budget.max_borrowed_memory"));
@@ -685,8 +668,8 @@ pub(crate) fn adr055_no_borrow_from_other_tenant_owned_budget() {
 
 #[test]
 pub(crate) fn adr055_grants_decide_memory_concurrency_and_borrow_atomically() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(budget.contains("struct GrantResources"));
 	assert!(budget.contains("compute_grant("));
@@ -699,8 +682,8 @@ pub(crate) fn adr055_grants_decide_memory_concurrency_and_borrow_atomically() {
 
 #[test]
 pub(crate) fn adr055_weighted_scheduler_uses_integer_deficit_rr() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(budget.contains("deficits: HashMap<TenantId, i64>"));
 	assert!(budget.contains("admission_weight"));
@@ -711,10 +694,10 @@ pub(crate) fn adr055_weighted_scheduler_uses_integer_deficit_rr() {
 
 #[test]
 pub(crate) fn adr055_no_preemption_or_mid_query_revocation() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	assert!(budget.contains("borrowed_in_flight_query_not_preempted_when_other_tenant_arrives"));
 	assert!(!coordinator.contains("revocation"));
@@ -722,8 +705,8 @@ pub(crate) fn adr055_no_preemption_or_mid_query_revocation() {
 
 #[test]
 pub(crate) fn adr055_no_background_scheduler_actor() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(budget.contains("pump_locked"));
 	assert!(budget.contains("Drop for AdmissionReservation"));
@@ -733,10 +716,10 @@ pub(crate) fn adr055_no_background_scheduler_actor() {
 
 #[test]
 pub(crate) fn adr055_admission_lock_not_held_across_await() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(coordinator.contains("tokio::time::timeout(wait, queued.recv()).await"));
 	assert!(budget.contains("state: Mutex<AdmissionState>"));
@@ -745,11 +728,11 @@ pub(crate) fn adr055_admission_lock_not_held_across_await() {
 
 #[test]
 pub(crate) fn adr055_no_connection_cap_surface() {
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let server = source_files(&manifest_dir().join("src/server"))
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let server = toron_source_files("src/server")
 		.into_iter()
 		.map(|path| std::fs::read_to_string(path).expect("read server source"))
 		.collect::<Vec<_>>()
@@ -776,8 +759,8 @@ pub(crate) fn adr055_no_connection_cap_surface() {
 
 #[test]
 pub(crate) fn adr056_rate_is_outermost_controller_gate() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 	let try_admit = brace_blocks_after_marker(&budget, "fn try_admit(self: &Arc<Self>")
 		.into_iter()
 		.next()
@@ -800,8 +783,8 @@ pub(crate) fn adr056_rate_is_outermost_controller_gate() {
 
 #[test]
 pub(crate) fn adr056_rate_gate_runs_before_admission_enabled_branch() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 	let try_admit = brace_blocks_after_marker(&budget, "fn try_admit(self: &Arc<Self>")
 		.into_iter()
 		.next()
@@ -819,8 +802,8 @@ pub(crate) fn adr056_rate_gate_runs_before_admission_enabled_branch() {
 
 #[test]
 pub(crate) fn adr056_rate_rejection_never_enters_queue_or_reservation() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 	let try_consume_rate = brace_blocks_after_marker(&budget, "fn try_consume_rate")
 		.into_iter()
 		.next()
@@ -846,10 +829,9 @@ pub(crate) fn adr056_rate_rejection_never_enters_queue_or_reservation() {
 
 #[test]
 pub(crate) fn adr056_rate_token_consumed_on_pass_never_refunded() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 	let try_consume_rate = brace_blocks_after_marker(&budget, "fn try_consume_rate")
 		.into_iter()
 		.next()
@@ -870,8 +852,8 @@ pub(crate) fn adr056_rate_token_consumed_on_pass_never_refunded() {
 
 #[test]
 pub(crate) fn adr056_rate_has_no_reservation_or_drop_release_path() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 	let reservation = budget
 		.split("pub struct AdmissionReservation")
 		.nth(1)
@@ -892,8 +874,8 @@ pub(crate) fn adr056_rate_has_no_reservation_or_drop_release_path() {
 
 #[test]
 pub(crate) fn adr056_lazy_refill_uses_injected_clock_no_background_task() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(budget.contains("trait AdmissionClock"));
 	assert!(budget.contains("fn now_millis(&self) -> u64"));
@@ -907,7 +889,7 @@ pub(crate) fn adr056_lazy_refill_uses_injected_clock_no_background_task() {
 
 #[test]
 pub(crate) fn adr056_no_lock_free_or_separate_rate_limiter_component() {
-	let source = source_files(&manifest_dir().join("src"))
+	let source = toron_source_files("src")
 		.into_iter()
 		.map(|path| {
 			let path_text = path.display().to_string();
@@ -921,8 +903,8 @@ pub(crate) fn adr056_no_lock_free_or_separate_rate_limiter_component() {
 		assert!(!text.contains("TenantRateLimiter"));
 		assert!(!text.contains("packed"));
 	}
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 	assert!(budget.contains("rate_buckets: HashMap<RateBucketKey, TokenBucket>"));
 	assert!(budget.contains("last_refill_millis: u64"));
 	assert!(!budget.contains("fetch_update"));
@@ -930,10 +912,9 @@ pub(crate) fn adr056_no_lock_free_or_separate_rate_limiter_component() {
 
 #[test]
 pub(crate) fn adr056_default_zero_rate_preserves_current_behavior() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(budget.contains("pub max_queries_per_second: u32"));
 	assert!(budget.contains("pub query_burst_capacity: u32"));
@@ -945,8 +926,8 @@ pub(crate) fn adr056_default_zero_rate_preserves_current_behavior() {
 
 #[test]
 pub(crate) fn adr056_configured_tenants_have_buckets_other_is_shared() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 
 	assert!(budget.contains("enum RateBucketKey"));
 	assert!(budget.contains("Configured(TenantId)"));
@@ -960,12 +941,10 @@ pub(crate) fn adr056_configured_tenants_have_buckets_other_is_shared() {
 
 #[test]
 pub(crate) fn adr056_resource_exhausted_reused_no_new_sql_code() {
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 	let wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 
 	assert!(coordinator.contains("TenantAdmissionRejection::RateLimited"));
 	assert!(coordinator.contains("tenant query rate limit exhausted for tenant"));
@@ -977,11 +956,10 @@ pub(crate) fn adr056_resource_exhausted_reused_no_new_sql_code() {
 
 #[test]
 pub(crate) fn adr056_rate_uses_existing_bounded_rejection_metric_no_new_family() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -1016,15 +994,13 @@ pub(crate) fn adr056_rate_uses_existing_bounded_rejection_metric_no_new_family()
 
 #[test]
 pub(crate) fn adr056_no_preparse_listener_connection_or_worker_transport_rate() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
-	let transport = source_files(&manifest_dir().join("src/server"))
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
+	let transport = toron_source_files("src/server")
 		.into_iter()
 		.map(|path| std::fs::read_to_string(path).expect("read transport source"))
 		.collect::<Vec<_>>()
 		.join("\n");
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 
 	assert!(!daemon.contains("max_queries_per_second"));
 	assert!(!daemon.contains("RateLimited"));
@@ -1036,8 +1012,7 @@ pub(crate) fn adr056_no_preparse_listener_connection_or_worker_transport_rate() 
 
 #[test]
 pub(crate) fn adr056_descriptor_retry_does_not_reconsume_rate_token() {
-	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("read coord");
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
 
 	assert!(coordinator.contains("adr054_evolved_retry_stays_inside_one_admission_reservation"));
 	assert!(coordinator.contains(".with_tenant_budget_policy(rate_policy(1, 1))"));
@@ -1056,7 +1031,7 @@ pub(crate) fn adr056_no_wendelon_sql_wire_nilket_or_fixture_worker_change() {
 	let nilket_manifest =
 		std::fs::read_to_string(workspace_root_dir().join("crates/nilket/Cargo.toml"))
 			.expect("read nilket manifest");
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	assert!(!sql_wire.contains("RateLimited"));
@@ -1084,7 +1059,7 @@ pub(crate) fn adr056_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr056_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	assert!(!worker.contains("TenantAdmissionController"));
@@ -1117,10 +1092,10 @@ pub(crate) fn adr056_prior_adr049_050_051_052_053_054_055_guards_continue_to_pas
 
 #[test]
 pub(crate) fn adr055_no_descriptor_registry_refresh_or_sync_change() {
-	let budget = std::fs::read_to_string(manifest_dir().join("src/distributed/budget.rs"))
-		.expect("read budget");
-	let coordinator = std::fs::read_to_string(manifest_dir().join("src/coordinator.rs"))
-		.expect("read coordinator");
+	let budget =
+		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator");
 
 	assert!(!budget.contains("DescriptorRefresh"));
 	assert!(coordinator.contains("let admitted = self.admit_query(&context).await?;"));
@@ -1151,8 +1126,7 @@ pub(crate) fn adr055_no_wendelon_server_or_sql_wire_change() {
 
 #[test]
 pub(crate) fn adr055_resource_exhausted_reused_no_new_sql_code() {
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let wire = std::fs::read_to_string(manifest_dir().join("../toron-client/src/protocol.rs"))
 		.expect("read SQL wire");
 
@@ -1164,9 +1138,8 @@ pub(crate) fn adr055_resource_exhausted_reused_no_new_sql_code() {
 
 #[test]
 pub(crate) fn adr055_metrics_bounded_configured_plus_other() {
-	let observability =
-		std::fs::read_to_string(manifest_dir().join("src/network/observability.rs"))
-			.expect("read observability");
+	let observability = std::fs::read_to_string(toron_src("src/network/observability.rs"))
+		.expect("read observability");
 	let observability_test =
 		std::fs::read_to_string(manifest_dir().join("tests/observability_listener_test.rs"))
 			.expect("read observability tests");
@@ -1227,7 +1200,7 @@ pub(crate) fn adr055_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr055_fixture_worker_source_unchanged() {
-	let worker = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let worker = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker");
 
 	assert!(!worker.contains("TenantAdmissionController"));

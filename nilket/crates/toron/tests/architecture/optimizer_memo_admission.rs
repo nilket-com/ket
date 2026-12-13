@@ -1,7 +1,7 @@
 use super::support::*;
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 fn first_block(source: &str, marker: &str) -> String {
@@ -162,7 +162,6 @@ pub(crate) fn adr223_blocked_shape_is_not_admissible_without_bounded_contract() 
 
 #[test]
 pub(crate) fn adr223_no_memo_engine_or_policy_consumer() {
-	let manifest = manifest_dir();
 	let join_order = source("src/binder/join_order.rs");
 	let resolver = first_block(&join_order, "pub(crate) fn effective_join_order_policy");
 	let graph = first_block(&join_order, "pub(super) async fn try_bind_graph_actuation");
@@ -171,8 +170,8 @@ pub(crate) fn adr223_no_memo_engine_or_policy_consumer() {
 		"pub(super) async fn try_bind_preserved_outer_star_actuation",
 	);
 
-	assert!(!manifest.join("src/optimizer.rs").exists());
-	assert!(!manifest.join("src/optimizer").exists());
+	assert!(toron_src_absent("src/optimizer.rs"));
+	assert!(toron_src_absent("src/optimizer"));
 	assert!(!join_order.contains("Cascades"));
 	assert!(!join_order.contains("fn memo"));
 	assert!(!join_order.contains("Memo"));

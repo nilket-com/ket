@@ -9,7 +9,7 @@ fn source_block(source: &str, marker: &str) -> String {
 }
 
 fn source(relative: &str) -> String {
-	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
+	std::fs::read_to_string(toron_crate_path(relative)).expect("read Toron source")
 }
 
 fn execution_source() -> String {
@@ -113,14 +113,13 @@ pub(crate) fn adr227_both_consumers_share_single_linearity_classifier() {
 
 #[test]
 pub(crate) fn adr227_plan_fragmenter_stays_probe_linearity_free_after_adr229_readout() {
-	let manifest = manifest_dir();
 	for relative in [
 		"src/distributed/fragment.rs",
 		"src/distributed/scheduler.rs",
 		"src/exec.rs",
 		"src/wire.rs",
 	] {
-		let source = std::fs::read_to_string(manifest.join(relative)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(relative)).expect("read source");
 		assert!(
 			!source.contains("ProbeLinearity") && !source.contains("ProbeLinearityFence"),
 			"ADR227/229 probe-linearity cause leaked into execution surface {relative}"
@@ -135,7 +134,7 @@ pub(crate) fn adr227_plan_fragmenter_stays_probe_linearity_free_after_adr229_rea
 #[test]
 pub(crate) fn adr227_no_new_decision_reason_matrix_stays_140_220() {
 	super::optimizer_accrual::adr216_decision_matrix_is_140_keys_and_evidence_matrix_220();
-	let decision_log = std::fs::read_to_string(manifest_dir().join("src/binder/decision_log.rs"))
+	let decision_log = std::fs::read_to_string(toron_src("src/binder/decision_log.rs"))
 		.expect("read decision log");
 	for fence in [
 		"ScanRowLimit",
@@ -157,8 +156,8 @@ pub(crate) fn adr227_no_new_decision_reason_matrix_stays_140_220() {
 pub(crate) fn adr229_probe_linearity_fences_are_explicit_information_schema_surface() {
 	let binder = binder_root_source();
 	let execution = execution_source();
-	let explain = std::fs::read_to_string(manifest_dir().join("src/binder/explain.rs"))
-		.expect("read explain source");
+	let explain =
+		std::fs::read_to_string(toron_src("src/binder/explain.rs")).expect("read explain source");
 	let bind_relation = source_block(&binder, "async fn bind_information_schema_relation");
 	let schema = source_block(
 		&explain,
@@ -199,11 +198,10 @@ pub(crate) fn adr229_probe_linearity_fences_are_explicit_information_schema_surf
 #[test]
 pub(crate) fn adr229_probe_linearity_fence_manifest_is_fixed_two_by_seven() {
 	let binder = binder_source();
-	let decision_log = std::fs::read_to_string(manifest_dir().join("src/binder/decision_log.rs"))
+	let decision_log = std::fs::read_to_string(toron_src("src/binder/decision_log.rs"))
 		.expect("read decision log");
-	let runtime_evidence =
-		std::fs::read_to_string(manifest_dir().join("src/binder/runtime_evidence.rs"))
-			.expect("read runtime evidence");
+	let runtime_evidence = std::fs::read_to_string(toron_src("src/binder/runtime_evidence.rs"))
+		.expect("read runtime evidence");
 	let consumers = source_block(
 		&decision_log,
 		"pub(crate) fn optimizer_probe_linearity_consumers",
@@ -235,11 +233,9 @@ pub(crate) fn adr229_probe_linearity_fence_manifest_is_fixed_two_by_seven() {
 #[test]
 pub(crate) fn adr229_probe_linearity_durable_namespace_is_separate_from_220_matrix() {
 	super::optimizer_accrual::adr216_decision_matrix_is_140_keys_and_evidence_matrix_220();
-	let runtime_evidence =
-		std::fs::read_to_string(manifest_dir().join("src/binder/runtime_evidence.rs"))
-			.expect("read runtime evidence");
-	let daemon =
-		std::fs::read_to_string(manifest_dir().join("src/daemon.rs")).expect("read daemon");
+	let runtime_evidence = std::fs::read_to_string(toron_src("src/binder/runtime_evidence.rs"))
+		.expect("read runtime evidence");
+	let daemon = std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read daemon");
 	let decision_keys = source_block(&runtime_evidence, "pub(crate) fn all_decision_counter_keys");
 	let verdict_keys = source_block(&runtime_evidence, "pub(crate) fn all_verdict_counter_keys");
 	let probe_keys = source_block(
@@ -409,15 +405,15 @@ pub(crate) fn adr230_no_new_system_table_rune_handle_durable_key_or_wendelon_sur
 		"targeted_probe_linearity_fence_relaxation",
 	];
 	let mut offenders = Vec::new();
-	for path in with_storage_adapter([
-		manifest.join("src/coordinator.rs"),
-		manifest.join("src/network/observability.rs"),
-		manifest.join("src/distributed"),
-		manifest.join("src/exec.rs"),
-		manifest.join("src/storage.rs"),
-		manifest.join("src/wire.rs"),
-		manifest.join("../wendelon/src"),
-	]) {
+	for path in with_storage_adapter(toron_src_paths(&[
+		"src/coordinator.rs",
+		"src/network/observability.rs",
+		"src/distributed",
+		"src/exec.rs",
+		"src/storage.rs",
+		"src/wire.rs",
+		"../wendelon/src",
+	])) {
 		offenders.extend(
 			source_lines_for_path(&path)
 				.into_iter()

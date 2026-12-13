@@ -101,8 +101,7 @@ pub(crate) fn adr040_wendelon_cli_module_exists() {
 
 #[test]
 pub(crate) fn adr040_toron_cli_module_exists() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	assert!(cli.contains("pub fn run<I>(program: &str, args: I) -> ExitCode"));
 }
@@ -117,8 +116,7 @@ pub(crate) fn adr040_wendelon_cli_does_not_import_toron_runtime() {
 
 #[test]
 pub(crate) fn adr040_toron_cli_does_not_import_wendelon_runtime() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	for forbidden in [
 		"use wendelon::",
@@ -147,8 +145,8 @@ pub(crate) fn adr040_wendelon_binary_delegates_to_cli_runner() {
 
 #[test]
 pub(crate) fn adr041_schema_create_or_replace_no_longer_rejected() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let body = brace_blocks_after_marker(&planner, "fn lower_create_table(")
 		.into_iter()
 		.next()
@@ -161,8 +159,8 @@ pub(crate) fn adr041_schema_create_or_replace_no_longer_rejected() {
 
 #[test]
 pub(crate) fn adr041_ctas_or_replace_no_longer_rejected() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let body = brace_blocks_after_marker(&planner, "fn lower_create_table_as_select")
 		.into_iter()
 		.next()
@@ -175,8 +173,8 @@ pub(crate) fn adr041_ctas_or_replace_no_longer_rejected() {
 
 #[test]
 pub(crate) fn adr041_ctas_if_not_exists_is_supported_after_adr061() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 	let body = brace_blocks_after_marker(&planner, "fn lower_create_table_as_select")
 		.into_iter()
 		.next()
@@ -189,8 +187,8 @@ pub(crate) fn adr041_ctas_if_not_exists_is_supported_after_adr061() {
 
 #[test]
 pub(crate) fn adr041_or_replace_if_not_exists_is_explicitly_rejected() {
-	let planner = std::fs::read_to_string(manifest_dir().join("src/sql_planner.rs"))
-		.expect("read SQL planner source");
+	let planner =
+		std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read SQL planner source");
 
 	assert!(planner.contains("CREATE TABLE cannot combine OR REPLACE and IF NOT EXISTS"));
 	assert_eq!(
@@ -203,9 +201,8 @@ pub(crate) fn adr041_or_replace_if_not_exists_is_explicitly_rejected() {
 
 #[test]
 pub(crate) fn adr041_no_statement_sequence_ir() {
-	let logical =
-		std::fs::read_to_string(manifest_dir().join("src/ir.rs")).expect("read logical IR source");
-	let execution = std::fs::read_to_string(manifest_dir().join("src/ir/execution.rs"))
+	let logical = std::fs::read_to_string(toron_src("src/ir.rs")).expect("read logical IR source");
+	let execution = std::fs::read_to_string(toron_src("src/ir/execution.rs"))
 		.expect("read execution IR source");
 
 	assert!(!logical.contains("LogicalPlan::Sequence"));
@@ -216,7 +213,7 @@ pub(crate) fn adr041_no_statement_sequence_ir() {
 
 #[test]
 pub(crate) fn adr041_no_wendelon_replace_request() {
-	let mut offenders = source_lines(&manifest_dir().join("src"));
+	let mut offenders = toron_source_lines("src");
 	offenders.extend(source_lines(&wendelon_manifest_dir().join("src")));
 	offenders.retain(|(_, _, line)| {
 		[
@@ -238,7 +235,7 @@ pub(crate) fn adr041_no_wendelon_replace_request() {
 #[test]
 pub(crate) fn adr041_only_explicit_drop_reaches_the_storage_admin_drop() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let helper = brace_blocks_after_marker(
 		&coordinator,
 		"async fn drop_existing_table_with_storage_admin",
@@ -277,7 +274,7 @@ pub(crate) fn adr041_only_explicit_drop_reaches_the_storage_admin_drop() {
 #[test]
 pub(crate) fn adr041_ctas_replace_refuses_before_materializing_source() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let shared = brace_blocks_after_marker(&coordinator, "async fn execute_write_plan_with_source")
 		.into_iter()
 		.next()
@@ -315,8 +312,7 @@ pub(crate) fn adr041_ctas_replace_refuses_before_materializing_source() {
 
 #[test]
 pub(crate) fn adr041_toron_cli_reservations_preserved() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	assert!(cli.contains("[verb, rest @ ..] if verb == \"sql\" && !rest.is_empty()"));
 	assert!(cli.contains("run_sql(rest)"));
@@ -327,8 +323,7 @@ pub(crate) fn adr041_toron_cli_reservations_preserved() {
 
 #[test]
 pub(crate) fn adr042_toron_start_is_not_reserved() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	assert!(cli.contains("crate::daemon::run_start(PathBuf::from(config_path))"));
 	assert!(!cli.contains("[verb] if verb == \"start\" => reserved(\"start\")"));
@@ -336,8 +331,7 @@ pub(crate) fn adr042_toron_start_is_not_reserved() {
 
 #[test]
 pub(crate) fn adr042_toron_inspect_remains_reserved_after_sql_lift() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	assert!(cli.contains("[verb, rest @ ..] if verb == \"sql\" && !rest.is_empty()"));
 	assert!(cli.contains("run_sql(rest)"));
@@ -368,10 +362,9 @@ pub(crate) fn adr042_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr042_toron_cli_owns_runtime_not_nilket() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	let nilket_src =
 		std::fs::read_to_string(workspace_root_dir().join("crates/nilket/src/main.rs"))
 			.expect("read nilket main");
@@ -383,9 +376,9 @@ pub(crate) fn adr042_toron_cli_owns_runtime_not_nilket() {
 
 #[test]
 pub(crate) fn adr042_toron_config_surface_exists() {
-	let lib = std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read lib");
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let lib =
+		std::fs::read_to_string(toron_src_owned(Owner::Toron, "src/lib.rs")).expect("read lib");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(lib.contains("pub mod config;"));
 	assert!(config.contains("pub struct ToronBootstrapConfig"));
@@ -396,8 +389,7 @@ pub(crate) fn adr042_toron_config_surface_exists() {
 
 #[test]
 pub(crate) fn adr042_descriptor_bootstrap_is_product_type_with_table_ids() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(config.contains("pub struct DescriptorBootstrap"));
 	assert!(config.contains("pub tables: Vec<DescriptorBootstrapEntry>"));
@@ -412,8 +404,7 @@ pub(crate) fn adr042_descriptor_bootstrap_is_product_type_with_table_ids() {
 
 #[test]
 pub(crate) fn adr042_descriptor_bootstrap_has_no_v1_type_suffix() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(!config.contains("ToronDescriptorBootstrapV1"));
 	assert!(!config.contains("ToronDescriptorBootstrapTableV1"));
@@ -423,8 +414,8 @@ pub(crate) fn adr042_descriptor_bootstrap_has_no_v1_type_suffix() {
 
 #[test]
 pub(crate) fn adr042_daemon_uses_single_descriptor_registry() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 	let startup = brace_blocks_after_marker(&daemon, "async fn start_with_client")
 		.into_iter()
 		.next()
@@ -448,8 +439,8 @@ pub(crate) fn adr042_daemon_uses_single_descriptor_registry() {
 
 #[test]
 pub(crate) fn adr042_descriptor_bootstrap_is_startup_only() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 	let startup = brace_blocks_after_marker(&daemon, "async fn start_with_client")
 		.into_iter()
 		.next()
@@ -472,10 +463,9 @@ pub(crate) fn adr042_descriptor_bootstrap_is_startup_only() {
 
 #[test]
 pub(crate) fn adr042_unauthenticated_task_listener_is_loopback_only() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert!(config.contains("NON_LOOPBACK_BIND_DIAGNOSTIC"));
 	assert!(config.contains(".parse::<SocketAddr>()"));
@@ -485,8 +475,7 @@ pub(crate) fn adr042_unauthenticated_task_listener_is_loopback_only() {
 
 #[test]
 pub(crate) fn adr043_toron_sql_is_not_reserved() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	assert!(cli.contains("run_sql(rest)"));
 	assert!(cli.contains("toron sql requires <statement...>"));
@@ -495,8 +484,7 @@ pub(crate) fn adr043_toron_sql_is_not_reserved() {
 
 #[test]
 pub(crate) fn adr043_toron_inspect_remains_reserved() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 
 	assert!(cli.contains("[verb, rest @ ..] if verb == \"inspect\" => run_inspect(rest)"));
 	assert!(!cli.contains("reserved(\"inspect\")"));
@@ -528,8 +516,7 @@ pub(crate) fn adr043_nilket_root_stays_runtime_free() {
 
 #[test]
 pub(crate) fn adr043_toron_cli_sql_is_client_only() {
-	let cli =
-		std::fs::read_to_string(manifest_dir().join("src/cli.rs")).expect("read Toron CLI source");
+	let cli = std::fs::read_to_string(toron_src("src/cli.rs")).expect("read Toron CLI source");
 	for forbidden in [
 		"DistributedQueryCoordinator",
 		"QueryCoordinator",
@@ -551,8 +538,7 @@ pub(crate) fn adr043_toron_cli_sql_is_client_only() {
 
 #[test]
 pub(crate) fn adr043_sql_listener_config_surface_exists() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	for required in [
 		"pub struct SqlConfig",
@@ -573,8 +559,7 @@ pub(crate) fn adr043_sql_listener_config_surface_exists() {
 
 #[test]
 pub(crate) fn adr043_sql_listener_is_loopback_only() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
 
 	assert!(config.contains("NON_LOOPBACK_SQL_BIND_DIAGNOSTIC"));
 	assert!(config.contains("listener_bind.ip().is_loopback()"));
@@ -584,9 +569,9 @@ pub(crate) fn adr043_sql_listener_is_loopback_only() {
 
 #[test]
 pub(crate) fn adr043_task_transport_is_quic_by_default_and_loopback_only() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
-	let transport = std::fs::read_to_string(manifest_dir().join("src/server/transport.rs"))
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
+	let transport = std::fs::read_to_string(toron_src("src/server/transport.rs"))
 		.expect("read Toron transport source");
 
 	assert!(daemon.contains("QuicEndpoint::bind_loopback(worker_bind_endpoint)"));
@@ -661,7 +646,7 @@ pub(crate) fn adr043_no_remote_sql_auth_policy() {
 		"../toron-client/src/protocol.rs",
 		"src/quic.rs",
 	] {
-		let source = std::fs::read_to_string(manifest_dir().join(path)).expect("read source");
+		let source = std::fs::read_to_string(toron_crate_path(path)).expect("read source");
 		for forbidden in [
 			"TORON_SQL_TOKEN",
 			"Authorization",
@@ -680,8 +665,8 @@ pub(crate) fn adr043_no_remote_sql_auth_policy() {
 
 #[test]
 pub(crate) fn adr043_daemon_uses_single_descriptor_registry_for_sql() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 	let startup = brace_blocks_after_marker(&daemon, "async fn start_with_client")
 		.into_iter()
 		.next()
@@ -700,8 +685,8 @@ pub(crate) fn adr043_daemon_uses_single_descriptor_registry_for_sql() {
 
 #[test]
 pub(crate) fn adr043_sql_uses_distributed_coordinator_not_local_bypass() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert!(daemon.contains("DistributedQueryCoordinator"));
 	assert!(daemon.contains("sql_execution_context(tenant_id, frame.query_id, session_id)"));
@@ -712,10 +697,9 @@ pub(crate) fn adr043_sql_uses_distributed_coordinator_not_local_bypass() {
 
 #[test]
 pub(crate) fn adr043_static_worker_registry_config_is_coordinator_scoped() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert!(config.contains("pub struct CoordinatorConfig"));
 	assert!(config.contains("static_workers: Vec<RawStaticWorkerConfig>"));
@@ -724,8 +708,8 @@ pub(crate) fn adr043_static_worker_registry_config_is_coordinator_scoped() {
 
 #[test]
 pub(crate) fn adr043_no_wendelon_descriptor_refresh() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 	for forbidden in [
 		"list_descriptors",
 		"refresh_descriptor",
@@ -741,8 +725,8 @@ pub(crate) fn adr043_no_wendelon_descriptor_refresh() {
 
 #[test]
 pub(crate) fn adr043_wendelon_client_has_real_provider_mode_for_sql() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert!(daemon.contains("Client::connect_quic(client_config).await"));
 	assert!(!daemon.contains("providers: HashMap::new()"));
@@ -750,8 +734,8 @@ pub(crate) fn adr043_wendelon_client_has_real_provider_mode_for_sql() {
 
 #[test]
 pub(crate) fn adr043_no_fixture_storage_in_production_sql() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert!(!daemon.contains("InMemoryTableStorage"));
 	assert!(!daemon.contains("FixtureStorageScan"));
@@ -760,8 +744,8 @@ pub(crate) fn adr043_no_fixture_storage_in_production_sql() {
 
 #[test]
 pub(crate) fn adr043_sql_ready_does_not_mutate_adr042_ready_line() {
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert!(daemon.contains("println!(\"READY {}\", daemon.handle().worker_endpoint);"));
 	assert!(daemon.contains("println!(\"SQL_READY {sql_endpoint}\");"));
@@ -780,7 +764,7 @@ pub(crate) fn adr043_sql_wire_has_one_protocol_owner_after_toron_532() {
 #[test]
 pub(crate) fn adr042_no_public_query_service() {
 	let manifest_dir = manifest_dir();
-	let offenders = source_lines(&manifest_dir.join("src"))
+	let offenders = toron_source_lines("src")
 		.into_iter()
 		.filter(|(_, _, line)| {
 			[
@@ -804,10 +788,9 @@ pub(crate) fn adr042_no_public_query_service() {
 
 #[test]
 pub(crate) fn adr042_observability_tracing_section_is_extended_not_replaced() {
-	let config =
-		std::fs::read_to_string(manifest_dir().join("src/config.rs")).expect("read config");
-	let daemon = std::fs::read_to_string(manifest_dir().join("src/daemon.rs"))
-		.expect("read Toron daemon source");
+	let config = std::fs::read_to_string(toron_src("src/config.rs")).expect("read config");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
 
 	assert!(config.contains("[observability]"));
 	assert!(config.contains("level = \"info\""));
@@ -821,11 +804,10 @@ pub(crate) fn adr042_observability_tracing_section_is_extended_not_replaced() {
 
 #[test]
 pub(crate) fn adr042_no_fixture_storage_in_production_daemon() {
-	let manifest_dir = manifest_dir();
-	let daemon = std::fs::read_to_string(manifest_dir.join("src/daemon.rs"))
-		.expect("read Toron daemon source");
-	let config = std::fs::read_to_string(manifest_dir.join("src/config.rs"))
-		.expect("read Toron config source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
+	let config =
+		std::fs::read_to_string(toron_src("src/config.rs")).expect("read Toron config source");
 	let production = format!("{daemon}\n{config}");
 
 	for forbidden in [
@@ -844,11 +826,10 @@ pub(crate) fn adr042_no_fixture_storage_in_production_daemon() {
 
 #[test]
 pub(crate) fn adr042_no_wendelon_node_in_toron_start() {
-	let manifest_dir = manifest_dir();
-	let daemon = std::fs::read_to_string(manifest_dir.join("src/daemon.rs"))
-		.expect("read Toron daemon source");
-	let config = std::fs::read_to_string(manifest_dir.join("src/config.rs"))
-		.expect("read Toron config source");
+	let daemon =
+		std::fs::read_to_string(toron_src("src/daemon.rs")).expect("read Toron daemon source");
+	let config =
+		std::fs::read_to_string(toron_src("src/config.rs")).expect("read Toron config source");
 	let production = format!("{daemon}\n{config}");
 
 	for forbidden in ["WendelonNode", "raft_storage", "SlabManager", "data_server"] {
@@ -861,7 +842,7 @@ pub(crate) fn adr042_no_wendelon_node_in_toron_start() {
 
 #[test]
 pub(crate) fn adr042_fixture_worker_source_remains_isolated() {
-	let fixture = std::fs::read_to_string(manifest_dir().join("src/bin/toron_fixture_worker.rs"))
+	let fixture = std::fs::read_to_string(toron_src("src/bin/toron_fixture_worker.rs"))
 		.expect("read fixture worker source");
 
 	for forbidden in [
@@ -880,7 +861,7 @@ pub(crate) fn adr042_fixture_worker_source_remains_isolated() {
 #[test]
 pub(crate) fn adr041_replace_refuses_before_any_catalog_mutation() {
 	let coordinator =
-		std::fs::read_to_string(manifest_dir().join("src/coordinator.rs")).expect("coordinator");
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("coordinator");
 	let helper = brace_blocks_after_marker(
 		&coordinator,
 		"async fn drop_existing_table_with_storage_admin",

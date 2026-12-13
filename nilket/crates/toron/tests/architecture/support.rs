@@ -107,7 +107,7 @@ pub(crate) fn toron_source_lines_for_adr039_negative_guards() -> Vec<(PathBuf, u
 	let manifest_dir = manifest_dir();
 	let architecture_test = manifest_dir.join("tests/architecture_test.rs");
 	let architecture_dir = manifest_dir.join("tests/architecture");
-	let mut lines = source_lines(&manifest_dir.join("src"));
+	let mut lines = toron_source_lines("src");
 	lines.extend(
 		source_lines(&manifest_dir.join("tests"))
 			.into_iter()
@@ -294,7 +294,7 @@ pub(crate) fn assert_bounded_resource_tenant_labels_only(observability: &str) {
 /// that read task.rs reads both halves, in the parent's order, so no assertion's surface shrinks.
 pub(crate) fn task_source_with_telemetry() -> String {
 	let read =
-		|rel: &str| std::fs::read_to_string(manifest_dir().join(rel)).expect("read task source");
+		|rel: &str| std::fs::read_to_string(toron_crate_path(rel)).expect("read task source");
 	read("src/distributed/task_telemetry.rs") + "\n" + &read("src/distributed/task.rs")
 }
 
@@ -302,7 +302,7 @@ pub(crate) fn task_source_with_telemetry() -> String {
 /// downstream_cancellation.rs. A test that read cancellation.rs for it reads both, in that order.
 pub(crate) fn cancellation_source_with_downstream() -> String {
 	let read =
-		|rel: &str| std::fs::read_to_string(manifest_dir().join(rel)).expect("read cancellation");
+		|rel: &str| std::fs::read_to_string(toron_crate_path(rel)).expect("read cancellation");
 	read("src/distributed/cancellation.rs")
 		+ "\n" + &read("src/distributed/downstream_cancellation.rs")
 }
@@ -419,34 +419,32 @@ pub(crate) fn wendelon_source_with_moved_items(rel: &str) -> String {
 }
 
 pub(crate) fn binder_root_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/binder.rs")).expect("read binder root source")
+	std::fs::read_to_string(toron_src("src/binder.rs")).expect("read binder root source")
 }
 
 pub(crate) fn binder_source_files() -> Vec<PathBuf> {
-	let src = manifest_dir().join("src");
-	let module_root = src.join("binder");
+	let module_root = toron_src("src/binder");
 	let mut production = Vec::new();
 	let mut tests = Vec::new();
 
-	if module_root.exists() {
-		for path in source_files(&module_root) {
-			let is_test_file = path
-				.strip_prefix(&module_root)
-				.ok()
-				.and_then(|relative| relative.components().next())
-				.is_some_and(|component| component.as_os_str() == std::ffi::OsStr::new("tests"));
-			if is_test_file || path.file_name() == Some(std::ffi::OsStr::new("tests.rs")) {
-				tests.push(path);
-			} else {
-				production.push(path);
-			}
+	assert!(module_root.is_dir(), "{} is missing", module_root.display());
+	for path in source_files(&module_root) {
+		let is_test_file = path
+			.strip_prefix(&module_root)
+			.ok()
+			.and_then(|relative| relative.components().next())
+			.is_some_and(|component| component.as_os_str() == std::ffi::OsStr::new("tests"));
+		if is_test_file || path.file_name() == Some(std::ffi::OsStr::new("tests.rs")) {
+			tests.push(path);
+		} else {
+			production.push(path);
 		}
 	}
 
 	production.sort();
 	tests.sort();
 
-	let mut files = vec![src.join("binder.rs")];
+	let mut files = vec![toron_src("src/binder.rs")];
 	files.extend(production);
 	files.extend(tests);
 	files
@@ -461,21 +459,18 @@ pub(crate) fn binder_source() -> String {
 }
 
 pub(crate) fn exec_root_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/exec.rs")).expect("read exec root source")
+	std::fs::read_to_string(toron_src("src/exec.rs")).expect("read exec root source")
 }
 
 pub(crate) fn exec_join_root_source() -> String {
-	std::fs::read_to_string(manifest_dir().join("src/exec/join.rs"))
-		.expect("read exec join root source")
+	std::fs::read_to_string(toron_src("src/exec/join.rs")).expect("read exec join root source")
 }
 
 pub(crate) fn exec_source_files() -> Vec<PathBuf> {
-	let src = manifest_dir().join("src");
-	let module_root = src.join("exec");
-	let mut files = vec![src.join("exec.rs")];
-	if module_root.exists() {
-		files.extend(source_files(&module_root));
-	}
+	let module_root = toron_src("src/exec");
+	assert!(module_root.is_dir(), "{} is missing", module_root.display());
+	let mut files = vec![toron_src("src/exec.rs")];
+	files.extend(source_files(&module_root));
 	files
 }
 
@@ -567,7 +562,9 @@ pub(crate) fn format_offenders(
 		.map(|(file, line, source)| {
 			format!(
 				"{}:{line}: {}",
-				file.strip_prefix(manifest_dir).unwrap_or(file).display(),
+				file.strip_prefix(manifest_dir)
+					.map(|relative| relative.display().to_string())
+					.unwrap_or_else(|_| toron_display(file)),
 				source.trim()
 			)
 		})
@@ -577,6 +574,227 @@ pub(crate) fn format_offenders(
 
 pub(crate) fn manifest_dir() -> PathBuf {
 	PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// ADR 0748 S4's core files (ADR 0765's boundary): core_boundary.rs classifies by them, and the Toron source resolver
+/// below takes each logical path's default owner from them (ADR 0768).
+pub(crate) const CORE_DIRS: [&str; 4] = ["ir/", "binder/", "sql_planner/", "exec/"];
+pub(crate) const CORE_FILES: [&str; 28] = [
+	"ir.rs",
+	"binder.rs",
+	"sql_planner.rs",
+	"planner.rs",
+	"rune_engine.rs",
+	"exec.rs",
+	"aggregate_kernel.rs",
+	"canonical_expression.rs",
+	"cast_support.rs",
+	"date32.rs",
+	"timestamp.rs",
+	"temporal_format.rs",
+	"similar_to.rs",
+	"scan_metering.rs",
+	"scan_trace.rs",
+	"phase_ledger.rs",
+	"pbc.rs",
+	"catalog.rs",
+	"storage.rs",
+	"error.rs",
+	"distributed/budget.rs",
+	"distributed/determinism.rs",
+	"distributed/identity.rs",
+	"distributed/task_telemetry.rs",
+	"distributed/downstream_cancellation.rs",
+	"fixture_file.rs",
+	"adapter_access.rs",
+	"adapter_test_support.rs",
+];
+
+/// ADR 0768 (ADR 0748 S4-A-III): the crate that holds a file of Toron's source tree. A file is identified by its owner
+/// and its logical path ("src/..."), never by the path alone: after S4-B six names exist in both crates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Owner {
+	Core,
+	Toron,
+}
+
+/// ADR 0768: the crate directory of `owner`. Until S4-B both owners are this crate. S4-B switches this body.
+fn owner_dir(owner: Owner) -> PathBuf {
+	match owner {
+		Owner::Core | Owner::Toron => manifest_dir(),
+	}
+}
+
+/// ADR 0768: the physical source roots, in walk order. Each must exist: every resolver function calls this first,
+/// so a missing root always fails. S4-B switches this body to toron-core's root, then this crate's.
+pub(crate) fn toron_src_roots() -> Vec<PathBuf> {
+	let roots = vec![manifest_dir().join("src")];
+	for root in &roots {
+		assert!(
+			root.is_dir(),
+			"Toron source root {} is missing",
+			root.display()
+		);
+	}
+	roots
+}
+
+/// ADR 0768: the part of a logical path under src/. The fixture mount is not a source file.
+fn src_inner(rel: &str) -> &str {
+	let inner = rel
+		.strip_prefix("src/")
+		.unwrap_or_else(|| panic!("{rel}: a logical Toron path starts with src/"));
+	assert!(
+		inner != "fixture_file.rs",
+		"src/fixture_file.rs is a mount: read tests/support/fixture_file.rs"
+	);
+	inner
+}
+
+/// ADR 0768: whether a logical directory holds files of both owners (src/distributed).
+fn is_mixed_dir(inner: &str) -> bool {
+	let prefix = format!("{inner}/");
+	!CORE_DIRS.contains(&prefix.as_str()) && CORE_FILES.iter().any(|file| file.starts_with(&prefix))
+}
+
+/// ADR 0768: the owner of a logical path that has one: Core for a core file or a path under a core directory, Toron
+/// otherwise. A directory holding files of both owners has none.
+pub(crate) fn toron_default_owner(rel: &str) -> Owner {
+	let inner = src_inner(rel);
+	assert!(
+		!is_mixed_dir(inner),
+		"{rel} holds core and Toron files: use toron_src_trees"
+	);
+	if CORE_FILES.contains(&inner)
+		|| CORE_DIRS
+			.iter()
+			.any(|dir| inner.starts_with(dir) || format!("{inner}/") == *dir)
+	{
+		Owner::Core
+	} else {
+		Owner::Toron
+	}
+}
+
+/// ADR 0768: a logical path's file (or single-owner directory) under its default owner.
+pub(crate) fn toron_src(rel: &str) -> PathBuf {
+	toron_src_owned(toron_default_owner(rel), rel)
+}
+
+/// ADR 0768: a path relative to this crate, read by a helper that takes any of them: a logical "src/..." path through
+/// toron_src, anything else (tests/..., ../toron-client/...) relative to this crate, which keeps it after S4-B.
+pub(crate) fn toron_crate_path(rel: &str) -> PathBuf {
+	if rel.starts_with("src/") {
+		toron_src(rel)
+	} else {
+		manifest_dir().join(rel)
+	}
+}
+
+/// ADR 0768: a logical path's file under `owner`; for the names that exist in both crates after S4-B. The file must
+/// exist there: a missing expected owner fails even if the other root has a copy.
+pub(crate) fn toron_src_owned(owner: Owner, rel: &str) -> PathBuf {
+	toron_src_roots();
+	src_inner(rel);
+	let path = owner_dir(owner).join(rel);
+	assert!(
+		path.exists(),
+		"{rel} is missing from its owner {owner:?} ({})",
+		path.display()
+	);
+	path
+}
+
+/// ADR 0768: every root's copy of a logical file or directory ("src" is the whole tree), in root order, never merged
+/// by relative path. At least one must exist.
+pub(crate) fn toron_src_trees(rel: &str) -> Vec<PathBuf> {
+	let roots = toron_src_roots();
+	let inner = if rel == "src" { "" } else { src_inner(rel) };
+	let trees: Vec<PathBuf> = roots
+		.iter()
+		.map(|root| {
+			if inner.is_empty() {
+				root.clone()
+			} else {
+				root.join(inner)
+			}
+		})
+		.filter(|path| path.exists())
+		.collect();
+	assert!(!trees.is_empty(), "{rel} is in no Toron source root");
+	trees
+}
+
+/// ADR 0768: an ordered list of paths: a logical directory expands to every root's copy, a logical file is its default
+/// owner's, and an entry outside src/ stays relative to this crate.
+pub(crate) fn toron_src_paths(entries: &[&str]) -> Vec<PathBuf> {
+	let mut paths = Vec::new();
+	for entry in entries {
+		if !(*entry == "src" || entry.starts_with("src/")) {
+			paths.push(manifest_dir().join(entry));
+		} else if toron_src_trees(entry).iter().any(|path| path.is_dir()) {
+			paths.extend(toron_src_trees(entry));
+		} else {
+			paths.push(toron_src(entry));
+		}
+	}
+	paths
+}
+
+/// ADR 0768: no root holds the logical path.
+pub(crate) fn toron_src_absent(rel: &str) -> bool {
+	let inner = src_inner(rel);
+	toron_src_roots()
+		.iter()
+		.all(|root| !root.join(inner).exists())
+}
+
+/// ADR 0768: the identity of a physical path under a source root: its owner and logical path. S4-B switches this body.
+pub(crate) fn toron_owner(path: &Path) -> (Owner, PathBuf) {
+	toron_src_roots();
+	let rel = path
+		.strip_prefix(manifest_dir())
+		.unwrap_or_else(|_| panic!("{} is under no Toron source root", path.display()));
+	let rel_str = rel.to_string_lossy().replace('\\', "/");
+	(toron_default_owner(&rel_str), rel.to_path_buf())
+}
+
+/// ADR 0768: whether a physical path is the file a logical path names under its default owner: an exemption by
+/// identity, which cannot reach a same-named file of the other owner.
+pub(crate) fn toron_is(path: &Path, rel: &str) -> bool {
+	toron_owner(path) == (toron_default_owner(rel), PathBuf::from(rel))
+}
+
+/// ADR 0768: whether a physical path is under the logical directory `dir` of its default owner (an exemption by
+/// identity for a whole directory).
+pub(crate) fn toron_is_under(path: &Path, dir: &str) -> bool {
+	let (owner, rel) = toron_owner(path);
+	owner == toron_default_owner(dir) && rel.starts_with(dir)
+}
+
+/// ADR 0768: a path for a message: relative to its crate when it is under one, else whole. Never panics. S4-B
+/// switches this body to strip either crate.
+pub(crate) fn toron_display(path: &Path) -> String {
+	path.strip_prefix(manifest_dir())
+		.unwrap_or(path)
+		.display()
+		.to_string()
+}
+
+/// ADR 0768: source_lines over every root's copy of a logical directory.
+pub(crate) fn toron_source_lines(rel: &str) -> Vec<(PathBuf, usize, String)> {
+	toron_src_trees(rel)
+		.iter()
+		.flat_map(|tree| source_lines(tree))
+		.collect()
+}
+
+/// ADR 0768: source_files over every root's copy of a logical directory.
+pub(crate) fn toron_source_files(rel: &str) -> Vec<PathBuf> {
+	toron_src_trees(rel)
+		.iter()
+		.flat_map(|tree| source_files(tree))
+		.collect()
 }
 
 pub(crate) fn wendelon_manifest_dir() -> PathBuf {
@@ -709,7 +927,7 @@ pub(crate) fn toron_storage_production_source() -> String {
 }
 
 fn toron_storage_file(rel: &str) -> String {
-	let path = manifest_dir().join(rel);
+	let path = toron_crate_path(rel);
 	std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
 }
 
@@ -725,8 +943,7 @@ pub(crate) trait StorageSourceEntry: Sized {
 
 impl StorageSourceEntry for PathBuf {
 	fn adapter_entry(&self) -> Option<Self> {
-		self.ends_with("src/storage.rs")
-			.then(|| self.with_file_name("wendelon_storage.rs"))
+		(*self == toron_src("src/storage.rs")).then(|| toron_src("src/wendelon_storage.rs"))
 	}
 }
 
@@ -773,12 +990,12 @@ pub(crate) trait CatalogSourceEntry: Sized {
 
 impl CatalogSourceEntry for PathBuf {
 	fn catalog_split_entries(&self) -> Vec<Self> {
-		if !self.ends_with("src/catalog.rs") {
+		if *self != toron_src("src/catalog.rs") {
 			return Vec::new();
 		}
 		vec![
-			self.with_file_name("wendelon_catalog.rs"),
-			self.with_file_name("ctas_catalog.rs"),
+			toron_src("src/wendelon_catalog.rs"),
+			toron_src("src/ctas_catalog.rs"),
 		]
 	}
 }
