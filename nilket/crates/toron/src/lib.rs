@@ -1,3 +1,4 @@
+pub(crate) mod adapter_access;
 mod aggregate_kernel;
 // PRODUCT-0137's materialization companion is the sole production consumer.
 #[allow(dead_code, reason = "KET-0006 lands before that companion")]

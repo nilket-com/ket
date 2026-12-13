@@ -20,7 +20,7 @@ pub fn enabled() -> bool {
 }
 
 /// telemetry.rs sets the switch when its subscriber is installed and clears it at shutdown.
-pub(crate) fn set_enabled(enabled: bool) {
+pub fn set_enabled(enabled: bool) {
 	TELEMETRY_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
@@ -57,7 +57,7 @@ fn storage_scan_span_with_enabled(request: &ScanRequest, enabled: bool) -> Span 
 	)
 }
 
-pub(crate) fn storage_scan_trace_context(request: &ScanRequest) -> Option<TraceContext> {
+pub fn storage_scan_trace_context(request: &ScanRequest) -> Option<TraceContext> {
 	request.trace_context.map(|parent| TraceContext {
 		trace_id: parent.trace_id,
 		span_id: storage_scan_span_id(request),
@@ -85,7 +85,7 @@ fn storage_scan_span_id(request: &ScanRequest) -> [u8; 8] {
 	span_id_from_hash(hasher)
 }
 
-pub(crate) fn span_id_from_hash(hasher: blake3::Hasher) -> [u8; 8] {
+pub fn span_id_from_hash(hasher: blake3::Hasher) -> [u8; 8] {
 	let mut span_id = [0u8; 8];
 	span_id.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
 	nonzero_span_id(span_id)

@@ -93,7 +93,7 @@ pub(in crate::exec) use self::spill::{
 	partition_bucket_if_non_null_with_scratch,
 };
 
-pub(crate) use self::spill::{partition_bucket, partition_bucket_with_scratch};
+pub use self::spill::{partition_bucket, partition_bucket_with_scratch};
 
 pub(in crate::exec) use self::spill_placement::default_join_spill_dir;
 

@@ -11,6 +11,7 @@ use futures::StreamExt;
 mod delete;
 mod write;
 
+use crate::adapter_access;
 use crate::binder::{
 	PlannerConfig, bind_explain_analyze_with_statement_timestamp, bind_with_statement_timestamp,
 	measured_explain_analyze_verdicts, render_explain_analyze,
@@ -1869,13 +1870,14 @@ where
 					for verdict in measured_explain_analyze_verdicts(binding, &observations)
 						.map_err(QueryError::Binding)?
 					{
-						touched.extend(config.runtime_evidence.record_verdict(
+						touched.extend(adapter_access::record_verdict(
+							&config.runtime_evidence,
 							verdict.kind,
 							verdict.verdict,
 							verdict.provenance,
 						));
 					}
-					config.runtime_evidence.flush_keys(touched).await;
+					adapter_access::flush_keys(&config.runtime_evidence, touched).await;
 				}
 				// Retained after the post-loop work, so the finalization span covers it.
 				// A verdict error above now short-circuits before retention; the query
@@ -3000,7 +3002,7 @@ impl MutationSourceExecutor for LocalMutationSourceExecutor<'_> {
 		plan: &ExecutionPlan,
 	) -> Result<Vec<RecordBatch>, QueryError> {
 		let context = self.executor.context().clone().with_runtime_filter(None);
-		let executor = Executor::with_context(self.executor.storage_arc(), context);
+		let executor = Executor::with_context(adapter_access::storage_arc(self.executor), context);
 		executor
 			.execute_bound(plan, None)
 			.await
@@ -4547,10 +4549,10 @@ impl QueryCoordinator {
 		plan: &LogicalPlan,
 		morsel: Option<(MorselId, u32)>,
 	) -> Result<Vec<RecordBatch>, QueryError> {
-		let statement_context = self
-			.executor
-			.context()
-			.for_statement_with_clock(self.statement_clock.as_ref());
+		let statement_context = adapter_access::for_statement_with_clock(
+			self.executor.context(),
+			self.statement_clock.as_ref(),
+		);
 		let statement_timestamp_nanos = statement_context.statement_timestamp_nanos;
 		let catalog = Arc::clone(&self.catalog).scoped_ctas(statement_context.tenant_id);
 		if let LogicalPlan::ExplainAnalyze { input } = plan {
@@ -4642,13 +4644,16 @@ impl QueryCoordinator {
 					.with_join_runtime_observation_mode(analyze_observation_mode(
 						binding.replay_ids.clone(),
 					));
-				Executor::with_context(self.executor.storage_arc(), context)
+				Executor::with_context(adapter_access::storage_arc(&self.executor), context)
 					.execute_bound(&bound, morsel)
 					.await
 			} else {
-				Executor::with_context(self.executor.storage_arc(), statement_context.clone())
-					.execute_bound(&bound, morsel)
-					.await
+				Executor::with_context(
+					adapter_access::storage_arc(&self.executor),
+					statement_context.clone(),
+				)
+				.execute_bound(&bound, morsel)
+				.await
 			};
 			match result {
 				Ok(results) => {
@@ -4658,13 +4663,14 @@ impl QueryCoordinator {
 						);
 						let mut touched = Vec::new();
 						for verdict in measured_explain_analyze_verdicts(binding, &observations)? {
-							touched.extend(self.config.runtime_evidence.record_verdict(
+							touched.extend(adapter_access::record_verdict(
+								&self.config.runtime_evidence,
 								verdict.kind,
 								verdict.verdict,
 								verdict.provenance,
 							));
 						}
-						self.config.runtime_evidence.flush_keys(touched).await;
+						adapter_access::flush_keys(&self.config.runtime_evidence, touched).await;
 					}
 					return Ok(results);
 				}
@@ -4711,10 +4717,10 @@ impl QueryCoordinator {
 				message: "execute_mutation_with_query_id requires a mutation plan".to_string(),
 			});
 		}
-		let statement_context = self
-			.executor
-			.context()
-			.for_statement_with_clock(self.statement_clock.as_ref());
+		let statement_context = adapter_access::for_statement_with_clock(
+			self.executor.context(),
+			self.statement_clock.as_ref(),
+		);
 		let catalog = Arc::clone(&self.catalog).scoped_ctas(statement_context.tenant_id);
 		let statement_timestamp_nanos = statement_context.statement_timestamp_nanos;
 		let bound = bind_with_statement_timestamp(
@@ -4794,7 +4800,7 @@ impl QueryCoordinator {
 			.with_join_runtime_observation_mode(analyze_observation_mode(
 				binding.replay_ids.clone(),
 			));
-		let executor = Executor::with_context(self.executor.storage_arc(), context);
+		let executor = Executor::with_context(adapter_access::storage_arc(&self.executor), context);
 		let _results = executor
 			.execute_bound(&binding.plan, morsel)
 			.await

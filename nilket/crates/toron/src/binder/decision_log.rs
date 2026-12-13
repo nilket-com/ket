@@ -1,7 +1,7 @@
 use super::join::ProbeLinearityFence;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum OptimizerDecisionKind {
+pub enum OptimizerDecisionKind {
 	StarCandidate,
 	FlatStar,
 	SnowflakeRoot,
@@ -35,7 +35,7 @@ pub(crate) enum OptimizerDecisionOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum OptimizerRuntimeVerdictClass {
+pub enum OptimizerRuntimeVerdictClass {
 	Vindicated,
 	MissedWin,
 	OverEager,
@@ -44,7 +44,7 @@ pub(crate) enum OptimizerRuntimeVerdictClass {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum OptimizerRuntimeVerdictProvenance {
+pub enum OptimizerRuntimeVerdictProvenance {
 	Native,
 	Demoted,
 }
@@ -56,7 +56,7 @@ pub(crate) enum OptimizerRuntimeEvidenceLane {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct OptimizerRuntimeVerdictKey {
+pub struct OptimizerRuntimeVerdictKey {
 	pub(crate) kind: OptimizerDecisionKind,
 	pub(crate) verdict: OptimizerRuntimeVerdictClass,
 	pub(crate) lane: OptimizerRuntimeEvidenceLane,

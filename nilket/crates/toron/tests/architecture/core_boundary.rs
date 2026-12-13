@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::support::*;
 
 const CORE_DIRS: [&str; 4] = ["ir/", "binder/", "sql_planner/", "exec/"];
-const CORE_FILES: [&str; 26] = [
+const CORE_FILES: [&str; 27] = [
 	"ir.rs",
 	"binder.rs",
 	"sql_planner.rs",
@@ -41,6 +41,7 @@ const CORE_FILES: [&str; 26] = [
 	"distributed/task_telemetry.rs",
 	"distributed/downstream_cancellation.rs",
 	"fixture_file.rs",
+	"adapter_access.rs",
 ];
 const FORBIDDEN_EXTERNAL: [&str; 8] = [
 	"wendelon",
@@ -2200,6 +2201,19 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		findings(shrunk, &shrunk_rows, &ADAPTER_FILES).failing(),
 		Vec::<&str>::new(),
 		"the facade shrunk by error.rs's distributed::{{...}} statement passes"
+	);
+}
+
+/// ADR 0766 D6: CTAS reaches MockCatalog's extension slot only through `with_extension_mut` and
+/// `with_extension`. The slot is crate-visible so catalog.rs reaches it in adapter_access.rs; at S4-B
+/// toron-core's visibility hides it from the adapter, and until then this guard does.
+#[test]
+pub(crate) fn ctas_reaches_the_extension_slot_only_through_its_accessors() {
+	let ctas = std::fs::read_to_string(manifest_dir().join("src/ctas_catalog.rs"))
+		.expect("read the CTAS catalog source");
+	assert!(
+		!ctas.contains(".extension"),
+		"ctas_catalog.rs reads MockCatalog's extension slot only through its accessors"
 	);
 }
 

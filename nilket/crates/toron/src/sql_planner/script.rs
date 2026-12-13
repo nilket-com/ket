@@ -5,7 +5,7 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 /// A lexical failure while finding statement boundaries in authored SQL source.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SqlScriptError {
+pub struct SqlScriptError {
 	message: String,
 }
 
@@ -20,7 +20,7 @@ impl fmt::Display for SqlScriptError {
 /// The tokenizer is only a boundary oracle. It does not parse or render statements, so
 /// Toron-specific syntax remains available to the authoritative server frontend. The
 /// returned slices borrow the single source buffer and omit comment-only/empty segments.
-pub(crate) fn split_sql_script(source: &str) -> Result<Vec<&str>, SqlScriptError> {
+pub fn split_sql_script(source: &str) -> Result<Vec<&str>, SqlScriptError> {
 	let dialect = GenericDialect {};
 	let tokens = Tokenizer::new(&dialect, source)
 		.with_unescape(false)

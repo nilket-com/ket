@@ -4,6 +4,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use uuid::Uuid;
 
+use crate::adapter_access;
 use crate::catalog::{
 	Catalog, MockCatalog, TableBinding, TableRef, create_table_descriptor, wendelon_tenant_id,
 };
@@ -146,14 +147,15 @@ pub(crate) struct MockCtasSagas(HashMap<(TenantId, CtasOperationId), CtasSagaEnt
 #[async_trait::async_trait]
 impl CtasCatalog for MockCatalog {
 	fn scoped_ctas(self: Arc<Self>, tenant_id: TenantId) -> Arc<dyn CtasCatalog> {
-		Arc::new(self.with_tenant(tenant_id))
+		Arc::new(adapter_access::with_tenant(&self, tenant_id))
 	}
 
 	async fn provision_ctas(
 		&self,
 		request: CtasProvisionRequest,
 	) -> Result<CtasProvisionOutcome, CatalogError> {
-		self.with_extension_mut::<MockCtasSagas, _>(
+		adapter_access::with_extension_mut::<MockCtasSagas, _>(
+			self,
 			|inner, sagas| -> Result<CtasProvisionOutcome, CatalogError> {
 				if request.certificate.as_ref().is_some_and(|bytes| {
 					bytes.len() > wendelon_client::MATERIALIZATION_CERTIFICATE_MAX_BYTES
@@ -164,7 +166,7 @@ impl CtasCatalog for MockCatalog {
 				}
 				if let Some(entry) = sagas
 					.0
-					.get(&(self.tenant_id(), request.operation_id))
+					.get(&(adapter_access::tenant_id(self), request.operation_id))
 					.cloned()
 				{
 					if entry.intent_fingerprint != request.intent_fingerprint {
@@ -186,8 +188,8 @@ impl CtasCatalog for MockCatalog {
 				}
 				let observed = inner
 					.by_ref
-					.get(&(self.tenant_id(), request.name.clone()))
-					.and_then(|id| inner.by_id.get(&(self.tenant_id(), *id)));
+					.get(&(adapter_access::tenant_id(self), request.name.clone()))
+					.and_then(|id| inner.by_id.get(&(adapter_access::tenant_id(self), *id)));
 				let matches_expected = match (request.expected_binding, observed) {
 					(CtasExpectedBinding::Absent, None) => true,
 					(
@@ -218,7 +220,7 @@ impl CtasCatalog for MockCatalog {
 				)?;
 				let logical_types = inner
 					.logical_types
-					.get(&self.tenant_id())
+					.get(&adapter_access::tenant_id(self))
 					.cloned()
 					.unwrap_or_default();
 				let binding = TableBinding::from_descriptor_with_logical_types(
@@ -227,7 +229,7 @@ impl CtasCatalog for MockCatalog {
 					LogicalTypeResolver::with_registry(&logical_types),
 				)?;
 				let entry = CtasSagaEntry {
-					tenant_id: wendelon_tenant_id(self.tenant_id()),
+					tenant_id: wendelon_tenant_id(adapter_access::tenant_id(self)),
 					operation_id: request.operation_id,
 					intent_fingerprint: request.intent_fingerprint,
 					descriptor: descriptor.clone(),
@@ -246,12 +248,13 @@ impl CtasCatalog for MockCatalog {
 					certificate: request.certificate,
 				};
 				inner.provisional.insert(
-					(self.tenant_id(), local_table_id),
+					(adapter_access::tenant_id(self), local_table_id),
 					(binding.clone(), descriptor),
 				);
-				sagas
-					.0
-					.insert((self.tenant_id(), request.operation_id), entry.clone());
+				sagas.0.insert(
+					(adapter_access::tenant_id(self), request.operation_id),
+					entry.clone(),
+				);
 				Ok(CtasProvisionOutcome { entry, binding })
 			},
 		)?
@@ -262,11 +265,12 @@ impl CtasCatalog for MockCatalog {
 		mutation: CtasSagaMutation,
 	) -> Result<CtasSagaEntry, CatalogError> {
 		let operation_id = mutation.operation_id();
-		self.with_extension_mut::<MockCtasSagas, _>(
+		adapter_access::with_extension_mut::<MockCtasSagas, _>(
+			self,
 			|inner, sagas| -> Result<CtasSagaEntry, CatalogError> {
 				let mut entry = sagas
 					.0
-					.get(&(self.tenant_id(), operation_id))
+					.get(&(adapter_access::tenant_id(self), operation_id))
 					.cloned()
 					.ok_or_else(|| CatalogError::AdminFailed {
 						message: "CTAS saga transition rejected: not_found".to_string(),
@@ -326,13 +330,16 @@ impl CtasCatalog for MockCatalog {
 						);
 						let observed = inner
 							.by_ref
-							.get(&(self.tenant_id(), name.clone()))
+							.get(&(adapter_access::tenant_id(self), name.clone()))
 							.or_else(|| {
-								inner
-									.by_ref
-									.get(&(self.tenant_id(), TableRef::new(name.table.clone())))
+								inner.by_ref.get(&(
+									adapter_access::tenant_id(self),
+									TableRef::new(name.table.clone()),
+								))
 							})
-							.and_then(|id| inner.by_id.get(&(self.tenant_id(), *id)));
+							.and_then(|id| {
+								inner.by_id.get(&(adapter_access::tenant_id(self), *id))
+							});
 						let matches_expected = match (entry.expected_binding, observed) {
 							(CtasExpectedBinding::Absent, None) => true,
 							(
@@ -357,7 +364,10 @@ impl CtasCatalog for MockCatalog {
 								),
 							});
 						}
-						let certificate_key = (self.tenant_id(), entry.descriptor.table_object_id);
+						let certificate_key = (
+							adapter_access::tenant_id(self),
+							entry.descriptor.table_object_id,
+						);
 						if entry.certificate.is_some()
 							&& inner
 								.materialization_certificates
@@ -379,11 +389,14 @@ impl CtasCatalog for MockCatalog {
 						let (binding, descriptor) = inner.provisional.remove(&key).unwrap();
 						inner.by_id.insert(key, binding);
 						inner.descriptors.insert(key, descriptor);
-						inner.by_ref.insert((self.tenant_id(), name.clone()), key.1);
+						inner
+							.by_ref
+							.insert((adapter_access::tenant_id(self), name.clone()), key.1);
 						if name.schema.is_some() {
-							inner
-								.by_ref
-								.insert((self.tenant_id(), TableRef::new(name.table)), key.1);
+							inner.by_ref.insert(
+								(adapter_access::tenant_id(self), TableRef::new(name.table)),
+								key.1,
+							);
 						}
 						if let Some(certificate) = entry.certificate.clone() {
 							inner
@@ -406,7 +419,8 @@ impl CtasCatalog for MockCatalog {
 							table_object_id, ..
 						} = entry.expected_binding
 							&& let Some(old_key) = inner.by_id.iter().find_map(|(key, binding)| {
-								(key.0 == self.tenant_id() && binding.table == table_object_id)
+								(key.0 == adapter_access::tenant_id(self)
+									&& binding.table == table_object_id)
 									.then_some(*key)
 							}) {
 							inner.by_id.remove(&old_key);
@@ -463,9 +477,10 @@ impl CtasCatalog for MockCatalog {
 						});
 					}
 				}
-				sagas
-					.0
-					.insert((self.tenant_id(), operation_id), entry.clone());
+				sagas.0.insert(
+					(adapter_access::tenant_id(self), operation_id),
+					entry.clone(),
+				);
 				Ok(entry)
 			},
 		)?
@@ -475,8 +490,13 @@ impl CtasCatalog for MockCatalog {
 		&self,
 		operation_id: CtasOperationId,
 	) -> Result<Option<CtasSagaEntry>, CatalogError> {
-		self.with_extension::<MockCtasSagas, _>(|_inner, sagas| {
-			sagas.and_then(|sagas| sagas.0.get(&(self.tenant_id(), operation_id)).cloned())
+		adapter_access::with_extension::<MockCtasSagas, _>(self, |_inner, sagas| {
+			sagas.and_then(|sagas| {
+				sagas
+					.0
+					.get(&(adapter_access::tenant_id(self), operation_id))
+					.cloned()
+			})
 		})
 	}
 
@@ -484,12 +504,13 @@ impl CtasCatalog for MockCatalog {
 		&self,
 		table_object_id: TableObjectId,
 	) -> Result<TableBinding, CatalogError> {
-		self.with_extension::<MockCtasSagas, _>(|inner, _sagas| {
+		adapter_access::with_extension::<MockCtasSagas, _>(self, |inner, _sagas| {
 			inner
 				.by_id
 				.iter()
 				.find_map(|((tenant_id, _), binding)| {
-					(*tenant_id == self.tenant_id() && binding.table == table_object_id)
+					(*tenant_id == adapter_access::tenant_id(self)
+						&& binding.table == table_object_id)
 						.then(|| binding.clone())
 				})
 				.or_else(|| {
@@ -497,7 +518,8 @@ impl CtasCatalog for MockCatalog {
 						.provisional
 						.iter()
 						.find_map(|((tenant_id, _), (binding, _))| {
-							(*tenant_id == self.tenant_id() && binding.table == table_object_id)
+							(*tenant_id == adapter_access::tenant_id(self)
+								&& binding.table == table_object_id)
 								.then(|| binding.clone())
 						})
 				})
@@ -511,10 +533,10 @@ impl CtasCatalog for MockCatalog {
 		&self,
 		binding: &TableBinding,
 	) -> Result<nilket_primitives::schema::TableSchemaDescriptor, CatalogError> {
-		self.with_extension::<MockCtasSagas, _>(|inner, _sagas| {
+		adapter_access::with_extension::<MockCtasSagas, _>(self, |inner, _sagas| {
 			inner
 				.descriptors
-				.get(&(self.tenant_id(), binding.local_table_id))
+				.get(&(adapter_access::tenant_id(self), binding.local_table_id))
 				.cloned()
 				.ok_or_else(|| CatalogError::TableNotFound {
 					table: format!("{:?}", binding.local_table_id),
@@ -675,24 +697,22 @@ mod tests {
 	fn extension_slot_absent_and_wrong_type() {
 		let catalog = MockCatalog::new();
 		assert!(
-			catalog
-				.with_extension::<MockCtasSagas, _>(|_, sagas| sagas.is_none())
-				.expect("an absent slot reads")
+			adapter_access::with_extension::<MockCtasSagas, _>(&catalog, |_, sagas| sagas
+				.is_none())
+			.expect("an absent slot reads")
 		);
-		catalog
-			.with_extension_mut::<u64, _>(|_, value| *value = 41)
+		adapter_access::with_extension_mut::<u64, _>(&catalog, |_, value| *value = 41)
 			.expect("install another type");
 		assert!(matches!(
-			catalog.with_extension_mut::<MockCtasSagas, _>(|_, _| ()),
+			adapter_access::with_extension_mut::<MockCtasSagas, _>(&catalog, |_, _| ()),
 			Err(CatalogError::AdminFailed { .. })
 		));
 		assert!(matches!(
-			catalog.with_extension::<MockCtasSagas, _>(|_, _| ()),
+			adapter_access::with_extension::<MockCtasSagas, _>(&catalog, |_, _| ()),
 			Err(CatalogError::AdminFailed { .. })
 		));
 		assert_eq!(
-			catalog
-				.with_extension::<u64, _>(|_, value| value.copied())
+			adapter_access::with_extension::<u64, _>(&catalog, |_, value| value.copied())
 				.expect("the other type still reads"),
 			Some(41)
 		);
@@ -710,7 +730,7 @@ mod tests {
 		let op = CtasOperationId::new([9; 16]);
 		let rejected = catalog
 			.mutate_ctas_saga(CtasSagaMutation::MarkRowDispatched {
-				tenant_id: wendelon_tenant_id(catalog.tenant_id()),
+				tenant_id: wendelon_tenant_id(adapter_access::tenant_id(&catalog)),
 				operation_id: op,
 				owner_epoch: OWNER_EPOCH,
 				row_count: 1,

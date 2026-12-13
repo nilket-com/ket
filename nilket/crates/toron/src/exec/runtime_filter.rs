@@ -25,7 +25,7 @@ const MIN_FILTER_BYTES: usize = 16 * 1024;
 const MAX_FILTER_BYTES: usize = 4 * 1024 * 1024;
 const EXACT_FILTER_MAX_BYTES: usize = MIN_FILTER_BYTES;
 
-pub(crate) fn build_runtime_filter_fragment(
+pub fn build_runtime_filter_fragment(
 	batches: &[RecordBatch],
 	key: &BoundExprProgram,
 ) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
@@ -83,7 +83,7 @@ pub(crate) fn build_runtime_filter_fragment_for_ordinal(
 	build_bloom_runtime_filter_fragment(batches, ordinal, key_type, non_null_count)
 }
 
-pub(crate) struct RuntimeFilterFragmentBuilder {
+pub struct RuntimeFilterFragmentBuilder {
 	ordinal: ColumnOrdinal,
 	key_type: RuntimeFilterKeyType,
 	encoded_keys: HashSet<Vec<u8>>,
@@ -94,7 +94,7 @@ pub(crate) struct RuntimeFilterFragmentBuilder {
 }
 
 impl RuntimeFilterFragmentBuilder {
-	pub(crate) fn new(key: &BoundExprProgram) -> Option<Self> {
+	pub fn new(key: &BoundExprProgram) -> Option<Self> {
 		let (ordinal, key_type) = single_supported_key(key)?;
 		Some(Self {
 			ordinal,
@@ -107,7 +107,7 @@ impl RuntimeFilterFragmentBuilder {
 		})
 	}
 
-	pub(crate) fn push_batch(&mut self, batch: &RecordBatch) -> Result<(), ExecutionError> {
+	pub fn push_batch(&mut self, batch: &RecordBatch) -> Result<(), ExecutionError> {
 		self.saw_batch = true;
 		let array = runtime_filter_key_array(batch, self.ordinal)?;
 		for row in 0..batch.num_rows() {
@@ -129,7 +129,7 @@ impl RuntimeFilterFragmentBuilder {
 		Ok(())
 	}
 
-	pub(crate) fn finish(self) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
+	pub fn finish(self) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
 		if !self.saw_batch {
 			return Ok(None);
 		}
@@ -272,7 +272,7 @@ pub(crate) fn runtime_filter_might_contain(
 		.map_err(runtime_filter_error)
 }
 
-pub(crate) fn descriptor_from_fragment(
+pub fn descriptor_from_fragment(
 	fragment: &RuntimeFilterFragment,
 	probe_key_columns: Vec<u32>,
 	probe_descriptor_fingerprint: PhysicalDescriptorFingerprint,
@@ -314,7 +314,7 @@ pub(crate) fn fragments_compatible(
 	}
 }
 
-pub(crate) fn merge_fragments(
+pub fn merge_fragments(
 	target: &mut RuntimeFilterFragment,
 	fragment: &RuntimeFilterFragment,
 ) -> bool {
@@ -407,7 +407,7 @@ fn bloom_from_encoded_keys(
 	Ok(bloom)
 }
 
-pub(crate) fn runtime_filter_key_type(data_type: &DataType) -> Option<RuntimeFilterKeyType> {
+pub fn runtime_filter_key_type(data_type: &DataType) -> Option<RuntimeFilterKeyType> {
 	schema_runtime_filter_key_type(data_type)
 }
 

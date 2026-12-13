@@ -515,7 +515,7 @@ pub(crate) fn adr188_measured_accrual_is_side_effect_only() {
 	assert!(!decision_log.contains("pub(crate) fn verdict_snapshot"));
 	assert!(runtime_evidence.contains("pub(crate) fn record_verdict"));
 	assert!(runtime_evidence.contains("pub(crate) fn verdict_snapshot"));
-	assert!(coordinator.contains(".record_verdict("));
+	assert!(coordinator.contains("adapter_access::record_verdict("));
 	assert!(bind_relation.contains("runtime_evidence.verdict_snapshot()"));
 
 	// ADRs 191/215: the join-order planning helpers still must not read verdict accrual. The only
@@ -1465,7 +1465,7 @@ pub(crate) fn adr213_no_executor_fragmenter_storage_wire_wendelon_or_outer_join_
 #[test]
 pub(crate) fn adr214_outer_kind_vocabulary_is_exactly_preserved_outer_order() {
 	let decision_log = source("src/binder/decision_log.rs");
-	let kinds = first_block(&decision_log, "pub(crate) enum OptimizerDecisionKind");
+	let kinds = first_block(&decision_log, "pub enum OptimizerDecisionKind");
 	let labels = first_block(&decision_log, "pub(crate) fn optimizer_decision_kind_label");
 
 	assert!(kinds.contains("PreservedOuterOrder"));
@@ -1483,10 +1483,7 @@ pub(crate) fn adr214_provenance_is_dual_write_totals_unchanged() {
 	let decision_log = source("src/binder/decision_log.rs");
 	let runtime_evidence = source("src/binder/runtime_evidence.rs");
 	let explain = source("src/binder/explain.rs");
-	let key = first_block(
-		&decision_log,
-		"pub(crate) struct OptimizerRuntimeVerdictKey",
-	);
+	let key = first_block(&decision_log, "pub struct OptimizerRuntimeVerdictKey");
 	let row = first_block(
 		&decision_log,
 		"pub(crate) struct OptimizerRuntimeVerdictRow",
@@ -1904,8 +1901,8 @@ pub(crate) fn adr207_flush_is_awaited_post_success_not_background_queue() {
 		.expect("local QueryCoordinator execute_query block");
 
 	for block in [&streaming, &local] {
-		assert!(block.contains(".record_verdict("));
-		assert!(block.contains(".flush_keys(touched).await"));
+		assert!(block.contains("adapter_access::record_verdict("));
+		assert!(block.contains("runtime_evidence, touched).await"));
 	}
 	assert!(!runtime_evidence.contains("mpsc"));
 	assert!(!runtime_evidence.contains("tokio::spawn"));
@@ -2137,7 +2134,7 @@ pub(crate) fn adr217_receipt_gate_snapshot_is_single_locked_snapshot() {
 	assert!(report.contains("receipt_gate_snapshot()"));
 	assert!(!report.contains("verdict_snapshot()"));
 	assert!(!report.contains("decision_snapshot()"));
-	assert!(!report.contains("status_snapshot()"));
+	assert!(!report.contains("status_snapshot("));
 	assert!(!report.contains("probe_linearity_fence_snapshot()"));
 }
 
@@ -2413,9 +2410,9 @@ pub(crate) fn adr207_evidence_failure_never_fails_queries() {
 		.expect("local QueryCoordinator execute_query block");
 
 	for block in [&streaming, &local] {
-		assert!(block.contains(".flush_keys(touched).await;"));
-		assert!(!block.contains(".flush_keys(touched).await?"));
-		assert!(!block.contains(".flush_keys(touched).await.map_err"));
+		assert!(block.contains("runtime_evidence, touched).await;"));
+		assert!(!block.contains("runtime_evidence, touched).await?"));
+		assert!(!block.contains("runtime_evidence, touched).await.map_err"));
 	}
 }
 

@@ -110,7 +110,7 @@ pub(crate) fn adr223_admission_uses_decision_conflict_reports_and_window_snapsho
 	assert_eq!(rows.matches("receipt_gate_snapshot()").count(), 1);
 	assert!(!rows.contains("decision_snapshot()"));
 	assert!(!rows.contains("verdict_snapshot()"));
-	assert!(!rows.contains("status_snapshot()"));
+	assert!(!rows.contains("status_snapshot("));
 	assert!(rows.contains("optimizer_memo_admission_rows_from_snapshot(&snapshot)"));
 	assert!(!from_snapshot.contains("receipt_gate_snapshot()"));
 	assert!(

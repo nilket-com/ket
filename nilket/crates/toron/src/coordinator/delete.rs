@@ -5,6 +5,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use wendelon::schema::{Identity, STORAGE_ROW_KEY_ID_COLUMN};
 
+use crate::adapter_access;
 use crate::error::{ExecutionError, StorageError};
 use crate::storage::{
 	DeleteRowsOutcome, DeleteRowsRequest, RowIdentityProjection, ScanRequest, StorageDeleteRows,
@@ -32,9 +33,9 @@ pub(crate) async fn materialize_delete_candidate_batches(
 	}
 	// Delete-candidate materialization is an admin read, not a timed child, so it
 	// carries no receipt and meters nothing (ADR 551).
-	crate::scan_metering::materialize_scan_stream(
-		crate::scan_metering::MeteredScanStream::unmetered(storage.scan(scan_request).await?),
-	)
+	crate::scan_metering::materialize_scan_stream(adapter_access::unmetered(
+		storage.scan(scan_request).await?,
+	))
 	.await
 }
 
@@ -137,12 +138,7 @@ pub(crate) async fn execute_delete_with_candidates(
 	request: DeleteRowsRequest,
 ) -> Result<DeleteRowsOutcome, StorageError> {
 	if request.row_key_ids.is_empty() {
-		return Ok(DeleteRowsOutcome {
-			requested: 0,
-			deleted: 0,
-			already_deleted: 0,
-			not_found: 0,
-		});
+		return Ok(DeleteRowsOutcome::new(0, 0, 0, 0));
 	}
 	storage.delete_rows(request).await
 }

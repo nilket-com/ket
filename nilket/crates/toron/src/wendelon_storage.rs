@@ -442,7 +442,7 @@ impl StorageWrite for WendelonStorageWrite {
 			.await
 			.map_err(|error| map_wendelon_client_error_to_storage(request.table_id, error))?;
 
-		Ok(WriteOutcome { rows: receipt.rows })
+		Ok(WriteOutcome::new(receipt.rows))
 	}
 
 	async fn resolve_mutation(
@@ -590,12 +590,12 @@ impl StorageDeleteRows for WendelonStorageDeleteRows {
 			.await
 			.map_err(|error| map_wendelon_client_error_to_storage(request.table_id, error))?;
 
-		Ok(DeleteRowsOutcome {
-			requested: receipt.requested,
-			deleted: receipt.deleted_count as usize,
-			already_deleted: receipt.already_deleted_count as usize,
-			not_found: receipt.not_found_count as usize,
-		})
+		Ok(DeleteRowsOutcome::new(
+			receipt.requested,
+			receipt.deleted_count as usize,
+			receipt.already_deleted_count as usize,
+			receipt.not_found_count as usize,
+		))
 	}
 }
 

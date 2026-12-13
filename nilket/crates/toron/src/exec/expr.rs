@@ -3246,10 +3246,7 @@ fn cast_to_utf8(array: &ArrayRef) -> Result<ArrayRef, ExecutionError> {
 	})
 }
 
-pub(crate) fn evaluate_cast(
-	array: &ArrayRef,
-	target: &DataType,
-) -> Result<ArrayRef, ExecutionError> {
+pub fn evaluate_cast(array: &ArrayRef, target: &DataType) -> Result<ArrayRef, ExecutionError> {
 	if array.data_type() == target {
 		return Ok(array.clone());
 	}

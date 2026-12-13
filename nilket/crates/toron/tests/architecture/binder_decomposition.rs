@@ -122,7 +122,9 @@ pub(crate) fn adr556_statement_clock_capture_is_centralized() {
 	);
 	assert!(exec.contains("impl StatementClock for SystemStatementClock"));
 	assert!(binder.contains("StatementContext::capture_system()"));
-	assert!(coordinator.contains("for_statement_with_clock(self.statement_clock.as_ref())"));
+	assert!(coordinator.contains(
+		"for_statement_with_clock(\n\t\t\tself.executor.context(),\n\t\t\tself.statement_clock.as_ref(),"
+	));
 	assert!(!binder.contains("capture_wall_clock_nanos()"));
 	assert!(!coordinator.contains("capture_wall_clock_nanos()"));
 }
@@ -231,9 +233,10 @@ pub(crate) fn adr176_binder_root_is_bounded() {
 	// traversal, so a top-level LIMIT reaches the scan through a column list.
 	// ADR 0750 re-exports the EvidenceStore seam (3 lines) and, under cfg(test) only, the
 	// record-path types the Wendelon adapter's flush tests use (9 lines).
+	// ADR 0766 re-exports, outside test builds, the four decision_log types adapter_access.rs names (5 lines).
 	assert!(
-		lines <= 6_484,
-		"binder root has {lines} lines; expected <= 6,484 (bounded; bump only for real new IR nodes / passes)"
+		lines <= 6_489,
+		"binder root has {lines} lines; expected <= 6,489 (bounded; bump only for real new IR nodes / passes)"
 	);
 }
 

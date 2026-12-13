@@ -26,7 +26,7 @@ fn batch_has_spillable_join_key(
 	Ok(false)
 }
 
-pub(crate) fn partition_bucket(
+pub fn partition_bucket(
 	key_arrays: &[ArrayRef],
 	row: usize,
 	partition_count: u32,
@@ -50,7 +50,7 @@ fn partition_index_for_hash(hash: u64, partition_count: u32) -> usize {
 	}
 }
 
-pub(crate) fn partition_bucket_with_scratch(
+pub fn partition_bucket_with_scratch(
 	key_arrays: &[ArrayRef],
 	row: usize,
 	partition_count: u32,

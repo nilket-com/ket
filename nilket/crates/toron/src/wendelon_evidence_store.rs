@@ -116,6 +116,7 @@ mod tests {
 	use wendelon::schema::{ClientWriteId, MutationCommitKnowledge, MutationStopReason};
 
 	use super::*;
+	use crate::adapter_access;
 	use crate::binder::{
 		OptimizerDecisionKind, OptimizerDecisionOutcome, OptimizerEvidenceMode,
 		OptimizerEvidenceState, OptimizerProbeLinearityConsumer, OptimizerRuntimeEvidence,
@@ -279,7 +280,8 @@ mod tests {
 	fn record(evidence: &OptimizerRuntimeEvidence, lane: Lane) -> Vec<OptimizerRuntimeVerdictKey> {
 		match lane {
 			Lane::Verdict | Lane::Window => {
-				let keys = evidence.record_verdict(
+				let keys = adapter_access::record_verdict(
+					evidence,
 					OptimizerDecisionKind::StarCandidate,
 					OptimizerRuntimeVerdictClass::MissedWin,
 					OptimizerRuntimeVerdictProvenance::Native,
@@ -350,7 +352,9 @@ mod tests {
 		verdict_keys: &[OptimizerRuntimeVerdictKey],
 	) {
 		match lane {
-			Lane::Verdict => evidence.flush_keys(verdict_keys.iter().copied()).await,
+			Lane::Verdict => {
+				adapter_access::flush_keys(evidence, verdict_keys.iter().copied()).await
+			}
 			Lane::Decision => evidence.flush_decision_deltas().await,
 			Lane::ProbeLinearity => evidence.flush_probe_linearity_deltas().await,
 			Lane::Window => evidence.flush_window_deltas().await,
@@ -384,13 +388,17 @@ mod tests {
 			);
 			let before = window_now();
 			let keys = record(&evidence, lane);
-			assert_eq!(evidence.status_snapshot().pending_deltas, 2, "{lane:?}");
+			assert_eq!(
+				adapter_access::status_snapshot(&evidence).pending_deltas,
+				2,
+				"{lane:?}"
+			);
 
 			flush(&evidence, lane, &keys).await;
 			let adds = store.adds();
 			assert_eq!(adds.len(), 1, "{lane:?}: one add for the attempted key");
 			assert_attempted_key(lane, &adds[0], (before, window_now()));
-			let status = evidence.status_snapshot();
+			let status = adapter_access::status_snapshot(&evidence);
 			assert_eq!(status.mode, OptimizerEvidenceMode::Degraded, "{lane:?}");
 			assert_eq!(
 				status.state,
@@ -422,13 +430,17 @@ mod tests {
 			let (evidence, store) = bound(Answer::Never, Duration::from_millis(10));
 			let before = window_now();
 			let keys = record(&evidence, lane);
-			assert_eq!(evidence.status_snapshot().pending_deltas, 2, "{lane:?}");
+			assert_eq!(
+				adapter_access::status_snapshot(&evidence).pending_deltas,
+				2,
+				"{lane:?}"
+			);
 
 			flush(&evidence, lane, &keys).await;
 			let adds = store.adds();
 			assert_eq!(adds.len(), 1, "{lane:?}: one add for the attempted key");
 			assert_attempted_key(lane, &adds[0], (before, window_now()));
-			let status = evidence.status_snapshot();
+			let status = adapter_access::status_snapshot(&evidence);
 			assert_eq!(
 				status.mode,
 				OptimizerEvidenceMode::Durable,

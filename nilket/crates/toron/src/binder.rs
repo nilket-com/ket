@@ -85,6 +85,11 @@ pub(crate) use self::decision_log::{
 	OptimizerDecisionKind, OptimizerDecisionOutcome, OptimizerProbeLinearityConsumer,
 	OptimizerRuntimeVerdictClass, OptimizerRuntimeVerdictKey, OptimizerRuntimeVerdictProvenance,
 };
+#[cfg(not(test))]
+pub(crate) use self::decision_log::{
+	OptimizerDecisionKind, OptimizerRuntimeVerdictClass, OptimizerRuntimeVerdictKey,
+	OptimizerRuntimeVerdictProvenance,
+};
 pub use self::explain::bind_with_explain_summary;
 pub use self::explain::bind_with_local_join_admissions;
 use self::explain::*;
@@ -476,8 +481,8 @@ async fn bind_with_explain_trace_at(
 }
 
 pub(crate) struct ExplainAnalyzeBinding {
-	pub(crate) plan: ExecutionPlan,
-	pub(crate) replay_ids: BTreeSet<JoinReplayId>,
+	pub plan: ExecutionPlan,
+	pub replay_ids: BTreeSet<JoinReplayId>,
 	trace: OptimizerTrace,
 	render_trace: OptimizerExplainRenderTrace,
 }

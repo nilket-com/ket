@@ -896,10 +896,10 @@ struct JoinRuntimeObservationSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MeasuredLevelVerdict {
-	pub(crate) kind: OptimizerDecisionKind,
-	pub(crate) verdict: OptimizerRuntimeVerdictClass,
-	pub(crate) provenance: OptimizerRuntimeVerdictProvenance,
+pub struct MeasuredLevelVerdict {
+	pub kind: OptimizerDecisionKind,
+	pub verdict: OptimizerRuntimeVerdictClass,
+	pub provenance: OptimizerRuntimeVerdictProvenance,
 }
 
 pub(super) fn optimizer_analyze_plan(

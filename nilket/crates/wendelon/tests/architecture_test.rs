@@ -8224,7 +8224,7 @@ fn adr074_no_toron_production_change() {
 	// ADR 0758: Toron's seam is defined in its core scan_trace.rs and re-exported by telemetry.rs.
 	let toron_scan_trace = read_workspace("crates/toron/src/scan_trace.rs");
 	assert!(
-		toron_scan_trace.contains("pub(crate) fn storage_scan_trace_context("),
+		toron_scan_trace.contains("pub fn storage_scan_trace_context("),
 		"Toron must derive the storage-scan parent through its local telemetry seam"
 	);
 	assert!(

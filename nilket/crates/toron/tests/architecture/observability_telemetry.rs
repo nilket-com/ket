@@ -785,7 +785,7 @@ pub(crate) fn adr069_wendelon_trace_consumer_is_toron_only() {
 	assert!(storage.contains("wendelon_client::TableQueryTraceContext"));
 	let scan_trace = std::fs::read_to_string(manifest_dir().join("src/scan_trace.rs"))
 		.expect("read scan trace source");
-	assert!(scan_trace.contains("pub(crate) fn storage_scan_trace_context("));
+	assert!(scan_trace.contains("pub fn storage_scan_trace_context("));
 	assert!(telemetry.contains("pub(crate) use crate::scan_trace::storage_scan_trace_context;"));
 
 	let mut offenders = Vec::new();
@@ -961,7 +961,7 @@ pub(crate) fn adr069_storage_scan_span_id_remains_private_to_telemetry() {
 		assert!(!source.contains("pub fn storage_scan_span_id"));
 	}
 	assert!(!telemetry.contains("storage_scan_span_id"));
-	assert!(scan_trace.contains("pub(crate) fn storage_scan_trace_context(request: &ScanRequest)"));
+	assert!(scan_trace.contains("pub fn storage_scan_trace_context(request: &ScanRequest)"));
 }
 
 #[test]

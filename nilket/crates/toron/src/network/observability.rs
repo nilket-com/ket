@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use crate::adapter_access;
 use crate::audit::{
 	AuditOutcome, ObservabilityAccessAuditFields, ToronAuditDropReason, ToronAuditEmitter,
 	ToronAuditEvent, ToronAuditEventClass, ToronAuditMetrics, ToronAuditOperation,
@@ -442,7 +443,7 @@ impl MetricsRegistry {
 		let Some(runtime_evidence) = &self.runtime_evidence else {
 			return;
 		};
-		let status = runtime_evidence.status_snapshot();
+		let status = adapter_access::status_snapshot(runtime_evidence);
 		out.push_str("# TYPE optimizer_evidence_pending_deltas gauge\n");
 		out.push_str(&format!(
 			"optimizer_evidence_pending_deltas {}\n",

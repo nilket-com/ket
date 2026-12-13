@@ -4,6 +4,7 @@ pub mod transport;
 
 use self::memory::MemoryManager;
 use self::transport::{ToronStream, ToronTransport};
+use crate::adapter_access;
 use crate::audit::{
 	ToronAuditEmitter, ToronAuditEvent, WorkerTaskAuditFields, worker_task_error_class,
 };
@@ -6612,7 +6613,8 @@ impl StreamableBatchSink for FilterStreamableBatchSink<'_, '_> {
 			if *self.disposition == FilterDisposition::FullyPushed {
 				return self.downstream.emit(batch).await;
 			}
-			for filtered in self.executor.filter_batches_with_bound_predicate(
+			for filtered in adapter_access::filter_batches_with_bound_predicate(
+				self.executor,
 				self.predicate,
 				vec![batch],
 				"filter predicate",
@@ -6794,7 +6796,7 @@ fn drive_streamable_plan<'a>(
 					downstream_cancellation: context.downstream_cancellation.clone(),
 					deadline: context.deadline,
 				};
-				let stream = executor.open_scan(req).await?;
+				let stream = adapter_access::open_scan(executor, req).await?;
 				let mut stream = stream;
 				let mut rows = 0usize;
 				while let Some(batch) = stream.next().await {

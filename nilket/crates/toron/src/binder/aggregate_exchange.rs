@@ -105,7 +105,7 @@ fn gather_unproven_global_aggregate_input(
 /// the group columns). A global aggregate (no group keys) is decomposable only over a
 /// proven single partition. The fragmenter's join-consumer backstop shares this
 /// predicate so it accepts exactly the shapes the redundant-exchange collapse emits.
-pub(crate) fn aggregate_partition_decomposable(
+pub fn aggregate_partition_decomposable(
 	input: &ExecutionPlan,
 	group_expr: &BoundExprProgram,
 ) -> bool {

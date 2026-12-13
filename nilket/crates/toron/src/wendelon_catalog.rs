@@ -6,6 +6,7 @@ use arrow::datatypes::SchemaRef;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::adapter_access;
 use crate::catalog::{
 	Catalog, CreateTableOutcome, CtasCatalog, CtasProvisionOutcome, CtasProvisionRequest,
 	DescriptorOptimizerFacts, DescriptorRefreshMetrics, InvalidatedDescriptor, PdCtasOutcome,
@@ -1721,8 +1722,10 @@ impl Catalog for WendelonCatalog {
 		if let Some(existing) = self.registry.try_resolve_table(self.tenant_id, name) {
 			if if_not_exists {
 				if existing.schema.as_ref() == schema.as_ref()
-					&& existing.row_identity.matches_create_identity(&row_identity)
-				{
+					&& adapter_access::matches_create_identity(
+						&existing.row_identity,
+						&row_identity,
+					) {
 					return Ok(CreateTableOutcome {
 						binding: existing,
 						created: false,
@@ -1777,8 +1780,10 @@ impl Catalog for WendelonCatalog {
 				&& let Ok(existing) = self.resolve_table_after_local_miss(name).await
 			{
 				if existing.schema.as_ref() == schema.as_ref()
-					&& existing.row_identity.matches_create_identity(&row_identity)
-				{
+					&& adapter_access::matches_create_identity(
+						&existing.row_identity,
+						&row_identity,
+					) {
 					return Ok(CreateTableOutcome {
 						binding: existing,
 						created: false,

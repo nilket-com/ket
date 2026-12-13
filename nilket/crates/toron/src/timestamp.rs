@@ -44,7 +44,7 @@ pub(crate) fn utc_timestamp_data_type(unit: TimeUnit) -> arrow::datatypes::DataT
 	arrow::datatypes::DataType::Timestamp(unit, Some("UTC".into()))
 }
 
-pub(crate) fn is_supported_utc_timestamp(data_type: &arrow::datatypes::DataType) -> bool {
+pub fn is_supported_utc_timestamp(data_type: &arrow::datatypes::DataType) -> bool {
 	matches!(
 		data_type,
 		arrow::datatypes::DataType::Timestamp(
@@ -54,16 +54,13 @@ pub(crate) fn is_supported_utc_timestamp(data_type: &arrow::datatypes::DataType)
 	)
 }
 
-pub(crate) fn parse_session_timezone(value: &str) -> Result<Tz, TimestampParseError> {
+pub fn parse_session_timezone(value: &str) -> Result<Tz, TimestampParseError> {
 	value
 		.parse::<Tz>()
 		.map_err(|_| TimestampParseError::new(value, "expected IANA timezone name"))
 }
 
-pub(crate) fn parse_explicit_timestamptz(
-	value: &str,
-	unit: TimeUnit,
-) -> Result<i64, TimestampParseError> {
+pub fn parse_explicit_timestamptz(value: &str, unit: TimeUnit) -> Result<i64, TimestampParseError> {
 	let normalized = normalize_rfc3339_separator(value.trim());
 	let parsed = DateTime::parse_from_rfc3339(&normalized).map_err(|_| {
 		TimestampParseError::new(value, "expected RFC3339 timestamp with explicit offset")

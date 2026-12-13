@@ -208,7 +208,7 @@ pub(crate) struct SeedWitnesses {
 	pub complete: bool,
 }
 
-pub(crate) fn seed_witnesses(expression: &CanonicalRelationExpression) -> SeedWitnesses {
+pub fn seed_witnesses(expression: &CanonicalRelationExpression) -> SeedWitnesses {
 	let mut witnesses = SeedWitnesses {
 		literal_seeds: Vec::new(),
 		complete: true,

@@ -156,6 +156,12 @@ pub struct WriteOutcome {
 	pub rows: usize,
 }
 
+impl WriteOutcome {
+	pub fn new(rows: usize) -> Self {
+		Self { rows }
+	}
+}
+
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteRowsOutcome {

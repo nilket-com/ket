@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use serde::{Deserialize, Serialize};
 
+use crate::adapter_access::MockCatalogInner;
 pub use crate::ctas_catalog::{
 	CtasCatalog, CtasProvisionOutcome, CtasProvisionRequest, PdCtasOutcome, PdCtasRequest,
 };
@@ -1232,29 +1233,6 @@ pub struct MockCatalog {
 	tenant_id: TenantId,
 	inner: Arc<RwLock<MockCatalogInner>>,
 	descriptor_refresh_metrics: Arc<DescriptorRefreshMetrics>,
-}
-
-/// ADR 0756: MockCatalog's state behind its one lock. The CTAS capability (ctas_catalog.rs) reaches it only
-/// through `MockCatalog::with_extension_mut` and `MockCatalog::with_extension`.
-pub(crate) struct MockCatalogInner {
-	pub(crate) by_ref: HashMap<(TenantId, TableRef), TableId>,
-	pub(crate) by_id: HashMap<(TenantId, TableId), TableBinding>,
-	pub(crate) descriptors:
-		HashMap<(TenantId, TableId), nilket_primitives::schema::TableSchemaDescriptor>,
-	pub(crate) provisional: HashMap<
-		(TenantId, TableId),
-		(
-			TableBinding,
-			nilket_primitives::schema::TableSchemaDescriptor,
-		),
-	>,
-	/// ADR 0756: one opaque extension value, private to this module, so a closure handed the core state
-	/// cannot reach it. CTAS keeps its sagas here.
-	extension: Option<Box<dyn Any + Send + Sync>>,
-	pub(crate) materialization_certificates:
-		HashMap<(TenantId, nilket_primitives::schema::TableObjectId), Vec<u8>>,
-	pub(crate) logical_types: HashMap<TenantId, LogicalTypeRegistry>,
-	pub(crate) next_table_id: u64,
 }
 
 impl Default for MockCatalog {

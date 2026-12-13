@@ -29,7 +29,10 @@ pub(crate) fn adr029_mock_catalog_is_interior_mutable() {
 	let catalog = toron_catalog_source();
 
 	assert!(catalog.contains("inner: Arc<RwLock<MockCatalogInner>>"));
-	assert!(catalog.contains("next_table_id: u64"));
+	// ADR 0766: MockCatalogInner lives in adapter_access.rs; wendelon_catalog.rs has its own next_table_id.
+	let access = std::fs::read_to_string(manifest_dir().join("src/adapter_access.rs"))
+		.expect("read adapter access source");
+	assert!(access.contains("next_table_id: u64"));
 	assert!(catalog.contains("self.inner.write()"));
 	assert!(catalog.contains("bump_next_table_id(&mut inner, local_table_id)"));
 }

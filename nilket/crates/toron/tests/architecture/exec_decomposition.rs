@@ -765,7 +765,7 @@ pub(crate) fn adr354_exec_root_excludes_carved_expr_evaluator_cluster() {
 		"fn evaluate_bound_binary(",
 		"fn evaluate_bound_unary(",
 		"fn evaluate_unbound_arithmetic(",
-		"pub(crate) fn evaluate_cast(",
+		"pub fn evaluate_cast(",
 		"fn evaluate_decimal_division(",
 		"fn evaluate_arithmetic(",
 		"enum ArithmeticOp",
@@ -1123,7 +1123,7 @@ pub(crate) fn adr350_exec_public_surface_is_still_rooted() {
 	assert!(root.contains("pub struct ExecutionContext"));
 	assert!(exec.contains("pub(crate) fn materialize_scalar_rows("));
 	assert!(root.contains("pub(crate) use self::expr::evaluate_cast;"));
-	assert!(exec.contains("pub(crate) fn evaluate_cast("));
+	assert!(exec.contains("pub fn evaluate_cast("));
 	let _ = std::mem::size_of::<toron::exec::Executor>();
 	let _ = std::mem::size_of::<toron::exec::ExecutionContext>();
 }
