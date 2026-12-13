@@ -589,6 +589,8 @@ async fn run_start_async(config_path: PathBuf) -> ExitCode {
 		}
 	};
 
+	// ADR 630: registered before the readiness lines, so a signal sent after `READY` drains.
+	let mut stop = StopSignals::install();
 	println!("READY {}", daemon.handle().worker_endpoint);
 	if let Some(sql_endpoint) = daemon.handle().sql_endpoint {
 		println!("SQL_READY {sql_endpoint}");
@@ -600,7 +602,7 @@ async fn run_start_async(config_path: PathBuf) -> ExitCode {
 		);
 	}
 
-	let _ = tokio::signal::ctrl_c().await;
+	stop.wait().await;
 	eprintln!("toron: draining");
 	match daemon.shutdown().await {
 		Ok(()) => {
@@ -610,6 +612,77 @@ async fn run_start_async(config_path: PathBuf) -> ExitCode {
 		Err(error) => {
 			eprintln!("toron: shutdown failed: {error}");
 			ExitCode::from(1)
+		}
+	}
+}
+
+/// ADR 630: the signals that start the drain. On unix SIGINT and SIGTERM (the default stop signal of systemd
+/// and Kubernetes); without a SIGTERM handler, SIGINT only; without a SIGINT stream, `ctrl_c()` as before.
+struct StopSignals {
+	#[cfg(unix)]
+	interrupt: Option<tokio::signal::unix::Signal>,
+	#[cfg(unix)]
+	terminate: Option<tokio::signal::unix::Signal>,
+}
+
+impl StopSignals {
+	fn install() -> Self {
+		#[cfg(unix)]
+		{
+			use tokio::signal::unix::{SignalKind, signal};
+			let terminate = match signal(SignalKind::terminate()) {
+				Ok(terminate) => Some(terminate),
+				Err(error) => {
+					eprintln!(
+						"toron: SIGTERM handler unavailable ({error}); draining on SIGINT only"
+					);
+					None
+				}
+			};
+			Self {
+				interrupt: signal(SignalKind::interrupt()).ok(),
+				terminate,
+			}
+		}
+		#[cfg(not(unix))]
+		Self {}
+	}
+
+	/// Resolves on the first stop signal. The caller keeps `self` until the drain ends, so later signals are
+	/// absorbed by these streams: `shutdown()` keeps its own bounds, and a supervisor escalates with SIGKILL.
+	async fn wait(&mut self) {
+		#[cfg(unix)]
+		{
+			let Self {
+				interrupt,
+				terminate,
+			} = self;
+			let interrupted = async {
+				match interrupt.as_mut() {
+					Some(interrupt) => {
+						interrupt.recv().await;
+					}
+					None => {
+						let _ = tokio::signal::ctrl_c().await;
+					}
+				}
+			};
+			let terminated = async {
+				match terminate.as_mut() {
+					Some(terminate) => {
+						terminate.recv().await;
+					}
+					None => std::future::pending::<()>().await,
+				}
+			};
+			tokio::select! {
+				() = interrupted => {}
+				() = terminated => {}
+			}
+		}
+		#[cfg(not(unix))]
+		{
+			let _ = tokio::signal::ctrl_c().await;
 		}
 	}
 }

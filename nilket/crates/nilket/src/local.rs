@@ -47,11 +47,9 @@ const WENDELON_STOP_MARGIN: Duration = Duration::from_secs(40);
 /// 2 x the default 30 s storage shutdown timeout + [`WENDELON_STOP_MARGIN`]. It
 /// must exceed Wendelon's own watchdog deadline (2 x the timeout + 25 s).
 const DEFAULT_WENDELON_STOP_GRACE: Duration = Duration::from_secs(100);
-/// The signal that asks a role to drain. Wendelon drains on SIGINT or SIGTERM;
-/// Toron drains on Ctrl-C (`tokio::signal::ctrl_c`) only, where SIGTERM would end
-/// it without a drain. SIGINT works for both; switch to SIGTERM once Toron
-/// handles it.
-const GRACEFUL_STOP_SIGNAL: Signal = Signal::SIGINT;
+/// The signal that asks a role to drain. Both roles drain on SIGINT or SIGTERM
+/// (Toron since ADR 630); SIGTERM is what a service manager sends.
+const GRACEFUL_STOP_SIGNAL: Signal = Signal::SIGTERM;
 /// Bound on reaping the group leader after SIGKILL.
 const KILL_REAP_DEADLINE: Duration = Duration::from_secs(2);
 /// Bound on joining the stdout/stderr forwarders once the child is gone. A

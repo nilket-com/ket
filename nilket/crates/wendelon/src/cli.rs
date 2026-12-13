@@ -958,8 +958,8 @@ async fn stop_after_failed_start(
 	DaemonExit::armed(code, watchdog)
 }
 
-/// Drain on SIGINT (interactive, and what `nilket local` sends) or SIGTERM
-/// (the default stop signal of systemd and Kubernetes).
+/// Drain on SIGINT (interactive) or SIGTERM (the default stop signal of systemd
+/// and Kubernetes, and what `nilket local` sends).
 async fn wait_for_stop_signal() {
 	#[cfg(unix)]
 	{

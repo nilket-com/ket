@@ -762,6 +762,82 @@ fn toron_daemon_prints_ready_endpoint() {
 	);
 }
 
+/// A child that is killed and reaped if the test ends before it has exited.
+struct ReapOnDrop(Child);
+
+impl Drop for ReapOnDrop {
+	fn drop(&mut self) {
+		if self.0.try_wait().ok().flatten().is_none() {
+			let _ = self.0.kill();
+			let _ = self.0.wait();
+		}
+	}
+}
+
+/// ADR 630: `nilket toron start` drains on `signal` sent right after its readiness line.
+fn assert_toron_daemon_drains_on(tag: &str, signal: Signal) {
+	let dir = fresh_dir(tag);
+	let path = dir.join("toron.toml");
+	std::fs::write(&path, minimal_toron_config("127.0.0.1:0")).expect("write toron config");
+	let mut child = ReapOnDrop(
+		nilket_command()
+			.args(["toron", "start", path.to_str().expect("utf8 config path")])
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.expect("spawn nilket toron start"),
+	);
+	let stderr = child.0.stderr.take().expect("child stderr");
+	let stderr = thread::spawn(move || {
+		let mut text = String::new();
+		let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut text);
+		text
+	});
+	let stdout = child.0.stdout.take().expect("child stdout");
+	let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+	thread::spawn(move || {
+		let mut reader = BufReader::new(stdout);
+		let mut line = String::new();
+		let result = reader.read_line(&mut line).map(|_| line);
+		let _ = sender.send((reader, result));
+	});
+	// The reader comes back with the line and stays open until the child has exited, so a later
+	// stdout line cannot fail.
+	let (reader, line) = receiver
+		.recv_timeout(Duration::from_secs(60))
+		.unwrap_or_else(|error| panic!("toron did not publish readiness: {error}"));
+	let line = line.expect("read READY line");
+	assert!(
+		line.starts_with("READY 127.0.0.1:"),
+		"unexpected READY line: {line:?}"
+	);
+	kill(Pid::from_raw(child.0.id() as i32), signal).expect("signal toron");
+	let status = wait_for_child(&mut child.0, Duration::from_secs(20));
+	drop(reader);
+	let stderr = stderr.join().expect("stderr reader");
+	assert!(
+		status.success(),
+		"toron exit after {signal:?}: {status}; stderr: {stderr}"
+	);
+	let draining = stderr
+		.find("toron: draining")
+		.unwrap_or_else(|| panic!("no drain line after {signal:?}: {stderr}"));
+	let complete = stderr
+		.find("toron: shutdown complete")
+		.unwrap_or_else(|| panic!("no completion line after {signal:?}: {stderr}"));
+	assert!(draining < complete, "drain lines out of order: {stderr}");
+}
+
+#[test]
+fn toron_daemon_drains_on_sigterm() {
+	assert_toron_daemon_drains_on("toron-sigterm", Signal::SIGTERM);
+}
+
+#[test]
+fn toron_daemon_drains_on_sigint() {
+	assert_toron_daemon_drains_on("toron-sigint", Signal::SIGINT);
+}
+
 #[test]
 fn toron_daemon_prints_sql_ready_endpoint() {
 	let dir = fresh_dir("toron-sql-ready");
@@ -1582,7 +1658,7 @@ fn local_profile_parent_decisions_multi_row_delete_is_one_statement() {
 #[ignore = "requires Linux io_uring and the fixed local-profile ports"]
 fn local_profile_public_mutation_outcomes_resolve_on_both_authorities() {
 	use toron_client::{
-		MutationCommitKnowledge, MutationResolution, QueryId, ResolvedOperationOutcome, ToronClient,
+		MutationCommitKnowledge, MutationResolution, QueryId, ResolvedOperationOutcome,
 	};
 	let _serial = LIVE_LOCAL_LOCK.lock().expect("live-profile test lock");
 	let mut observed = Vec::new();
