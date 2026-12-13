@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::support::*;
 
 const CORE_DIRS: [&str; 4] = ["ir/", "binder/", "sql_planner/", "exec/"];
-const CORE_FILES: [&str; 27] = [
+const CORE_FILES: [&str; 28] = [
 	"ir.rs",
 	"binder.rs",
 	"sql_planner.rs",
@@ -42,6 +42,7 @@ const CORE_FILES: [&str; 27] = [
 	"distributed/downstream_cancellation.rs",
 	"fixture_file.rs",
 	"adapter_access.rs",
+	"adapter_test_support.rs",
 ];
 const FORBIDDEN_EXTERNAL: [&str; 8] = [
 	"wendelon",

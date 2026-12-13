@@ -117,12 +117,13 @@ mod tests {
 
 	use super::*;
 	use crate::adapter_access;
-	use crate::binder::{
+	use crate::adapter_test_support;
+	use crate::adapter_test_support::{
 		OptimizerDecisionKind, OptimizerDecisionOutcome, OptimizerEvidenceMode,
-		OptimizerEvidenceState, OptimizerProbeLinearityConsumer, OptimizerRuntimeEvidence,
-		OptimizerRuntimeVerdictClass, OptimizerRuntimeVerdictKey,
-		OptimizerRuntimeVerdictProvenance, ProbeLinearityFence,
+		OptimizerEvidenceState, OptimizerProbeLinearityConsumer, OptimizerRuntimeVerdictClass,
+		OptimizerRuntimeVerdictKey, OptimizerRuntimeVerdictProvenance, ProbeLinearityFence,
 	};
+	use crate::binder::OptimizerRuntimeEvidence;
 
 	fn stopped(status: WriteStatus) -> ClientError {
 		ClientError::MutationStopped {
@@ -290,7 +291,8 @@ mod tests {
 				keys
 			}
 			Lane::Decision => {
-				let keys = evidence.record_decision(
+				let keys = adapter_test_support::record_decision(
+					evidence,
 					OptimizerDecisionKind::FlatStar,
 					OptimizerDecisionOutcome::Reordered,
 					OptimizerRuntimeVerdictProvenance::Native,
@@ -299,7 +301,8 @@ mod tests {
 				Vec::new()
 			}
 			Lane::ProbeLinearity => {
-				evidence.record_probe_linearity_fence(
+				adapter_test_support::record_probe_linearity_fence(
+					evidence,
 					OptimizerProbeLinearityConsumer::HashFallback,
 					ProbeLinearityFence::Exchange,
 				);

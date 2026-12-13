@@ -7,8 +7,11 @@ fn source(relative: &str) -> String {
 	std::fs::read_to_string(manifest_dir().join(relative)).expect("read Toron source")
 }
 
-/// The test-only import runtime_evidence.rs keeps for its tests, directly after its own
-/// `#[cfg(test)]` line. ADR 0761: the Wendelon binding and the tenant left with the wire tests.
+/// The test-only import runtime_evidence.rs keeps for its tests and its test_checks child, directly after
+/// TEST_SUPPORT_GATE. ADR 0761: the Wendelon binding and the tenant left with the wire tests.
+/// ADR 0767: runtime_evidence's test support compiles for tests and under `adapter-test-support`.
+const TEST_SUPPORT_GATE: &str = "#[cfg(any(test, feature = \"adapter-test-support\"))]";
+
 const RUNTIME_EVIDENCE_TEST_ONLY_IMPORTS: [&str; 1] =
 	["use nilket_primitives::schema::WriteStatus;"];
 
@@ -44,11 +47,11 @@ fn evidence_seam_violations(source: &str) -> Vec<String> {
 	let mut violations = Vec::new();
 	for import in RUNTIME_EVIDENCE_TEST_ONLY_IMPORTS {
 		let pairs = (1..lines.len())
-			.filter(|&index| lines[index] == import && lines[index - 1] == "#[cfg(test)]")
+			.filter(|&index| lines[index] == import && lines[index - 1] == TEST_SUPPORT_GATE)
 			.collect::<Vec<_>>();
 		if pairs.len() != 1 {
 			violations.push(format!(
-				"expected `#[cfg(test)]` + `{import}` exactly once, found {}",
+				"expected `{TEST_SUPPORT_GATE}` + `{import}` exactly once, found {}",
 				pairs.len()
 			));
 		}
@@ -142,7 +145,7 @@ pub(crate) fn evidence_store_seam_keeps_runtime_evidence_off_the_client() {
 	// Controls: each altered copy must be caught.
 	let mut controls = Vec::new();
 	for import in RUNTIME_EVIDENCE_TEST_ONLY_IMPORTS {
-		let gated = format!("#[cfg(test)]\n{import}\n");
+		let gated = format!("{TEST_SUPPORT_GATE}\n{import}\n");
 		assert_eq!(runtime_evidence.matches(&gated).count(), 1, "{import}");
 		controls.push((
 			format!("ungated {import}"),

@@ -1,20 +1,20 @@
 //! Binder tests that drive adapter components: the query coordinator and the Arrow IPC encoder
 //! (ADR 0760). Their fixtures and private checks stay in the core binder's tests, which are
-//! visible here only under `cfg(test)`.
+//! reached here through the adapter test-support facade (ADR 0767).
 
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 
-use crate::binder::PlannerConfig;
-use crate::binder::tests::{
+use crate::adapter_test_support::{
 	assert_estimates_cover_encoded_payload, auto_broadcast_config, execute_star_order_query,
 	field_names, non_optimal_snowflake_order_project_sql, non_optimal_star_order_project_sql,
 	normalized_i64_rows, optimizer_runtime_verdict_count, optimizer_runtime_verdict_kind_count,
 	optimizer_runtime_verdict_rows, preferred_star_order_project_sql, schema_signature,
 	snowflake_order_execution_fixture, star_order_execution_fixture,
 };
+use crate::binder::PlannerConfig;
 use crate::catalog::MockCatalog;
 use crate::coordinator::QueryCoordinator;
 use crate::distributed::arrow_ipc::encode_record_batch;

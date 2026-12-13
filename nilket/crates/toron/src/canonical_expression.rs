@@ -203,7 +203,7 @@ fn lower_literal(value: &ScalarValue) -> Result<ScalarKind, CanonicalLowerError>
 /// is a witness, not an inventory: `complete` is false whenever any seed
 /// position holds a computed expression.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct SeedWitnesses {
+pub struct SeedWitnesses {
 	pub literal_seeds: Vec<i64>,
 	pub complete: bool,
 }

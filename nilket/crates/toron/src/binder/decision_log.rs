@@ -16,7 +16,7 @@ pub enum OptimizerDecisionKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum OptimizerDecisionDeclineReason {
+pub enum OptimizerDecisionDeclineReason {
 	MixedStrategyStar,
 	NonInnerEquiJoin,
 	MissingRelationLabel,
@@ -27,7 +27,7 @@ pub(crate) enum OptimizerDecisionDeclineReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum OptimizerDecisionOutcome {
+pub enum OptimizerDecisionOutcome {
 	Reordered,
 	KeptOptimal,
 	KeptThinMargin,
@@ -63,20 +63,20 @@ pub struct OptimizerRuntimeVerdictKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct OptimizerRuntimeDecisionKey {
+pub struct OptimizerRuntimeDecisionKey {
 	pub(crate) kind: OptimizerDecisionKind,
 	pub(crate) outcome: OptimizerDecisionOutcome,
 	pub(crate) lane: OptimizerRuntimeEvidenceLane,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum OptimizerProbeLinearityConsumer {
+pub enum OptimizerProbeLinearityConsumer {
 	HashFallback,
 	StarDecline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct OptimizerProbeLinearityFenceKey {
+pub struct OptimizerProbeLinearityFenceKey {
 	pub(crate) consumer: OptimizerProbeLinearityConsumer,
 	pub(crate) fence: ProbeLinearityFence,
 }
@@ -90,7 +90,7 @@ pub(crate) struct OptimizerDecisionRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OptimizerRuntimeVerdictRow {
+pub struct OptimizerRuntimeVerdictRow {
 	pub(crate) kind: OptimizerDecisionKind,
 	pub(crate) verdict: OptimizerRuntimeVerdictClass,
 	pub(crate) provenance: OptimizerRuntimeVerdictProvenance,

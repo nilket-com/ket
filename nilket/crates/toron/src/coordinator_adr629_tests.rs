@@ -64,9 +64,7 @@ impl StorageWrite for CaptureMutations {
 			r.payload.num_rows(),
 			Some(amount),
 		));
-		Ok(WriteOutcome {
-			rows: r.payload.num_rows(),
-		})
+		Ok(WriteOutcome::new(r.payload.num_rows()))
 	}
 }
 
@@ -79,12 +77,7 @@ impl StorageDeleteRows for CaptureMutations {
 			.lock()
 			.unwrap()
 			.push((r.query_id, "delete", r.row_key_ids.len(), None));
-		Ok(DeleteRowsOutcome {
-			requested: 1,
-			deleted: 1,
-			already_deleted: 0,
-			not_found: 0,
-		})
+		Ok(DeleteRowsOutcome::new(1, 1, 0, 0))
 	}
 }
 

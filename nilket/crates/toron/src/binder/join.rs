@@ -218,7 +218,7 @@ impl ProbeLinearity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ProbeLinearityFence {
+pub enum ProbeLinearityFence {
 	ScanRowLimit,
 	Take,
 	Sort,

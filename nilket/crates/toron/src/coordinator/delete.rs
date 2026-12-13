@@ -236,15 +236,7 @@ mod tests {
 		.await
 		.expect("empty delete");
 
-		assert_eq!(
-			outcome,
-			DeleteRowsOutcome {
-				requested: 0,
-				deleted: 0,
-				already_deleted: 0,
-				not_found: 0
-			}
-		);
+		assert_eq!(outcome, DeleteRowsOutcome::new(0, 0, 0, 0));
 	}
 
 	async fn write_rows(storage: &InMemoryTableStorage) {

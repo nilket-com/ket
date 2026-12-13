@@ -9,8 +9,8 @@ use std::time::Duration;
 use nilket_primitives::schema::{TenantId, WriteStatus};
 
 use super::DurableEvidenceBinding;
+use crate::adapter_test_support as runtime_evidence_tests;
 use crate::binder::OptimizerRuntimeEvidence;
-use crate::binder::tests::runtime_evidence_tests;
 
 /// A Wendelon client whose every counter add is answered with one status:
 /// `WRITE_KEY_CONFLICT` (this flush's write id already names another add)

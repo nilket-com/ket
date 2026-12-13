@@ -245,10 +245,7 @@ pub(crate) fn adr216_decision_telemetry_uses_existing_optimizer_decisions_table(
 pub(crate) fn adr216_decision_keys_are_structured_not_strings() {
 	let decision_log = source("src/binder/decision_log.rs");
 	let runtime_evidence = source("src/binder/runtime_evidence.rs");
-	let key = first_block(
-		&decision_log,
-		"pub(crate) struct OptimizerRuntimeDecisionKey",
-	);
+	let key = first_block(&decision_log, "pub struct OptimizerRuntimeDecisionKey");
 	let state = first_block(&runtime_evidence, "struct RuntimeEvidenceState");
 	let counter_key = first_block(&runtime_evidence, "pub(crate) fn decision_counter_key");
 	let suffix = first_block(&runtime_evidence, "fn decision_counter_suffix");
@@ -1484,10 +1481,7 @@ pub(crate) fn adr214_provenance_is_dual_write_totals_unchanged() {
 	let runtime_evidence = source("src/binder/runtime_evidence.rs");
 	let explain = source("src/binder/explain.rs");
 	let key = first_block(&decision_log, "pub struct OptimizerRuntimeVerdictKey");
-	let row = first_block(
-		&decision_log,
-		"pub(crate) struct OptimizerRuntimeVerdictRow",
-	);
+	let row = first_block(&decision_log, "pub struct OptimizerRuntimeVerdictRow");
 	let record = first_block(&runtime_evidence, "pub(crate) fn record_verdict");
 	let codec = first_block(&runtime_evidence, "pub(crate) fn verdict_counter_key");
 	let codec_suffix = first_block(&runtime_evidence, "fn verdict_counter_suffix");

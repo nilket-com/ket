@@ -39,11 +39,13 @@ pub(crate) fn adr176_binder_source_concatenates_submodules() {
 		"src/binder/outer_count_preaggregation.rs",
 		"src/binder/outer_join_demotion.rs",
 		"src/binder/pushdown.rs",
+		"src/binder/runtime_evidence/test_checks.rs",
 		"src/binder/runtime_evidence.rs",
 		"src/binder/scalar_function.rs",
 		"src/binder/scalar_reduction.rs",
 		"src/binder/selectivity.rs",
 		"src/binder/set_ops.rs",
+		"src/binder/test_helpers.rs",
 		"src/binder/tests.rs",
 	];
 	let actual = binder_source_files()

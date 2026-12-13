@@ -1005,10 +1005,7 @@ pub(crate) fn adr138_estimate_over_counts_encoded_payload_unit() {
 	assert!(adapter_test.contains("assert_estimates_cover_encoded_payload("));
 	assert!(adapter_test.contains("encode_record_batch(batch)"));
 	assert!(!binder.contains("encode_record_batch"));
-	let shared_check = source_block(
-		&binder,
-		"pub(crate) fn assert_estimates_cover_encoded_payload",
-	);
+	let shared_check = source_block(&binder, "pub fn assert_estimates_cover_encoded_payload");
 	assert!(shared_check.contains("representative_estimate_batches(rows)"));
 	assert!(shared_check.contains("estimate_materialized_byte_size("));
 	assert!(shared_check.contains("estimate.get() >= u64::try_from(encoded)"));

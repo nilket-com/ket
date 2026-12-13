@@ -80,12 +80,6 @@ use self::aggregate_exchange::*;
 use self::arithmetic::*;
 pub use self::decision_log::OptimizerDecisionLog;
 use self::decision_log::*;
-#[cfg(test)]
-pub(crate) use self::decision_log::{
-	OptimizerDecisionKind, OptimizerDecisionOutcome, OptimizerProbeLinearityConsumer,
-	OptimizerRuntimeVerdictClass, OptimizerRuntimeVerdictKey, OptimizerRuntimeVerdictProvenance,
-};
-#[cfg(not(test))]
 pub(crate) use self::decision_log::{
 	OptimizerDecisionKind, OptimizerRuntimeVerdictClass, OptimizerRuntimeVerdictKey,
 	OptimizerRuntimeVerdictProvenance,
@@ -97,10 +91,7 @@ pub use self::explain::{TargetedLocalHashJoinAdmission, bind_with_targeted_local
 use self::expression_walk::*;
 pub(crate) use self::generated::bind_generated_relation_for_authoring;
 use self::generated::require_certificate_describes_bound_source;
-pub(crate) use self::join::JoinStrategyDecisionReason;
 pub use self::join::LocalHashJoinAdmission;
-#[cfg(test)]
-pub(crate) use self::join::ProbeLinearityFence;
 pub use self::join::join_schema;
 use self::join::*;
 pub use self::join_order::SoftMarginLadderStep;
@@ -111,8 +102,6 @@ use self::pushdown::*;
 pub use self::runtime_evidence::{
 	EvidenceStore, EvidenceStoreBinding, EvidenceStoreError, OptimizerRuntimeEvidence,
 };
-#[cfg(test)]
-pub(crate) use self::runtime_evidence::{OptimizerEvidenceMode, OptimizerEvidenceState};
 pub(crate) use self::runtime_evidence::{
 	OptimizerEvidenceStatusSnapshot, OptimizerReceiptGateSnapshot, OptimizerRuntimeDecisionRecorder,
 };
@@ -656,7 +645,8 @@ struct Binder<'a> {
 }
 
 impl<'a> Binder<'a> {
-	#[cfg(test)]
+	#[cfg(any(test, feature = "adapter-test-support"))]
+	#[cfg_attr(not(test), allow(dead_code))]
 	fn new(catalog: &'a dyn Catalog, config: &'a PlannerConfig) -> Self {
 		Self::new_at(
 			catalog,
@@ -1104,7 +1094,8 @@ struct ExprBindContext<'a> {
 }
 
 impl<'a> Binder<'a> {
-	#[cfg(test)]
+	#[cfg(any(test, feature = "adapter-test-support"))]
+	#[cfg_attr(not(test), allow(dead_code))]
 	fn bind_plan<'b>(
 		&'b self,
 		plan: &'b LogicalPlan,
@@ -6487,3 +6478,7 @@ fn is_pbc_eligible_type(data_type: &DataType) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(any(test, feature = "adapter-test-support"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod test_helpers;

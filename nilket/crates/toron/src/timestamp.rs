@@ -14,7 +14,7 @@ const NANOS_PER_MILLISECOND: i128 = 1_000_000;
 const NANOS_PER_MICROSECOND: i128 = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TimestampParseError {
+pub struct TimestampParseError {
 	value: String,
 	reason: String,
 }

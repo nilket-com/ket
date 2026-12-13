@@ -81,7 +81,7 @@ pub(crate) fn adr227_probe_linearity_cause_is_not_stringly_typed() {
 	let join = source_block(&binder, "pub(crate) enum HashByDefaultReason");
 	let decline = source_block(&binder, "pub(super) enum StarOrderDeclineReason");
 
-	assert!(binder.contains("pub(crate) enum ProbeLinearityFence"));
+	assert!(binder.contains("pub enum ProbeLinearityFence"));
 	assert!(binder.contains("Blocked(ProbeLinearityFence)"));
 	assert!(join.contains("ProbeNotScanLinear(ProbeLinearityFence)"));
 	assert!(decline.contains("ProbeNotScanLinear(ProbeLinearityFence)"));

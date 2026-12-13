@@ -3252,6 +3252,7 @@ fn local_scan_table_pin(table: TableId) -> ScanTablePin {
 
 #[cfg(test)]
 mod tests {
+	mod legacy_executor;
 
 	use super::join::*;
 	use super::*;
