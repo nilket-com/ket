@@ -5707,6 +5707,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "toron-core-host-check"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "nilket-primitives",
+ "tokio",
+ "toron-core",
+]
+
+[[package]]
 name = "toron-query-id"
 version = "0.1.0"
 dependencies = [

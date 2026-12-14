@@ -71,6 +71,9 @@ run() {
 
 run cargo fmt --check
 run cargo check --workspace --all-targets
+# ADR 0769 (ADR 0748 S4-C): toron-core, nilket-primitives and the embedding host check depend on no
+# adapter, Wendelon or network crate. The trees are kept under target/core-dependency-guard.
+run scripts/core-dependency-guard.sh
 # Tests run concurrently (nilket/plans/ops/test_parallelism.md). A fixture that
 # races another for process-global state is a defect candidate to isolate, not
 # a reason to run the workspace on one test thread.

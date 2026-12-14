@@ -1,0 +1,14 @@
+[package]
+name = "toron-core-host-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# ADR 0769 (ADR 0748 S4-C): an embedding host. It depends on toron-core and on the two crates whose
+# types toron-core's public API takes (arrow's batches, nilket-primitives' table descriptors), never on
+# toron, Wendelon or the network stack; scripts/core-dependency-guard.sh checks its resolved tree.
+[dependencies]
+arrow.workspace = true
+nilket-primitives = { path = "../nilket-primitives" }
+toron-core = { path = "../toron-core" }
+tokio = { version = "1.37", default-features = false, features = ["rt"] }
