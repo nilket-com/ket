@@ -255,3 +255,16 @@ Its timings are never used for the thresholds.
 - **A control that misses the ADR 622 digests** would mean the base moved before S0. The rehearsal finds this before any timing is taken.
 - **strix's console session (tty1, since 2026-12-11)** belongs to this account (`me`, uid 1002 on strix), not another user. It is outside the ssh logind sessions the window checks. The start gate's load reading covers its activity.
 - **strix runs one P-core short and capped at 5.7 GHz** (above). Absolute times are not comparable with ADR 622's board. The pair compares the arms only with each other, on one host, in one session.
+
+## Amendment 1: one predeclared confirmation run after run1's FAIL
+- **Run1 failed and the verdict stands.** Token s5run-20261214T180100Z-37b3c68a (receipt 253e9ac1) gave FAIL by threshold 1 on q22. Attempt 2's median d was +26.86 ms against 2 × range_control = 12.01 ms. The run was launch-verified with 0 digest mismatches, and Σ median(d) was −92.9 ms against a 621.0 ms bound. Run1 is published as it stands.
+- **The bigfoot diagnosis was inconclusive for strix.** Plan r4 (88d9a816) and receipt 1803b48b: q22's arms differ by +0.01% in median execute_ms, and neither arm shows the two modes. It gives no qualification credit.
+- **Exactly one confirmation run (run2).**
+  - It uses build packet r2 (c15d4312) unchanged: the same reader, thresholds, rerun rule and budget.
+  - It gets a new token and its own RUN vote, and launches only in a strix slot coordinated with the Rune team.
+  - The run1 and run2 receipts are both published in the results.
+- **Outcomes, fixed now:**
+  - Run2 FAIL on any threshold: S5 does not pass, and a strix-side diagnosis (stages A–C) follows under its own plan.
+  - Run2 INVALID or WITHHELD: no further launch; it is reported, and the user decides.
+  - Run2 PASS: the run1/run2 discrepancy is recorded. Accepting S5 is then an explicit user decision; run2 alone does not erase run1.
+- **No further reruns of the pair for S5.**
