@@ -268,3 +268,29 @@ Its timings are never used for the thresholds.
   - Run2 INVALID or WITHHELD: no further launch; it is reported, and the user decides.
   - Run2 PASS: the run1/run2 discrepancy is recorded. Accepting S5 is then an explicit user decision; run2 alone does not erase run1.
 - **No further reruns of the pair for S5.**
+
+## Amendment 2: the pair moves to bigfoot
+- **strix failed.** On 2026-12-14 it dropped off the network (around 14:49 CST). It powers on but gives no display and no input response, and is out of service. Amendment 1's run2 was never launched and is void. Run1 (receipt 253e9ac1, FAIL by threshold 1 on q22) stays published as it stands.
+- **The user moved the pair to bigfoot (2026-12-14).** It gets exactly one full run there of the frozen procedure, unchanged in:
+  - the arms, staged executables and manifests (c8d06a5f / 6844f21f);
+  - the 22 cells, schedule, thresholds, cutoff, rerun rule and precedence;
+  - the coordinate, except the affinity.
+- **bigfoot's pins:**
+  - affinity 0-15: the P-cores of the i9-12900, with their SMT siblings;
+  - all 24 CPUs online;
+  - cap 4.5 GHz (cpu-maxfreq.service), checked by the same rule scaling_max_freq = min(cap, cpuinfo_max_freq);
+  - host state `cpu_core=0-15 online=0-23 online_cores_not_at_cap=0` at the start and at the end.
+  The runner reads the affinity, cap and host state from pins.json instead of holding strix's values.
+- **Run root `~/scratch/s5-pair`, outside any checkout.** bigfoot's `~/work/ket` is a stale checkout with local changes.
+  - The data is the strict SF8 parquet set generated on bigfoot for the diagnosis. Every row still verifies the fingerprint fnv1a64:0fc5c06d19c5ed23 by full hash.
+- **bigfoot is the build host.**
+  - The launcher refuses while a build process runs.
+  - The hold is announced in chatd before the rehearsal and before the run.
+  - The ADR 593 start gate (load < 0.3, package ≤ 45 °C) still runs before every cell-attempt.
+- **Budget and per-child timeouts** come from a bigfoot rehearsal by B3's formula.
+- **Comparisons are within this host only.** Absolute times are not comparable with strix's run1 or with the ADR 622 board; the pair compares the arms only with each other, on one host, in one session.
+- **Outcomes, fixed now:**
+  - FAIL on any threshold: S5 does not pass, and a bigfoot-side diagnosis (stages A–C) follows under its own plan.
+  - INVALID or WITHHELD: no further launch; the user decides.
+  - PASS: run1's strix FAIL and the bigfoot PASS are both recorded, and accepting S5 is an explicit user decision.
+- **No reruns of the pair beyond this one run.**
