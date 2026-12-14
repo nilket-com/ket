@@ -383,3 +383,11 @@ Each step has its own sealed build packet with 3/3 approval: fmt, clippy, the fu
 - **Two trait objects enter hot paths:** spill IO and evidence. Both are bypassed by the SF8 cells that do not spill, and the pair measures it.
 - **Tokio feature unification:** the guard uses per-package resolution. The host check proves a standalone link.
 - **Architecture tests that read source by path** change their paths. Each change is listed, and none is weakened.
+
+## Amendment 1: S4-B and S4-C as built (ADR 0769)
+Planned on 7a0300df after S4-A (ADRs 0766-0768); ADR 0769's design r2 is 3/3. It replaces S4's text where the two differ.
+- **S4-B's body changes go beyond paths in four declared classes,** checked file by file in the rename-aware diff: the 28 core items S4-A made reachable from the adapter become `pub` in toron-core (each was `pub(crate)`); the 7 facade statements leave the core files for toron's binder, catalog, error and storage shims; the 4 `#[cfg_attr(not(test), allow(dead_code))]` lines go; rustfmt rewraps what those touch.
+- **toron re-exports by name, not by glob, in the 7 modules that hold those items,** so it re-exports none of the 28. toron's 19 uses of them name toron-core's path. Its public surface, read from rustdoc JSON with hidden items, loses and gains nothing.
+- **The host check also depends on arrow and nilket-primitives,** because core's API takes their types (RecordBatch, TableSchemaDescriptor). The denylist applies to its whole resolved tree: toron-core's default tree plus the host itself.
+- **The guard is nilket/scripts/core-dependency-guard.sh,** run by ci/nilket-check.sh after the workspace check. The shared crate keeps ADR 0749's stricter list (no toron package, key-guard or aws-lc-rs).
+- **The source guard (core_boundary) keeps its four rules after the move, by owner:** toron-core's tree, toron's four shims, and `toron` added to the denylisted crates. The other tests that read a moved file by path follow it, as ADR 0769 lists; none is weakened.
