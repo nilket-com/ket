@@ -391,3 +391,7 @@ Planned on 7a0300df after S4-A (ADRs 0766-0768); ADR 0769's design r2 is 3/3. It
 - **The host check also depends on arrow and nilket-primitives,** because core's API takes their types (RecordBatch, TableSchemaDescriptor). The denylist applies to its whole resolved tree: toron-core's default tree plus the host itself.
 - **The guard is nilket/scripts/core-dependency-guard.sh,** run by ci/nilket-check.sh after the workspace check. The shared crate keeps ADR 0749's stricter list (no toron package, key-guard or aws-lc-rs).
 - **The source guard (core_boundary) keeps its four rules after the move, by owner:** toron-core's tree, toron's four shims, and `toron` added to the denylisted crates. The other tests that read a moved file by path follow it, as ADR 0769 lists; none is weakened.
+
+## Amendment 2: S5's arms may differ in their build recipe only by the lock hash (ADR 0770)
+- S5's control (76124c82) and treatment (4a0092f7) recipes may differ in `cargo_lock_sha256` alone: 9c9845bbefdc9b87… → 655f6772903587531…. That is nilket/Cargo.lock +68/−0: the nilket-primitives, toron-core, toron-core-host-check and toron-query-id packages and their edges, with no `source =` or `checksum =` change.
+- ADR 0588's same-recipe gate is otherwise kept in full by ADR 0770's reader, which pins the exact lock diff and runs the pair outside the tree, so the treatment stays the S4 tip.
