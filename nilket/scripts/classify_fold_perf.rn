@@ -47,7 +47,8 @@ fn classes() {
 	]
 }
 fn fold_body() { "fold_bound_grouped_aggregate_batch" }
-fn aggregate_src() { "crates/toron/src/exec/aggregate.rs" }
+// ADR 0748 S4: the aggregate moved to toron-core; historical captures name crates/toron.
+fn aggregate_srcs() { ["crates/toron/src/exec/aggregate.rs", "crates/toron-core/src/exec/aggregate.rs"] }
 // With zero observed events, the 95% upper bound on the expected count is 3.
 fn rule_of_three() { 3.0 }
 
@@ -64,9 +65,16 @@ fn matches_any(symbol, needles) {
 // used a regular expression; rnx has none, so this reads the digits after
 // the file marker directly.
 fn aggregate_line(srcline) {
-	let marker = `${aggregate_src()}:`;
-	let at = match text::find(srcline, marker) {
-		Some(at) => at,
+	let found = None;
+	for src in aggregate_srcs() {
+		let marker = `${src}:`;
+		if let Some(at) = text::find(srcline, marker) {
+			found = Some((at, marker));
+			break;
+		}
+	}
+	let (at, marker) = match found {
+		Some(found) => found,
 		None => return None,
 	};
 	let rest = srcline[at + marker.len()..];

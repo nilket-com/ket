@@ -5648,6 +5648,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "toron-client",
+ "toron-core",
  "toron-query-id",
  "tracing",
  "tracing-subscriber",
@@ -5672,6 +5673,36 @@ dependencies = [
  "tokio",
  "toml",
  "toron-query-id",
+ "uuid",
+]
+
+[[package]]
+name = "toron-core"
+version = "0.1.0"
+dependencies = [
+ "ahash 0.8.12",
+ "arrow",
+ "arrow-schema",
+ "async-trait",
+ "aws-lc-rs",
+ "blake3",
+ "boson",
+ "chrono",
+ "chrono-tz",
+ "futures",
+ "libc",
+ "nilket-primitives",
+ "postcard",
+ "rand 0.10.1",
+ "rune",
+ "serde",
+ "serde_json",
+ "sqlparser 0.62.0",
+ "thiserror 2.0.18",
+ "tokio",
+ "toron-query-id",
+ "tracing",
+ "twox-hash",
  "uuid",
 ]
 

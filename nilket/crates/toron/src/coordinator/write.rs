@@ -11,11 +11,11 @@ use arrow::record_batch::RecordBatch;
 
 use crate::binder::TABLE_WRITE_MAX_ROWS;
 use crate::error::{ExecutionError, StorageError};
-use crate::exec::evaluate_cast;
 use crate::ir::{
 	ColumnOrdinal, LogicalTypeRegistry, LogicalTypeResolver, ScalarValue,
 	decode_column_logical_type_with_resolver,
 };
+use toron_core::exec::evaluate_cast;
 use wendelon_client::{
 	LogicalTypeRefinementComparisonOp, LogicalTypeRefinementPredicate, LogicalTypeRefinementValue,
 };

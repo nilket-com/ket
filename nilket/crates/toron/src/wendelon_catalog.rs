@@ -10,9 +10,7 @@ use crate::adapter_access;
 use crate::catalog::{
 	Catalog, CreateTableOutcome, CtasCatalog, CtasProvisionOutcome, CtasProvisionRequest,
 	DescriptorOptimizerFacts, DescriptorRefreshMetrics, InvalidatedDescriptor, PdCtasOutcome,
-	PdCtasRequest, TableBinding, TableRef, create_table_row_identity_policy,
-	descriptor_optimizer_facts_from_storage, sorted_descriptors_for_tenant, table_name,
-	wendelon_tenant_id,
+	PdCtasRequest, TableBinding, TableRef,
 };
 use crate::distributed::budget::{QueryBudget, TenantBudgetPolicy, TenantDescriptorSyncAccountant};
 use crate::error::{CatalogError, StorageError};
@@ -26,6 +24,10 @@ use nilket_primitives::integration::compute::{
 use nilket_primitives::schema::{
 	LocalityPolicy, MultiRowLayoutDescriptor, RecordLayoutPolicy, SchemaEvolutionPolicy,
 	TableObjectId, TableSchemaDescriptor, TenantId as WendelonTenantId,
+};
+use toron_core::catalog::{
+	create_table_row_identity_policy, descriptor_optimizer_facts_from_storage,
+	sorted_descriptors_for_tenant, table_name, wendelon_tenant_id,
 };
 use wendelon_client::{
 	Client, ClientError, CtasExpectedBinding, CtasOperationId, CtasSagaEntry, CtasSagaMutation,

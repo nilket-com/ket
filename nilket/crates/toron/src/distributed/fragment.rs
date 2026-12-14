@@ -17,12 +17,12 @@ use crate::distributed::task::{
 	ShufflePublishMode, TaskInputBinding, TaskOutputBinding, TaskSpec, shuffle_input_table_id,
 };
 pub use crate::error::FragmentError;
-use crate::exec::runtime_filter::runtime_filter_key_type;
 use crate::ir::{
 	BoundExprProgram, BoundExprProgramBuilder, BroadcastReplayEligibility, ColumnName,
 	ColumnOrdinal, ExecutionPlan, ExecutionSortKey, FilterDisposition, JoinKind, JoinReplayId,
 	JoinStrategy, QueryProfileHint, ResolvedColumn,
 };
+use toron_core::exec::runtime_filter::runtime_filter_key_type;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FragmentPlanConfig {
@@ -1612,7 +1612,7 @@ fn reject_undecomposable_aggregate_in_join_consumer(
 		ExecutionPlan::Aggregate {
 			input, group_expr, ..
 		} => {
-			if !crate::binder::aggregate_exchange::aggregate_partition_decomposable(input, group_expr)
+			if !toron_core::binder::aggregate_exchange::aggregate_partition_decomposable(input, group_expr)
 			{
 				return Err(FragmentError::JoinConsumerAggregateNotDecomposable {
 					group_key_count: group_expr.roots.len(),

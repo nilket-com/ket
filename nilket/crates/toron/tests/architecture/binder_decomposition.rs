@@ -237,19 +237,28 @@ pub(crate) fn adr176_binder_root_is_bounded() {
 
 #[test]
 pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
-	let output = std::process::Command::new("git")
-		.arg("-C")
-		.arg(manifest_dir())
-		.args(["status", "--porcelain", "--", "."])
-		.output()
-		.expect("run git status");
-	assert!(
-		output.status.success(),
-		"git status failed: {}",
-		String::from_utf8_lossy(&output.stderr)
-	);
+	// ADR 0769 (ADR 0748 S4-B): the core files live in toron-core; the status covers both crates.
+	let mut status = String::new();
+	for dir in [
+		manifest_dir(),
+		manifest_dir().parent().expect("crates").join("toron-core"),
+	] {
+		let output = std::process::Command::new("git")
+			.arg("-C")
+			.arg(&dir)
+			.args(["status", "--porcelain", "--", "."])
+			.output()
+			.expect("run git status");
+		assert!(
+			output.status.success(),
+			"git status failed in {}: {}",
+			dir.display(),
+			String::from_utf8_lossy(&output.stderr)
+		);
+		status.push_str(&String::from_utf8_lossy(&output.stdout));
+	}
 
-	let disallowed = String::from_utf8_lossy(&output.stdout)
+	let disallowed = status
 		.lines()
 		.filter_map(|line| line.get(3..))
 		.map(|path| path.split(" -> ").last().unwrap_or(path))
@@ -263,6 +272,7 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				"crates/toron/benches/distributed_inner_equi_join.rs",
 				"crates/toron/benches/storage_execution.rs",
 				"crates/toron/src/aggregate_kernel.rs",
+				"crates/toron-core/src/aggregate_kernel.rs",
 				"crates/toron/src/audit.rs",
 				"crates/toron/src/bin/toron_fixture_worker.rs",
 				"crates/toron/src/coordinator.rs",
@@ -274,68 +284,95 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				"crates/toron/src/distributed/scheduler.rs",
 				"crates/toron/src/distributed/task.rs",
 				"crates/toron/src/distributed/task_telemetry.rs",
+				"crates/toron-core/src/distributed/task_telemetry.rs",
 				// ADR 340: BudgetExhausted carries a producer label so scale wall-movers can be
 				// verified from retained diagnostics.
 				"crates/toron/src/error.rs",
+				"crates/toron-core/src/error.rs",
 				"crates/toron/src/exec.rs",
+				"crates/toron-core/src/exec.rs",
 				// ADR 350: semantic executor decomposition moves join substrate out of exec.rs.
 				"crates/toron/src/exec/join.rs",
+				"crates/toron-core/src/exec/join.rs",
 				// ADR 552: relation-side Gaussian density is a terminal executor module.
 				"crates/toron/src/exec/density.rs",
+				"crates/toron-core/src/exec/density.rs",
 				// ADR 396: join build row storage and env-gated build profiling live under the
 				// existing join executor substrate.
 				"crates/toron/src/exec/join/build_profile.rs",
+				"crates/toron-core/src/exec/join/build_profile.rs",
 				"crates/toron/src/exec/join/build_rows.rs",
+				"crates/toron-core/src/exec/join/build_rows.rs",
 				"crates/toron/src/exec/join/columns.rs",
+				"crates/toron-core/src/exec/join/columns.rs",
 				// ADR 438: the query-neutral fused global-fold join/filter diagnosis ledger stays
 				// inside the semantic join executor split.
 				"crates/toron/src/exec/join/global_fold_profile.rs",
+				"crates/toron-core/src/exec/join/global_fold_profile.rs",
 				// ADR 443: query-neutral grouped-chain exclusive-span diagnostics stay inside the
 				// semantic join executor split without replacing ADR 429 residency evidence.
 				"crates/toron/src/exec/join/grouped_chain_profile.rs",
+				"crates/toron-core/src/exec/join/grouped_chain_profile.rs",
 				// ADR 441: query-neutral membership-chain phase/operation diagnostics stay inside
 				// the semantic join executor split.
 				"crates/toron/src/exec/join/membership_chain_profile.rs",
+				"crates/toron-core/src/exec/join/membership_chain_profile.rs",
 				// ADR 351: join spill storage submodule inside the semantic executor split.
 				"crates/toron/src/exec/join/spill.rs",
+				"crates/toron-core/src/exec/join/spill.rs",
 				// ADR 507: the query-neutral composed-gap attribution contract stays inside the
 				// semantic join executor split; it is pure reconciliation arithmetic, no wire surface.
 				"crates/toron/src/exec/join/stage_attribution.rs",
+				"crates/toron-core/src/exec/join/stage_attribution.rs",
 				// ADR 507: per-plan-node executor attribution — a query-neutral diagnostic keyed by
 				// node kind, gated on an env path, emitting no wire/cluster struct.
 				"crates/toron/src/exec/node_attribution.rs",
+				"crates/toron-core/src/exec/node_attribution.rs",
 				// ADR 430: join spill placement policy stays inside the semantic join executor split.
 				"crates/toron/src/exec/join/spill_placement.rs",
+				"crates/toron-core/src/exec/join/spill_placement.rs",
 				// ADR 429: query-neutral grouped-reservoir diagnostics stay inside the semantic join
 				// executor split.
 				"crates/toron/src/exec/join/residency_profile.rs",
+				"crates/toron-core/src/exec/join/residency_profile.rs",
 				// ADR 433: projected streamed-spilled LeftOuter diagnostics stay inside the semantic
 				// join executor split.
 				"crates/toron/src/exec/join/throughput_profile.rs",
+				"crates/toron-core/src/exec/join/throughput_profile.rs",
 				// ADR 446: local grouped-chain runtime-filter bridge reuses the ordinal builder.
 				"crates/toron/src/exec/runtime_filter.rs",
+				"crates/toron-core/src/exec/runtime_filter.rs",
 				// ADR 352: join streaming orchestration submodule inside the semantic executor split.
 				"crates/toron/src/exec/join/streaming.rs",
+				"crates/toron-core/src/exec/join/streaming.rs",
 				// ADR 353: aggregate executor/state submodule inside the semantic executor split.
 				"crates/toron/src/exec/aggregate.rs",
+				"crates/toron-core/src/exec/aggregate.rs",
 				// ADR 435: generic bound grouped folds share one hash-table/residency owner.
 				"crates/toron/src/exec/aggregate/group_table.rs",
+				"crates/toron-core/src/exec/aggregate/group_table.rs",
 				// ADR 354: expression evaluator submodule inside the semantic executor split.
 				"crates/toron/src/exec/expr.rs",
+				"crates/toron-core/src/exec/expr.rs",
 				"crates/toron/src/ir/execution.rs",
+				"crates/toron-core/src/ir/execution.rs",
 				"crates/toron/src/ir.rs",
+				"crates/toron-core/src/ir.rs",
 				"crates/toron/src/lib.rs",
 				"crates/toron/src/network/observability.rs",
 				"crates/toron/src/rune_engine.rs",
+				"crates/toron-core/src/rune_engine.rs",
 				"crates/toron/src/server/mod.rs",
 				// PRODUCT-0003: the append-only ExecuteRune request and typed failure
 				// variants extend the public client protocol without exposing LogicalPlan.
 				"crates/toron/src/sql_wire.rs",
 				"crates/toron/src/sql_planner.rs",
+				"crates/toron-core/src/sql_planner.rs",
 				// ADR 544: the terminal CLI composes one-shot requests from exact source
 				// slices; tokenizer ownership remains quarantined under sql_planner/.
 				"crates/toron/src/cli.rs",
 				"crates/toron/src/sql_planner/script.rs",
+				"crates/toron-core/src/sql_planner/script.rs",
 				// impl 535: the typed fragment-liveness origin joins the existing bounded
 				// query-error telemetry classifier.
 				"crates/toron/src/telemetry.rs",
@@ -376,15 +413,19 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				"crates/toron/tests/window_test.rs",
 				// ADR 305: SUBSTRING is a bound expression node and must explicitly decline PBC.
 				"crates/toron/src/pbc.rs",
+				"crates/toron-core/src/pbc.rs",
 				// ADR 399: executor-internal join build maps use a private keyed fast hasher.
 				"crates/toron/Cargo.toml",
 				// ADR 462: the silent QueryBudget default was removed; these sites
 				// became explicit test_default() choices.
 				"crates/toron/src/catalog.rs",
+				"crates/toron-core/src/catalog.rs",
 				"crates/toron/src/distributed/budget.rs",
+				"crates/toron-core/src/distributed/budget.rs",
 				"crates/toron/tests/config_test.rs",
 				// ADR 509: query-neutral ownership accounting for the partitioned build gate.
 				"crates/toron/src/exec/join/partitioned_build_profile.rs",
+				"crates/toron-core/src/exec/join/partitioned_build_profile.rs",
 				// ADR 463: the worker config owns the coordinator query budget;
 				// listener fixtures construct the widened worker config.
 				"crates/toron/src/config.rs",
@@ -396,6 +437,7 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				// ADR 541: the caller's end-to-end deadline crosses the storage boundary;
 				// the scan request carries it and every construction site fills it.
 				"crates/toron/src/storage.rs",
+				"crates/toron-core/src/storage.rs",
 				"crates/toron/src/coordinator/delete.rs",
 				// ADR 542 widens storage-write fixtures with explicit operation identity
 				// and caller deadlines; no binder behaviour changes.
@@ -405,6 +447,7 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				// worker runtime after the binder-only decomposition record.
 				"crates/toron/src/distributed/cancellation.rs",
 				"crates/toron/src/distributed/downstream_cancellation.rs",
+				"crates/toron-core/src/distributed/downstream_cancellation.rs",
 				"crates/toron/src/distributed/mod.rs",
 				"crates/toron/src/distributed/namespace_lifecycle.rs",
 				"crates/toron/src/distributed/worker_registry.rs",
@@ -419,30 +462,42 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				// attributed the same whether a read is bare or fused; it owns no
 				// binder surface.
 				"crates/toron/src/scan_metering.rs",
+				"crates/toron-core/src/scan_metering.rs",
 				"crates/toron/src/exec/scan_open.rs",
+				"crates/toron-core/src/exec/scan_open.rs",
 				"crates/toron/src/exec/phase_receipt.rs",
+				"crates/toron-core/src/exec/phase_receipt.rs",
 				"crates/toron/src/exec/join/spilled_hash.rs",
+				"crates/toron-core/src/exec/join/spilled_hash.rs",
 				"crates/toron/src/exec/join/streamed_spill.rs",
+				"crates/toron-core/src/exec/join/streamed_spill.rs",
 				"crates/toron/src/phase_ledger.rs",
+				"crates/toron-core/src/phase_ledger.rs",
 				// ADR 521: proof-gated outer-count structural and equivalence battery.
 				"crates/toron/tests/outer_count_preaggregation_test.rs",
 				// ADR 559: one temporal format compiler serves rendering and
 				// parsing; it is bind-time vocabulary, not binder decomposition.
 				"crates/toron/src/temporal_format.rs",
+				"crates/toron-core/src/temporal_format.rs",
 				// ADR 553: EXTRACT and DATE_TRUNC moved into the typed scalar registry,
 				// including their shared identity-bearing regression fixture.
 				"crates/toron/src/ir/scalar_function.rs",
+				"crates/toron-core/src/ir/scalar_function.rs",
 				// ADR 557: Date32 arithmetic and CURRENT_DATE add the session-zone
 				// date conversion and checked temporal kernels.
 				"crates/toron/src/date32.rs",
+				"crates/toron-core/src/date32.rs",
 				"crates/toron/src/timestamp.rs",
+				"crates/toron-core/src/timestamp.rs",
 				// ADR 564: the explicit-cast support table is bind-time policy the
 				// binder and the executor conformance tests both read; it owns no
 				// binder decomposition surface.
 				"crates/toron/src/cast_support.rs",
+				"crates/toron-core/src/cast_support.rs",
 				// ADR 570: the SIMILAR TO compiler is bind-time vocabulary, the
 				// temporal_format precedent.
 				"crates/toron/src/similar_to.rs",
+				"crates/toron-core/src/similar_to.rs",
 				"crates/toron/tests/non_aggregate_projection_accounting_test.rs",
 				// Plan filenames are zero-padded to four digits; this README documents a
 				// command whose argument is one of the renamed implementation docs.
@@ -455,6 +510,7 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				// seed witnesses are the producer-side certificate boundary; it
 				// owns no binder decomposition surface.
 				"crates/toron/src/canonical_expression.rs",
+				"crates/toron-core/src/canonical_expression.rs",
 				// ADR 0094: materialization write chaining changes the coordinator's
 				// runtime write policy; it owns no binder decomposition surface.
 				"crates/toron/src/coordinator/write.rs",
@@ -462,6 +518,7 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				// executor telemetry, carved out of the executor root to keep ADR 354's
 				// bound spent on evaluator logic. It owns no binder decomposition surface.
 				"crates/toron/src/exec/input_processing.rs",
+				"crates/toron-core/src/exec/input_processing.rs",
 				// ADR 580: the join input pipeline bench. A benchmark, not a runtime
 				// surface — it models the probe path to price a design and owns no
 				// binder decomposition surface.
@@ -471,14 +528,17 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				// equivalence check — carved out of the join root behaviour-unchanged, for
 				// the same reason. It owns no binder decomposition surface.
 				"crates/toron/src/exec/join/output_materialization.rs",
+				"crates/toron-core/src/exec/join/output_materialization.rs",
 				// Its input-side sibling: the concatenation bracket, its per-side split
 				// and the shape counters that price a multi-batch redesign. Executor
 				// telemetry, no binder decomposition surface.
 				"crates/toron/src/exec/join/input_materialization.rs",
+				"crates/toron-core/src/exec/join/input_materialization.rs",
 				// ADR 580: the batch-local probe route. An executor path change with its
 				// own receipts and equivalence diagnostic; no binder decomposition
 				// surface.
 				"crates/toron/src/exec/join/batch_local_probe.rs",
+				"crates/toron-core/src/exec/join/batch_local_probe.rs",
 				// ADR 582: the authenticated node-local maintenance report and
 				// compare-and-clear command is an operator CLI surface. It owns no
 				// binder decomposition surface.
@@ -500,7 +560,9 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				"crates/toron/src/test_support/test_dir.rs",
 			];
 			*path != "crates/toron/src/binder.rs"
+				&& *path != "crates/toron-core/src/binder.rs"
 				&& !path.starts_with("crates/toron/src/binder/")
+				&& !path.starts_with("crates/toron-core/src/binder/")
 				&& !path.starts_with("crates/toron/tests/architecture/")
 				&& !path.starts_with("crates/toron/plans/")
 				&& !later_adr_test_and_runtime_surfaces.contains(path)

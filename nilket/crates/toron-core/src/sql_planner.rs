@@ -1,6 +1,6 @@
 mod script;
 
-pub(crate) use script::split_sql_script;
+pub use script::split_sql_script;
 
 use crate::aggregate_kernel;
 use crate::catalog::TableRef;

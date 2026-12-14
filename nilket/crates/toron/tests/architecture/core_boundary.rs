@@ -8,12 +8,25 @@
 //! path rooted at a denylisted crate, in a `use` tree or inline, with comments stripped. It is
 //! `test` inside a `#[cfg(test)]` item or module, or in a file a `#[cfg(test)] mod name;`
 //! declares. The packet's scanners (core_crossings.py and f1_guard.py) apply the same rules.
+//!
+//! ADR 0769 (ADR 0748 S4-B), the post-move form. The core files live in toron-core and the facade
+//! statements in toron's four shims (binder, catalog, error, storage). The sources are read by
+//! owner, never merged by name: six names exist in both crates. Each owner has its own module tree:
+//! a core file's `crate::`, `super::` and `self::` paths resolve in toron-core's, where every file
+//! is core, so its crossings are the denylisted crates. `toron` joins them in `use` trees; it is no
+//! inline root, as core's tracing targets are "toron::..." literals, and cargo refuses the cycle a
+//! toron dependency would make (the dependency guard denies it too). The shims are scanned in
+//! toron's tree, where a path into any toron file is a crossing, and the facade is listed by owner
+//! (`toron:binder.rs`). Mounts resolve in toron-core's tree. Each crate mounts the fixture support as
+//! its own lib.rs binds it. Classes are by owner: a core name in toron, or a toron name in
+//! toron-core, other than the six, has both classes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::support::*;
 
-const FORBIDDEN_EXTERNAL: [&str; 8] = [
+const FORBIDDEN_EXTERNAL: [&str; 9] = [
+	"toron",
 	"wendelon",
 	"wendelon_client",
 	"toron_client",
@@ -37,10 +50,12 @@ const PATH_ROOTS: [&str; 11] = [
 	"observability",
 ];
 /// ADR 0765 D4: the files that are not core, by name; with the core list, every source file has one
-/// class.
-const ADAPTER_FILES: [&str; 49] = [
+/// class. ADR 0769: these are toron's files, the four shims among them; every toron-core file is core.
+const ADAPTER_FILES: [&str; 53] = [
 	"audit.rs",
 	"bin/toron_fixture_worker.rs",
+	"binder.rs",
+	"catalog.rs",
 	"cli.rs",
 	"cli/maintenance.rs",
 	"cli/pki.rs",
@@ -65,6 +80,7 @@ const ADAPTER_FILES: [&str; 49] = [
 	"distributed/task.rs",
 	"distributed/task_state.rs",
 	"distributed/worker_registry.rs",
+	"error.rs",
 	"error/distributed.rs",
 	"lib.rs",
 	"network/connection.rs",
@@ -79,6 +95,7 @@ const ADAPTER_FILES: [&str; 49] = [
 	"server/spill.rs",
 	"server/transport.rs",
 	"sql_wire.rs",
+	"storage.rs",
 	"telemetry.rs",
 	"test_support/test_dir.rs",
 	"wendelon_catalog.rs",
@@ -90,37 +107,72 @@ const ADAPTER_FILES: [&str; 49] = [
 	"wire.rs",
 ];
 const FACADE_LIST: &str = "tests/architecture/core_boundary_facade.tsv";
-/// ADR 0765 D1: the facade statements as approved. The list may hold each at most once.
+/// ADR 0765 D1: the facade statements as approved. The list may hold each at most once. ADR 0769:
+/// they stand in toron's shims, so each names its file by owner.
 const FACADE_CEILING: [(&str, &str); 7] = [
 	(
-		"binder.rs",
+		"toron:binder.rs",
 		"pub use crate::wendelon_evidence_store::DurableEvidenceBinding;",
 	),
 	(
-		"catalog.rs",
+		"toron:catalog.rs",
 		"pub use crate::ctas_catalog::{CtasCatalog,CtasProvisionOutcome,CtasProvisionRequest,PdCtasOutcome,PdCtasRequest};",
 	),
 	(
-		"catalog.rs",
+		"toron:catalog.rs",
 		"pub use crate::wendelon_catalog::{DescriptorSyncMetricSnapshot,DescriptorSyncMetrics,FinalizedDropCompletion,PD_CTAS_RENEW_EVERY,WendelonCatalog,WendelonDescriptorRegistry};",
 	),
 	(
-		"error.rs",
+		"toron:error.rs",
 		"pub use crate::query_error::distributed::{EstablishmentFailure,PartitionMissingReason,RuntimeError,TaskFailureKind};",
 	),
-	("error.rs", "pub use crate::query_error::distributed;"),
+	("toron:error.rs", "pub use crate::query_error::distributed;"),
 	(
-		"error.rs",
+		"toron:error.rs",
 		"pub use crate::query_error::{QueryError,task_failure_error_class,worker_task_error_class};",
 	),
 	(
-		"storage.rs",
+		"toron:storage.rs",
 		"pub use crate::wendelon_storage::{WendelonStorageAdmin,WendelonStorageDeleteRows,WendelonStorageScan,WendelonStorageWrite};",
 	),
 ];
 
 /// A facade row: the file and its statement, normalised.
 type Row = (String, String);
+
+/// ADR 0769: toron's files that hold the facade, scanned with the core files under `toron:` names.
+const SHIM_FILES: [&str; 4] = ["binder.rs", "catalog.rs", "error.rs", "storage.rs"];
+/// ADR 0769: the names that exist in both crates (ADR 0768's six).
+const SHARED_FILES: [&str; 6] = [
+	"binder.rs",
+	"catalog.rs",
+	"distributed/mod.rs",
+	"error.rs",
+	"lib.rs",
+	"storage.rs",
+];
+const TORON_LABEL: &str = "toron:";
+
+/// ADR 0769: the source files by owner, each keyed by its path under its crate's src.
+#[derive(Clone)]
+struct Sources {
+	core: BTreeMap<String, String>,
+	toron: BTreeMap<String, String>,
+}
+
+impl Sources {
+	/// A copy with one file's text edited; `label` names a toron file as `toron:rel`.
+	fn edited(&self, label: &str, edit: &dyn Fn(&str) -> String) -> Self {
+		let mut out = self.clone();
+		let (files, rel) = match label.strip_prefix(TORON_LABEL) {
+			Some(rel) => (&mut out.toron, rel),
+			None => (&mut out.core, label),
+		};
+		let text = edit(&files[rel]);
+		files.insert(rel.to_owned(), text);
+		out
+	}
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Crossing {
@@ -141,6 +193,14 @@ impl Crossing {
 
 fn is_core(rel: &str) -> bool {
 	CORE_FILES.contains(&rel) || CORE_DIRS.iter().any(|dir| rel.starts_with(dir))
+}
+
+/// ADR 0769: toron-core's own roots, core by owner: its lib.rs and distributed/mod.rs.
+const CORE_ROOTS: [&str; 2] = ["lib.rs", "distributed/mod.rs"];
+
+/// ADR 0769: a file of toron-core's tree that is core: a core file or one of toron-core's roots.
+fn is_core_owned(rel: &str) -> bool {
+	is_core(rel) || CORE_ROOTS.contains(&rel)
 }
 
 fn module_of(rel: &str) -> Vec<String> {
@@ -510,64 +570,114 @@ struct FileScan {
 	crossings: Vec<(Crossing, usize)>,
 }
 
+/// ADR 0769: the scanned files are the core files (by path) and toron's shims (as `toron:path`);
+/// `core` and `toron` are each crate's module tree, by path.
 struct Tree {
 	files: BTreeMap<String, String>,
+	core: BTreeMap<String, String>,
+	toron: BTreeSet<String>,
 	test_files: BTreeSet<String>,
 }
 
-impl Tree {
-	fn new(files: BTreeMap<String, String>) -> Self {
-		let test_files = test_module_files(&files);
-		Self { files, test_files }
+/// Whether a scanned file's label names a toron shim, and its path under its crate's src.
+fn owner_rel(label: &str) -> (bool, &str) {
+	match label.strip_prefix(TORON_LABEL) {
+		Some(rel) => (true, rel),
+		None => (false, label),
 	}
+}
 
-	/// The deepest file a `crate::`, `super::` or `self::` path reaches, and the segments after it.
-	fn locate(&self, segments: &[String], here: &[String]) -> Option<(String, Vec<String>)> {
-		let (module, rest): (Vec<String>, &[String]) = match segments[0].as_str() {
-			"crate" => (Vec::new(), &segments[1..]),
-			"super" | "self" => {
-				let mut module = here.to_vec();
-				let mut rest = segments;
-				while let Some(first) = rest.first().filter(|s| *s == "super" || *s == "self") {
-					if first == "super" {
-						module.pop();
-					}
-					rest = &rest[1..];
+/// The deepest file of a tree (`has`) a `crate::`, `super::` or `self::` path reaches, and the
+/// segments after it.
+fn locate_in(
+	has: &dyn Fn(&str) -> bool,
+	segments: &[String],
+	here: &[String],
+) -> Option<(String, Vec<String>)> {
+	let (module, rest): (Vec<String>, &[String]) = match segments[0].as_str() {
+		"crate" => (Vec::new(), &segments[1..]),
+		"super" | "self" => {
+			let mut module = here.to_vec();
+			let mut rest = segments;
+			while let Some(first) = rest.first().filter(|s| *s == "super" || *s == "self") {
+				if first == "super" {
+					module.pop();
 				}
-				(module, rest)
+				rest = &rest[1..];
 			}
-			_ => return None,
+			(module, rest)
+		}
+		_ => return None,
+	};
+	let mut best = None;
+	for take in 0..=rest.len() {
+		let candidate = module
+			.iter()
+			.chain(&rest[..take])
+			.cloned()
+			.collect::<Vec<_>>();
+		let joined = candidate.join("/");
+		let as_file = if candidate.is_empty() {
+			"lib.rs".to_owned()
+		} else {
+			format!("{joined}.rs")
 		};
-		let mut best = None;
-		for take in 0..=rest.len() {
-			let candidate = module
-				.iter()
-				.chain(&rest[..take])
-				.cloned()
-				.collect::<Vec<_>>();
-			let joined = candidate.join("/");
-			let as_file = if candidate.is_empty() {
-				"lib.rs".to_owned()
-			} else {
-				format!("{joined}.rs")
-			};
-			for file in [as_file, format!("{joined}/mod.rs")] {
-				if self.files.contains_key(&file) {
-					best = Some((file, rest[take..].to_vec()));
-				}
+		for file in [as_file, format!("{joined}/mod.rs")] {
+			if has(&file) {
+				best = Some((file, rest[take..].to_vec()));
 			}
 		}
-		best
+	}
+	best
+}
+
+impl Tree {
+	fn new(sources: Sources) -> Self {
+		let Sources { core, toron } = sources;
+		let mut test_files = test_module_files(&core);
+		for rel in test_module_files(&toron) {
+			if SHIM_FILES.contains(&rel.as_str()) {
+				test_files.insert(format!("{TORON_LABEL}{rel}"));
+			}
+		}
+		let mut files = core.clone();
+		for rel in SHIM_FILES {
+			if let Some(text) = toron.get(rel) {
+				files.insert(format!("{TORON_LABEL}{rel}"), text.clone());
+			}
+		}
+		Self {
+			files,
+			core,
+			toron: toron.into_keys().collect(),
+			test_files,
+		}
 	}
 
-	fn resolve(&self, segments: &[String], here: &[String]) -> Option<String> {
+	/// The deepest file a path from the scanned file `label` reaches in its owner's tree, and the
+	/// segments after it.
+	fn locate(
+		&self,
+		label: &str,
+		segments: &[String],
+		here: &[String],
+	) -> Option<(String, Vec<String>)> {
+		if owner_rel(label).0 {
+			locate_in(&|file| self.toron.contains(file), segments, here)
+		} else {
+			locate_in(&|file| self.core.contains_key(file), segments, here)
+		}
+	}
+
+	/// A crossing's target: a denylisted crate; from a shim, any file of toron's tree; from a core
+	/// file, a file of toron-core's that is not core (none, while classes pass).
+	fn resolve(&self, label: &str, segments: &[String], here: &[String]) -> Option<String> {
 		let root = segments[0].as_str();
 		if FORBIDDEN_EXTERNAL.contains(&root) {
 			return Some(format!("extern:{root}"));
 		}
-		self.locate(segments, here)
-			.map(|(file, _)| file)
-			.filter(|file| !is_core(file))
+		let (file, _) = self.locate(label, segments, here)?;
+		(owner_rel(label).0 || !is_core_owned(&file)).then_some(file)
 	}
 
 	fn scan_file(&self, rel: &str, text: &str) -> Vec<Crossing> {
@@ -581,7 +691,7 @@ impl Tree {
 	fn scan_detail(&self, rel: &str, text: &str) -> FileScan {
 		let clean = strip_comments(text);
 		let file_test = self.test_files.contains(rel);
-		let file_module = module_of(rel);
+		let file_module = module_of(owner_rel(rel).1);
 
 		let mut lines = Vec::new();
 		let mut depth: i64 = 0;
@@ -626,7 +736,7 @@ impl Tree {
 				.chain(&context.inline)
 				.cloned()
 				.collect::<Vec<_>>();
-			if let Some(target) = self.resolve(&segments, &here) {
+			if let Some(target) = self.resolve(rel, &segments, &here) {
 				crossings.push((
 					Crossing {
 						file: rel.to_owned(),
@@ -659,7 +769,6 @@ impl Tree {
 	fn scan(&self) -> BTreeSet<Crossing> {
 		self.files
 			.iter()
-			.filter(|(rel, _)| is_core(rel))
 			.flat_map(|(rel, text)| self.scan_file(rel, text))
 			.collect()
 	}
@@ -719,16 +828,25 @@ fn test_module_files(files: &BTreeMap<String, String>) -> BTreeSet<String> {
 	out
 }
 
-/// lib.rs mounts the fixture support, test-only, from outside `src` (ADR 0760).
+/// lib.rs mounts the fixture support, test-only, from outside `src` (ADR 0760). ADR 0769: each crate
+/// mounts it, toron-core's from toron's tests/support.
 const FIXTURE_FILE_MOUNT: &str =
 	"#[cfg(test)]\n#[path = \"../tests/support/fixture_file.rs\"]\npub(crate) mod fixture_file;\n";
+const CORE_FIXTURE_FILE_MOUNT: &str = "#[cfg(test)]\n#[path = \"../../toron/tests/support/fixture_file.rs\"]\npub(crate) mod fixture_file;\n";
+/// The path toron-core's lib.rs mounts the fixture support at: D2 leaves that one mount to
+/// mount_fixture_file, which checks it is exactly as bound.
+const CORE_FIXTURE_FILE_PATH: &str = "../../toron/tests/support/fixture_file.rs";
 
-/// Adds the fixture support to the tree as `fixture_file.rs`, the file its module path names, after
-/// checking lib.rs mounts it exactly once as ADR 0760 binds it and no `src` file shadows it.
-fn mount_fixture_file(files: &mut BTreeMap<String, String>, text: String) -> Result<(), String> {
+/// Adds the fixture support to an owner's tree as `fixture_file.rs`, the file its module path names,
+/// after checking that owner's lib.rs mounts it exactly once as `mount` binds it and no `src` file
+/// shadows it.
+fn mount_fixture_file(
+	files: &mut BTreeMap<String, String>,
+	text: String,
+	mount: &str,
+) -> Result<(), String> {
 	let lib = files.get("lib.rs").ok_or("no lib.rs")?;
-	if lib.matches(FIXTURE_FILE_MOUNT).count() != 1 || lib.matches("mod fixture_file").count() != 1
-	{
+	if lib.matches(mount).count() != 1 || lib.matches("mod fixture_file").count() != 1 {
 		return Err("lib.rs does not mount fixture_file exactly as bound".to_owned());
 	}
 	if files
@@ -755,16 +873,25 @@ fn foreign_uses(text: &str) -> Vec<String> {
 	out
 }
 
-fn toron_source_tree() -> BTreeMap<String, String> {
-	let mut files = src_tree();
+/// ADR 0769: both owners' sources, each with the fixture support mounted as its lib.rs binds it.
+fn sources() -> Sources {
 	let fixture = std::fs::read_to_string(manifest_dir().join("tests/support/fixture_file.rs"))
 		.expect("read the fixture support");
-	mount_fixture_file(&mut files, fixture).expect("the fixture_file mount");
-	files
+	let mut core = src_tree(Owner::Core);
+	let mut toron = src_tree(Owner::Toron);
+	mount_fixture_file(&mut core, fixture.clone(), CORE_FIXTURE_FILE_MOUNT)
+		.expect("toron-core's fixture_file mount");
+	mount_fixture_file(&mut toron, fixture, FIXTURE_FILE_MOUNT)
+		.expect("toron's fixture_file mount");
+	Sources { core, toron }
 }
 
-fn src_tree() -> BTreeMap<String, String> {
-	let src = manifest_dir().join("src");
+/// One owner's source files, by path under its src. Its lib.rs must exist in that owner.
+fn src_tree(owner: Owner) -> BTreeMap<String, String> {
+	let src = toron_src_owned(owner, "src/lib.rs")
+		.parent()
+		.expect("lib.rs is under src")
+		.to_path_buf();
 	let mut paths = Vec::new();
 	collect_rs_files(&src, &mut paths);
 	paths
@@ -1160,14 +1287,14 @@ impl Findings {
 
 /// ADR 0765's four rules over `files`, with `listed` as the facade list and `adapter` as the adapter
 /// file list.
-fn findings(files: BTreeMap<String, String>, listed: &[Row], adapter: &[&str]) -> Findings {
-	let tree = Tree::new(files);
+fn findings(sources: Sources, listed: &[Row], adapter: &[&str]) -> Findings {
+	let tree = Tree::new(sources);
 	let mut scans = BTreeMap::new();
 	let mut spans: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
 	let mut facades: Vec<Row> = Vec::new();
 	let mut facade = Vec::new();
 	// D1: a crossing occurs only inside a facade statement, and the statements are the list.
-	for (rel, text) in tree.files.iter().filter(|(rel, _)| is_core(rel)) {
+	for (rel, text) in &tree.files {
 		let scan = tree.scan_detail(rel, text);
 		let newlines = scan
 			.clean
@@ -1239,7 +1366,11 @@ fn findings(files: BTreeMap<String, String>, listed: &[Row], adapter: &[&str]) -
 	// attributes name its path plainly or not at all; it resolves to a core file; the virtual
 	// fixture_file.rs mounts nothing and is mounted by none; no core file uses include!.
 	let mut mounts = Vec::new();
-	for (rel, scan) in &scans {
+	let core_scans = scans
+		.iter()
+		.filter(|(rel, _)| !owner_rel(rel).0)
+		.collect::<Vec<_>>();
+	for (rel, scan) in core_scans.iter().copied() {
 		let bytes = scan.clean.as_bytes();
 		let attributes = attribute_spans(&scan.clean);
 		let mut line_start = 0;
@@ -1289,14 +1420,22 @@ fn findings(files: BTreeMap<String, String>, listed: &[Row], adapter: &[&str]) -
 				}
 			}
 			let inline = &scan.lines[index].inline;
+			if rel.as_str() == "lib.rs"
+				&& name == "fixture_file"
+				&& !unparsed && paths == [CORE_FIXTURE_FILE_PATH]
+				&& inline.is_empty()
+			{
+				continue;
+			}
 			let target = if unparsed || paths.len() > 1 {
 				"<unparsed path attribute>".to_owned()
 			} else if !paths.is_empty() && !inline.is_empty() {
 				"<path in an inline module>".to_owned()
 			} else {
-				mod_target(&tree.files, rel, inline, &name, paths.first().copied())
+				mod_target(&tree.core, rel, inline, &name, paths.first().copied())
 			};
-			if !tree.files.contains_key(&target) || target == VIRTUAL_FILE || !is_core(&target) {
+			if !tree.core.contains_key(&target) || target == VIRTUAL_FILE || !is_core_owned(&target)
+			{
 				mounts.push(format!("{rel}:{number}: mod {name} -> {target}"));
 			}
 		}
@@ -1334,7 +1473,7 @@ fn findings(files: BTreeMap<String, String>, listed: &[Row], adapter: &[&str]) -
 		}
 	}
 	let mut names = Vec::new();
-	for (rel, scan) in &scans {
+	for (rel, scan) in core_scans.iter().copied() {
 		let mut blanked = scan.clean.clone().into_bytes();
 		for (start, end) in &spans[rel] {
 			for byte in &mut blanked[*start..*end] {
@@ -1378,7 +1517,10 @@ fn findings(files: BTreeMap<String, String>, listed: &[Row], adapter: &[&str]) -
 		}
 		for (name, owners) in &modules {
 			for owner in owners {
-				let module = module_of(owner).last().cloned().unwrap_or_default();
+				let module = module_of(owner_rel(owner).1)
+					.last()
+					.cloned()
+					.unwrap_or_default();
 				let literal = format!("{module}::{name}");
 				for (found, _) in masked.match_indices(&literal) {
 					let before = found == 0 || !is_ident_byte(bytes[found - 1]);
@@ -1408,10 +1550,14 @@ fn findings(files: BTreeMap<String, String>, listed: &[Row], adapter: &[&str]) -
 				.into_iter()
 				.chain(scan.lines[line_number(at) - 1].inline.iter().cloned())
 				.collect::<Vec<_>>();
-			let Some((file, rest)) = tree.locate(&segments, &here) else {
+			let Some((file, rest)) = tree.locate(rel, &segments, &here) else {
 				continue;
 			};
-			let (Some(next), Some(file_exports)) = (rest.first(), exports.get(&file)) else {
+			// ADR 0769: a core path reaches the shim's facade through the core file of its name.
+			let file_exports = exports
+				.get(&file)
+				.or_else(|| exports.get(&format!("{TORON_LABEL}{file}")));
+			let (Some(next), Some(file_exports)) = (rest.first(), file_exports) else {
 				continue;
 			};
 			if file_exports.iter().any(|(_, name)| name == next) {
@@ -1424,19 +1570,40 @@ fn findings(files: BTreeMap<String, String>, listed: &[Row], adapter: &[&str]) -
 		}
 	}
 
-	// D4: every source file is core or adapter, not both.
+	// D4: every source file is core or adapter, not both. ADR 0769: by owner. A toron-core file is
+	// core; a toron file is listed; a name of the other class exists in a crate only if it is one of
+	// the six both crates hold; each core file and listed file exists in its own crate.
 	let mut classes = Vec::new();
-	for rel in tree.files.keys().filter(|rel| *rel != "fixture_file.rs") {
-		let (core, listed) = (is_core(rel), adapter.contains(&rel.as_str()));
-		if core && listed {
+	let shared = |rel: &str| SHARED_FILES.contains(&rel);
+	for rel in tree.core.keys().filter(|rel| *rel != VIRTUAL_FILE) {
+		let listed = adapter.contains(&rel.as_str()) && !shared(rel);
+		if is_core_owned(rel) && listed {
 			classes.push(format!("both {rel}"));
 		}
-		if !core && !listed {
+		if !is_core_owned(rel) && !listed {
 			classes.push(format!("neither {rel}"));
+		}
+		if !is_core_owned(rel) && listed {
+			classes.push(format!("adapter {rel} in toron-core"));
+		}
+	}
+	for rel in tree.toron.iter().filter(|rel| *rel != VIRTUAL_FILE) {
+		let core = is_core(rel) && !shared(rel);
+		let listed = adapter.contains(&rel.as_str());
+		if core {
+			classes.push(format!("both {TORON_LABEL}{rel}"));
+		}
+		if !core && !listed {
+			classes.push(format!("neither {TORON_LABEL}{rel}"));
 		}
 	}
 	for rel in adapter {
-		if !tree.files.contains_key(*rel) {
+		if !tree.toron.contains(*rel) {
+			classes.push(format!("missing {TORON_LABEL}{rel}"));
+		}
+	}
+	for rel in CORE_FILES.iter().chain(&CORE_ROOTS) {
+		if !tree.core.contains_key(*rel) {
 			classes.push(format!("missing {rel}"));
 		}
 	}
@@ -1457,7 +1624,7 @@ fn findings(files: BTreeMap<String, String>, listed: &[Row], adapter: &[&str]) -
 /// ADR 0765 D1: core reaches non-core files and denylisted crates only through the listed facade.
 #[test]
 pub(crate) fn core_files_import_only_core() {
-	let found = findings(toron_source_tree(), &listed_facade(), &ADAPTER_FILES);
+	let found = findings(sources(), &listed_facade(), &ADAPTER_FILES);
 	assert!(
 		found.facade.is_empty(),
 		"core files cross the boundary outside the facade, or {FACADE_LIST} does not match it:\n{}",
@@ -1468,7 +1635,7 @@ pub(crate) fn core_files_import_only_core() {
 /// ADR 0765 D2.
 #[test]
 pub(crate) fn core_files_mount_only_core() {
-	let found = findings(toron_source_tree(), &listed_facade(), &ADAPTER_FILES);
+	let found = findings(sources(), &listed_facade(), &ADAPTER_FILES);
 	assert!(
 		found.mounts.is_empty(),
 		"core files mount files that are not core:\n{}",
@@ -1479,7 +1646,7 @@ pub(crate) fn core_files_mount_only_core() {
 /// ADR 0765 D3.
 #[test]
 pub(crate) fn core_files_name_no_facade_export() {
-	let found = findings(toron_source_tree(), &listed_facade(), &ADAPTER_FILES);
+	let found = findings(sources(), &listed_facade(), &ADAPTER_FILES);
 	assert!(
 		found.names.is_empty(),
 		"core files name facade exports outside the facade statements:\n{}",
@@ -1490,7 +1657,7 @@ pub(crate) fn core_files_name_no_facade_export() {
 /// ADR 0765 D4 (ADR 0748:197).
 #[test]
 pub(crate) fn every_source_file_has_one_class() {
-	let found = findings(toron_source_tree(), &listed_facade(), &ADAPTER_FILES);
+	let found = findings(sources(), &listed_facade(), &ADAPTER_FILES);
 	assert!(
 		found.classes.is_empty(),
 		"source files without exactly one class:\n{}",
@@ -1500,7 +1667,7 @@ pub(crate) fn every_source_file_has_one_class() {
 
 #[test]
 pub(crate) fn core_boundary_guard_catches_each_control() {
-	let real = toron_source_tree();
+	let real = sources();
 	let base = Tree::new(real.clone()).scan();
 	let crossing = |file: &str, kind: &'static str, target: &str, path: &str| Crossing {
 		file: file.to_owned(),
@@ -1508,12 +1675,8 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		target: target.to_owned(),
 		path: path.to_owned(),
 	};
-	let altered = |file: &str, edit: &dyn Fn(&str) -> String| {
-		let mut files = real.clone();
-		let text = edit(&files[file]);
-		files.insert(file.to_owned(), text);
-		Tree::new(files).scan()
-	};
+	let altered =
+		|file: &str, edit: &dyn Fn(&str) -> String| Tree::new(real.edited(file, edit)).scan();
 	let assert_adds = |name: &str, scan: BTreeSet<Crossing>, expected: Vec<Crossing>| {
 		let added = scan.difference(&base).cloned().collect::<Vec<_>>();
 		let removed = base.difference(&scan).count();
@@ -1521,17 +1684,28 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		assert_eq!(removed, 0, "control removed crossings: {name}");
 	};
 
+	// ADR 0769: core reaches toron only by naming the crate, in a core file or in toron-core's copy
+	// of a name both crates hold; a `crate::` path names toron-core.
+	for file in ["exec.rs", "lib.rs", "catalog.rs"] {
+		assert_adds(
+			&format!("an added toron::coordinator import in toron-core's {file}"),
+			altered(file, &|text| {
+				format!("use toron::coordinator::CoreBoundaryControl;\n{text}")
+			}),
+			vec![crossing(
+				file,
+				"prod",
+				"extern:toron",
+				"toron::coordinator::CoreBoundaryControl",
+			)],
+		);
+	}
 	assert_adds(
-		"an added crate::coordinator import",
+		"a crate::coordinator import in a core file resolves in toron-core",
 		altered("exec.rs", &|text| {
 			format!("use crate::coordinator::CoreBoundaryControl;\n{text}")
 		}),
-		vec![crossing(
-			"exec.rs",
-			"prod",
-			"coordinator.rs",
-			"crate::coordinator::CoreBoundaryControl",
-		)],
+		Vec::new(),
 	);
 	assert_adds(
 		"use wendelon_client::ClientError",
@@ -1546,42 +1720,44 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		)],
 	);
 	assert_adds(
-		"a grouped crate::{distributed::{scheduler::X}}",
+		"a grouped toron::{distributed::{scheduler::X}}",
 		altered("exec.rs", &|text| {
-			format!("use crate::{{distributed::{{scheduler::CoreBoundaryControl}}}};\n{text}")
+			format!("use toron::{{distributed::{{scheduler::CoreBoundaryControl}}}};\n{text}")
 		}),
 		vec![crossing(
 			"exec.rs",
 			"prod",
-			"distributed/scheduler.rs",
-			"crate::distributed::scheduler::CoreBoundaryControl",
+			"extern:toron",
+			"toron::distributed::scheduler::CoreBoundaryControl",
 		)],
 	);
 	assert_adds(
-		"an inline crate::distributed::fragment path",
+		"an inline wendelon::storage path",
 		altered("exec.rs", &|text| {
 			format!(
-				"{text}\nfn core_boundary_control() -> crate::distributed::fragment::CoreBoundaryControl {{\n\ttodo!()\n}}\n"
+				"{text}\nfn core_boundary_control() -> wendelon::storage::CoreBoundaryControl {{\n\ttodo!()\n}}\n"
 			)
 		}),
 		vec![crossing(
 			"exec.rs",
 			"prod",
-			"distributed/fragment.rs",
-			"crate::distributed::fragment::CoreBoundaryControl",
+			"extern:wendelon",
+			"wendelon::storage::CoreBoundaryControl",
 		)],
 	);
 	assert_adds(
-		"use super::scheduler::X in distributed/budget.rs",
+		"a toron:: path in a string literal is not a crossing",
+		altered("exec.rs", &|text| {
+			format!("{text}\nconst _CORE_BOUNDARY_CONTROL: &str = \"toron::telemetry\";\n")
+		}),
+		Vec::new(),
+	);
+	assert_adds(
+		"use super::scheduler::X in distributed/budget.rs resolves in toron-core",
 		altered("distributed/budget.rs", &|text| {
 			format!("use super::scheduler::CoreBoundaryControl;\n{text}")
 		}),
-		vec![crossing(
-			"distributed/budget.rs",
-			"prod",
-			"distributed/scheduler.rs",
-			"super::scheduler::CoreBoundaryControl",
-		)],
+		Vec::new(),
 	);
 	assert_adds(
 		"use quinn::Endpoint",
@@ -1596,27 +1772,27 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 	assert_adds(
 		"an aliased import keeps its path",
 		altered("exec.rs", &|text| {
-			format!("use crate::coordinator::CoreBoundaryControl as Renamed;\n{text}")
+			format!("use toron::coordinator::CoreBoundaryControl as Renamed;\n{text}")
 		}),
 		vec![crossing(
 			"exec.rs",
 			"prod",
-			"coordinator.rs",
-			"crate::coordinator::CoreBoundaryControl",
+			"extern:toron",
+			"toron::coordinator::CoreBoundaryControl",
 		)],
 	);
 	assert_adds(
 		"a path in a #[cfg(test)] fn body is test",
 		altered("exec.rs", &|text| {
 			format!(
-				"{text}\n#[cfg(test)]\nfn core_boundary_control() {{\n\tlet _ = crate::coordinator::CoreBoundaryControl;\n}}\n"
+				"{text}\n#[cfg(test)]\nfn core_boundary_control() {{\n\tlet _ = wendelon::storage::CoreBoundaryControl;\n}}\n"
 			)
 		}),
 		vec![crossing(
 			"exec.rs",
 			"test",
-			"coordinator.rs",
-			"crate::coordinator::CoreBoundaryControl",
+			"extern:wendelon",
+			"wendelon::storage::CoreBoundaryControl",
 		)],
 	);
 
@@ -1626,7 +1802,7 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 	let gated_import = "use wendelon::storage::AlignedBuf;";
 	let gate = "#[cfg(test)]\nmod tests {\n";
 	assert_eq!(
-		real[gated_file].matches(gate).count(),
+		real.core[gated_file].matches(gate).count(),
 		1,
 		"one test gate in {gated_file}"
 	);
@@ -1655,15 +1831,15 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 
 	// ADR 0760: the fixture support is scanned as a core file; it is test-only, so its rows are test.
 	assert_adds(
-		"an added crate::coordinator import in the fixture support",
+		"an added toron::coordinator import in the fixture support",
 		altered("fixture_file.rs", &|text| {
-			format!("use crate::coordinator::CoreBoundaryControl;\n{text}")
+			format!("use toron::coordinator::CoreBoundaryControl;\n{text}")
 		}),
 		vec![crossing(
 			"fixture_file.rs",
 			"test",
-			"coordinator.rs",
-			"crate::coordinator::CoreBoundaryControl",
+			"extern:toron",
+			"toron::coordinator::CoreBoundaryControl",
 		)],
 	);
 	assert_adds(
@@ -1680,17 +1856,38 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 			"wendelon::CoreBoundaryControl",
 		)],
 	);
-	let fixture = real["fixture_file.rs"].clone();
-	let mut moved_mount = src_tree();
-	let lib = moved_mount["lib.rs"].replace(
-		"\"../tests/support/fixture_file.rs\"",
-		"\"../tests/support/other_fixture_file.rs\"",
+	// ADR 0769: each owner's lib.rs mounts the fixture support as bound for it, and only so.
+	let fixture = real.core["fixture_file.rs"].clone();
+	for (owner, mount, other) in [
+		(Owner::Core, CORE_FIXTURE_FILE_MOUNT, FIXTURE_FILE_MOUNT),
+		(Owner::Toron, FIXTURE_FILE_MOUNT, CORE_FIXTURE_FILE_MOUNT),
+	] {
+		assert!(mount_fixture_file(&mut src_tree(owner), fixture.clone(), mount).is_ok());
+		assert!(
+			mount_fixture_file(&mut src_tree(owner), fixture.clone(), other).is_err(),
+			"{owner:?}'s lib.rs does not bind the other crate's mount"
+		);
+		let mut moved_mount = src_tree(owner);
+		let lib = moved_mount["lib.rs"].replace("/fixture_file.rs\"", "/other_fixture_file.rs\"");
+		moved_mount.insert("lib.rs".to_owned(), lib);
+		assert!(mount_fixture_file(&mut moved_mount, fixture.clone(), mount).is_err());
+		let mut shadowed = src_tree(owner);
+		shadowed.insert("fixture_file.rs".to_owned(), String::new());
+		assert!(mount_fixture_file(&mut shadowed, fixture.clone(), mount).is_err());
+	}
+	// ADR 0769: toron's copy of the same name is a shim, scanned in toron's tree.
+	assert_adds(
+		"a crate::coordinator import in toron's catalog shim",
+		altered("toron:catalog.rs", &|text| {
+			format!("use crate::coordinator::CoreBoundaryControl;\n{text}")
+		}),
+		vec![crossing(
+			"toron:catalog.rs",
+			"prod",
+			"coordinator.rs",
+			"crate::coordinator::CoreBoundaryControl",
+		)],
 	);
-	moved_mount.insert("lib.rs".to_owned(), lib);
-	assert!(mount_fixture_file(&mut moved_mount, fixture.clone()).is_err());
-	let mut shadowed = src_tree();
-	shadowed.insert("fixture_file.rs".to_owned(), String::new());
-	assert!(mount_fixture_file(&mut shadowed, fixture).is_err());
 
 	assert_adds(
 		"a path in a comment is not a crossing",
@@ -1709,31 +1906,22 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		findings(real.clone(), &rows, &ADAPTER_FILES).failing(),
 		Vec::<&str>::new()
 	);
-	let edited = |file: &str, edit: &dyn Fn(&str) -> String| {
-		let mut files = real.clone();
-		let text = edit(&files[file]);
-		files.insert(file.to_owned(), text);
-		files
-	};
-	let assert_fails = |name: &str,
-	                    files: BTreeMap<String, String>,
-	                    rows: &[Row],
-	                    adapter: &[&str],
-	                    rule: &str,
-	                    finding: &str| {
-		let found = findings(files, rows, adapter);
-		assert_eq!(
-			found.failing(),
-			vec![rule],
-			"control not caught by its rule alone: {name}: {found:?}"
-		);
-		assert!(
-			found.all().iter().any(|line| line.contains(finding)),
-			"control not caught as stated: {name}: {found:?}"
-		);
-	};
+	let edited = |file: &str, edit: &dyn Fn(&str) -> String| real.edited(file, edit);
+	let assert_fails =
+		|name: &str, files: Sources, rows: &[Row], adapter: &[&str], rule: &str, finding: &str| {
+			let found = findings(files, rows, adapter);
+			assert_eq!(
+				found.failing(),
+				vec![rule],
+				"control not caught by its rule alone: {name}: {found:?}"
+			);
+			assert!(
+				found.all().iter().any(|line| line.contains(finding)),
+				"control not caught as stated: {name}: {found:?}"
+			);
+		};
 	let evidence = "pub use crate::wendelon_evidence_store::DurableEvidenceBinding;";
-	let added = "pub use crate::coordinator::CoreBoundaryControl;";
+	let added = "pub use toron::coordinator::CoreBoundaryControl;";
 	assert_fails(
 		"an unlisted facade-shaped statement",
 		edited("exec.rs", &|text| format!("{added}\n{text}")),
@@ -1744,7 +1932,7 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 	);
 	assert_fails(
 		"a listed statement altered",
-		edited("storage.rs", &|text| {
+		edited("toron:storage.rs", &|text| {
 			let admin = if text.contains("WendelonStorageAdmin, ") {
 				"WendelonStorageAdmin, "
 			} else {
@@ -1755,16 +1943,16 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		"stale storage.rs\tpub use crate::wendelon_storage::{WendelonStorageAdmin,",
+		"stale toron:storage.rs\tpub use crate::wendelon_storage::{WendelonStorageAdmin,",
 	);
 	for (name, statement) in [
 		(
 			"a private use crossing",
-			"use crate::coordinator::CoreBoundaryControl;",
+			"use toron::coordinator::CoreBoundaryControl;",
 		),
 		(
 			"a pub(crate) use crossing",
-			"pub(crate) use crate::coordinator::CoreBoundaryControl;",
+			"pub(crate) use toron::coordinator::CoreBoundaryControl;",
 		),
 	] {
 		assert_fails(
@@ -1773,24 +1961,24 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 			&rows,
 			&ADAPTER_FILES,
 			"facade",
-			"unexcepted exec.rs\tprod\tcoordinator.rs\tcrate::coordinator::CoreBoundaryControl",
+			"unexcepted exec.rs\tprod\textern:toron\ttoron::coordinator::CoreBoundaryControl",
 		);
 	}
 	assert_fails(
 		"an inline path crossing",
 		edited("exec.rs", &|text| {
 			format!(
-				"{text}\nfn core_boundary_control() -> crate::distributed::fragment::CoreBoundaryControl {{\n\ttodo!()\n}}\n"
+				"{text}\nfn core_boundary_control() -> wendelon::storage::CoreBoundaryControl {{\n\ttodo!()\n}}\n"
 			)
 		}),
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		"unexcepted exec.rs\tprod\tdistributed/fragment.rs\tcrate::distributed::fragment::CoreBoundaryControl",
+		"unexcepted exec.rs\tprod\textern:wendelon\twendelon::storage::CoreBoundaryControl",
 	);
 	assert_fails(
 		"a listed statement moved into an inline module",
-		edited("binder.rs", &|text| {
+		edited("toron:binder.rs", &|text| {
 			text.replacen(
 				&format!("{evidence}\n"),
 				&format!("mod core_boundary_control {{\n{evidence}\n}}\n"),
@@ -1800,11 +1988,11 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		&format!("stale binder.rs\t{evidence}"),
+		&format!("stale toron:binder.rs\t{evidence}"),
 	);
 	assert_fails(
 		"a listed statement gated by #[cfg]",
-		edited("binder.rs", &|text| {
+		edited("toron:binder.rs", &|text| {
 			text.replacen(
 				&format!("{evidence}\n"),
 				&format!("#[cfg(feature = \"core_boundary_control\")]\n{evidence}\n"),
@@ -1814,7 +2002,7 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		"unexcepted binder.rs\tprod\twendelon_evidence_store.rs\tcrate::wendelon_evidence_store::DurableEvidenceBinding",
+		"unexcepted toron:binder.rs\tprod\twendelon_evidence_store.rs\tcrate::wendelon_evidence_store::DurableEvidenceBinding",
 	);
 	let mut with_added = rows.clone();
 	with_added.push(("exec.rs".to_owned(), added.to_owned()));
@@ -1827,10 +2015,10 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		&format!("over ceiling exec.rs\t{added}"),
 	);
 	let mut with_twice = rows.clone();
-	with_twice.push(("binder.rs".to_owned(), evidence.to_owned()));
+	with_twice.push(("toron:binder.rs".to_owned(), evidence.to_owned()));
 	assert_fails(
 		"a listed statement duplicated in the source and in the list",
-		edited("binder.rs", &|text| {
+		edited("toron:binder.rs", &|text| {
 			text.replacen(
 				&format!("{evidence}\n"),
 				&format!("{evidence}\n{evidence}\n"),
@@ -1840,18 +2028,19 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		&with_twice,
 		&ADAPTER_FILES,
 		"facade",
-		&format!("over ceiling binder.rs\t{evidence}"),
+		&format!("over ceiling toron:binder.rs\t{evidence}"),
 	);
 	assert_fails(
 		"a listed statement deleted from its source leaves its row stale",
-		edited("binder.rs", &|text| {
+		edited("toron:binder.rs", &|text| {
 			text.replacen(&format!("{evidence}\n"), "", 1)
 		}),
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		&format!("stale binder.rs\t{evidence}"),
+		&format!("stale toron:binder.rs\t{evidence}"),
 	);
+	// ADR 0769: in toron-core the path reaches core's error.rs, and names the shim's facade module.
 	assert_fails(
 		"the facade module through a grouped alias",
 		edited("exec.rs", &|text| {
@@ -1859,12 +2048,12 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		}),
 		&rows,
 		&ADAPTER_FILES,
-		"facade",
-		"unexcepted exec.rs\tprod\terror/distributed.rs\tcrate::error::distributed",
+		"names",
+		"path crate::error::distributed -> error.rs distributed",
 	);
 	assert_fails(
-		"the facade module through self:: in error.rs",
-		edited("error.rs", &|text| {
+		"the facade module through self:: in toron's error shim",
+		edited("toron:error.rs", &|text| {
 			format!(
 				"{text}\nfn core_boundary_control(_: self::distributed::CoreBoundaryControl) {{}}\n"
 			)
@@ -1872,13 +2061,13 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		"unexcepted error.rs\tprod\terror/distributed.rs\tself::distributed::CoreBoundaryControl",
+		"unexcepted toron:error.rs\tprod\terror/distributed.rs\tself::distributed::CoreBoundaryControl",
 	);
 	for (name, mount, finding) in [
 		(
-			"a core #[path] mount of a non-core file",
-			"#[path = \"coordinator.rs\"]\nmod core_boundary_control;",
-			"mod core_boundary_control -> coordinator.rs",
+			"a core #[path] mount of a toron file",
+			"#[path = \"../../toron/src/coordinator.rs\"]\nmod core_boundary_control;",
+			"mod core_boundary_control -> <out of tree>",
 		),
 		(
 			"a core #[path] mount outside the source tree",
@@ -1947,7 +2136,7 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 	// lines of a multi-line attribute; path forms that cannot be read fail closed; pub(in …); the
 	// virtual fixture_file.rs; include!.
 	let execution = "#[path = \"ir/execution.rs\"]\npub mod execution;\n";
-	assert_eq!(real["ir.rs"].matches(execution).count(), 1);
+	assert_eq!(real.core["ir.rs"].matches(execution).count(), 1);
 	let ir_mount = |attributes: &str| {
 		edited("ir.rs", &|text| {
 			text.replacen(execution, &format!("{attributes}pub mod execution;\n"), 1)
@@ -1955,7 +2144,7 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 	};
 	assert_fails(
 		"a multi-line #[cfg] before a listed statement",
-		edited("binder.rs", &|text| {
+		edited("toron:binder.rs", &|text| {
 			text.replacen(
 				&format!("{evidence}\n"),
 				&format!("#[cfg(\n\tfeature = \"core_boundary_control\"\n)]\n{evidence}\n"),
@@ -1965,38 +2154,38 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		"unexcepted binder.rs\tprod\twendelon_evidence_store.rs\tcrate::wendelon_evidence_store::DurableEvidenceBinding",
+		"unexcepted toron:binder.rs\tprod\twendelon_evidence_store.rs\tcrate::wendelon_evidence_store::DurableEvidenceBinding",
 	);
 	assert_fails(
 		"a pub(in) use crossing",
 		edited("exec.rs", &|text| {
-			format!("pub(in crate::exec) use crate::{{coordinator::CoreBoundaryControl}};\n{text}")
+			format!("pub(in crate::exec) use toron::{{coordinator::CoreBoundaryControl}};\n{text}")
 		}),
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		"unexcepted exec.rs\tprod\tcoordinator.rs\tcrate::coordinator::CoreBoundaryControl",
+		"unexcepted exec.rs\tprod\textern:toron\ttoron::coordinator::CoreBoundaryControl",
 	);
 	for (name, attributes, finding) in [
 		(
 			"a #[path] separated from its mod by a blank line",
 			"#[path = \"query_error.rs\"]\n\n",
-			"mod execution -> query_error.rs",
+			"mod execution -> <unresolved>",
 		),
 		(
 			"a #[path] separated from its mod by a comment line",
 			"#[path = \"query_error.rs\"]\n// core_boundary_control\n",
-			"mod execution -> query_error.rs",
+			"mod execution -> <unresolved>",
 		),
 		(
 			"a multi-line #[path]",
 			"#[path =\n\t\"query_error.rs\"\n]\n",
-			"mod execution -> query_error.rs",
+			"mod execution -> <unresolved>",
 		),
 		(
 			"a #[path] before a multi-line #[cfg]",
 			"#[path = \"query_error.rs\"]\n#[cfg(\n\tall()\n)]\n",
-			"mod execution -> query_error.rs",
+			"mod execution -> <unresolved>",
 		),
 		(
 			"a raw-string #[path]",
@@ -2023,7 +2212,7 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 			"a pub(in) mod with a #[path]",
 			"exec.rs",
 			"\n#[path = \"coordinator.rs\"]\npub(in crate::exec) mod pub_in_control;\n",
-			"mod pub_in_control -> coordinator.rs",
+			"mod pub_in_control -> <unresolved>",
 		),
 		(
 			"a mod split across lines",
@@ -2071,7 +2260,7 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 			finding,
 		);
 	}
-	assert_eq!(real["exec.rs"].matches("\nmod join;\n").count(), 1);
+	assert_eq!(real.core["exec.rs"].matches("\nmod join;\n").count(), 1);
 	for (name, inline) in [
 		(
 			"a #[path] on an inline module",
@@ -2092,7 +2281,9 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		);
 	}
 	let mut unclassified = real.clone();
-	unclassified.insert("core_boundary_control.rs".to_owned(), "\n".to_owned());
+	unclassified
+		.core
+		.insert("core_boundary_control.rs".to_owned(), "\n".to_owned());
 	assert_fails(
 		"an unclassified source file",
 		unclassified,
@@ -2102,15 +2293,50 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		"neither core_boundary_control.rs",
 	);
 	let mut without_quic = real.clone();
-	without_quic.remove("quic.rs");
+	without_quic.toron.remove("quic.rs");
 	assert_fails(
 		"an adapter file that does not exist",
 		without_quic,
 		&rows,
 		&ADAPTER_FILES,
 		"classes",
-		"missing quic.rs",
+		"missing toron:quic.rs",
 	);
+	// ADR 0769: a core name in toron, or a toron name in toron-core, other than the six, and a file
+	// missing from its own crate though the other holds it.
+	for (in_toron, rel, finding) in [
+		(true, "exec.rs", "both toron:exec.rs"),
+		(
+			false,
+			"coordinator.rs",
+			"adapter coordinator.rs in toron-core",
+		),
+	] {
+		let mut planted = real.clone();
+		let files = if in_toron {
+			&mut planted.toron
+		} else {
+			&mut planted.core
+		};
+		files.insert(rel.to_owned(), "\n".to_owned());
+		assert_fails(rel, planted, &rows, &ADAPTER_FILES, "classes", finding);
+	}
+	let mut moved_owner = real.clone();
+	let exec = moved_owner.core.remove("exec.rs").expect("core's exec.rs");
+	moved_owner.toron.insert("exec.rs".to_owned(), exec);
+	let found = findings(moved_owner, &rows, &ADAPTER_FILES);
+	for finding in ["missing exec.rs", "both toron:exec.rs"] {
+		assert!(
+			found.classes.iter().any(|line| line == finding),
+			"a core file in the wrong owner: {finding}: {found:?}"
+		);
+	}
+	for rel in SHARED_FILES {
+		assert!(
+			real.core.contains_key(rel) && real.toron.contains_key(rel),
+			"{rel} is in both crates"
+		);
+	}
 	let mut both = ADAPTER_FILES.to_vec();
 	both.push("exec.rs");
 	assert_fails(
@@ -2147,16 +2373,18 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 	);
 	let shrunk_row = FACADE_CEILING
 		.iter()
-		.filter(|(file, statement)| *file == "error.rs" && statement.contains("distributed::{"))
+		.filter(|(file, statement)| {
+			*file == "toron:error.rs" && statement.contains("distributed::{")
+		})
 		.collect::<Vec<_>>();
 	assert_eq!(shrunk_row.len(), 1);
-	let error = &real["error.rs"];
+	let error = &real.toron["error.rs"];
 	let start = error
 		.find("pub use crate::query_error::distributed::{")
 		.expect("the distributed facade statement");
 	let end = start + error[start..].find(';').expect("its end") + 2;
 	let mut shrunk = real.clone();
-	shrunk.insert(
+	shrunk.toron.insert(
 		"error.rs".to_owned(),
 		format!("{}{}", &error[..start], &error[end..]),
 	);
@@ -2175,8 +2403,8 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 }
 
 /// ADR 0766 D6: CTAS reaches MockCatalog's extension slot only through `with_extension_mut` and
-/// `with_extension`. The slot is crate-visible so catalog.rs reaches it in adapter_access.rs; at S4-B
-/// toron-core's visibility hides it from the adapter, and until then this guard does.
+/// `with_extension`. The slot is crate-visible so catalog.rs reaches it in adapter_access.rs; since
+/// S4-B (ADR 0769) toron-core's visibility hides it from the adapter, and this guard stays.
 #[test]
 pub(crate) fn ctas_reaches_the_extension_slot_only_through_its_accessors() {
 	let ctas = std::fs::read_to_string(toron_src("src/ctas_catalog.rs"))
@@ -2191,7 +2419,7 @@ pub(crate) fn ctas_reaches_the_extension_slot_only_through_its_accessors() {
 /// third-party import (which the core denylist alone would pass) is reported.
 #[test]
 pub(crate) fn fixture_support_uses_only_std() {
-	let files = toron_source_tree();
+	let files = sources().core;
 	assert_eq!(
 		foreign_uses(&files["fixture_file.rs"]),
 		Vec::<String>::new()
@@ -2208,7 +2436,8 @@ pub(crate) fn error_classification_lives_in_core_error_module() {
 	let error = std::fs::read_to_string(toron_src("src/error.rs")).expect("read error source");
 	let audit = std::fs::read_to_string(toron_src("src/audit.rs")).expect("read audit source");
 	// ADR 0763: the query classifiers moved with QueryError to the adapter's query_error.rs; the
-	// seven that classify core errors stay in error.rs, crate-visible for query_error.rs.
+	// seven that classify core errors stay in error.rs. ADR 0769: in toron-core, public for
+	// query_error.rs, and toron does not re-export them.
 	let query_error =
 		std::fs::read_to_string(toron_src("src/query_error.rs")).expect("read query error source");
 	for name in [
@@ -2222,10 +2451,11 @@ pub(crate) fn error_classification_lives_in_core_error_module() {
 	] {
 		let definition = format!("fn {name}(");
 		assert_eq!(
-			error.matches(&format!("pub(crate) fn {name}(")).count(),
+			error.matches(&format!("pub fn {name}(")).count(),
 			1,
-			"error.rs defines {name} once, crate-visible"
+			"error.rs defines {name} once, public"
 		);
+		assert!(!toron_reexports("error", name), "toron re-exports {name}");
 		assert_eq!(
 			error.matches(&definition).count(),
 			1,

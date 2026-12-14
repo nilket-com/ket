@@ -504,7 +504,7 @@ fn run_sql(args: &[String]) -> ExitCode {
 			}
 		},
 	};
-	let statements = match crate::sql_planner::split_sql_script(&source) {
+	let statements = match toron_core::sql_planner::split_sql_script(&source) {
 		Ok(statements) if statements.is_empty() => {
 			eprintln!("toron sql source contains no SQL statements");
 			return ExitCode::from(2);

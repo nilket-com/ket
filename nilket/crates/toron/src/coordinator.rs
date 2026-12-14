@@ -12,10 +12,7 @@ mod delete;
 mod write;
 
 use crate::adapter_access;
-use crate::binder::{
-	PlannerConfig, bind_explain_analyze_with_statement_timestamp, bind_with_statement_timestamp,
-	measured_explain_analyze_verdicts, render_explain_analyze,
-};
+use crate::binder::PlannerConfig;
 use crate::catalog::{CtasCatalog, CtasProvisionRequest, InvalidatedDescriptor};
 use crate::distributed::budget::{
 	AdmissionAttempt, AdmissionPolicy, AdmissionReservation, AdmissionResource, BudgetDimension,
@@ -41,9 +38,7 @@ use crate::distributed::worker_registry::{WorkerEntry, WorkerRegistry};
 use crate::error::{
 	CatalogError, ExecutionError, QueryError, RuntimeError, StorageError, TaskFailureKind,
 };
-use crate::exec::{
-	ExecutionContext, Executor, StatementClock, SystemStatementClock, materialize_scalar_rows,
-};
+use crate::exec::{ExecutionContext, Executor};
 use crate::ir::{
 	BoundReturningProjection, BroadcastReplayEligibility, ColumnOrdinal, CreateTableRowIdentity,
 	ExecutionPlan, FilterDisposition, JoinReplayId, JoinStrategy, LogicalPlan, MorselId, TableId,
@@ -59,6 +54,11 @@ use crate::storage::{
 };
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use toron_core::binder::{
+	bind_explain_analyze_with_statement_timestamp, bind_with_statement_timestamp,
+	measured_explain_analyze_verdicts, render_explain_analyze,
+};
+use toron_core::exec::{StatementClock, SystemStatementClock, materialize_scalar_rows};
 
 const REMOTE_CANCEL_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const REMOTE_CANCEL_ACK_TIMEOUT: Duration = Duration::from_millis(100);

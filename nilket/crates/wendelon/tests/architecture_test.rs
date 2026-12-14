@@ -6941,14 +6941,18 @@ enum ToronOwner {
 /// ADR 0768: a Toron source file's workspace-relative path under its owner; `rel` is "src/...".
 fn toron_workspace_rel(owner: ToronOwner, rel: &str) -> String {
 	let krate = match owner {
-		ToronOwner::Core | ToronOwner::Toron => "crates/toron",
+		ToronOwner::Core => "crates/toron-core",
+		ToronOwner::Toron => "crates/toron",
 	};
 	format!("{krate}/{rel}")
 }
 
 /// ADR 0768: Toron's source roots; each must exist.
 fn toron_workspace_roots() -> Vec<PathBuf> {
-	let roots = vec![workspace_root().join("crates/toron/src")];
+	let roots = vec![
+		workspace_root().join("crates/toron-core/src"),
+		workspace_root().join("crates/toron/src"),
+	];
 	for root in &roots {
 		assert!(
 			root.is_dir(),

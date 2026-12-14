@@ -1,0 +1,40 @@
+[package]
+name = "toron-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["non-fips"]
+non-fips = ["aws-lc-rs/non-fips"]
+fips = ["aws-lc-rs/fips"]
+adapter-test-support = []
+
+[dependencies]
+libc = "0.2"
+arrow.workspace = true
+arrow-schema.workspace = true
+tokio.workspace = true
+async-trait = "0.1"
+chrono = "0.4"
+chrono-tz = "0.10"
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+postcard.workspace = true
+futures = "0.3"
+blake3 = "1.5"
+rune = "0.14"
+sqlparser = "0.62"
+rand = "0.10"
+ahash = "0.8"
+thiserror = "2"
+tracing = "0.1"
+uuid = { version = "1.23", features = ["serde", "v4", "v7"] }
+twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash3_64"] }
+aws-lc-rs = { version = "1.14", default-features = false }
+toron-query-id = { path = "../toron-query-id" }
+nilket-primitives = { path = "../nilket-primitives" }
+boson = { path = "../../../shared/boson" }
+
+[lints.clippy]
+manual_div_ceil = "allow"

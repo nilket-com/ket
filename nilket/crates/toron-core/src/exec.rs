@@ -78,12 +78,12 @@ pub(crate) fn capture_wall_clock_nanos() -> i64 {
 		.expect("current timestamp must fit Arrow nanoseconds")
 }
 
-pub(crate) trait StatementClock: Send + Sync {
+pub trait StatementClock: Send + Sync {
 	fn now_nanos(&self) -> i64;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct SystemStatementClock;
+pub struct SystemStatementClock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StatementContext {
@@ -145,11 +145,11 @@ pub(in crate::exec) use self::aggregate::{
 	aggregate_state_keyword, aggregate_state_output_name, avg_state_for_data_type,
 	max_state_for_data_type, min_state_for_data_type,
 };
-pub(crate) use self::expr::evaluate_cast;
-pub(crate) use self::join::partition_bucket;
+pub use self::expr::evaluate_cast;
+pub use self::join::partition_bucket;
 use self::join::{JoinTiming, execute_hash_join, partition_bucket_with_scratch};
 
-pub(crate) mod runtime_filter;
+pub mod runtime_filter;
 
 pub struct Executor {
 	storage: Arc<dyn StorageScan>,
@@ -1488,7 +1488,7 @@ fn scalar_value_from_array(
 	Ok(value)
 }
 
-pub(crate) fn materialize_scalar_rows(
+pub fn materialize_scalar_rows(
 	schema: &SchemaRef,
 	rows: &[Vec<ScalarValue>],
 ) -> Result<RecordBatch, ExecutionError> {

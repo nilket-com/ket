@@ -5,13 +5,12 @@ use arrow::datatypes::SchemaRef;
 use uuid::Uuid;
 
 use crate::adapter_access;
-use crate::catalog::{
-	Catalog, MockCatalog, TableBinding, TableRef, create_table_descriptor, wendelon_tenant_id,
-};
+use crate::catalog::{Catalog, MockCatalog, TableBinding, TableRef};
 use crate::error::CatalogError;
 use crate::ir::{CreateTableRowIdentity, LogicalTypeResolver, TableId};
 use crate::storage::TenantId;
 use nilket_primitives::schema::TableObjectId;
+use toron_core::catalog::{create_table_descriptor, wendelon_tenant_id};
 use wendelon_client::{
 	CtasExpectedBinding, CtasIntentFingerprint, CtasOperationId, CtasSagaEntry, CtasSagaMutation,
 	CtasSagaPhase, CtasTerminalCause,

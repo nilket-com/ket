@@ -13,7 +13,7 @@ use tokio::sync::{Notify, Semaphore};
 /// The registry's warnings keep the target they had before this file was split out.
 const CANCELLATION_LOG_TARGET: &str = "toron::distributed::cancellation";
 pub(crate) const DOWNSTREAM_CANCEL_ACK_TIMEOUT: Duration = Duration::from_millis(100);
-pub(crate) const MAX_DOWNSTREAM_CANCEL_FANOUTS: usize = 64;
+pub const MAX_DOWNSTREAM_CANCEL_FANOUTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DownstreamCancellationTrigger {

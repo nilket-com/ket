@@ -36,7 +36,7 @@ use crate::error::{
 	ExecutionError, PartitionMissingReason, QueryError, RuntimeError, StorageError,
 	TaskFailureKind, WireError,
 };
-use crate::exec::{ExecutionContext, Executor, runtime_filter::RuntimeFilterFragmentBuilder};
+use crate::exec::{ExecutionContext, Executor};
 use crate::ir::{
 	BoundExprProgram, ExecutionPlan, FilterDisposition, JoinStrategy, MorselId, TableId,
 };
@@ -58,6 +58,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+use toron_core::exec::runtime_filter::RuntimeFilterFragmentBuilder;
 use tracing::Instrument;
 use wendelon::schema::RuntimeFilterDescriptor;
 
@@ -6899,7 +6900,7 @@ fn partition_record_batch(
 	let key_arrays = executor.evaluate_bound_program(key, batch)?;
 	let mut builders: Vec<Vec<u32>> = (0..partition_count).map(|_| Vec::new()).collect();
 	for row in 0..batch.num_rows() {
-		let bucket = crate::exec::partition_bucket(&key_arrays, row, partition_count)?;
+		let bucket = toron_core::exec::partition_bucket(&key_arrays, row, partition_count)?;
 		builders[bucket].push(row as u32);
 	}
 	builders

@@ -445,8 +445,17 @@ pub(crate) fn adr188_measured_accrual_reuses_capture_and_verdict() {
 	let measured = first_block(&explain, "pub(crate) fn measured_verdicts");
 
 	assert!(task.contains("MeasureJoins"));
-	assert!(binder.contains("pub(crate) async fn bind_explain_analyze"));
-	assert!(binder.contains("pub(crate) fn measured_explain_analyze_verdicts"));
+	// ADR 0769: toron-core makes these public for the adapter; toron does not re-export them.
+	assert!(binder.contains("pub async fn bind_explain_analyze"));
+	assert!(binder.contains("pub fn measured_explain_analyze_verdicts"));
+	assert!(!toron_reexports(
+		"binder",
+		"bind_explain_analyze_with_statement_timestamp"
+	));
+	assert!(!toron_reexports(
+		"binder",
+		"measured_explain_analyze_verdicts"
+	));
 	assert!(sampled.contains("bind_explain_analyze"));
 	assert!(sampled.contains("analyze_observation_mode"));
 	assert!(sampled.contains("measured_explain_analyze_verdicts"));

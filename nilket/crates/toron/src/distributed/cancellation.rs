@@ -13,12 +13,13 @@ use wendelon::schema::{
 	TenantId as WendelonTenantId,
 };
 
-use super::downstream_cancellation::{DownstreamAttemptCancel, MAX_DOWNSTREAM_CANCEL_FANOUTS};
+use super::downstream_cancellation::DownstreamAttemptCancel;
 pub use super::downstream_cancellation::{
 	DownstreamAttemptGuard, DownstreamAttemptRegistry, DownstreamCancellationContext,
 	DownstreamCancellationMetrics, DownstreamCancellationOutcome, DownstreamCancellationTrigger,
 	DownstreamRegistrationError,
 };
+use toron_core::distributed::downstream_cancellation::MAX_DOWNSTREAM_CANCEL_FANOUTS;
 
 const MAX_PENDING_TASK_CANCELLATIONS: usize = 1024;
 const PENDING_TASK_CANCELLATION_TTL: Duration = Duration::from_secs(60);

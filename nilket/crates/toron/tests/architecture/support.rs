@@ -621,14 +621,18 @@ pub(crate) enum Owner {
 /// ADR 0768: the crate directory of `owner`. Until S4-B both owners are this crate. S4-B switches this body.
 fn owner_dir(owner: Owner) -> PathBuf {
 	match owner {
-		Owner::Core | Owner::Toron => manifest_dir(),
+		Owner::Core => manifest_dir().parent().expect("crates").join("toron-core"),
+		Owner::Toron => manifest_dir(),
 	}
 }
 
 /// ADR 0768: the physical source roots, in walk order. Each must exist: every resolver function calls this first,
 /// so a missing root always fails. S4-B switches this body to toron-core's root, then this crate's.
 pub(crate) fn toron_src_roots() -> Vec<PathBuf> {
-	let roots = vec![manifest_dir().join("src")];
+	let roots = vec![
+		owner_dir(Owner::Core).join("src"),
+		owner_dir(Owner::Toron).join("src"),
+	];
 	for root in &roots {
 		assert!(
 			root.is_dir(),
@@ -674,6 +678,43 @@ pub(crate) fn toron_default_owner(rel: &str) -> Owner {
 	} else {
 		Owner::Toron
 	}
+}
+
+/// ADR 0769 (ADR 0748 S4-B): whether toron re-exports core's `module`::`name`: one of its `pub use toron_core::...;`
+/// statements (lib.rs, distributed/mod.rs and the binder, catalog, error and storage shims) names `name`, globs
+/// `module`, or re-exports `module` whole. A core item made `pub` for the adapter is not a toron path when false.
+pub(crate) fn toron_reexports(module: &str, name: &str) -> bool {
+	[
+		"src/lib.rs",
+		"src/distributed/mod.rs",
+		"src/binder.rs",
+		"src/catalog.rs",
+		"src/error.rs",
+		"src/storage.rs",
+	]
+	.iter()
+	.flat_map(|rel| {
+		let text = std::fs::read_to_string(toron_src_owned(Owner::Toron, rel))
+			.expect("read a toron re-export file");
+		text.match_indices("pub use toron_core::")
+			.map(|(at, _)| {
+				let end = at + text[at..].find(';').expect("a re-export ends");
+				text[at..end].split_whitespace().collect::<String>()
+			})
+			.collect::<Vec<_>>()
+	})
+	.any(|statement| {
+		let tokens = statement
+			.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+			.collect::<Vec<_>>();
+		tokens.contains(&name)
+			|| statement.contains(&format!("::{module}::*"))
+			|| statement.match_indices(module).any(|(at, _)| {
+				let before = statement[..at].chars().last();
+				let after = statement[at + module.len()..].chars().next();
+				matches!(before, Some(':' | '{' | ',')) && matches!(after, None | Some(',' | '}'))
+			})
+	})
 }
 
 /// ADR 0768: a logical path's file (or single-owner directory) under its default owner.
@@ -752,11 +793,12 @@ pub(crate) fn toron_src_absent(rel: &str) -> bool {
 /// ADR 0768: the identity of a physical path under a source root: its owner and logical path. S4-B switches this body.
 pub(crate) fn toron_owner(path: &Path) -> (Owner, PathBuf) {
 	toron_src_roots();
-	let rel = path
-		.strip_prefix(manifest_dir())
-		.unwrap_or_else(|_| panic!("{} is under no Toron source root", path.display()));
-	let rel_str = rel.to_string_lossy().replace('\\', "/");
-	(toron_default_owner(&rel_str), rel.to_path_buf())
+	for owner in [Owner::Core, Owner::Toron] {
+		if let Ok(rel) = path.strip_prefix(owner_dir(owner).join("src")) {
+			return (owner, Path::new("src").join(rel));
+		}
+	}
+	panic!("{} is under no Toron source root", path.display())
 }
 
 /// ADR 0768: whether a physical path is the file a logical path names under its default owner: an exemption by
@@ -775,7 +817,9 @@ pub(crate) fn toron_is_under(path: &Path, dir: &str) -> bool {
 /// ADR 0768: a path for a message: relative to its crate when it is under one, else whole. Never panics. S4-B
 /// switches this body to strip either crate.
 pub(crate) fn toron_display(path: &Path) -> String {
-	path.strip_prefix(manifest_dir())
+	[Owner::Core, Owner::Toron]
+		.into_iter()
+		.find_map(|owner| path.strip_prefix(owner_dir(owner)).ok())
 		.unwrap_or(path)
 		.display()
 		.to_string()

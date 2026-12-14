@@ -61,7 +61,8 @@ KEY_PREPARATION = (
 )
 
 FOLD_BODY = "fold_bound_grouped_aggregate_batch"
-AGGREGATE_SRC = "crates/toron/src/exec/aggregate.rs"
+# ADR 0748 S4: the aggregate moved to toron-core; historical captures name crates/toron.
+AGGREGATE_SRC = r"crates/toron(?:-core)?/src/exec/aggregate\.rs"
 CLASSES = ("lookup_growth", "state_update", "key_preparation", "fold_body_unattributed")
 
 # With zero observed events, the 95% upper bound on the expected count is 3 (rule of three).
@@ -82,7 +83,7 @@ def classify(symbol, srcline, key_prep_lines, update_lines):
 		if needle in symbol:
 			return "key_preparation"
 	if FOLD_BODY in symbol:
-		match = re.search(re.escape(AGGREGATE_SRC) + r":(\d+)", srcline)
+		match = re.search(AGGREGATE_SRC + r":(\d+)", srcline)
 		if match:
 			line = int(match.group(1))
 			if line in key_prep_lines:

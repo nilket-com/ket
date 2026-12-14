@@ -10,7 +10,6 @@ telemetry = ["observability/telemetry"]
 otlp-http = ["telemetry", "observability/otlp-http"]
 otlp-grpc = ["telemetry", "observability/otlp-grpc"]
 test-support = ["wendelon/test-support"]
-adapter-test-support = []
 
 [dependencies]
 libc = "0.2"
@@ -48,11 +47,15 @@ rustls-pki-types = "1.10"
 tokio-rustls = "0.26"
 tls-pki = { path = "../tls-pki" }
 toron-client = { path = "../toron-client" }
+toron-core = { path = "../toron-core", default-features = false }
 toron-query-id = { path = "../toron-query-id" }
 wendelon = { path = "../wendelon" }
 wendelon-client = { path = "../wendelon/crates/wendelon-client" }
 nilket-primitives = { path = "../nilket-primitives" }
 boson = { path = "../../../shared/boson" }
+
+[dev-dependencies]
+toron-core = { path = "../toron-core", default-features = false, features = ["adapter-test-support"] }
 
 [lints.clippy]
 manual_div_ceil = "allow"

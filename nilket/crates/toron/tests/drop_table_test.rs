@@ -616,7 +616,7 @@ fn wendelon_create_row_identity_policy_is_request_driven_after_adr062() {
 	// ADR 0755/0756: the catalog module, then the Wendelon catalog adapter and the
 	// CTAS catalog capability split out of it.
 	let source = [
-		concat!(env!("CARGO_MANIFEST_DIR"), "/src/catalog.rs"),
+		concat!(env!("CARGO_MANIFEST_DIR"), "/../toron-core/src/catalog.rs"),
 		concat!(env!("CARGO_MANIFEST_DIR"), "/src/wendelon_catalog.rs"),
 		concat!(env!("CARGO_MANIFEST_DIR"), "/src/ctas_catalog.rs"),
 	]

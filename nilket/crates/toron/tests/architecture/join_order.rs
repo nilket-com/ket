@@ -590,7 +590,8 @@ pub(crate) fn adr180_no_exec_or_fragment_change() {
 pub(crate) fn adr180_rune_and_sql_share_analyze_renderer() {
 	let binder = binder_source();
 	let rune = source("src/rune_engine.rs");
-	let render_explain_analyze = first_block(&binder, "pub(crate) fn render_explain_analyze");
+	let render_explain_analyze = first_block(&binder, "pub fn render_explain_analyze");
+	assert!(!toron_reexports("binder", "render_explain_analyze"));
 
 	assert!(render_explain_analyze.contains("optimizer_analyze_plan"));
 	assert!(rune.contains("LogicalPlan::ExplainAnalyze"));
@@ -1021,7 +1022,8 @@ pub(crate) fn adr183_cockpit_is_frontend_shared() {
 	let binder = binder_source();
 	let explain = source("src/binder/explain.rs");
 	let rune = source("src/rune_engine.rs");
-	let render_explain_analyze = first_block(&binder, "pub(crate) fn render_explain_analyze");
+	let render_explain_analyze = first_block(&binder, "pub fn render_explain_analyze");
+	assert!(!toron_reexports("binder", "render_explain_analyze"));
 	let analyze_rows = first_block(&explain, "fn optimizer_analyze_rows");
 
 	assert!(render_explain_analyze.contains("optimizer_analyze_plan"));
@@ -1195,7 +1197,8 @@ pub(crate) fn adr184_cockpit_is_frontend_shared() {
 	let binder = binder_source();
 	let explain = source("src/binder/explain.rs");
 	let rune = source("src/rune_engine.rs");
-	let render_explain_analyze = first_block(&binder, "pub(crate) fn render_explain_analyze");
+	let render_explain_analyze = first_block(&binder, "pub fn render_explain_analyze");
+	assert!(!toron_reexports("binder", "render_explain_analyze"));
 	let analyze_rows = first_block(&explain, "fn optimizer_analyze_rows");
 
 	assert!(render_explain_analyze.contains("optimizer_analyze_plan"));
@@ -1313,7 +1316,8 @@ pub(crate) fn adr185_cockpit_is_frontend_shared() {
 	let explain = source("src/binder/explain.rs");
 	let rune = source("src/rune_engine.rs");
 	let bind_explain = first_block(&binder, "async fn bind_explain(&self");
-	let render_explain_analyze = first_block(&binder, "pub(crate) fn render_explain_analyze");
+	let render_explain_analyze = first_block(&binder, "pub fn render_explain_analyze");
+	assert!(!toron_reexports("binder", "render_explain_analyze"));
 	let analyze_rows = first_block(&explain, "fn optimizer_analyze_rows");
 
 	assert!(bind_explain.contains("optimizer_explain_plan(trace, Some(render_trace))"));

@@ -1,11 +1,3 @@
-pub(crate) mod adapter_access;
-mod aggregate_kernel;
-// PRODUCT-0137's materialization companion is the sole production consumer.
-#[allow(dead_code, reason = "KET-0006 lands before that companion")]
-pub(crate) mod canonical_expression;
-mod cast_support;
-mod similar_to;
-
 pub mod audit;
 pub mod binder;
 pub mod catalog;
@@ -14,27 +6,15 @@ pub mod config;
 pub mod coordinator;
 pub mod ctas_catalog;
 pub mod daemon;
-mod date32;
 pub mod distributed;
 pub mod error;
-pub mod exec;
-pub mod ir;
 pub mod network;
-pub mod pbc;
-pub mod phase_ledger;
-pub mod planner;
 mod query_error;
 pub mod quic;
-pub mod rune_engine;
-pub mod scan_metering;
-mod scan_trace;
 pub mod server;
-pub mod sql_planner;
 pub mod sql_wire;
 pub mod storage;
 pub mod telemetry;
-mod temporal_format;
-mod timestamp;
 pub mod wendelon_catalog;
 mod wendelon_evidence_store;
 pub mod wendelon_storage;
@@ -42,9 +22,38 @@ pub mod wendelon_storage_error;
 pub mod wire;
 
 // ADR 0767: the adapter test-support facade. Its list is explicit; it is never part of toron's API.
-#[cfg(any(test, feature = "adapter-test-support"))]
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) mod adapter_test_support;
+#[cfg(test)]
+use toron_core::adapter_test_support;
+
+// ADR 0769 (ADR 0748 S4-B): these core modules live in toron-core. The re-exports keep every path they had here.
+pub(crate) use toron_core::{adapter_access, canonical_expression};
+pub use toron_core::{ir, pbc, phase_ledger, planner, rune_engine};
+use toron_core::{scan_trace, timestamp};
+
+/// ADR 0769: the public items core's `exec` module had here, by name.
+pub mod exec {
+	pub use toron_core::exec::{
+		ExecutionContext, Executor, JOIN_BATCH_LOCAL_EQUIVALENCE_ENV,
+		JOIN_REPLAY_INPUT_DIAGNOSTIC_ENV, JOIN_SELECTION_LOCALITY_ENV, JOIN_SLICE_EQUIVALENCE_ENV,
+		SpillFile, SpillFileOps, StdSpillFileOps, chain_stage_profile_enabled,
+		join_batch_local_equivalence_columns_verified, join_batch_local_equivalence_enabled,
+		join_replay_input_diagnostic_enabled, join_selection_locality_enabled,
+		join_slice_equivalence_columns_verified, join_slice_equivalence_enabled, node_attribution,
+		reset_join_replay_input_diagnostic, take_join_replay_input_diagnostic,
+	};
+}
+
+/// ADR 0769: the public items core's `scan_metering` module had here, by name.
+pub mod scan_metering {
+	pub use toron_core::scan_metering::{
+		Clock, ManualClock, MeteredScanStream, ScanAcquisitionLedger, ScanMeter, SystemClock,
+	};
+}
+
+/// ADR 0769: the public items core's `sql_planner` module had here, by name.
+pub mod sql_planner {
+	pub use toron_core::sql_planner::SqlPlanner;
+}
 
 #[cfg(test)]
 #[path = "test_support/test_dir.rs"]
@@ -3843,7 +3852,7 @@ mod tests {
 			column_group_top_k: Default::default(),
 			column_group_ndv: Default::default(),
 		};
-		let descriptor_facts = crate::catalog::descriptor_optimizer_facts_from_storage(
+		let descriptor_facts = toron_core::catalog::descriptor_optimizer_facts_from_storage(
 			storage_facts,
 			&customers_descriptor,
 		)
@@ -4033,7 +4042,7 @@ mod tests {
 			column_group_ndv: Default::default(),
 		};
 		let descriptor_facts =
-			crate::catalog::descriptor_optimizer_facts_from_storage(storage_facts, descriptor)
+			toron_core::catalog::descriptor_optimizer_facts_from_storage(storage_facts, descriptor)
 				.expect("storage optimizer facts map through descriptor sync");
 		assert!(
 			!descriptor_facts.column_group_top_k.is_empty(),
@@ -4201,7 +4210,7 @@ mod tests {
 			}],
 		};
 		let descriptor_facts =
-			crate::catalog::descriptor_optimizer_facts_from_storage(storage_facts, descriptor)
+			toron_core::catalog::descriptor_optimizer_facts_from_storage(storage_facts, descriptor)
 				.expect("storage optimizer facts map through descriptor sync");
 		assert!(
 			!descriptor_facts.column_group_ndv.is_empty(),
@@ -4370,7 +4379,7 @@ mod tests {
 			}],
 		};
 		let descriptor_facts =
-			crate::catalog::descriptor_optimizer_facts_from_storage(storage_facts, descriptor)
+			toron_core::catalog::descriptor_optimizer_facts_from_storage(storage_facts, descriptor)
 				.expect("storage optimizer facts map through descriptor sync");
 		assert!(
 			!descriptor_facts.column_group_top_k.is_empty(),
@@ -4605,7 +4614,7 @@ mod tests {
 			column_group_top_k: Default::default(),
 			column_group_ndv: Default::default(),
 		};
-		let descriptor_facts = crate::catalog::descriptor_optimizer_facts_from_storage(
+		let descriptor_facts = toron_core::catalog::descriptor_optimizer_facts_from_storage(
 			storage_facts,
 			&customers_descriptor,
 		)

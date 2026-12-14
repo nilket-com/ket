@@ -1106,8 +1106,23 @@ pub(crate) fn adr350_exec_public_surface_is_still_rooted() {
 	assert!(lib.contains("pub mod exec;"));
 	assert!(root.contains("pub struct Executor"));
 	assert!(root.contains("pub struct ExecutionContext"));
-	assert!(exec.contains("pub(crate) fn materialize_scalar_rows("));
-	assert!(root.contains("pub(crate) use self::expr::evaluate_cast;"));
+	// ADR 0769: toron-core makes these public for the adapter; toron does not re-export them.
+	assert!(exec.contains("pub fn materialize_scalar_rows("));
+	assert!(root.contains("pub use self::expr::evaluate_cast;"));
+	assert!(!toron_reexports("exec", "materialize_scalar_rows"));
+	assert!(!toron_reexports("exec", "evaluate_cast"));
+	assert!(
+		toron_reexports("exec", "Executor"),
+		"the re-export scan sees a re-exported name"
+	);
+	assert!(
+		toron_reexports("ir", "IrNode"),
+		"the re-export scan sees a module re-exported whole"
+	);
+	assert!(
+		toron_reexports("storage", "TableStorage"),
+		"the re-export scan sees a glob"
+	);
 	assert!(exec.contains("pub fn evaluate_cast("));
 	let _ = std::mem::size_of::<toron::exec::Executor>();
 	let _ = std::mem::size_of::<toron::exec::ExecutionContext>();

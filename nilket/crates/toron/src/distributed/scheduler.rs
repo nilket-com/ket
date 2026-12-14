@@ -26,12 +26,12 @@ use crate::distributed::worker_registry::{
 	PlacementHints, UnixMillis, WorkerEntry, WorkerRegistry, WorkerReservation,
 };
 use crate::error::TaskFailureKind;
-use crate::exec::runtime_filter::{
-	build_runtime_filter_fragment, descriptor_from_fragment, merge_fragments,
-};
 #[cfg(test)]
 use crate::ir::{BroadcastReplayEligibility, JoinReplayId};
 use crate::ir::{ExecutionPlan, JoinStrategy};
+use toron_core::exec::runtime_filter::{
+	build_runtime_filter_fragment, descriptor_from_fragment, merge_fragments,
+};
 
 #[derive(Debug, Clone)]
 pub struct StagePlan {

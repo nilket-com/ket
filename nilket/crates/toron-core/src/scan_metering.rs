@@ -578,7 +578,7 @@ impl Stream for MeteredScanStream {
 	}
 }
 
-pub(crate) async fn materialize_scan_stream(
+pub async fn materialize_scan_stream(
 	stream: MeteredScanStream,
 ) -> Result<Vec<RecordBatch>, StorageError> {
 	stream.try_collect().await

@@ -7,10 +7,13 @@ pub mod distributed;
 use self::distributed::{RuntimeError, TaskFailureKind};
 use crate::error::{
 	BindingError, CatalogError, ExecutionError, FragmentError, FrontendError, SpillError,
-	StorageError, WireError, binding_error_class, catalog_error_class, execution_error_class,
-	frontend_error_class, spill_error_class, storage_error_class, wire_error_class,
+	StorageError, WireError,
 };
 use thiserror::Error;
+use toron_core::error::{
+	binding_error_class, catalog_error_class, execution_error_class, frontend_error_class,
+	spill_error_class, storage_error_class, wire_error_class,
+};
 
 #[derive(Debug, Error)]
 pub enum QueryError {

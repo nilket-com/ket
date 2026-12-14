@@ -18493,7 +18493,8 @@ mod tests {
 	/// The engine source the line classes are pinned to. Test-only: the measured tree and the
 	/// class table must agree, and this is what makes a shifted line a failing test rather than
 	/// a silently misbinned profile.
-	const ADR587_STREAMING_SOURCE: &str = include_str!("../../toron/src/exec/join/streaming.rs");
+	const ADR587_STREAMING_SOURCE: &str =
+		include_str!("../../toron-core/src/exec/join/streaming.rs");
 
 	#[test]
 	fn adr587_line_classes_match_the_measured_tree() {

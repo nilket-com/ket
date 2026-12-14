@@ -1778,7 +1778,6 @@ fn increment_count<K: Ord>(counts: &mut BTreeMap<K, u64>, key: K) {
 }
 
 #[cfg(any(test, feature = "adapter-test-support"))]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) mod test_checks;
 
 #[cfg(test)]
