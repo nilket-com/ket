@@ -294,3 +294,37 @@ Its timings are never used for the thresholds.
   - INVALID or WITHHELD: no further launch; the user decides.
   - PASS: run1's strix FAIL and the bigfoot PASS are both recorded, and accepting S5 is an explicit user decision.
 - **No reruns of the pair beyond this one run.**
+
+## Results (2026-12-14)
+- **Decision: the user accepted S5 on the combined evidence (option A, 2026-12-14).**
+  - A vote A (Claude), A (Gemini, 01a27731-239b), C (Codex, 01a27731-f741: diagnose q14 against q20 on bigfoot first) had no consensus, so the decision went back to the user.
+  - No receipt is relabeled: each formal verdict below stands as the reader gave it.
+- **Qualification:** S4-B+C r2 run1 (receipt 1759e56b) is reused, per A.
+- **Builds (rustc 1.98.1):**
+  - control 76124c82 (tree a7afefcb): toron exe b97b71ef…, manifest c8d06a5f…;
+  - treatment 4a0092f7 (tree f866a0ec): toron exe a6306e83…, manifest 6844f21f….
+
+| attempt | host | packet (SHA256SUMS) | token | receipt (SHA256SUMS) | formal verdict |
+|---|---|---|---|---|---|
+| run1 | strix | toron-core-r0-s5-r2 (c15d4312) | s5run-20261214T180100Z-37b3c68a | toron-core-r0-s5-r2-run1 (253e9ac1) | FAIL by threshold 1 on q22 |
+| run2 (Amendment 1) | strix | — | — | — | never launched: strix failed |
+| diagnosis | bigfoot | toron-core-r0-s5-diag-r2 (505214e8), plan r4 88d9a816 | — | toron-core-r0-s5-diag-r2-run1 (1803b48b) | descriptive; inconclusive for strix |
+| run1 (Amendment 2) | bigfoot | toron-core-r0-s5-r3 (ba79dc87) | s5run-20261214T231414Z-f1c6823d | toron-core-r0-s5-r3-run1 (7a664dda) | WITHHELD by the launch check; underneath, threshold 1 on q14 |
+
+- **strix run1:**
+  - Launch verified. T3: 0 mismatches.
+  - Reruns: q06, q10, q13, q16 and q22; closed on variability: q06 and q13.
+  - q22, attempt 2: median d +26.86 ms against 2 × range_control 12.01 ms (median control 688.51 ms).
+  - T2 false: Σ median d −92.88 ms against a bound of 621.00 ms (Σ median control 62,099.94 ms).
+- **bigfoot diagnosis** (20 pairs per query): q22 median execute_ms 896.29 (control) against 896.36 (treatment), +0.01%. The gate rule was not met for q22 or q06, so stages B and C did not run.
+- **bigfoot run1:**
+  - Launch check failed on one ssh session at 17:46:41 CST: Claude's progress check, outside the procedure, during the a1-q12 start-gate wait, with no child running. It is disclosed in the receipt's DISCLOSURE.txt.
+  - T3: 0 mismatches; no reruns.
+  - T1 on q14 only: d = [8.72, 5.23, 11.93, 4.96, 9.85] ms, median +8.72 ms (+0.96%) against 2 × range_control 6.33 ms.
+  - T2 false: Σ median d −193.31 ms against a bound of 804.40 ms (Σ median control 80,439.89 ms).
+  - Ten of the 22 cells are one-sided over all five pairs, in both directions: slower on q07, q10, q11, q14 and q22; faster on q05, q16, q17, q20 and q21 (q20 −61.84 ms).
+- **Provenance (SHA-256):**
+  - packet r2 (strix): s5_reader.py e3fee4b5…, s5_run.sh 469e19b6…, s5_launch.sh cfb7e511…, pins.json 3718b6be…;
+  - packet r3 (bigfoot): s5_reader.py cecdebca…, s5_run.sh f09381f6…, s5_launch.sh c33c535d…, pins.json 2cc31b67….
+  - The r3 runner, launcher, reader and selftest are committed byte-identical under nilket/crates/toron-tpch/scripts/. The r2 versions differ only in host values and stay in their packet.
+- **Evidence:** dc22-ordered-evidence/ on the workstation, under the packet and receipt names above.
