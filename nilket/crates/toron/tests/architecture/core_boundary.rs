@@ -51,7 +51,7 @@ const PATH_ROOTS: [&str; 11] = [
 ];
 /// ADR 0765 D4: the files that are not core, by name; with the core list, every source file has one
 /// class. ADR 0769: these are toron's files, the four shims among them; every toron-core file is core.
-const ADAPTER_FILES: [&str; 53] = [
+const ADAPTER_FILES: [&str; 52] = [
 	"audit.rs",
 	"bin/toron_fixture_worker.rs",
 	"binder.rs",
@@ -81,6 +81,7 @@ const ADAPTER_FILES: [&str; 53] = [
 	"distributed/task_state.rs",
 	"distributed/worker_registry.rs",
 	"error.rs",
+	"evidence_store_tests.rs",
 	"error/distributed.rs",
 	"lib.rs",
 	"network/connection.rs",
@@ -99,8 +100,6 @@ const ADAPTER_FILES: [&str; 53] = [
 	"telemetry.rs",
 	"test_support/test_dir.rs",
 	"wendelon_catalog.rs",
-	"wendelon_evidence_store.rs",
-	"wendelon_evidence_store/wire_tests.rs",
 	"wendelon_storage.rs",
 	"wendelon_storage_error.rs",
 	"wendelon_storage_error/test_errors.rs",
@@ -109,11 +108,7 @@ const ADAPTER_FILES: [&str; 53] = [
 const FACADE_LIST: &str = "tests/architecture/core_boundary_facade.tsv";
 /// ADR 0765 D1: the facade statements as approved. The list may hold each at most once. ADR 0769:
 /// they stand in toron's shims, so each names its file by owner.
-const FACADE_CEILING: [(&str, &str); 7] = [
-	(
-		"toron:binder.rs",
-		"pub use crate::wendelon_evidence_store::DurableEvidenceBinding;",
-	),
+const FACADE_CEILING: [(&str, &str); 6] = [
 	(
 		"toron:catalog.rs",
 		"pub use crate::ctas_catalog::{CtasCatalog,CtasProvisionOutcome,CtasProvisionRequest,PdCtasOutcome,PdCtasRequest};",
@@ -1920,7 +1915,7 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 				"control not caught as stated: {name}: {found:?}"
 			);
 		};
-	let evidence = "pub use crate::wendelon_evidence_store::DurableEvidenceBinding;";
+	let distributed = "pub use crate::query_error::distributed;";
 	let added = "pub use toron::coordinator::CoreBoundaryControl;";
 	assert_fails(
 		"an unlisted facade-shaped statement",
@@ -1978,31 +1973,31 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 	);
 	assert_fails(
 		"a listed statement moved into an inline module",
-		edited("toron:binder.rs", &|text| {
+		edited("toron:error.rs", &|text| {
 			text.replacen(
-				&format!("{evidence}\n"),
-				&format!("mod core_boundary_control {{\n{evidence}\n}}\n"),
+				&format!("{distributed}\n"),
+				&format!("mod core_boundary_control {{\n{distributed}\n}}\n"),
 				1,
 			)
 		}),
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		&format!("stale toron:binder.rs\t{evidence}"),
+		&format!("stale toron:error.rs\t{distributed}"),
 	);
 	assert_fails(
 		"a listed statement gated by #[cfg]",
-		edited("toron:binder.rs", &|text| {
+		edited("toron:error.rs", &|text| {
 			text.replacen(
-				&format!("{evidence}\n"),
-				&format!("#[cfg(feature = \"core_boundary_control\")]\n{evidence}\n"),
+				&format!("{distributed}\n"),
+				&format!("#[cfg(feature = \"core_boundary_control\")]\n{distributed}\n"),
 				1,
 			)
 		}),
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		"unexcepted toron:binder.rs\tprod\twendelon_evidence_store.rs\tcrate::wendelon_evidence_store::DurableEvidenceBinding",
+		"unexcepted toron:error.rs\tprod\tquery_error.rs\tcrate::query_error::distributed",
 	);
 	let mut with_added = rows.clone();
 	with_added.push(("exec.rs".to_owned(), added.to_owned()));
@@ -2015,30 +2010,30 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 		&format!("over ceiling exec.rs\t{added}"),
 	);
 	let mut with_twice = rows.clone();
-	with_twice.push(("toron:binder.rs".to_owned(), evidence.to_owned()));
+	with_twice.push(("toron:error.rs".to_owned(), distributed.to_owned()));
 	assert_fails(
 		"a listed statement duplicated in the source and in the list",
-		edited("toron:binder.rs", &|text| {
+		edited("toron:error.rs", &|text| {
 			text.replacen(
-				&format!("{evidence}\n"),
-				&format!("{evidence}\n{evidence}\n"),
+				&format!("{distributed}\n"),
+				&format!("{distributed}\n{distributed}\n"),
 				1,
 			)
 		}),
 		&with_twice,
 		&ADAPTER_FILES,
 		"facade",
-		&format!("over ceiling toron:binder.rs\t{evidence}"),
+		&format!("over ceiling toron:error.rs\t{distributed}"),
 	);
 	assert_fails(
 		"a listed statement deleted from its source leaves its row stale",
-		edited("toron:binder.rs", &|text| {
-			text.replacen(&format!("{evidence}\n"), "", 1)
+		edited("toron:error.rs", &|text| {
+			text.replacen(&format!("{distributed}\n"), "", 1)
 		}),
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		&format!("stale toron:binder.rs\t{evidence}"),
+		&format!("stale toron:error.rs\t{distributed}"),
 	);
 	// ADR 0769: in toron-core the path reaches core's error.rs, and names the shim's facade module.
 	assert_fails(
@@ -2144,17 +2139,17 @@ pub(crate) fn core_boundary_guard_catches_each_control() {
 	};
 	assert_fails(
 		"a multi-line #[cfg] before a listed statement",
-		edited("toron:binder.rs", &|text| {
+		edited("toron:error.rs", &|text| {
 			text.replacen(
-				&format!("{evidence}\n"),
-				&format!("#[cfg(\n\tfeature = \"core_boundary_control\"\n)]\n{evidence}\n"),
+				&format!("{distributed}\n"),
+				&format!("#[cfg(\n\tfeature = \"core_boundary_control\"\n)]\n{distributed}\n"),
 				1,
 			)
 		}),
 		&rows,
 		&ADAPTER_FILES,
 		"facade",
-		"unexcepted toron:binder.rs\tprod\twendelon_evidence_store.rs\tcrate::wendelon_evidence_store::DurableEvidenceBinding",
+		"unexcepted toron:error.rs\tprod\tquery_error.rs\tcrate::query_error::distributed",
 	);
 	assert_fails(
 		"a pub(in) use crossing",

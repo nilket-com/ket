@@ -8,6 +8,8 @@ pub mod ctas_catalog;
 pub mod daemon;
 pub mod distributed;
 pub mod error;
+#[cfg(test)]
+mod evidence_store_tests;
 pub mod network;
 mod query_error;
 pub mod quic;
@@ -16,7 +18,6 @@ pub mod sql_wire;
 pub mod storage;
 pub mod telemetry;
 pub mod wendelon_catalog;
-mod wendelon_evidence_store;
 pub mod wendelon_storage;
 pub mod wendelon_storage_error;
 pub mod wire;

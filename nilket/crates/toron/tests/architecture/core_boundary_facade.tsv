@@ -1,4 +1,3 @@
-toron:binder.rs	pub use crate::wendelon_evidence_store::DurableEvidenceBinding;
 toron:catalog.rs	pub use crate::ctas_catalog::{CtasCatalog,CtasProvisionOutcome,CtasProvisionRequest,PdCtasOutcome,PdCtasRequest};
 toron:catalog.rs	pub use crate::wendelon_catalog::{DescriptorSyncMetricSnapshot,DescriptorSyncMetrics,FinalizedDropCompletion,PD_CTAS_RENEW_EVERY,WendelonCatalog,WendelonDescriptorRegistry};
 toron:error.rs	pub use crate::query_error::distributed::{EstablishmentFailure,PartitionMissingReason,RuntimeError,TaskFailureKind};

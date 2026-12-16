@@ -464,6 +464,11 @@ impl MetricsRegistry {
 			"optimizer_evidence_refresh_failures_total {}\n",
 			status.refresh_failures
 		));
+		out.push_str("# TYPE optimizer_evidence_mode gauge\n");
+		out.push_str(&format!(
+			"optimizer_evidence_mode{{mode=\"{}\"}} 1\n",
+			status.mode.as_str()
+		));
 		out.push_str("# TYPE optimizer_evidence_durable_enabled gauge\n");
 		let enabled = u8::from(status.mode.as_str() == "durable" && status.state.as_str() == "ok");
 		out.push_str(&format!(

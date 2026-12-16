@@ -3,7 +3,7 @@ use std::fmt;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(any(test, feature = "adapter-test-support"))]
 use nilket_primitives::schema::WriteStatus;
@@ -70,6 +70,7 @@ impl OptimizerEvidenceState {
 pub struct OptimizerEvidenceStatusSnapshot {
 	pub mode: OptimizerEvidenceMode,
 	pub state: OptimizerEvidenceState,
+	/// Outstanding store writes. Local-only counts never queue writes.
 	pub pending_deltas: u64,
 	pub dropped_deltas: u64,
 	pub ambiguous_deltas: u64,
@@ -199,6 +200,7 @@ struct RuntimeEvidenceState {
 	probe_linearity_pending: BTreeMap<OptimizerProbeLinearityFenceKey, u64>,
 	probe_linearity_in_flight: BTreeMap<OptimizerProbeLinearityFenceKey, u64>,
 	probe_linearity_durable_cache: BTreeMap<OptimizerProbeLinearityFenceKey, u64>,
+	local_minute: OptimizerEvidenceWindowId,
 	window_pending: BTreeMap<OptimizerEvidenceWindowCounterKey, u64>,
 	window_in_flight: BTreeMap<OptimizerEvidenceWindowCounterKey, u64>,
 	window_durable_cache: BTreeMap<OptimizerEvidenceWindowCounterKey, u64>,
@@ -225,6 +227,7 @@ impl Default for RuntimeEvidenceState {
 			probe_linearity_pending: BTreeMap::new(),
 			probe_linearity_in_flight: BTreeMap::new(),
 			probe_linearity_durable_cache: BTreeMap::new(),
+			local_minute: OptimizerEvidenceWindowId(0),
 			window_pending: BTreeMap::new(),
 			window_in_flight: BTreeMap::new(),
 			window_durable_cache: BTreeMap::new(),
@@ -243,6 +246,7 @@ impl Default for RuntimeEvidenceState {
 
 #[derive(Debug, Clone)]
 enum OptimizerEvidenceWindowIdSource {
+	Elapsed(Instant),
 	System {
 		bucket: Duration,
 	},
@@ -258,7 +262,15 @@ impl OptimizerEvidenceWindowIdSource {
 	}
 
 	fn current(&self) -> OptimizerEvidenceWindowId {
+		self.sample(Instant::now)
+	}
+
+	fn sample(&self, now: impl FnOnce() -> Instant) -> OptimizerEvidenceWindowId {
 		match self {
+			Self::Elapsed(start) => OptimizerEvidenceWindowId(
+				now().saturating_duration_since(*start).as_secs()
+					/ OPTIMIZER_EVIDENCE_WINDOW_BUCKET.as_secs(),
+			),
 			Self::System { bucket } => {
 				let bucket_secs = bucket.as_secs().max(1);
 				let now_secs = SystemTime::now()
@@ -274,11 +286,13 @@ impl OptimizerEvidenceWindowIdSource {
 }
 
 impl OptimizerRuntimeEvidence {
+	/// In-memory diagnostics for this handle. Lifetime counts reset on restart.
+	/// Recent counts cover this minute and the previous minute only.
 	pub fn local_only() -> Self {
 		Self {
 			state: Mutex::new(RuntimeEvidenceState::default()),
 			binding: None,
-			window_id_source: OptimizerEvidenceWindowIdSource::system(),
+			window_id_source: OptimizerEvidenceWindowIdSource::Elapsed(Instant::now()),
 		}
 	}
 
@@ -291,10 +305,6 @@ impl OptimizerRuntimeEvidence {
 				window_id,
 			))),
 		}
-	}
-
-	pub fn with_wendelon(binding: impl Into<EvidenceStoreBinding>) -> Arc<Self> {
-		Self::with_store(binding.into())
 	}
 
 	pub fn with_store(binding: EvidenceStoreBinding) -> Arc<Self> {
@@ -316,6 +326,27 @@ impl OptimizerRuntimeEvidence {
 		value.store(window_id, AtomicOrdering::SeqCst);
 	}
 
+	// Sample inside the same critical section as insertion or a window snapshot.
+	// Local counters live in the pending maps but have no flush to reclaim old
+	// buckets. Store-backed writers must keep even expired unflushed deltas.
+	fn current_window(&self, state: &mut RuntimeEvidenceState) -> OptimizerEvidenceWindowId {
+		let minute = self.window_id_source.current();
+		if self.binding.is_some() {
+			return minute;
+		}
+		if minute > state.local_minute {
+			state.local_minute = minute;
+			state.window_pending.retain(|key, _| match key {
+				OptimizerEvidenceWindowCounterKey::Verdict { window, .. }
+				| OptimizerEvidenceWindowCounterKey::Decision { window, .. }
+				| OptimizerEvidenceWindowCounterKey::ProbeLinearityFence { window, .. } => {
+					*window >= minute.previous()
+				}
+			});
+		}
+		state.local_minute
+	}
+
 	pub(crate) fn record_verdict(
 		&self,
 		kind: OptimizerDecisionKind,
@@ -323,8 +354,8 @@ impl OptimizerRuntimeEvidence {
 		provenance: OptimizerRuntimeVerdictProvenance,
 	) -> Vec<OptimizerRuntimeVerdictKey> {
 		let mut keys = Vec::with_capacity(2);
-		let window = self.window_id_source.current();
 		let mut state = self.state.lock().expect("optimizer runtime evidence");
+		let window = self.current_window(&mut state);
 		let total = OptimizerRuntimeVerdictKey {
 			kind,
 			verdict,
@@ -365,8 +396,8 @@ impl OptimizerRuntimeEvidence {
 			return Vec::new();
 		}
 		let mut keys = Vec::with_capacity(2);
-		let window = self.window_id_source.current();
 		let mut state = self.state.lock().expect("optimizer runtime evidence");
+		let window = self.current_window(&mut state);
 		let total = OptimizerRuntimeDecisionKey {
 			kind,
 			outcome,
@@ -402,9 +433,9 @@ impl OptimizerRuntimeEvidence {
 		consumer: OptimizerProbeLinearityConsumer,
 		fence: ProbeLinearityFence,
 	) -> OptimizerProbeLinearityFenceKey {
-		let window = self.window_id_source.current();
 		let key = OptimizerProbeLinearityFenceKey { consumer, fence };
 		let mut state = self.state.lock().expect("optimizer runtime evidence");
+		let window = self.current_window(&mut state);
 		increment_count(&mut state.probe_linearity_pending, key);
 		increment_count(
 			&mut state.window_pending,
@@ -424,8 +455,8 @@ impl OptimizerRuntimeEvidence {
 	}
 
 	pub(crate) fn probe_linearity_fence_snapshot(&self) -> Vec<OptimizerProbeLinearityFenceRow> {
-		let current_window = self.window_id_source.current();
-		let state = self.state.lock().expect("optimizer runtime evidence");
+		let mut state = self.state.lock().expect("optimizer runtime evidence");
+		let current_window = self.current_window(&mut state);
 		probe_linearity_fence_rows_from_state(&state, current_window)
 	}
 
@@ -435,8 +466,8 @@ impl OptimizerRuntimeEvidence {
 	}
 
 	pub(crate) fn receipt_gate_snapshot(&self) -> OptimizerReceiptGateSnapshot {
-		let current_window = self.window_id_source.current();
-		let state = self.state.lock().expect("optimizer runtime evidence");
+		let mut state = self.state.lock().expect("optimizer runtime evidence");
+		let current_window = self.current_window(&mut state);
 		let verdicts = verdict_rows_from_state(&state);
 		let decisions = decision_rows_from_state(&state);
 		let recent_decisions = recent_decision_rows_from_state(&state, current_window);
@@ -1623,14 +1654,18 @@ fn status_snapshot_from_state(state: &RuntimeEvidenceState) -> OptimizerEvidence
 	OptimizerEvidenceStatusSnapshot {
 		mode: state.mode,
 		state: state.state,
-		pending_deltas: sum_counts(&state.pending)
-			.saturating_add(sum_counts(&state.in_flight))
-			.saturating_add(sum_counts(&state.decision_pending))
-			.saturating_add(sum_counts(&state.decision_in_flight))
-			.saturating_add(sum_counts(&state.probe_linearity_pending))
-			.saturating_add(sum_counts(&state.probe_linearity_in_flight))
-			.saturating_add(sum_counts(&state.window_pending))
-			.saturating_add(sum_counts(&state.window_in_flight)),
+		pending_deltas: if state.mode == OptimizerEvidenceMode::LocalOnly {
+			0
+		} else {
+			sum_counts(&state.pending)
+				.saturating_add(sum_counts(&state.in_flight))
+				.saturating_add(sum_counts(&state.decision_pending))
+				.saturating_add(sum_counts(&state.decision_in_flight))
+				.saturating_add(sum_counts(&state.probe_linearity_pending))
+				.saturating_add(sum_counts(&state.probe_linearity_in_flight))
+				.saturating_add(sum_counts(&state.window_pending))
+				.saturating_add(sum_counts(&state.window_in_flight))
+		},
 		dropped_deltas: state.dropped_deltas,
 		ambiguous_deltas: state.ambiguous_deltas,
 		refresh_failures: state.refresh_failures,
@@ -1644,8 +1679,11 @@ fn window_snapshot_from_state(
 ) -> OptimizerEvidenceWindowSnapshot {
 	let previous_window = current_window.previous();
 	let lifetime_count = lifetime_total_count_from_state(state);
-	let recent_count = window_total_count_from_state(state, current_window)
-		.saturating_add(window_total_count_from_state(state, previous_window));
+	let mut recent_count = window_total_count_from_state(state, current_window);
+	if previous_window != current_window {
+		recent_count =
+			recent_count.saturating_add(window_total_count_from_state(state, previous_window));
+	}
 	OptimizerEvidenceWindowSnapshot {
 		current_window,
 		previous_window,
@@ -2060,7 +2098,7 @@ pub(crate) mod tests {
 				&& row.recent_count == 0
 				&& row.lifetime_count == 0
 		}));
-		assert_eq!(snapshot.health.pending_deltas, 4);
+		assert_eq!(snapshot.health.pending_deltas, 0);
 		assert_eq!(snapshot.window.lifetime_count, 2);
 		assert_eq!(snapshot.window.recent_count, 2);
 		assert_eq!(snapshot.window.stale_lifetime_count, 0);

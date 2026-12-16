@@ -366,7 +366,8 @@ pub(crate) fn adr209_demoted_join_reaches_durable_verdict_lane() {
 	assert!(wendelon.contains("optimizer_runtime_flat_star_verdict_count"));
 	assert!(wendelon.contains("JoinKind::LeftOuter"));
 	assert!(wendelon.contains("JoinKind::Inner"));
-	assert!(wendelon.contains("durable_optimizer_runtime_evidence"));
+	assert!(wendelon.contains("bound_optimizer_evidence"));
+	assert!(wendelon.contains("OptimizerRuntimeEvidence::with_store("));
 	assert!(wendelon.contains("measured_accrual_sample_rate"));
 }
 

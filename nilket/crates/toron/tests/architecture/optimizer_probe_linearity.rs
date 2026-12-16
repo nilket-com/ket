@@ -256,7 +256,7 @@ pub(crate) fn adr229_probe_linearity_durable_namespace_is_separate_from_220_matr
 	assert!(window_keys.contains("OptimizerEvidenceWindowCounterKey::ProbeLinearityFence"));
 	assert!(window_keys.contains("all_probe_linearity_counter_keys"));
 	assert_eq!(flush.matches("counter_fetch_add").count(), 1);
-	assert!(daemon.contains("flush_probe_linearity_deltas().await"));
+	assert!(!daemon.contains("flush_probe_linearity_deltas"));
 }
 
 #[test]
@@ -348,7 +348,7 @@ pub(crate) fn adr230_dominance_gate_uses_single_locked_receipt_snapshot() {
 		snapshot_struct.contains("probe_linearity_fences: Vec<OptimizerProbeLinearityFenceRow>")
 	);
 	assert_eq!(snapshot.matches("self.state.lock()").count(), 1);
-	assert!(snapshot.contains("let current_window = self.window_id_source.current()"));
+	assert!(snapshot.contains("let current_window = self.current_window(&mut state)"));
 	assert!(snapshot.contains("probe_linearity_fence_rows_from_state(&state, current_window)"));
 	assert!(snapshot.contains("probe_linearity_fences,"));
 	assert_eq!(rows.matches("receipt_gate_snapshot()").count(), 1);

@@ -1,4 +1,4 @@
-use super::runtime_evidence::OptimizerEvidenceState;
+use super::runtime_evidence::{OptimizerEvidenceMode, OptimizerEvidenceState};
 use super::*;
 
 pub(super) type JoinOrderSourceMap = BTreeMap<String, JoinOrderRelationFacts>;
@@ -1104,6 +1104,25 @@ fn compare_decision_conflict_report(
 		.then_with(|| right.provenance.cmp(&left.provenance))
 }
 
+fn ready_candidate_admission(
+	mode: OptimizerEvidenceMode,
+	next_cut: &'static str,
+) -> (OptimizerAdmissionStatus, &'static str, &'static str) {
+	if mode == OptimizerEvidenceMode::Durable {
+		(
+			OptimizerAdmissionStatus::Admissible,
+			"bounded_candidate_contract_ready",
+			next_cut,
+		)
+	} else {
+		(
+			OptimizerAdmissionStatus::DegradedEvidence,
+			"requires_durable_evidence",
+			"durable_optimizer_evidence_health",
+		)
+	}
+}
+
 fn optimizer_memo_admission_row(
 	report: &DecisionConflictReport,
 	recent_report: &DecisionConflictReport,
@@ -1133,11 +1152,7 @@ fn optimizer_memo_admission_row(
 				"durable_optimizer_evidence_health",
 			)
 		} else if contract.bounded_candidate_count >= 2 {
-			(
-				OptimizerAdmissionStatus::Admissible,
-				"bounded_candidate_contract_ready",
-				contract.next_cut,
-			)
+			ready_candidate_admission(snapshot.health.mode, contract.next_cut)
 		} else {
 			let (reason, next_cut) = blocked_shape_reason_next_cut(blocker_class);
 			(OptimizerAdmissionStatus::BlockedShape, reason, next_cut)
@@ -5433,5 +5448,26 @@ fn optimizer_decision_decline_reason(
 		StarOrderDeclineReason::ProbeNotScanLinear(_) => {
 			OptimizerDecisionDeclineReason::ProbeNotScanLinear
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn candidate_ready_memo_admission_requires_a_durable_store() {
+		for mode in [
+			OptimizerEvidenceMode::LocalOnly,
+			OptimizerEvidenceMode::Degraded,
+		] {
+			let (status, reason, _) = ready_candidate_admission(mode, "next");
+			assert_eq!(status, OptimizerAdmissionStatus::DegradedEvidence);
+			assert_eq!(reason, "requires_durable_evidence");
+		}
+		assert_eq!(
+			ready_candidate_admission(OptimizerEvidenceMode::Durable, "next").0,
+			OptimizerAdmissionStatus::Admissible
+		);
 	}
 }

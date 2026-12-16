@@ -19,7 +19,7 @@ use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
-use tokio::time::{interval, timeout};
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tracing::Instrument;
 use tracing_subscriber::EnvFilter;
@@ -73,9 +73,6 @@ use crate::storage::{
 	WendelonStorageScan, WendelonStorageWrite,
 };
 
-const OPTIMIZER_EVIDENCE_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
-const OPTIMIZER_EVIDENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-
 #[derive(Debug, Error)]
 pub enum ToronDaemonError {
 	#[error(transparent)]
@@ -128,6 +125,15 @@ pub struct ToronDaemon {
 	readiness: Arc<ReadinessState>,
 	audit: ToronAuditEmitter,
 	telemetry: Option<crate::telemetry::TelemetryHandle>,
+}
+
+// ADR 0631. Adaptive planning in the daemon requires durable evidence first.
+fn daemon_planner_config() -> crate::binder::PlannerConfig {
+	crate::binder::PlannerConfig {
+		join_order_soft_margin_application: crate::binder::JoinOrderSoftMarginApplication::Manual,
+		runtime_evidence: Arc::new(crate::binder::OptimizerRuntimeEvidence::local_only()),
+		..crate::binder::PlannerConfig::default()
+	}
 }
 
 impl ToronDaemon {
@@ -277,18 +283,8 @@ impl ToronDaemon {
 		let coordinator_deleter: Arc<dyn crate::storage::StorageDeleteRows> = deleter.clone();
 		let coordinator_admin: Arc<dyn crate::storage::StorageAdmin> = admin.clone();
 		let cancellation_metrics = Arc::new(CancellationMetrics::default());
-		let runtime_evidence = crate::binder::OptimizerRuntimeEvidence::with_wendelon(
-			crate::binder::DurableEvidenceBinding::new(
-				Arc::clone(&client),
-				wendelon::schema::TenantId::new(tenant_id.0),
-				OPTIMIZER_EVIDENCE_FLUSH_TIMEOUT,
-			),
-		);
-		let _ = runtime_evidence.refresh_durable_cache().await;
-		let planner_config = crate::binder::PlannerConfig {
-			runtime_evidence: Arc::clone(&runtime_evidence),
-			..crate::binder::PlannerConfig::default()
-		};
+		let planner_config = daemon_planner_config();
+		let runtime_evidence = Arc::clone(&planner_config.runtime_evidence);
 		let coordinator = Arc::new(
 			DistributedQueryCoordinator::with_writer_deleter_and_admin(
 				coordinator_catalog,
@@ -312,18 +308,6 @@ impl ToronDaemon {
 		let connection_tasks = Arc::new(Mutex::new(JoinSet::new()));
 		let mut shutdown_txs = Vec::new();
 		let mut listener_tasks = Vec::new();
-		let (evidence_refresh_shutdown_tx, evidence_refresh_shutdown_rx) = oneshot::channel();
-		shutdown_txs.push(evidence_refresh_shutdown_tx);
-		let evidence = Arc::clone(&runtime_evidence);
-		listener_tasks.push(tokio::spawn(async move {
-			run_evidence_refresh(evidence_refresh_shutdown_rx, || async {
-				evidence.flush_decision_deltas().await;
-				evidence.flush_probe_linearity_deltas().await;
-				evidence.flush_window_deltas().await;
-				let _ = evidence.refresh_durable_cache().await;
-			})
-			.await;
-		}));
 		let sql_connection_limiter = config.sql.as_ref().map(|sql| {
 			SqlConnectionLimiter::new(
 				sql.max_concurrent_connections,
@@ -530,25 +514,6 @@ impl ToronDaemon {
 			}
 		}
 		Ok(())
-	}
-}
-
-async fn run_evidence_refresh<F: Future<Output = ()>>(
-	mut shutdown: oneshot::Receiver<()>,
-	mut refresh: impl FnMut() -> F,
-) {
-	let mut refresh_interval = interval(OPTIMIZER_EVIDENCE_REFRESH_INTERVAL);
-	refresh_interval.tick().await;
-	loop {
-		// Keep shutdown selectable during the counter RPCs as well as between ticks.
-		tokio::select! {
-			biased;
-			_ = &mut shutdown => break,
-			_ = async {
-				refresh_interval.tick().await;
-				refresh().await;
-			} => {}
-		}
 	}
 }
 
@@ -2924,34 +2889,6 @@ mod tests {
 	use arrow::record_batch::RecordBatch;
 	use tokio::task::JoinSet;
 
-	#[tokio::test(start_paused = true)]
-	async fn shutdown_interrupts_an_in_flight_evidence_refresh() {
-		let (stop, shutdown) = oneshot::channel();
-		let entered = Arc::new(tokio::sync::Notify::new());
-		let started = Arc::clone(&entered);
-		let refresh = tokio::spawn(async move {
-			run_evidence_refresh(shutdown, || {
-				started.notify_one();
-				std::future::pending()
-			})
-			.await;
-		});
-		let handle = refresh.abort_handle();
-		timeout(OPTIMIZER_EVIDENCE_REFRESH_INTERVAL * 2, entered.notified())
-			.await
-			.expect("refresh did not start");
-		let connections = Mutex::new(JoinSet::new());
-		shutdown_tasks(
-			vec![stop],
-			vec![refresh],
-			&connections,
-			Duration::from_secs(1),
-		)
-		.await
-		.expect("in-flight refresh should stop without exhausting the drain");
-		assert!(handle.is_finished());
-	}
-
 	async fn check_listener_cleanup(panic: bool) {
 		let connections = Arc::new(Mutex::new(JoinSet::new()));
 		let (admit, accepted) = oneshot::channel();
@@ -3043,6 +2980,26 @@ mod tests {
 		assert!(start.elapsed() >= bound);
 		assert!(matches!(result, Err(DrainError::Timeout)));
 		assert!(connections.lock().await.is_empty());
+	}
+
+	#[test]
+	fn daemon_planning_is_manual_with_fresh_local_diagnostics() {
+		let config = daemon_planner_config();
+		assert_eq!(
+			config.join_order_soft_margin_application,
+			crate::binder::JoinOrderSoftMarginApplication::Manual
+		);
+		let evidence = &config.runtime_evidence;
+		assert_eq!(
+			crate::adapter_access::status_snapshot(evidence)
+				.mode
+				.as_str(),
+			"local_only"
+		);
+		assert!(!Arc::ptr_eq(
+			evidence,
+			&daemon_planner_config().runtime_evidence
+		));
 	}
 
 	fn retention_config() -> ToronBootstrapConfig {

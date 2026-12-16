@@ -9236,14 +9236,11 @@ fn adr075_counter_surface_is_brand_clean_no_v1_suffix() {
 
 #[test]
 fn adr075_no_toron_production_change() {
-	// Retargeted after Toron ADR 207: runtime evidence is the one promoted
-	// consumer of the counter-add surface. ADR 075 still forbids incidental Toron
-	// production drift outside that named later-ADR integration. Toron ADR 0750
-	// moves the client call behind EvidenceStore into Toron's Wendelon adapter;
-	// runtime_evidence.rs keeps the name as the store's method.
+	// Toron ADR 0631. Only the generic store and its cfg(test) scripted
+	// implementation name this method. Neither calls the Wendelon client.
 	let allowed = [
 		toron_workspace_rel(ToronOwner::Core, "src/binder/runtime_evidence.rs"),
-		toron_workspace_rel(ToronOwner::Toron, "src/wendelon_evidence_store.rs"),
+		toron_workspace_rel(ToronOwner::Toron, "src/evidence_store_tests.rs"),
 	];
 	let mut offenders = Vec::new();
 	walk_toron(&mut |path| {
@@ -9265,7 +9262,7 @@ fn adr075_no_toron_production_change() {
 	});
 	assert!(
 		offenders.is_empty(),
-		"ADR 075 allows only the ADR 207 runtime-evidence Toron consumer: {offenders:?}"
+		"ADR 075 forbids a Toron counter client: {offenders:?}"
 	);
 }
 

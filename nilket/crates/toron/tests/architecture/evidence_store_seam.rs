@@ -1,5 +1,5 @@
 //! The EvidenceStore seam: runtime_evidence.rs reaches counters only through the store,
-//! and only the Wendelon adapter calls the client's counter facade.
+//! and Toron ships no database-backed adapter.
 
 use super::support::*;
 
@@ -117,8 +117,11 @@ pub(crate) fn evidence_store_seam_keeps_runtime_evidence_off_the_client() {
 		violations.join("\n")
 	);
 
-	// Only the adapter calls the client's counter facade; runtime_evidence.rs calls the
-	// store (checked above).
+	// ADR 0631. The scripted store is compiled only for unit tests.
+	let lib = source("src/lib.rs");
+	assert!(lib.contains("#[cfg(test)]\nmod evidence_store_tests;"));
+	assert!(!lib.contains("wendelon_evidence_store"));
+	assert!(!runtime_evidence.contains("fn with_wendelon("));
 	let mut callers = toron_source_files("src")
 		.into_iter()
 		.filter(|path| {
@@ -132,7 +135,7 @@ pub(crate) fn evidence_store_seam_keeps_runtime_evidence_off_the_client() {
 		callers,
 		[
 			"src/binder/runtime_evidence.rs",
-			"src/wendelon_evidence_store.rs"
+			"src/evidence_store_tests.rs"
 		],
 		"counter facade callers"
 	);

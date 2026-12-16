@@ -199,6 +199,8 @@ fn metrics_render_optimizer_evidence_status() {
 		"optimizer_evidence_ambiguous_deltas_total 0\n",
 		"# TYPE optimizer_evidence_refresh_failures_total counter\n",
 		"optimizer_evidence_refresh_failures_total 0\n",
+		"# TYPE optimizer_evidence_mode gauge\n",
+		"optimizer_evidence_mode{mode=\"local_only\"} 1\n",
 		"# TYPE optimizer_evidence_durable_enabled gauge\n",
 		"optimizer_evidence_durable_enabled{state=\"ok\"} 0\n",
 	] {

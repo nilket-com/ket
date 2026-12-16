@@ -96,7 +96,7 @@ pub(crate) fn adr222_window_read_is_bounded_current_previous_manifest() {
 	assert!(!refresh.contains("prefix"));
 	assert!(!manifest.contains("prefix"));
 	assert!(!refresh.contains("scan"));
-	assert!(daemon.contains("flush_window_deltas().await"));
+	assert!(!daemon.contains("flush_window_deltas"));
 	assert!(!binder.contains("flush_window_deltas"));
 	assert!(!coordinator.contains("flush_window_deltas"));
 }
@@ -108,7 +108,7 @@ pub(crate) fn adr222_window_snapshot_is_single_locked_snapshot() {
 	let window_snapshot = first_block(&runtime_evidence, "fn window_snapshot_from_state");
 
 	assert_eq!(snapshot.matches("self.state.lock()").count(), 1);
-	assert!(snapshot.contains("let current_window = self.window_id_source.current()"));
+	assert!(snapshot.contains("let current_window = self.current_window(&mut state)"));
 	assert!(snapshot.contains("recent_decision_rows_from_state(&state, current_window)"));
 	assert!(snapshot.contains("window_snapshot_from_state(&state, current_window)"));
 	assert!(snapshot.contains("OptimizerReceiptGateSnapshot"));
@@ -168,4 +168,33 @@ pub(crate) fn adr222_no_new_information_schema_or_system_table_kind() {
 	assert_eq!(enum_variant_count(&system_table_kind), 13);
 	assert!(system_table_kind.contains("InformationSchemaOptimizerMemoAdmission"));
 	assert!(system_table_kind.contains("InformationSchemaOptimizerProbeLinearityFences"));
+}
+
+#[test]
+pub(crate) fn adr631_local_minute_is_sampled_inside_the_state_lock() {
+	let runtime = source("src/binder/runtime_evidence.rs");
+	for method in [
+		"record_verdict",
+		"record_decision",
+		"record_probe_linearity_fence",
+		"probe_linearity_fence_snapshot",
+		"receipt_gate_snapshot",
+	] {
+		let body = first_block(&runtime, &format!("pub(crate) fn {method}("));
+		let lock = body.find("self.state.lock()").expect("state mutex");
+		let sample = body
+			.find("self.current_window(&mut state)")
+			.expect("locked minute");
+		assert!(
+			lock < sample && !body.contains("window_id_source"),
+			"{method}"
+		);
+	}
+	let minute = first_block(&runtime, "fn current_window(");
+	assert!(
+		minute
+			.find("if self.binding.is_some()")
+			.expect("store escape")
+			< minute.find("state.window_pending.retain").expect("pruning")
+	);
 }

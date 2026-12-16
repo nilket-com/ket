@@ -319,8 +319,8 @@ pub(crate) fn adr216_decision_flush_is_periodic_not_per_query() {
 		})
 		.expect("local QueryCoordinator execute_query block");
 
-	assert!(daemon.contains("flush_decision_deltas().await"));
-	assert!(daemon.contains("refresh_durable_cache().await"));
+	assert!(!daemon.contains("flush_decision_deltas"));
+	assert!(!daemon.contains("refresh_durable_cache"));
 	assert!(flush.contains("counter_fetch_add"));
 	assert_eq!(flush.matches("counter_fetch_add").count(), 1);
 	for block in [&streaming, &local] {
@@ -1923,7 +1923,6 @@ pub(crate) fn adr207_uses_counter_facade_and_never_retries_ambiguous_delta() {
 	assert!(runtime_evidence.contains(".counter_read("));
 	assert_eq!(flush.matches("counter_fetch_add").count(), 1);
 	assert!(flush.contains("EvidenceStoreError::ReplicationUnsupported"));
-	assert_adapter_selects_replication_unsupported_by_status();
 	assert!(flush.contains("drop_ambiguous_in_flight"));
 	assert!(!drop_ambiguous.contains("counter_fetch_add"));
 	assert!(unsupported.contains("ReplicationUnsupported"));
@@ -2007,6 +2006,7 @@ pub(crate) fn adr207_status_surface_and_metrics_report_sink_health() {
 		"optimizer_evidence_dropped_deltas_total",
 		"optimizer_evidence_ambiguous_deltas_total",
 		"optimizer_evidence_refresh_failures_total",
+		"optimizer_evidence_mode",
 		"optimizer_evidence_durable_enabled",
 	] {
 		assert!(
@@ -2014,8 +2014,8 @@ pub(crate) fn adr207_status_surface_and_metrics_report_sink_health() {
 			"metrics output is missing {metric}"
 		);
 	}
-	assert!(daemon.contains("refresh_durable_cache().await"));
-	assert!(daemon.contains("OPTIMIZER_EVIDENCE_REFRESH_INTERVAL"));
+	assert!(!daemon.contains("refresh_durable_cache"));
+	assert!(!daemon.contains("OPTIMIZER_EVIDENCE_REFRESH_INTERVAL"));
 	assert!(daemon.contains("runtime_evidence: Some(Arc::clone(&runtime_evidence))"));
 }
 
@@ -2361,27 +2361,36 @@ pub(crate) fn adr207_replication_unsupported_latches_degraded() {
 	let unsupported = first_block(&runtime_evidence, "fn latch_replication_unsupported");
 
 	assert!(flush.contains("EvidenceStoreError::ReplicationUnsupported"));
-	assert_adapter_selects_replication_unsupported_by_status();
 	assert!(unsupported.contains("replication_unsupported = true"));
 	assert!(unsupported.contains("circuit_open = true"));
 	assert!(unsupported.contains("OptimizerEvidenceMode::Degraded"));
 	assert!(unsupported.contains("OptimizerEvidenceState::ReplicationUnsupported"));
 }
 
-/// The Wendelon status that selects the replication-unsupported latch is matched in the
-/// evidence store adapter, which classifies it for the flushes.
-fn assert_adapter_selects_replication_unsupported_by_status() {
-	let adapter = source("src/wendelon_evidence_store.rs");
-	let classify = first_block(&adapter, "fn classify_counter_add_error");
-	let classify = classify.split_whitespace().collect::<Vec<_>>().join(" ");
-	assert!(
-		classify.contains(
-			"ClientError::WriteFailed { status } if status == \
-			 WriteStatus::COUNTER_REPLICATION_UNSUPPORTED => { \
-			 EvidenceStoreError::ReplicationUnsupported {"
-		),
-		"the adapter must classify COUNTER_REPLICATION_UNSUPPORTED as ReplicationUnsupported:\n{classify}"
-	);
+#[test]
+pub(crate) fn adr631_daemon_keeps_adaptive_planning_off_without_a_durable_store() {
+	let daemon = source("src/daemon.rs");
+	let start = first_block(&daemon, "async fn start_with_client(");
+	let config = first_block(&daemon, "fn daemon_planner_config()");
+	assert!(start.contains("let planner_config = daemon_planner_config();"));
+	assert!(start.contains("Arc::clone(&planner_config.runtime_evidence)"));
+	assert!(config.contains("OptimizerRuntimeEvidence::local_only()"));
+	assert!(config.contains(
+		"join_order_soft_margin_application: crate::binder::JoinOrderSoftMarginApplication::Manual"
+	));
+	for forbidden in [
+		"ApplyAdvisory",
+		"refresh_durable_cache",
+		"flush_window_deltas",
+		"flush_probe_linearity_deltas",
+		"DurableEvidenceBinding",
+		"OptimizerRuntimeEvidence::with_store",
+	] {
+		assert!(
+			!daemon.contains(forbidden),
+			"unexpected {forbidden} in daemon"
+		);
+	}
 }
 
 #[test]

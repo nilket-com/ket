@@ -16177,7 +16177,7 @@ async fn rune_queries_optimizer_runtime_verdicts() {
 }
 
 #[tokio::test]
-async fn optimizer_evidence_status_reports_local_pending() {
+async fn optimizer_evidence_status_reports_local_counts_without_write_backlog() {
 	let catalog = MockCatalog::new();
 	let config = PlannerConfig::default();
 	config.runtime_evidence.record_verdict(
@@ -16194,7 +16194,7 @@ async fn optimizer_evidence_status_reports_local_pending() {
 		ScalarValue::Utf8(Some("local_only".to_string()))
 	);
 	assert_eq!(rows[0][1], ScalarValue::Utf8(Some("ok".to_string())));
-	assert_eq!(rows[0][2], ScalarValue::Int64(Some(2)));
+	assert_eq!(rows[0][2], ScalarValue::Int64(Some(0)));
 	assert_eq!(rows[0][3], ScalarValue::Int64(Some(0)));
 	assert_eq!(rows[0][4], ScalarValue::Int64(Some(0)));
 	assert_eq!(rows[0][5], ScalarValue::Int64(Some(0)));
@@ -16216,6 +16216,11 @@ async fn optimizer_evidence_status_query_is_read_only() {
 async fn rune_queries_optimizer_evidence_status() {
 	let catalog = star_join_order_catalog();
 	let config = PlannerConfig::default();
+	config.runtime_evidence.record_verdict(
+		OptimizerDecisionKind::FlatStar,
+		OptimizerRuntimeVerdictClass::MissedWin,
+		OptimizerRuntimeVerdictProvenance::Native,
+	);
 	let logical = rune_plan(
 		r#"
         pub fn main(ctx) {
@@ -16241,6 +16246,8 @@ async fn rune_queries_optimizer_evidence_status() {
 		rows[0][0],
 		ScalarValue::Utf8(Some("local_only".to_string()))
 	);
+	assert_eq!(rows[0][1], ScalarValue::Utf8(Some("ok".to_string())));
+	assert_eq!(rows[0][2], ScalarValue::Int64(Some(0)));
 }
 
 #[test]

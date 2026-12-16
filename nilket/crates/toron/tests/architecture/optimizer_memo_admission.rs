@@ -153,8 +153,12 @@ pub(crate) fn adr223_blocked_shape_is_not_admissible_without_bounded_contract() 
 
 	assert!(row.contains("snapshot.health.state != OptimizerEvidenceState::Ok"));
 	assert!(row.contains("contract.bounded_candidate_count >= 2"));
-	assert!(row.contains("OptimizerAdmissionStatus::Admissible"));
+	assert!(row.contains("ready_candidate_admission(snapshot.health.mode, contract.next_cut)"));
 	assert!(row.contains("OptimizerAdmissionStatus::BlockedShape"));
+	let ready = first_block(&join_order, "fn ready_candidate_admission(");
+	assert!(ready.contains("mode == OptimizerEvidenceMode::Durable"));
+	assert!(ready.contains("OptimizerAdmissionStatus::Admissible"));
+	assert!(ready.contains("requires_durable_evidence"));
 	assert!(contract.contains("bounded_candidate_count: 0"));
 	assert!(contract.contains("bounded_candidate_contract_unbuilt"));
 	assert!(contract.contains("bounded_conflict_candidate_contract"));
@@ -254,7 +258,7 @@ pub(crate) fn adr224_receipt_snapshot_carries_group_window_decision_rows() {
 
 	assert!(snapshot_struct.contains("recent_decisions: Vec<OptimizerDecisionRow>"));
 	assert_eq!(snapshot.matches("self.state.lock()").count(), 1);
-	assert!(snapshot.contains("let current_window = self.window_id_source.current()"));
+	assert!(snapshot.contains("let current_window = self.current_window(&mut state)"));
 	assert!(snapshot.contains("recent_decision_rows_from_state(&state, current_window)"));
 	assert!(snapshot.contains("recent_decisions,"));
 	assert!(recent.contains("let previous_window = current_window.previous()"));
@@ -398,7 +402,7 @@ pub(crate) fn adr224_no_admissible_rows_without_bounded_candidate_contract() {
 	let contract = first_block(&join_order, "fn bounded_admission_candidate_contract");
 
 	assert!(row.contains("contract.bounded_candidate_count >= 2"));
-	assert!(row.contains("OptimizerAdmissionStatus::Admissible"));
+	assert!(row.contains("ready_candidate_admission(snapshot.health.mode, contract.next_cut)"));
 	assert!(row.contains("OptimizerAdmissionStatus::BlockedShape"));
 	assert!(contract.contains("bounded_candidate_count: 0"));
 }
@@ -581,7 +585,7 @@ pub(crate) fn adr225_capability_class_does_not_create_admissible_without_contrac
 	let reasons = first_block(&join_order, "fn blocked_shape_reason_next_cut");
 
 	assert!(row.contains("contract.bounded_candidate_count >= 2"));
-	assert!(row.contains("OptimizerAdmissionStatus::Admissible"));
+	assert!(row.contains("ready_candidate_admission(snapshot.health.mode, contract.next_cut)"));
 	assert!(row.contains("blocked_shape_reason_next_cut(blocker_class)"));
 	assert!(reasons.contains("AdmissionBlockerClass::CapabilityLimited"));
 	assert!(reasons.contains("bounded_candidate_contract_investigation"));

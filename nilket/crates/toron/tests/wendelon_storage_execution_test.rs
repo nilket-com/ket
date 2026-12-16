@@ -7,7 +7,7 @@ use arrow::array::{Array, ArrayRef, FixedSizeBinaryArray, Int32Array, Int64Array
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
-use toron::binder::{DurableEvidenceBinding, OptimizerRuntimeEvidence, PlannerConfig, bind};
+use toron::binder::{EvidenceStoreBinding, OptimizerRuntimeEvidence, PlannerConfig, bind};
 use toron::catalog::{
 	Catalog, DistinctCountFact, MockCatalog, TableBinding, TableOptimizerFacts, TableRef,
 	TableRowIdentity, WendelonCatalog, WendelonDescriptorRegistry,
@@ -810,9 +810,9 @@ async fn wendelon_grouped_aggregate_matches_in_memory_baseline() {
 
 #[tokio::test]
 async fn durable_runtime_verdict_counters_survive_coordinator_restart() {
-	let fixture = LiveWendelonFixture::start(122).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let runtime_evidence = bound_optimizer_evidence(&store).await;
 	let coordinator = durable_star_coordinator(
 		Arc::clone(&catalog),
 		Arc::clone(&storage),
@@ -829,7 +829,7 @@ async fn durable_runtime_verdict_counters_survive_coordinator_restart() {
 
 	drop(coordinator);
 	drop(runtime_evidence);
-	let restarted_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let restarted_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let restarted_coordinator =
 		durable_star_coordinator(catalog, storage, Arc::clone(&restarted_runtime_evidence), 0);
 
@@ -838,23 +838,20 @@ async fn durable_runtime_verdict_counters_survive_coordinator_restart() {
 		1,
 		"fresh coordinator/evidence handle should read the prior durable verdict"
 	);
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 #[tokio::test]
 async fn cross_coordinator_verdicts_are_shared() {
-	let fixture = LiveWendelonFixture::start(123).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let writer_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let writer_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let writer = durable_star_coordinator(
 		Arc::clone(&catalog),
 		Arc::clone(&storage),
 		writer_runtime_evidence,
 		1,
 	);
-	let reader_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let reader_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let reader =
 		durable_star_coordinator(catalog, storage, Arc::clone(&reader_runtime_evidence), 0);
 
@@ -866,16 +863,13 @@ async fn cross_coordinator_verdicts_are_shared() {
 		1,
 		"second coordinator should see verdicts it did not record"
 	);
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 #[tokio::test]
 async fn durable_optimizer_decisions_survive_coordinator_restart() {
-	let fixture = LiveWendelonFixture::start(127).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let runtime_evidence = bound_optimizer_evidence(&store).await;
 	let coordinator = durable_star_coordinator(
 		Arc::clone(&catalog),
 		Arc::clone(&storage),
@@ -893,7 +887,7 @@ async fn durable_optimizer_decisions_survive_coordinator_restart() {
 
 	drop(coordinator);
 	drop(runtime_evidence);
-	let restarted_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let restarted_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let restarted_coordinator =
 		durable_star_coordinator(catalog, storage, Arc::clone(&restarted_runtime_evidence), 0);
 
@@ -902,23 +896,20 @@ async fn durable_optimizer_decisions_survive_coordinator_restart() {
 		1,
 		"fresh coordinator/evidence handle should read the prior durable decision"
 	);
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 #[tokio::test]
 async fn cross_coordinator_decisions_are_shared_after_refresh() {
-	let fixture = LiveWendelonFixture::start(128).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let writer_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let writer_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let writer = durable_star_coordinator(
 		Arc::clone(&catalog),
 		Arc::clone(&storage),
 		Arc::clone(&writer_runtime_evidence),
 		0,
 	);
-	let reader_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let reader_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let reader =
 		durable_star_coordinator(catalog, storage, Arc::clone(&reader_runtime_evidence), 0);
 
@@ -931,16 +922,13 @@ async fn cross_coordinator_decisions_are_shared_after_refresh() {
 		1,
 		"second coordinator should see decisions it did not record"
 	);
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 #[tokio::test]
 async fn decision_telemetry_survives_durable_refresh() {
-	let fixture = LiveWendelonFixture::start(129).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let runtime_evidence = bound_optimizer_evidence(&store).await;
 	let coordinator = durable_star_coordinator(
 		Arc::clone(&catalog),
 		Arc::clone(&storage),
@@ -958,16 +946,13 @@ async fn decision_telemetry_survives_durable_refresh() {
 		1,
 		"coordinator should still see flushed decisions after durable refresh"
 	);
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 #[tokio::test]
 async fn durable_probe_linearity_fence_counters_survive_coordinator_restart() {
-	let fixture = LiveWendelonFixture::start(130).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let runtime_evidence = bound_optimizer_evidence(&store).await;
 	let coordinator = durable_star_coordinator(
 		Arc::clone(&catalog),
 		Arc::clone(&storage),
@@ -992,7 +977,7 @@ async fn durable_probe_linearity_fence_counters_survive_coordinator_restart() {
 
 	drop(coordinator);
 	drop(runtime_evidence);
-	let restarted_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let restarted_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let restarted_coordinator =
 		durable_star_coordinator(catalog, storage, Arc::clone(&restarted_runtime_evidence), 0);
 
@@ -1006,23 +991,20 @@ async fn durable_probe_linearity_fence_counters_survive_coordinator_restart() {
 		(1, 1),
 		"fresh coordinator/evidence handle should read the prior durable fence evidence"
 	);
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 #[tokio::test]
 async fn cross_coordinator_probe_linearity_fences_are_shared_after_refresh() {
-	let fixture = LiveWendelonFixture::start(131).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let writer_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let writer_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let writer = durable_star_coordinator(
 		Arc::clone(&catalog),
 		Arc::clone(&storage),
 		Arc::clone(&writer_runtime_evidence),
 		0,
 	);
-	let reader_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let reader_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let reader =
 		durable_star_coordinator(catalog, storage, Arc::clone(&reader_runtime_evidence), 0);
 
@@ -1040,16 +1022,13 @@ async fn cross_coordinator_probe_linearity_fences_are_shared_after_refresh() {
 		(1, 1),
 		"second coordinator should see probe-linearity evidence it did not record"
 	);
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 #[tokio::test]
 async fn demoted_join_verdict_reaches_durable_lane() {
-	let fixture = LiveWendelonFixture::start(124).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let runtime_evidence = bound_optimizer_evidence(&store).await;
 	let coordinator = durable_star_coordinator(
 		Arc::clone(&catalog),
 		Arc::clone(&storage),
@@ -1075,7 +1054,7 @@ async fn demoted_join_verdict_reaches_durable_lane() {
 
 	drop(coordinator);
 	drop(runtime_evidence);
-	let restarted_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let restarted_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let restarted_coordinator =
 		durable_star_coordinator(catalog, storage, Arc::clone(&restarted_runtime_evidence), 0);
 
@@ -1090,16 +1069,13 @@ async fn demoted_join_verdict_reaches_durable_lane() {
 		1,
 		"fresh coordinator/evidence handle should read the demoted sibling"
 	);
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 #[tokio::test]
 async fn sql_mixed_chain_null_rejection_demotes_nested_left_join_and_reaches_durable_verdict() {
-	let fixture = LiveWendelonFixture::start(125).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let runtime_evidence = bound_optimizer_evidence(&store).await;
 	let coordinator = durable_star_coordinator(
 		Arc::clone(&catalog),
 		Arc::clone(&storage),
@@ -1120,7 +1096,7 @@ async fn sql_mixed_chain_null_rejection_demotes_nested_left_join_and_reaches_dur
 
 	drop(coordinator);
 	drop(runtime_evidence);
-	let restarted_runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let restarted_runtime_evidence = bound_optimizer_evidence(&store).await;
 	let restarted_coordinator =
 		durable_star_coordinator(catalog, storage, Arc::clone(&restarted_runtime_evidence), 0);
 
@@ -1129,25 +1105,19 @@ async fn sql_mixed_chain_null_rejection_demotes_nested_left_join_and_reaches_dur
 		1,
 		"fresh coordinator/evidence handle should read the mixed-chain verdict"
 	);
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 #[tokio::test]
 async fn mixed_chain_demoted_results_match_undemoted() {
-	let fixture = LiveWendelonFixture::start(126).await;
+	let store = Arc::new(evidence_counter_boundary::RecordingStore::default());
 	let (catalog, storage) = durable_star_fixture().await;
-	let runtime_evidence = durable_optimizer_runtime_evidence(&fixture).await;
+	let runtime_evidence = bound_optimizer_evidence(&store).await;
 	let coordinator = durable_star_coordinator(catalog, storage, runtime_evidence, 0);
 
 	let demoted = execute_durable_sql(&coordinator, DURABLE_MIXED_STAR_SQL).await;
 	let undemoted = execute_durable_sql(&coordinator, DURABLE_MIXED_STAR_CASE_WRAPPED_SQL).await;
 
 	assert_eq!(int64_quad_rows(&demoted), int64_quad_rows(&undemoted));
-
-	fixture.node.handles.abort();
-	let _ = std::fs::remove_dir_all(fixture.data_dir);
 }
 
 const DURABLE_STAR_SQL: &str = "SELECT o.id, c.id, p.id, s.id \
@@ -1170,12 +1140,12 @@ const DURABLE_MIXED_STAR_CASE_WRAPPED_SQL: &str = "SELECT o.id, c.id, p.id, s.id
 	INNER JOIN stores s ON o.store_id = s.id \
 	WHERE CASE WHEN c.tier > 0 THEN true ELSE false END";
 
-async fn durable_optimizer_runtime_evidence(
-	fixture: &LiveWendelonFixture,
+// The same embedder store outlives each coordinator. No Wendelon counters.
+async fn bound_optimizer_evidence(
+	store: &Arc<evidence_counter_boundary::RecordingStore>,
 ) -> Arc<OptimizerRuntimeEvidence> {
-	let evidence = OptimizerRuntimeEvidence::with_wendelon(DurableEvidenceBinding::new(
-		Arc::clone(&fixture.client),
-		LIVE_TENANT,
+	let evidence = OptimizerRuntimeEvidence::with_store(EvidenceStoreBinding::new(
+		store.clone(),
 		Duration::from_secs(1),
 	));
 	let report = evidence.refresh_durable_cache().await;
