@@ -1242,3 +1242,7 @@ async fn a_query_expired_during_its_send_preparation_writes_no_frame() {
 		"no frame written"
 	);
 }
+
+/// Wendelon ADR 0155: the lookup of an outcome while a node does not answer.
+#[path = "outcome_lookup.rs"]
+mod outcome_lookup;

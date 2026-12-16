@@ -1,6 +1,8 @@
 #[cfg(all(feature = "fips", feature = "non-fips"))]
 compile_error!("features `fips` and `non-fips` are mutually exclusive");
 
+mod control_resolution;
+
 use arrow::array::{Array, LargeBinaryArray, LargeBinaryBuilder};
 use arrow::record_batch::RecordBatch;
 use std::collections::HashMap;
@@ -1065,6 +1067,11 @@ impl Client {
 		proposal: &CtasProposal,
 	) -> Result<ProposalResponse, ClientError> {
 		let payload = wire::encode(proposal)?;
+		if matches!(proposal, CtasProposal::Resolve { .. }) {
+			return self
+				.resolve_control(|target| self.submit_ctas_decision_once(target, &payload))
+				.await;
+		}
 		let mut preferred_target = self.inner.leader();
 		for attempt in 0..DATA_RETRY_BUDGET {
 			let target = if let Some(target) = preferred_target {
@@ -1155,6 +1162,12 @@ impl Client {
 		request: CtasSagaRequestWire,
 	) -> Result<CtasSagaResponse, ClientError> {
 		let payload = wire::encode(&request)?;
+		if matches!(request, CtasSagaRequestWire::Resolve { .. }) {
+			return self
+				.resolve_control(|target| self.submit_ctas_saga_once(target, &payload))
+				.await
+				.map(|reply| reply.response);
+		}
 		let mut preferred_target = self.inner.leader();
 		for attempt in 0..DATA_RETRY_BUDGET {
 			let target = if let Some(target) = preferred_target {

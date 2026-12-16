@@ -25,14 +25,23 @@ use wendelon::schema::{FrameHeader, NodeId};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+type Message = (u8, Vec<u8>);
+
 /// Request message type and metadata in; response message type and metadata out.
-pub type Responder = Arc<dyn Fn(u8, &[u8]) -> Option<(u8, Vec<u8>)> + Send + Sync>;
+pub type Responder = Arc<dyn Fn(u8, &[u8]) -> Option<Message> + Send + Sync>;
+
+pub type RoutedResponder = Arc<
+	dyn Fn(NodeId, u8, Vec<u8>) -> BoxFuture<'static, std::io::Result<Option<Message>>>
+		+ Send
+		+ Sync,
+>;
 
 /// What the transport saw and how it answers.
 #[derive(Clone, Default)]
 pub struct MutationWire {
-	pub requests: Arc<Mutex<Vec<(u8, Vec<u8>)>>>,
+	pub requests: Arc<Mutex<Vec<Message>>>,
 	responder: Option<Responder>,
+	routed: Option<RoutedResponder>,
 }
 
 impl MutationWire {
@@ -40,15 +49,17 @@ impl MutationWire {
 		Self {
 			requests: Arc::default(),
 			responder: Some(responder),
+			routed: None,
 		}
 	}
 
-	pub fn requests(&self) -> Vec<(u8, Vec<u8>)> {
+	pub fn requests(&self) -> Vec<Message> {
 		self.requests.lock().unwrap().clone()
 	}
 }
 
 struct WireStream {
+	remote: NodeId,
 	written: Vec<u8>,
 	reply: Vec<u8>,
 	read_at: usize,
@@ -106,11 +117,14 @@ impl TransportStream for WireStream {
 			let frame = read_frame(&mut bytes.as_slice(), &pool).await?;
 			let request = (frame.header.msg_type, frame.meta.to_vec());
 			self.wire.requests.lock().unwrap().push(request.clone());
-			let answer = self
-				.wire
-				.responder
-				.as_ref()
-				.and_then(|responder| responder(request.0, &request.1));
+			let answer = if let Some(route) = &self.wire.routed {
+				route(self.remote, request.0, request.1).await?
+			} else {
+				self.wire
+					.responder
+					.as_ref()
+					.and_then(|responder| responder(request.0, &request.1))
+			};
 			if let Some((msg_type, meta)) = answer {
 				let meta = meta.as_slice();
 				let header = FrameHeader {
@@ -147,6 +161,7 @@ impl TransportConnection for WireConnection {
 		Self: 'async_trait,
 	{
 		let stream: Box<dyn TransportStream> = Box::new(WireStream {
+			remote: self.remote,
 			written: Vec::new(),
 			reply: Vec::new(),
 			read_at: 0,
@@ -241,6 +256,38 @@ pub fn inner_client(wire: &MutationWire) -> Arc<WendelonClient> {
 		providers,
 		bootstrap: snapshot.clone(),
 		topology: Arc::new(StaticTopologySource::new(snapshot)),
+		pool_max_retained: 4,
+		pool_max_cap_bytes: 64 * 1024,
+	})
+}
+
+/// Use production STATUS discovery, including bootstrap fallback.
+pub fn routed_client(snapshot: ClusterStatusWire, route: RoutedResponder) -> Arc<WendelonClient> {
+	let wire = MutationWire {
+		routed: Some(route),
+		..Default::default()
+	};
+	let seed = inner_client(&wire);
+	seed.apply_snapshot(&snapshot);
+	let topology = wendelon::client::ControlRingTopologySource::new(
+		seed.factory().clone(),
+		seed.pool().clone(),
+		snapshot
+			.peers
+			.iter()
+			.map(|peer| NodeId {
+				id: peer.node_id,
+				_reserved: 0,
+			})
+			.collect(),
+	);
+	let mut providers: HashMap<TransportTier, Arc<dyn TransportProvider>> = HashMap::new();
+	providers.insert(TransportTier::QuicIoUring, Arc::new(WireProvider { wire }));
+	WendelonClient::new(WendelonClientConfig {
+		local_tiers: TransportTierSet::empty().with(TransportTier::QuicIoUring),
+		providers,
+		bootstrap: snapshot,
+		topology: Arc::new(topology),
 		pool_max_retained: 4,
 		pool_max_cap_bytes: 64 * 1024,
 	})

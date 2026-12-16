@@ -1,0 +1,21 @@
+[package]
+name = "nilket-e2e"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Acceptance tests against real nilket daemons."
+
+# Test-only leaf crate: zero production dependencies, zero binaries,
+# zero new third-party dependencies in nilket/Cargo.lock.
+[dev-dependencies]
+arrow = { workspace = true }
+libc = "0.2"
+rcgen = "0.12"
+serde_json = "1.0"
+sha2 = "0.10"
+tls-pki = { path = "../tls-pki" }
+tokio = { workspace = true }
+toron-client = { path = "../toron-client" }
+uuid = { version = "1.23", features = ["serde", "v4", "v7"] }
+wendelon = { path = "../wendelon" }
+wendelon-client = { path = "../wendelon/crates/wendelon-client" }

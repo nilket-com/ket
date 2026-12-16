@@ -136,9 +136,11 @@ fn remaining_duration_millis(deadline: Option<Instant>) -> u64 {
 pub(crate) const MUTATION_CANDIDATE_BUDGET: Duration = Duration::from_secs(1);
 
 /// Wendelon ADR 0113: the whole of one public mutation-outcome resolve, every node
-/// asked included (the request carries no caller deadline). A node that withholds
-/// its answer ends the call here with a TimedOut error and no outcome. It covers
-/// three nodes each answering UNAVAILABLE at the server's read budget (3 s).
+/// asked included (the request carries no caller deadline). It covers three nodes
+/// each answering UNAVAILABLE at the server's read budget (3 s).
+///
+/// Wendelon ADR 0155: each node has an equal share of what is left when its turn
+/// comes, so one that withholds its answer does not keep the next from being asked.
 pub(crate) const MUTATION_RESOLVE_BUDGET: Duration = Duration::from_secs(10);
 
 fn deadline_passed(deadline: Option<Instant>) -> bool {
@@ -1085,6 +1087,10 @@ impl WendelonClient {
 	/// submitting any mutation payload. Outcomes are node-local durable records, so
 	/// resolution asks every current Data node: routing by a table/query locality can
 	/// miss the node that admitted the first-row write locality.
+	///
+	/// PRESENT from any node is the answer. Otherwise EXPIRED outranks a node that gave
+	/// no answer, and such a node outranks UNKNOWN: the call then fails, and says nothing
+	/// about whether the mutation committed.
 	pub async fn resolve_mutation_outcome(
 		&self,
 		request: MutationOutcomeRequest,
@@ -1100,25 +1106,40 @@ impl WendelonClient {
 		let mut expired = None;
 		let mut unknown = None;
 		let mut first_error = None;
-		let deadline = Instant::now() + MUTATION_RESOLVE_BUDGET;
-		for target in targets {
-			let Ok(answered) = bounded(
-				Some(deadline),
-				None,
-				self.resolve_mutation_outcome_once(target, &request),
-			)
-			.await
-			else {
-				// A withheld answer: the budget ends the call. Replies already received
-				// keep their precedence below; absence is never promoted to UNKNOWN.
-				first_error.get_or_insert(Error::new(
+		let deadline = tokio::time::Instant::now() + MUTATION_RESOLVE_BUDGET;
+		for (target, unasked) in targets
+			.iter()
+			.copied()
+			.zip((1..=targets.len() as u32).rev())
+		{
+			let now = tokio::time::Instant::now();
+			let share = deadline.saturating_duration_since(now) / unasked;
+			let out_of_time = || {
+				Error::new(
 					ErrorKind::TimedOut,
 					format!(
 						"mutation outcome resolve exceeded its budget at node {}",
 						target.id
 					),
-				));
+				)
+			};
+			// The caller was not scheduled until the budget was gone. A timeout of zero
+			// would still poll, and so start, one more request.
+			if share.is_zero() {
+				first_error.get_or_insert_with(out_of_time);
 				break;
+			}
+			let Ok(answered) = tokio::time::timeout_at(
+				now + share,
+				self.resolve_mutation_outcome_once(target, &request),
+			)
+			.await
+			else {
+				// A withheld answer (wendelon ADR 0155): the next node is still asked, and
+				// may hold the outcome. Replies received keep their precedence below;
+				// absence is never promoted to UNKNOWN.
+				first_error.get_or_insert_with(out_of_time);
+				continue;
 			};
 			match answered {
 				Ok(result) if result.response.resolution == MutationResolutionStatus::PRESENT => {
@@ -3065,6 +3086,25 @@ impl WendelonClient {
 		if response.leader_hint.id != 0 {
 			*self.leader.write().unwrap() = Some(response.leader_hint);
 		}
+	}
+
+	/// ADR 0155. Fetch discovery evidence for the SDK without installing a late
+	/// snapshot. The caller enforces the aggregate deadline across refreshes.
+	#[doc(hidden)]
+	pub async fn fetch_control_snapshot(
+		&self,
+		candidates: &[NodeId],
+		excluded: &[NodeId],
+		budget: Duration,
+	) -> (std::io::Result<ClusterStatusWire>, Vec<NodeId>) {
+		self.topology_source
+			.fetch_from_candidates_within(
+				candidates,
+				excluded,
+				Duration::from_millis(400),
+				Some(Instant::now() + budget),
+			)
+			.await
 	}
 
 	async fn refresh_topology_with_candidates(&self, candidates: &[NodeId]) -> std::io::Result<()> {

@@ -2591,6 +2591,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilket-e2e"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "libc",
+ "rcgen",
+ "serde_json",
+ "sha2",
+ "tls-pki",
+ "tokio",
+ "toron-client",
+ "uuid",
+ "wendelon",
+ "wendelon-client",
+]
+
+[[package]]
 name = "nilket-experiment"
 version = "0.1.0"
 dependencies = [

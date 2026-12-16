@@ -3379,6 +3379,7 @@ mod resolve_outcome_tests {
 
 	/// Scripted reads: `None` stalls for good; every call is recorded.
 	struct Scripted {
+		saga_delay: Duration,
 		saga: Box<dyn Fn() -> Answer<Option<wendelon_client::CtasSagaEntry>> + Send + Sync>,
 		pd: Box<dyn Fn() -> Answer<Option<CtasChain>> + Send + Sync>,
 		mutation: Box<dyn Fn() -> Answer<crate::storage::ResolvedMutationOutcome> + Send + Sync>,
@@ -3400,6 +3401,9 @@ mod resolve_outcome_tests {
 			id: toron_client::QueryId,
 		) -> Result<Option<wendelon_client::CtasSagaEntry>, QueryError> {
 			self.calls.lock().unwrap().push(("saga", tenant_id, id));
+			if !self.saga_delay.is_zero() {
+				tokio::time::sleep(self.saga_delay).await;
+			}
 			answer((self.saga)()).await
 		}
 
@@ -3476,6 +3480,7 @@ mod resolve_outcome_tests {
 		mutation: impl Fn() -> Answer<crate::storage::ResolvedMutationOutcome> + Send + Sync + 'static,
 	) -> Scripted {
 		Scripted {
+			saga_delay: Duration::ZERO,
 			saga: Box::new(saga),
 			pd: Box::new(pd),
 			mutation: Box::new(mutation),
@@ -3494,6 +3499,55 @@ mod resolve_outcome_tests {
 	}
 
 	const TENANT: TenantId = TenantId(7);
+
+	#[tokio::test(start_paused = true)]
+	async fn a_short_statement_deadline_includes_time_already_spent_on_the_saga() {
+		let mut reads = scripted(under_pd, || None, || Some(Ok(expired())));
+		reads.saga_delay = Duration::from_millis(150);
+		let bound = Duration::from_millis(200);
+		let start = tokio::time::Instant::now();
+		let error = resolve_operation_outcome(&reads, TENANT, toron_client::QueryId::new(), bound)
+			.await
+			.unwrap_err();
+		assert_eq!(error.code, SqlErrorCode::StatementTimeout);
+		assert_eq!(calls(&reads), ["saga", "pd"]);
+		assert_eq!(start.elapsed(), bound);
+	}
+
+	#[tokio::test]
+	async fn a_present_saga_ends_resolution_before_the_chain_or_mutation() {
+		let id = toron_client::QueryId::new();
+		let entry = wendelon_client::CtasSagaEntry {
+			tenant_id: wendelon::schema::TenantId::new(TENANT.0),
+			operation_id: wendelon_client::CtasOperationId::new(id.get().into_bytes()),
+			intent_fingerprint: wendelon_client::CtasIntentFingerprint::new([3; 32]),
+			descriptor: wendelon::schema::default_kv_table_descriptor_v1().unwrap(),
+			expected_binding: wendelon_client::CtasExpectedBinding::Absent,
+			prior_descriptor: None,
+			row_write_id: nilket_primitives::schema::ClientWriteId {
+				client_uuid: [3; 16],
+				sequence_no: 1,
+				idempotency_ttl_ms: 1000,
+				_pad: 0,
+			},
+			row_count: None,
+			chunk_count: None,
+			chain_pins_released: true,
+			phase: wendelon_client::CtasSagaPhase::Provisioned,
+			terminal_cause: None,
+			owner_epoch: 1,
+			owner_lease_expires_at_ms: 1000,
+			retry_debt: 0,
+			terminal_at_ms: None,
+			certificate: None,
+		};
+		let reads = scripted(move || Some(Ok(Some(entry.clone()))), || None, || None);
+		let answer = resolve_operation_outcome(&reads, TENANT, id, Duration::from_secs(5))
+			.await
+			.unwrap();
+		assert!(matches!(answer, OperationAnswer::Saga(_)));
+		assert_eq!(calls(&reads), ["saga"]);
+	}
 
 	/// Only a ParentDecisions authority's typed answer reads the chain, in the same
 	/// tenant under the same id; its absence, like the saga's, resolves the ordinary
