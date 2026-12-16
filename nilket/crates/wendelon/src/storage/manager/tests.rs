@@ -23,6 +23,9 @@ use crate::storage::EncodingPageDescriptor;
 use crate::storage::index::LoadedOp;
 use crate::storage::io_uring::spawn_io_thread;
 use crate::storage::l2::{LocalFsObjectStore, ObjectStore};
+use crate::storage::mixed_slab_fixture::{
+	MIXED_A, MIXED_B, SlabRecord, append_records, mixed_table, object_has_statistics,
+};
 use crate::storage::multirow::pack_record_batch_by_bucket;
 use crate::storage::ownership::DataDirectoryBusy;
 use crate::storage::secondary_index_backfill::SECONDARY_INDEX_BACKFILL_ATTEMPT_BUDGET;
@@ -1282,6 +1285,117 @@ async fn table_optimizer_facts_missing_tiered_stats_suppresses_row_bound() {
 			.unwrap(),
 		None
 	);
+}
+
+/// Builds the object of the sealed slab `slab_id` and makes it the slab's only copy; whether it
+/// has statistics.
+async fn tier_sealed_slab(
+	manager: &Arc<SlabManager>,
+	l2: &Arc<dyn ObjectStore>,
+	slab_id: SlabId,
+	catalog: &TableSchemaCatalog,
+) -> bool {
+	let raw = manager.read_sealed_raw(slab_id).await.unwrap();
+	let object = manager
+		.encrypt_tiered_object_blob_with_table_stats(slab_id, &raw, catalog)
+		.unwrap();
+	let locator = object.stats_locator;
+	let l2_uri = l2
+		.put(&format!("sealed/slab_{slab_id:016x}.wnd"), &object.bytes)
+		.await
+		.unwrap();
+	manager
+		.apply_tier_slab(TieredSlabPointer {
+			slab_id,
+			l2_uri,
+			payload_hash: crate::hash::content::digest(&object.bytes),
+			is_encrypted: true,
+			tenant_id: Some(object.tenant_id),
+			tenant_kek_id: Some(object.tenant_kek_id),
+			stats_format_version: locator.map(|at| at.stats_format_version),
+			stats_block_len: locator.map(|at| at.stats_block_len),
+			stats_block_hash128: locator.map(|at| at.stats_block_hash128),
+			tombstone_metadata: TombstoneMetadata::None,
+			supersession_metadata: SupersessionMetadata::None,
+		})
+		.await
+		.unwrap();
+	object_has_statistics(object.slab_format_version, locator)
+}
+
+/// Wendelon ADR 0158: an object without statistics is not known to hold no row of a table, so
+/// while one exists the facts of every table of its tenant are withheld. A PrimaryKey table's
+/// facts are withheld already while the mixed slab is local; an AppendOnly table's are not.
+#[tokio::test]
+async fn a_mixed_object_withholds_the_optimizer_facts_of_the_tenants_other_tables() {
+	let (_mgr_dirs, mgr, l2) = fresh_manager_with_l2("optimizer-facts-mixed").await;
+	let keyed = optimizer_fact_candidate_less_descriptor();
+	let appended = TableSchemaDescriptor::new_with_layout(
+		TableObjectId::new([0x48; 16]),
+		// `keyed`'s generation: a block is read under the asking table's generation, so one of a
+		// table at another generation would count as missing.
+		keyed.schema_generation,
+		"analytics",
+		"appended",
+		&Schema::new(vec![Field::new("value", DataType::UInt64, false)]),
+		RowIdentityPolicy::AppendOnly,
+		LocalityPolicy::default_table_spread(),
+		RecordLayoutPolicy::MultiRow(MultiRowLayoutDescriptor::default()),
+		SchemaEvolutionPolicy::AdditiveOnly,
+	)
+	.unwrap();
+	let mixed = mixed_table(MIXED_A, 1, false);
+	let catalog = published(&[keyed.clone(), appended.clone(), mixed.clone()]);
+	tier_optimizer_fact_batch(
+		&mgr,
+		&l2,
+		&keyed,
+		&optimizer_fact_candidate_less_batch(&["new", "paid"]),
+		"optimizer-facts-mixed",
+		10,
+	)
+	.await;
+	let frame = encode_test_append_only_storage_frame(
+		appended.table_object_id,
+		&[(id(0x4801), Locality::new(0x48), hlc(10), 100, false)],
+	);
+	let entries = storage_multirow_index_entries_from_frame(&frame)
+		.unwrap()
+		.expect("append-only entries");
+	mgr.append_durable_multirow_with_locality(tenant(), &frame, &entries)
+		.await
+		.unwrap();
+	let slab_id = force_seal_active(&mgr).await;
+	assert!(tier_sealed_slab(&mgr, &l2, slab_id, &catalog).await);
+	// Whether the PrimaryKey and the AppendOnly table have facts.
+	let facts = async || {
+		let mut present = [false; 2];
+		for (at, table) in [&keyed, &appended].into_iter().enumerate() {
+			present[at] = mgr
+				.table_optimizer_facts(tenant(), table)
+				.await
+				.unwrap()
+				.is_some();
+		}
+		present
+	};
+	assert_eq!(facts().await, [true, true], "before the mixed slab");
+
+	append_records(
+		&mgr,
+		tenant(),
+		std::slice::from_ref(&mixed),
+		&[SlabRecord::Row(0, 1), SlabRecord::Tombstone(MIXED_A)],
+	)
+	.await;
+	let slab_id = force_seal_active(&mgr).await;
+	assert_eq!(
+		facts().await,
+		[false, true],
+		"while the mixed slab is local"
+	);
+	assert!(!tier_sealed_slab(&mgr, &l2, slab_id, &catalog).await);
+	assert_eq!(facts().await, [false, false], "once it is an object");
 }
 
 #[tokio::test]
@@ -7573,6 +7687,242 @@ async fn typed_table_stats_are_mandatory_when_any_row_matches_descriptor() {
 		err.to_string().contains("stats are mandatory"),
 		"unexpected error: {err}"
 	);
+}
+
+fn published(descriptors: &[TableSchemaDescriptor]) -> TableSchemaCatalog {
+	let mut catalog = TableSchemaCatalog::default();
+	for descriptor in descriptors {
+		catalog.upsert(tenant(), descriptor.clone()).unwrap();
+	}
+	catalog
+}
+
+/// Whether the object of a slab of `records` is built with statistics, or why it is refused.
+async fn built_with_statistics(
+	descriptors: &[TableSchemaDescriptor],
+	published_until: usize,
+	records: &[SlabRecord],
+) -> Result<bool, String> {
+	let (_dir, manager) = fresh_manager().await;
+	append_records(&manager, tenant(), descriptors, records).await;
+	let slab = force_seal_active(&manager).await;
+	let raw = manager.read_sealed_raw(slab).await.unwrap();
+	manager
+		.encrypt_tiered_object_blob_with_table_stats(
+			slab,
+			&raw,
+			&published(&descriptors[..published_until]),
+		)
+		.map(|object| object_has_statistics(object.slab_format_version, object.stats_locator))
+		.map_err(|error| error.to_string())
+}
+
+/// Wendelon ADR 0158 D1: statistics only for a slab that one descriptor describes; any other
+/// slab of known records is built without them, in either record order. The envelope version
+/// says the same.
+#[tokio::test]
+async fn a_slab_is_built_with_statistics_only_when_one_descriptor_describes_it() {
+	use SlabRecord::{Row, Tombstone};
+	let one = [mixed_table(MIXED_A, 1, false)];
+	let added = [
+		mixed_table(MIXED_A, 1, false),
+		mixed_table(MIXED_A, 2, true),
+	];
+	let same_schema = [
+		mixed_table(MIXED_A, 1, false),
+		mixed_table(MIXED_A, 2, false),
+	];
+	let two_tables = [
+		mixed_table(MIXED_A, 1, false),
+		mixed_table(MIXED_B, 1, true),
+	];
+	let twins = [
+		mixed_table(MIXED_A, 1, false),
+		mixed_table(MIXED_B, 1, false),
+	];
+	let cases: &[(&str, &[TableSchemaDescriptor], &[SlabRecord], bool)] = &[
+		("rows of one table", &one, &[Row(0, 1), Row(0, 2)], true),
+		(
+			"rows of the older generation",
+			&added,
+			&[Row(0, 1), Row(0, 2)],
+			true,
+		),
+		(
+			"rows of the newer generation",
+			&added,
+			&[Row(1, 1), Row(1, 2)],
+			true,
+		),
+		(
+			"rows and a tombstone",
+			&one,
+			&[Row(0, 1), Row(0, 2), Tombstone(MIXED_A)],
+			false,
+		),
+		(
+			"rows of two generations",
+			&added,
+			&[Row(0, 1), Row(1, 2), Row(0, 3)],
+			false,
+		),
+		(
+			"rows two generations match",
+			&same_schema,
+			&[Row(0, 1), Row(0, 2)],
+			false,
+		),
+		(
+			"rows of two tables",
+			&two_tables,
+			&[Row(0, 1), Row(1, 2), Row(0, 3)],
+			false,
+		),
+		(
+			"rows of two tables of one schema",
+			&twins,
+			&[Row(0, 1), Row(1, 2)],
+			false,
+		),
+		(
+			"a row and another table's tombstone",
+			&two_tables,
+			&[Row(0, 1), Tombstone(MIXED_B)],
+			false,
+		),
+		("tombstones only", &one, &[Tombstone(MIXED_A)], false),
+		(
+			"tombstones of no published table",
+			&one,
+			&[Tombstone(MIXED_B)],
+			false,
+		),
+		("legacy rows only", &one, &[SlabRecord::Undecodable], false),
+	];
+	for (what, descriptors, records, with_statistics) in cases {
+		let mut records = records.to_vec();
+		for order in ["as written", "reversed"] {
+			assert_eq!(
+				built_with_statistics(descriptors, descriptors.len(), &records).await,
+				Ok(*with_statistics),
+				"{what}, {order}"
+			);
+			records.reverse();
+		}
+	}
+}
+
+/// Wendelon ADR 0158 D1: a record of no published table beside typed rows refuses the build,
+/// wherever it stands, also once two tables' or two generations' rows were read.
+#[tokio::test]
+async fn a_slab_with_an_unknown_record_beside_typed_rows_is_refused_in_every_order() {
+	use SlabRecord::{Row, Tombstone, Undecodable};
+	let unknown = TableObjectId::new([0x46; 16]);
+	// The last descriptor is not published.
+	let tables = [
+		mixed_table(MIXED_A, 1, false),
+		mixed_table(MIXED_B, 1, true),
+		{
+			let mut fields = vec![Field::new("id", DataType::Int64, false)];
+			fields.push(Field::new("other", DataType::LargeUtf8, true));
+			TableSchemaDescriptor::new(
+				unknown,
+				1,
+				"analytics",
+				"unpublished",
+				&Schema::new(fields),
+				RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+				LocalityPolicy::default_table_spread(),
+				SchemaEvolutionPolicy::AdditiveOnly,
+			)
+			.unwrap()
+		},
+	];
+	let generations = [
+		mixed_table(MIXED_A, 1, false),
+		mixed_table(MIXED_A, 2, true),
+		tables[2].clone(),
+	];
+	for (what, descriptors) in [("tables", &tables), ("generations", &generations)] {
+		for (which, bad) in [
+			("an undecodable record", Undecodable),
+			("a row of no published table", Row(2, 9)),
+			("a tombstone of no published table", Tombstone(unknown)),
+		] {
+			for records in [
+				vec![Row(0, 1), bad],
+				vec![bad, Row(0, 1)],
+				vec![Row(0, 1), Row(1, 2), bad],
+				vec![Row(0, 1), bad, Row(1, 2)],
+				vec![bad, Row(0, 1), Row(1, 2)],
+			] {
+				let at = records.len();
+				let error = built_with_statistics(descriptors, 2, &records)
+					.await
+					.expect_err(&format!("{which} beside {at} records of two {what}"));
+				assert!(
+					error.contains("stats are mandatory"),
+					"{which}, {what}: {error}"
+				);
+			}
+		}
+	}
+}
+
+/// Wendelon ADR 0158 D1: an append-only row is matched by its table id and schema, so a slab of
+/// one generation keeps its statistics after a schema-changing ADD, and loses them when both
+/// generations have its schema.
+#[tokio::test]
+async fn an_append_only_slab_keeps_statistics_unless_two_generations_match_it() {
+	let table = TableObjectId::new([0x47; 16]);
+	let at = |generation: u64, noted: bool| {
+		let mut fields = vec![Field::new("value", DataType::UInt64, false)];
+		if noted {
+			fields.push(Field::new("note", DataType::LargeUtf8, true));
+		}
+		TableSchemaDescriptor::new_with_layout(
+			table,
+			generation,
+			"analytics",
+			"appended",
+			&Schema::new(fields),
+			RowIdentityPolicy::AppendOnly,
+			LocalityPolicy::default_table_spread(),
+			RecordLayoutPolicy::MultiRow(MultiRowLayoutDescriptor::default()),
+			SchemaEvolutionPolicy::AdditiveOnly,
+		)
+		.unwrap()
+	};
+	for (what, descriptors, with_statistics) in [
+		("a schema-changing ADD", [at(1, false), at(2, true)], true),
+		("the same schema", [at(1, false), at(2, false)], false),
+	] {
+		let (_dir, manager) = fresh_manager().await;
+		let frame = encode_test_append_only_storage_frame(
+			table,
+			&[
+				(id(0x4701), Locality::new(0x47), hlc(10), 100, false),
+				(id(0x4702), Locality::new(0x47), hlc(10), 200, false),
+			],
+		);
+		let entries = storage_multirow_index_entries_from_frame(&frame)
+			.unwrap()
+			.expect("append-only entries");
+		manager
+			.append_durable_multirow_with_locality(tenant(), &frame, &entries)
+			.await
+			.unwrap();
+		let slab = force_seal_active(&manager).await;
+		let raw = manager.read_sealed_raw(slab).await.unwrap();
+		let object = manager
+			.encrypt_tiered_object_blob_with_table_stats(slab, &raw, &published(&descriptors))
+			.unwrap();
+		assert_eq!(
+			object_has_statistics(object.slab_format_version, object.stats_locator),
+			with_statistics,
+			"{what}"
+		);
+	}
 }
 
 #[tokio::test]

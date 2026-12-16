@@ -1048,8 +1048,10 @@ impl SlabManager {
 			return Ok(None);
 		}
 		let entries = recover_slab_entries_from_blob(blob, acknowledged)?;
-		let mut candidates: Option<Vec<TableSchemaDescriptor>> = None;
-		let mut saw_unmatched_row = false;
+		// ADR 0158 D1: every record is read, and the verdict is made after the last one.
+		let mut described = DescribedRows::new(&descriptors);
+		let mut saw_unknown_record = false;
+		let mut saw_tombstone = false;
 		let mut matched_rows = MatchedRows::default();
 		for recovered in crate::storage::core::recovered_frames(&entries) {
 			// Its row slices share this one decode's buffers. A frame that does not decode stays
@@ -1084,53 +1086,61 @@ impl SlabManager {
 								decoded,
 								location.record_row_index,
 							)?;
+						// ADR 0158 D2: a tombstone is a record of the table its stored id names.
+						if matches!(
+							crate::storage::multirow::storage_row_is_tombstone_at(
+								decoded,
+								location.record_row_index
+							),
+							Ok(true)
+						) {
+							if table_object_id.is_some_and(|table| {
+								descriptors
+									.iter()
+									.any(|descriptor| descriptor.table_object_id == table)
+							}) {
+								saw_tombstone = true;
+							} else {
+								saw_unknown_record = true;
+							}
+							continue;
+						}
 						match materialize_record_location_batch(decoded, location.record_row_index)
 						{
 							Ok(batch) if batch.num_rows() == 1 => (batch, table_object_id),
 							_ => {
-								saw_unmatched_row = true;
+								saw_unknown_record = true;
 								continue;
 							}
 						}
 					}
 					None => {
-						saw_unmatched_row = true;
+						saw_unknown_record = true;
 						continue;
 					}
 				};
-				let had_candidates = candidates.is_some();
-				let matching = match candidates.take() {
-					Some(existing) => existing,
-					None => descriptors.clone(),
-				}
-				.into_iter()
-				.filter_map(|descriptor| {
-					match descriptor_matches_tiered_row(
-						&descriptor,
-						tenant_id,
-						key_identity,
-						routing_locality,
-						stored_table_object_id,
-						&batch,
-					) {
-						Ok(true) => Some(descriptor),
-						Ok(false) | Err(_) => None,
-					}
-				})
-				.collect::<Vec<_>>();
-				if matching.is_empty() {
-					if had_candidates {
-						return Err(Error::new(
-							ErrorKind::InvalidData,
-							format!(
-								"ADR 039 typed-table slab {slab_id} contains a row outside the matched table descriptor; stats are mandatory for typed-table v2 slabs"
-							),
-						));
-					}
-					saw_unmatched_row = true;
+				let matched = described.admit(|descriptor| {
+					matches!(
+						descriptor_matches_tiered_row(
+							descriptor,
+							tenant_id,
+							key_identity,
+							routing_locality,
+							stored_table_object_id,
+							&batch,
+						),
+						Ok(true)
+					)
+				});
+				if !matched {
+					saw_unknown_record = true;
 					continue;
 				}
-				candidates = Some(matching);
+				if described.by_none() || saw_tombstone {
+					// The slab gets no block, so its rows are not kept for one.
+					matched_rows = MatchedRows::default();
+					continue;
+				}
 				if let Some(decoded) = decoded.as_ref() {
 					matched_rows.push(decoded, location.record_row_index.get() as usize, batch)?;
 				}
@@ -1143,25 +1153,24 @@ impl SlabManager {
 		#[cfg(test)]
 		TIER_STATS_CONCAT_INPUTS.with(|inputs| inputs.set(Some(row_batches.len())));
 
-		let Some(mut candidates) = candidates else {
+		let Some(common) = described.common else {
 			return Ok(None);
 		};
-		if saw_unmatched_row {
+		if saw_unknown_record {
 			return Err(Error::new(
 				ErrorKind::InvalidData,
 				format!(
-					"ADR 039 typed-table slab {slab_id} also contains rows that cannot be represented by the matched table descriptor; stats are mandatory for typed-table v2 slabs"
+					"ADR 039 typed-table slab {slab_id} also contains records of no published table descriptor; stats are mandatory for typed-table v2 slabs"
 				),
 			));
 		}
-		if candidates.len() != 1 {
-			return Err(Error::new(
-				ErrorKind::InvalidData,
-				format!(
-					"ADR 039 typed-table slab {slab_id} matches {} table descriptors; cannot choose a mandatory CSB descriptor",
-					candidates.len()
-				),
-			));
+		// ADR 0158 D1: a slab no single descriptor describes, or with a tombstone beside its
+		// rows, is tiered without statistics. A missing block is attributed to no table.
+		let &[descriptor] = common.as_slice() else {
+			return Ok(None);
+		};
+		if saw_tombstone {
+			return Ok(None);
 		}
 		if row_batches.is_empty() {
 			return Err(Error::new(
@@ -1171,7 +1180,6 @@ impl SlabManager {
 				),
 			));
 		}
-		let descriptor = candidates.remove(0);
 		let schema = row_batches[0].schema();
 		let batch = concat_batches(&schema, &row_batches).map_err(|err| {
 			Error::new(
@@ -1183,7 +1191,7 @@ impl SlabManager {
 			usize::try_from(self.config.max_slab_bytes).unwrap_or(usize::MAX),
 		);
 		let plaintext = build_column_stats_block_with_ciphertext_budget(
-			&descriptor,
+			descriptor,
 			&batch,
 			crate::storage::stats::COLUMN_STATS_DEFAULT_PREFIX_BYTES,
 			max_stats_ciphertext_bytes,
@@ -1211,6 +1219,57 @@ thread_local! {
 	// How many batches the last tier statistics build on this thread handed to its concat.
 	pub(super) static TIER_STATS_CONCAT_INPUTS: std::cell::Cell<Option<usize>> =
 		const { std::cell::Cell::new(None) };
+}
+
+/// ADR 0158 D1: the published descriptors that match every live row read so far.
+struct DescribedRows<'a> {
+	published: &'a [TableSchemaDescriptor],
+	/// `None` until a live row matches one, and empty once no single descriptor matches them
+	/// all.
+	common: Option<Vec<&'a TableSchemaDescriptor>>,
+	/// The descriptor the last row outside `common` matched, tried first for the next one.
+	last: usize,
+}
+
+impl<'a> DescribedRows<'a> {
+	fn new(published: &'a [TableSchemaDescriptor]) -> Self {
+		Self {
+			published,
+			common: None,
+			last: 0,
+		}
+	}
+
+	/// Reads one more live row. Whether any published descriptor matches it; a row that none
+	/// matches leaves `common` as it was.
+	fn admit(&mut self, matches: impl Fn(&TableSchemaDescriptor) -> bool) -> bool {
+		let published = self.published;
+		let Some(common) = &mut self.common else {
+			let first: Vec<_> = published.iter().filter(|at| matches(at)).collect();
+			let matched = !first.is_empty();
+			self.common = matched.then_some(first);
+			return matched;
+		};
+		let kept: Vec<_> = common.iter().copied().filter(|at| matches(at)).collect();
+		if !kept.is_empty() {
+			*common = kept;
+			return true;
+		}
+		let Some(at) = std::iter::once(self.last)
+			.chain(0..published.len())
+			.find(|at| published.get(*at).is_some_and(&matches))
+		else {
+			return false;
+		};
+		self.last = at;
+		common.clear();
+		true
+	}
+
+	/// Whether live rows matched, but no single descriptor matches them all.
+	fn by_none(&self) -> bool {
+		self.common.as_ref().is_some_and(Vec::is_empty)
+	}
 }
 
 /// The matched rows a tier statistics build keeps for its concat, in the order they matched.

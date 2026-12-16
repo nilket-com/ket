@@ -5627,6 +5627,73 @@ mod tests {
 		}
 	}
 
+	/// Wendelon ADR 0158: a slab of two tables' rows and a tombstone is offloaded without
+	/// statistics, and a rewrap to a new tenant key keeps its plaintext and every location.
+	#[tokio::test]
+	async fn a_mixed_slab_is_offloaded_and_rewrapped_without_statistics() {
+		use crate::storage::core::StorageEngine;
+		use crate::storage::mixed_slab_fixture::{
+			MIXED_A, MIXED_B, SlabRecord, append_records, mixed_table, object_has_statistics,
+			pointer_has_statistics,
+		};
+		let (_dirs, l2, crypto, manager, sm, _committer, sweeper) =
+			rewrite_fixture("mixed-rewrap").await;
+		let tables = [
+			mixed_table(MIXED_A, 1, false),
+			mixed_table(MIXED_B, 1, true),
+		];
+		let mut state = sm.state_snapshot().await;
+		for table in &tables {
+			state.table_schemas.upsert(tenant(), table.clone()).unwrap();
+		}
+		sm.seed_complete_snapshot_state_for_test(state).await;
+		let locations = append_records(
+			&manager,
+			tenant(),
+			&tables,
+			&[
+				SlabRecord::Row(0, 1),
+				SlabRecord::Row(1, 2),
+				SlabRecord::Tombstone(MIXED_A),
+			],
+		)
+		.await;
+		let mut frames = Vec::new();
+		for location in &locations {
+			frames.push(manager.read(*location).await.unwrap().to_vec());
+		}
+		let slab_id = manager.force_seal_active_for_test().await;
+		let raw = manager.read_sealed_raw(slab_id).await.unwrap();
+
+		let report = sweeper.sweep_once().await.unwrap();
+		assert_eq!((report.tiered, report.failed), (1, 0), "{report:?}");
+		let in_object = async |uri: &str| {
+			let blob = l2.get(uri).await.unwrap();
+			let footer = crypto.encrypted_footer_summary(&blob).unwrap().unwrap();
+			object_has_statistics(footer.slab_format_version, footer.stats_locator)
+		};
+		let first = manager.tier_pointer(slab_id).await.unwrap();
+		assert!(!pointer_has_statistics(&first) && !in_object(&first.l2_uri).await);
+
+		let rotation = crypto.prepare_rotation(tenant()).unwrap();
+		crypto.apply_rotation(&rotation).unwrap();
+		let report = sweeper.sweep_once().await.unwrap();
+		assert_eq!(
+			(report.rewrapped_tiered_deks, report.dek_rewrap_failures),
+			(1, 0),
+			"{report:?}"
+		);
+		let rewrapped = manager.tier_pointer(slab_id).await.unwrap();
+		assert_eq!(rewrapped.tenant_kek_id, Some(rotation.tenant_kek_id));
+		assert!(!pointer_has_statistics(&rewrapped) && !in_object(&rewrapped.l2_uri).await);
+		let blob = l2.get(&rewrapped.l2_uri).await.unwrap();
+		let object = manager.decode_tiered_object(&rewrapped, &blob).unwrap();
+		assert_eq!(object.bytes, raw, "the same plaintext");
+		for (location, frame) in locations.iter().zip(&frames) {
+			assert_eq!(&manager.read(*location).await.unwrap().to_vec(), frame);
+		}
+	}
+
 	/// ADR 0705 acceptance 7b: a base-0 plaintext first upload converted to
 	/// an encrypted object keeps base 0 and every location.
 	#[tokio::test]

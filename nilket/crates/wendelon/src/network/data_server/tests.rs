@@ -6476,6 +6476,209 @@ async fn pk_table_delete_supersedes_single_row_and_allows_resurrection() {
 	shutdown_lease_node(node).await;
 }
 
+/// Wendelon ADR 0158, on a node of Today's decision authority: a slab with a row beside a
+/// delete, and one with rows of two tables, leave local disk without statistics. Queries with a
+/// predicate and COUNT are then exact from the objects, and the delete still hides the row in an
+/// earlier one. The same after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn today_slabs_of_rows_and_a_delete_or_of_two_tables_offload_and_answer_exactly() {
+	use crate::storage::mixed_slab_fixture::pointer_has_statistics;
+	let dir = bootstrap_tempdir("today-mixed-slabs");
+	let objects = bootstrap_tempdir("today-mixed-slabs-l2");
+	let mut cfg = NodeBootstrapConfig::dev(54, dir.to_path_buf(), "127.0.0.1:0".into());
+	assert_eq!(
+		cfg.decision_mode,
+		crate::consensus::decision_mode::DecisionMode::Today
+	);
+	cfg.l2 = Some(crate::storage::ObjectStoreConfig::LocalFs {
+		root: objects.to_path_buf(),
+	});
+	cfg.tiering.scan_interval = Duration::from_millis(100);
+	cfg.tiering.op_driver_interval = Duration::from_millis(100);
+	let open = async || {
+		let node = WendelonNode::bootstrap_single_node(cfg.clone())
+			.await
+			.unwrap();
+		let by = tokio::time::Instant::now() + Duration::from_secs(10);
+		while node.raft.current_leader().await != Some(node.local_node.id)
+			|| node.slab.tier_authority_readiness_reason().is_some()
+		{
+			assert!(tokio::time::Instant::now() < by, "the node never served");
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		node.data_server
+			.refresh_leases_once(&node.ring, &*node.clock, 60_000)
+			.await;
+		node
+	};
+	let node = open().await;
+	let first = typed_table_descriptor();
+	let second = TableSchemaDescriptor::new(
+		TableObjectId::new([0x38; 16]),
+		first.schema_generation,
+		"analytics",
+		"others",
+		&typed_table_schema(),
+		first.row_identity_policy.clone(),
+		first.locality_policy.clone(),
+		first.evolution_policy,
+	)
+	.unwrap();
+	for (table, intent) in [(&first, 0x37), (&second, 0x38)] {
+		let envelope = SchemaUpdateEnvelope {
+			contract_version: COMPUTE_STORAGE_CONTRACT_VERSION,
+			origin: SchemaIntentOrigin::ComputeClient,
+			tenant_id: tenant(),
+			object: SchemaObjectRef {
+				kind: SchemaObjectKind::Table,
+				namespace: table.namespace.clone(),
+				name: table.table_name.clone(),
+			},
+			expected_generation: SchemaGeneration::ZERO,
+			requested_generation: SchemaGeneration::new(table.schema_generation),
+			intent_id: SchemaIntentId::new([intent; 16]),
+			mutation: SchemaMutationKind::Create,
+			payload: encode_table_schema_descriptor_v1(table).unwrap(),
+		};
+		node.raft
+			.client_write(WendelonRequest::SchemaUpdate(
+				encode_schema_update_envelope_v1(&envelope).unwrap(),
+			))
+			.await
+			.unwrap();
+	}
+	let write = async |table: &TableSchemaDescriptor, sequence: u64, rows: Vec<(i64, &str)>| {
+		let batch = typed_table_batch_with_names(rows);
+		let mut meta = typed_table_meta(table, batch.num_rows());
+		meta.parent_write_id.sequence_no = sequence;
+		let (response, _) = node
+			.data_server
+			.table_write(meta, batch.clone())
+			.await
+			.unwrap();
+		assert_eq!(response.write.status, WriteStatus::OK, "{response:?}");
+		let admission = validate_table_write_request_batch(
+			&meta,
+			&batch,
+			table,
+			WriterNodeId::from_node_id(node.local_node),
+			response.write.commit_hlc,
+		)
+		.unwrap();
+		(admission.key_identities[0], response.write.commit_hlc)
+	};
+	// Seals the active slab and waits until it is an object only; whether it has statistics.
+	let mut slabs = Vec::new();
+	let mut offload = async |what: &str| {
+		let slab = node.slab.force_seal_active_for_test().await;
+		slabs.push(slab);
+		let by = tokio::time::Instant::now() + Duration::from_secs(20);
+		loop {
+			if let Some(pointer) = node.slab.tier_pointer(slab).await
+				&& !node.slab.slab_file_exists_for_test(slab)
+			{
+				return pointer_has_statistics(&pointer);
+			}
+			assert!(tokio::time::Instant::now() < by, "{what}: never offloaded");
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	};
+
+	let (deleted, _) = write(&first, 540, vec![(1, "a"), (2, "b")]).await;
+	assert!(offload("rows of one table").await);
+
+	write(&first, 541, vec![(3, "c")]).await;
+	let mut delete_meta: TableDeleteRowsRequestMeta = bytemuck::Zeroable::zeroed();
+	delete_meta.parent_write_id = crate::schema::ClientWriteId {
+		client_uuid: [0x54; 16],
+		sequence_no: 1,
+		idempotency_ttl_ms: 30_000,
+		_pad: 0,
+	};
+	delete_meta.client_hlc = hlc(20, 0, 54);
+	delete_meta.expected_epoch = 1;
+	delete_meta.tenant_id = tenant();
+	delete_meta.table_object_id = first.table_object_id;
+	delete_meta.schema_generation = first.schema_generation;
+	delete_meta.row_count = 1;
+	delete_meta.durability = DurabilityLevel::QUORUM;
+	let (response, _) = node
+		.data_server
+		.table_delete(delete_meta, vec![deleted])
+		.await
+		.unwrap();
+	assert_eq!(response.write.status, WriteStatus::OK, "{response:?}");
+	assert_eq!(response.deleted_count, 1);
+	assert!(!offload("a row beside a delete").await);
+
+	write(&first, 542, vec![(4, "d")]).await;
+	let (_, latest) = write(&second, 543, vec![(1, "other"), (2, "b")]).await;
+	assert!(!offload("rows of two tables").await);
+
+	let answers_exactly = async |node: &WendelonNode, when: &str| {
+		for (table, predicate, expected) in [
+			(&first, None, 3),
+			(&first, Some(name_eq_program("b")), 1),
+			(&first, Some(name_eq_program("a")), 0),
+			(&second, None, 2),
+			(&second, Some(name_eq_program("b")), 1),
+		] {
+			let mut request = aggregate_count_request(table, 540 + u128::from(expected), latest);
+			request.predicate_program = predicate;
+			let counted = node
+				.data_server
+				.execute_aggregate_local(&request)
+				.await
+				.unwrap();
+			assert_eq!(counted.status, AggregateStatus::Success);
+			assert_eq!(
+				count_star_partial_value(&counted),
+				expected,
+				"{when}: {} {:?}",
+				table.table_name,
+				request.predicate_program
+			);
+		}
+		for (table, id, expected) in [
+			(&first, 1, None),
+			(&first, 2, Some("b")),
+			(&first, 3, Some("c")),
+			(&first, 4, Some("d")),
+			(&second, 1, Some("other")),
+		] {
+			let program = pk_eq_program(id);
+			let answer = node
+				.data_server
+				.prepare_table_query_execution_plan_with_migration(
+					&table_query_meta_for_test(table, latest, program.len()),
+					&program,
+					DecodedRuntimeFilter::Absent,
+				)
+				.await
+				.unwrap();
+			let names: Vec<_> = answer.batches.iter().flat_map(names_from_batch).collect();
+			assert_eq!(
+				names,
+				expected.into_iter().collect::<Vec<_>>(),
+				"{when}: {} {id}",
+				table.table_name
+			);
+		}
+	};
+	answers_exactly(&node, "offloaded").await;
+	shutdown_lease_node(node).await;
+	let node = open().await;
+	for slab in slabs {
+		assert!(node.slab.tier_pointer(slab).await.is_some(), "{slab:?}");
+		assert!(
+			!node.slab.sealed_slab_ids().await.contains(&slab),
+			"{slab:?}"
+		);
+	}
+	answers_exactly(&node, "reopened").await;
+	shutdown_lease_node(node).await;
+}
+
 #[tokio::test]
 async fn pk_delete_read_surfaces_track_tombstone_and_resurrection() {
 	let dir = bootstrap_tempdir("pk-delete-read-surfaces");

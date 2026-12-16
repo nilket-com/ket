@@ -15,9 +15,11 @@ use crate::node::parent_decisions_cluster_tests::mixed_generation_durability::{
 	Written, base_of, every_placement, now_ms, three_generations,
 };
 use crate::node::parent_decisions_cluster_tests::mixed_generation_reads::{
-	Row, create, expect_rows, field, row, rows_of, sorted, table, write,
+	Asked, Row, create, expect_answer, expect_rows, field, null, row, rows_of, sorted, table, write,
 };
+use crate::node::parent_decisions_cluster_tests::mixed_slab_offload::offload_everywhere;
 use crate::node::parent_decisions_cluster_tests::multi_row_delete::identity_of;
+use crate::node::parent_decisions_cluster_tests::offload::offload_cluster;
 use crate::node::parent_decisions_cluster_tests::schema_unservable::with_column;
 use crate::node::replacement_recovery::{CorrectionSide, INTERRUPT_CORRECTION};
 
@@ -154,6 +156,48 @@ async fn a_lost_store_recovers_a_column_placed_table_of_one_generation() {
 		stored: rows.clone(),
 		read: rows,
 	};
+	a_lost_store_is_rebuilt_and_serves(cluster, named, vec![written]).await;
+}
+
+/// One slab of rows of three generations is offloaded by every member, without statistics
+/// (wendelon ADR 0158). From the objects alone every member reads them exactly, also by a column
+/// the first generation lacks, and the survivors rebuild a lost store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_lost_store_recovers_rows_of_every_generation_offloaded_in_one_object() {
+	let (cluster, _, named, _root) = offload_cluster("mixed-generations").await;
+	let written = three_generations(&cluster, table("tiered", 0x73), false, false).await;
+	for node in NODES {
+		assert!(
+			cluster.node(node).slab.sealed_slab_ids().await.is_empty(),
+			"premise: {node} holds every row in one active slab"
+		);
+	}
+	let offloaded = offload_everywhere(&cluster, "rows of three generations").await;
+	for (node, slab, statistics) in offloaded {
+		assert!(!statistics, "{node} {slab:?}");
+		assert!(
+			!cluster
+				.node(node)
+				.slab
+				.sealed_slab_ids()
+				.await
+				.contains(&slab),
+			"premise: {node} reads {slab:?} from its object"
+		);
+	}
+	let latest = written.latest();
+	for is_null in [true, false] {
+		let expected: Vec<Row> = written
+			.read
+			.iter()
+			.filter(|row| row[2].is_none() == is_null)
+			.cloned()
+			.collect();
+		assert_eq!(expected.len(), if is_null { 24 } else { 12 });
+		let asked = Asked::of(null(latest, "note", is_null));
+		let what = format!("note is null: {is_null}");
+		expect_answer(&cluster, latest, &asked, &expected, &what).await;
+	}
 	a_lost_store_is_rebuilt_and_serves(cluster, named, vec![written]).await;
 }
 

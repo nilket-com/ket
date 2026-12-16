@@ -238,7 +238,7 @@ async fn an_eventual_poll_ends_at_its_deadline_and_accepts_nothing_after_it() {
 }
 
 /// A ready cluster whose three nodes tier to one shared object store.
-async fn offload_cluster(
+pub(super) async fn offload_cluster(
 	tag: &str,
 ) -> (
 	Cluster,

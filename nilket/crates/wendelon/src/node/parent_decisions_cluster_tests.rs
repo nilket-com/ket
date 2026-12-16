@@ -7627,6 +7627,8 @@ mod write_attempt_trace;
 #[path = "parent_decisions_cluster_tests/write_stall_trace_tests.rs"]
 mod write_stall_trace;
 
+#[path = "parent_decisions_cluster_tests/mixed_slab_offload.rs"]
+mod mixed_slab_offload;
 #[path = "parent_decisions_cluster_tests/offload.rs"]
 mod offload;
 

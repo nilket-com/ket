@@ -17,6 +17,8 @@ pub mod lsm_worker;
 pub(crate) mod maintenance_policy;
 pub mod manager;
 pub mod manifest;
+#[cfg(test)]
+pub(crate) mod mixed_slab_fixture;
 pub mod multirow;
 pub(crate) mod mutation_drain;
 pub mod mutation_visibility;
