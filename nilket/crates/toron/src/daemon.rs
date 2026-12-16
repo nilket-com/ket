@@ -13,6 +13,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde_bytes::ByteBuf;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
@@ -311,23 +312,17 @@ impl ToronDaemon {
 		let connection_tasks = Arc::new(Mutex::new(JoinSet::new()));
 		let mut shutdown_txs = Vec::new();
 		let mut listener_tasks = Vec::new();
-		let (evidence_refresh_shutdown_tx, mut evidence_refresh_shutdown_rx) = oneshot::channel();
+		let (evidence_refresh_shutdown_tx, evidence_refresh_shutdown_rx) = oneshot::channel();
 		shutdown_txs.push(evidence_refresh_shutdown_tx);
-		let refresh_runtime_evidence = Arc::clone(&runtime_evidence);
+		let evidence = Arc::clone(&runtime_evidence);
 		listener_tasks.push(tokio::spawn(async move {
-			let mut refresh_interval = interval(OPTIMIZER_EVIDENCE_REFRESH_INTERVAL);
-			refresh_interval.tick().await;
-			loop {
-				tokio::select! {
-					_ = &mut evidence_refresh_shutdown_rx => break,
-					_ = refresh_interval.tick() => {
-						refresh_runtime_evidence.flush_decision_deltas().await;
-						refresh_runtime_evidence.flush_probe_linearity_deltas().await;
-						refresh_runtime_evidence.flush_window_deltas().await;
-						let _ = refresh_runtime_evidence.refresh_durable_cache().await;
-					}
-				}
-			}
+			run_evidence_refresh(evidence_refresh_shutdown_rx, || async {
+				evidence.flush_decision_deltas().await;
+				evidence.flush_probe_linearity_deltas().await;
+				evidence.flush_window_deltas().await;
+				let _ = evidence.refresh_durable_cache().await;
+			})
+			.await;
 		}));
 		let sql_connection_limiter = config.sql.as_ref().map(|sql| {
 			SqlConnectionLimiter::new(
@@ -519,35 +514,14 @@ impl ToronDaemon {
 		self.readiness
 			.set_degraded_reason(Some("draining".to_string()))
 			.await;
-		for tx in self.shutdown_txs.drain(..) {
-			let _ = tx.send(());
-		}
-		for task in self.listener_tasks {
-			task.await.map_err(ToronDaemonError::ListenerTask)?;
-		}
-
-		let drain = async {
-			let mut tasks = self.connection_tasks.lock().await;
-			while let Some(result) = tasks.join_next().await {
-				result.map_err(ToronDaemonError::ConnectionTask)?;
-			}
-			Ok(())
-		};
-
-		let drain_result = match timeout(self.drain_timeout, drain).await {
-			Ok(result) => result,
-			Err(_) => {
-				let mut tasks = self.connection_tasks.lock().await;
-				tasks.abort_all();
-				while let Some(result) = tasks.join_next().await {
-					let _ = result;
-				}
-				Err(ToronDaemonError::DrainTimeoutExceeded)
-			}
-		};
-		if drain_result.is_ok()
-			&& let Some(telemetry) = self.telemetry.take()
-		{
+		shutdown_tasks(
+			self.shutdown_txs,
+			self.listener_tasks,
+			&self.connection_tasks,
+			self.drain_timeout,
+		)
+		.await?;
+		if let Some(telemetry) = self.telemetry.take() {
 			let export_timeout = telemetry.export_timeout();
 			match timeout(export_timeout, telemetry.shutdown()).await {
 				Ok(Ok(())) => {}
@@ -555,8 +529,79 @@ impl ToronDaemon {
 				Err(_) => eprintln!("toron: telemetry shutdown timed out"),
 			}
 		}
-		drain_result
+		Ok(())
 	}
+}
+
+async fn run_evidence_refresh<F: Future<Output = ()>>(
+	mut shutdown: oneshot::Receiver<()>,
+	mut refresh: impl FnMut() -> F,
+) {
+	let mut refresh_interval = interval(OPTIMIZER_EVIDENCE_REFRESH_INTERVAL);
+	refresh_interval.tick().await;
+	loop {
+		// Keep shutdown selectable during the counter RPCs as well as between ticks.
+		tokio::select! {
+			biased;
+			_ = &mut shutdown => break,
+			_ = async {
+				refresh_interval.tick().await;
+				refresh().await;
+			} => {}
+		}
+	}
+}
+
+#[derive(Debug)]
+enum DrainError {
+	Listener(JoinError),
+	Connection(JoinError),
+	Timeout,
+}
+
+impl From<DrainError> for ToronDaemonError {
+	fn from(error: DrainError) -> Self {
+		match error {
+			DrainError::Listener(e) => Self::ListenerTask(e),
+			DrainError::Connection(e) => Self::ConnectionTask(e),
+			DrainError::Timeout => Self::DrainTimeoutExceeded,
+		}
+	}
+}
+
+async fn shutdown_tasks(
+	shutdown_txs: Vec<oneshot::Sender<()>>,
+	listener_tasks: Vec<JoinHandle<()>>,
+	connection_tasks: &Mutex<JoinSet<()>>,
+	drain_timeout: Duration,
+) -> Result<(), DrainError> {
+	for tx in shutdown_txs {
+		let _ = tx.send(());
+	}
+	// The timeout borrows the handles. A slow listener cannot hide a sibling's panic.
+	let mut listeners: FuturesUnordered<_> = listener_tasks.into_iter().collect();
+	let drain = async {
+		while let Some(result) = listeners.next().await {
+			result.map_err(DrainError::Listener)?;
+		}
+		let mut tasks = connection_tasks.lock().await;
+		while let Some(result) = tasks.join_next().await {
+			result.map_err(DrainError::Connection)?;
+		}
+		Ok(())
+	};
+	let result = timeout(drain_timeout, drain)
+		.await
+		.unwrap_or(Err(DrainError::Timeout));
+	if result.is_err() {
+		// A listener can still add a connection until its cancellation completes.
+		for listener in listeners.iter() {
+			listener.abort();
+		}
+		while listeners.next().await.is_some() {}
+		connection_tasks.lock().await.shutdown().await;
+	}
+	result
 }
 
 pub fn run_start(config_path: PathBuf) -> ExitCode {
@@ -2878,6 +2923,127 @@ mod tests {
 	use arrow::array::Array;
 	use arrow::record_batch::RecordBatch;
 	use tokio::task::JoinSet;
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_interrupts_an_in_flight_evidence_refresh() {
+		let (stop, shutdown) = oneshot::channel();
+		let entered = Arc::new(tokio::sync::Notify::new());
+		let started = Arc::clone(&entered);
+		let refresh = tokio::spawn(async move {
+			run_evidence_refresh(shutdown, || {
+				started.notify_one();
+				std::future::pending()
+			})
+			.await;
+		});
+		let handle = refresh.abort_handle();
+		timeout(OPTIMIZER_EVIDENCE_REFRESH_INTERVAL * 2, entered.notified())
+			.await
+			.expect("refresh did not start");
+		let connections = Mutex::new(JoinSet::new());
+		shutdown_tasks(
+			vec![stop],
+			vec![refresh],
+			&connections,
+			Duration::from_secs(1),
+		)
+		.await
+		.expect("in-flight refresh should stop without exhausting the drain");
+		assert!(handle.is_finished());
+	}
+
+	async fn check_listener_cleanup(panic: bool) {
+		let connections = Arc::new(Mutex::new(JoinSet::new()));
+		let (admit, accepted) = oneshot::channel();
+		let incoming = Arc::clone(&connections);
+		let held = tokio::spawn(async move {
+			if accepted.await.is_ok() {
+				incoming.lock().await.spawn(std::future::pending());
+			}
+		});
+		let listener = held.abort_handle();
+		let mut listeners = vec![held];
+		if panic {
+			listeners.push(tokio::spawn(async { panic!("listener failed") }));
+		}
+
+		// Observe the listener at the moment the connection is dropped.
+		struct Connection {
+			listener: tokio::task::AbortHandle,
+			ended_first: tokio::sync::mpsc::UnboundedSender<bool>,
+		}
+		impl Drop for Connection {
+			fn drop(&mut self) {
+				let _ = self.ended_first.send(self.listener.is_finished());
+			}
+		}
+		let (ended_first, mut observed) = tokio::sync::mpsc::unbounded_channel();
+		let guard = Connection {
+			listener: listener.clone(),
+			ended_first,
+		};
+		let connection = connections.lock().await.spawn(async move {
+			let _guard = guard;
+			std::future::pending::<()>().await;
+		});
+		let result = timeout(
+			Duration::from_secs(2),
+			shutdown_tasks(vec![], listeners, &connections, Duration::from_secs(1)),
+		)
+		.await
+		.expect("listener outlived the drain bound");
+		if panic {
+			assert!(matches!(result, Err(DrainError::Listener(e)) if e.is_panic()));
+		} else {
+			assert!(matches!(result, Err(DrainError::Timeout)));
+		}
+		assert!(listener.is_finished());
+		assert!(admit.send(()).is_err(), "listener still admits connections");
+		assert!(connection.is_finished());
+		assert_eq!(observed.try_recv(), Ok(true), "connection ended first");
+		assert!(connections.lock().await.is_empty());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_timeout_stops_admission_before_connections() {
+		check_listener_cleanup(false).await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_listener_panic_still_collects_other_tasks() {
+		check_listener_cleanup(true).await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_connection_panic_still_collects_other_connections() {
+		let connections = Mutex::new(JoinSet::new());
+		let held = connections.lock().await.spawn(std::future::pending());
+		connections
+			.lock()
+			.await
+			.spawn(async { panic!("connection failed") });
+		let result = shutdown_tasks(vec![], vec![], &connections, Duration::from_secs(1)).await;
+		assert!(matches!(result, Err(DrainError::Connection(e)) if e.is_panic()));
+		assert!(held.is_finished());
+		assert!(connections.lock().await.is_empty());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_listener_and_connection_share_one_deadline() {
+		let connections = Arc::new(Mutex::new(JoinSet::new()));
+		let incoming = Arc::clone(&connections);
+		let delay = Duration::from_secs(2);
+		let listener = tokio::spawn(async move {
+			tokio::time::sleep(delay).await;
+			incoming.lock().await.spawn(tokio::time::sleep(delay));
+		});
+		let start = tokio::time::Instant::now();
+		let bound = Duration::from_secs(3);
+		let result = shutdown_tasks(vec![], vec![listener], &connections, bound).await;
+		assert!(start.elapsed() >= bound);
+		assert!(matches!(result, Err(DrainError::Timeout)));
+		assert!(connections.lock().await.is_empty());
+	}
 
 	fn retention_config() -> ToronBootstrapConfig {
 		ToronBootstrapConfig {

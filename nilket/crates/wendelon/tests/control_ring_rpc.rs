@@ -28,8 +28,8 @@ use wendelon::network::{
 use wendelon::node::{LEASE_TTL_MS, NodeBootstrapConfig, WendelonNode};
 use wendelon::schema::{
 	AcquireLeaseRequestMeta, AcquireLeaseResponseMeta, HybridTimestamp, LeaseDescriptor,
-	LeaseStatus, MsgType, NodeId, ReleaseLeaseRequestMeta, ReleaseLeaseResponseMeta, TenantId,
-	TransferToken,
+	LeaseStatus, MsgType, NodeId, ReleaseLeaseRequestMeta, ReleaseLeaseResponseMeta,
+	TableDescriptorListRequestMeta, TableDescriptorListResponseMeta, TenantId, TransferToken,
 };
 
 fn actor(role: ActorRole, tenant_id: Option<&str>) -> ActorIdentity {
@@ -877,6 +877,67 @@ async fn advance_epoch_req_routes_to_control_handler() {
 			.await
 			.migrations
 			.is_empty()
+	);
+
+	support::abort_node(&node);
+}
+
+/// ADR 0159: the client asks the leader that STATUS names, whatever its roles, because of this.
+/// An epoch advance takes the Control role from the leader; it goes on leading, STATUS names it
+/// with the roles that it has left, and it answers catalog reads.
+#[tokio::test]
+async fn a_leader_without_the_control_role_still_leads_and_serves_the_catalog() {
+	let (_node_dir, node) = support::bootstrap_node("leader-without-control", 1).await;
+	support::wait_for_local_leader(&node).await;
+	let service: Arc<dyn HrftService> = node.router.clone();
+	let (factory, pool) = support::loopback_factory(node.local_node, service);
+	let data = NodeRoleSet::empty().with(NodeRole::Data).as_u8();
+	let (address, tiers) = {
+		let visible = node.epoch_tx.borrow();
+		let local = &visible.peers[&node.local_node];
+		(local.address.clone(), local.tiers.as_u8())
+	};
+	let id = node.local_node.id;
+	let batch = support::epoch_config_batch(&[(id, &address, tiers, data)], &[id], &[]);
+	let arrow = support::encode_batch(&batch).unwrap();
+	let call = async |msg_type, meta: &[u8], arrow: Option<&[u8]>| {
+		support::call_frame(
+			&factory,
+			&pool,
+			node.local_node,
+			msg_type,
+			meta,
+			arrow,
+			None,
+		)
+		.await
+		.unwrap()
+	};
+
+	let advanced = call(MsgType::EPOCH_ADV_REQ, &[], Some(&arrow)).await;
+	let advanced: AdvanceEpochResponseWire = wire::decode(&advanced.meta).unwrap();
+	assert!(advanced.accepted, "{advanced:?}");
+
+	let status = call(MsgType::STATUS_REQ, &[], None).await;
+	let status: ClusterStatusWire = wire::decode(&status.meta).unwrap();
+	assert_eq!((status.epoch, status.leader), (2, Some(id)));
+	assert_eq!(status.peers[0].role_bits, data);
+
+	let request = TableDescriptorListRequestMeta {
+		tenant_id: TenantId::new(1),
+	};
+	let listed = call(
+		MsgType::TABLE_DESCRIPTOR_LIST_REQ,
+		bytemuck::bytes_of(&request),
+		None,
+	)
+	.await;
+	let listed: &TableDescriptorListResponseMeta = bytemuck::from_bytes(
+		&listed.meta[..std::mem::size_of::<TableDescriptorListResponseMeta>()],
+	);
+	assert_eq!(
+		(listed.accepted, listed.reason_code),
+		(1, CONTROL_REASON_GRANTED)
 	);
 
 	support::abort_node(&node);

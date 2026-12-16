@@ -179,6 +179,12 @@ pub trait TopologySource: Send + Sync {
 	) -> (std::io::Result<ClusterStatusWire>, Vec<NodeId>) {
 		(self.fetch_from_candidates(candidates).await, Vec::new())
 	}
+
+	/// ADR 0159: how many peers of its own this source asks beside the candidates it is
+	/// given. A caller that bounds a whole fetch allows time for them.
+	fn own_peers(&self) -> usize {
+		0
+	}
 }
 
 // ============================================================
@@ -221,6 +227,51 @@ impl TopologySource for StaticTopologySource {
 //  CONTROL RING SOURCE (PRODUCTION)
 // ============================================================
 
+/// One Control Ring `STATUS_REQ` to `target` and its decoded answer. It is asked of that node
+/// alone and has no bound of its own.
+pub(super) async fn request_status(
+	factory: &TransportProviderFactory,
+	pool: &Arc<BufPool>,
+	target: NodeId,
+) -> std::io::Result<ClusterStatusWire> {
+	let conn = factory.get_connection(target).await?;
+	let mut stream = conn.open_bi().await?;
+
+	let header = FrameHeader {
+		magic: HRFT_MAGIC,
+		version: 1,
+		msg_type: MsgType::STATUS_REQ.0,
+		flags: 0,
+		stream_id: 0,
+		meta_len: 0,
+		arrow_len: 0,
+		trailing_len: 0,
+	};
+	write_frame(&mut *stream, &header, &[], None, None).await?;
+	stream
+		.finish()
+		.await
+		.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
+
+	let resp = read_frame(&mut *stream, pool).await?;
+	if resp.header.msg_type != MsgType::STATUS_RESP.0 {
+		return Err(Error::new(
+			ErrorKind::InvalidData,
+			format!(
+				"expected STATUS_RESP, got msg_type=0x{:02x}",
+				resp.header.msg_type
+			),
+		));
+	}
+	if resp.arrow_payload.is_some() {
+		return Err(Error::new(
+			ErrorKind::InvalidData,
+			"STATUS_RESP must not carry an Arrow payload",
+		));
+	}
+	wire::decode::<ClusterStatusWire>(&resp.meta)
+}
+
 /// Fetches topology by dialing a bootstrap peer and running a
 /// Control Ring `STATUS_REQ` RPC over HRFT.
 ///
@@ -251,45 +302,6 @@ impl ControlRingTopologySource {
 		}
 	}
 
-	async fn fetch_from(&self, target: NodeId) -> std::io::Result<ClusterStatusWire> {
-		let conn = self.factory.get_connection(target).await?;
-		let mut stream = conn.open_bi().await?;
-
-		let header = FrameHeader {
-			magic: HRFT_MAGIC,
-			version: 1,
-			msg_type: MsgType::STATUS_REQ.0,
-			flags: 0,
-			stream_id: 0,
-			meta_len: 0,
-			arrow_len: 0,
-			trailing_len: 0,
-		};
-		write_frame(&mut *stream, &header, &[], None, None).await?;
-		stream
-			.finish()
-			.await
-			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-
-		let resp = read_frame(&mut *stream, &self.pool).await?;
-		if resp.header.msg_type != MsgType::STATUS_RESP.0 {
-			return Err(Error::new(
-				ErrorKind::InvalidData,
-				format!(
-					"expected STATUS_RESP, got msg_type=0x{:02x}",
-					resp.header.msg_type
-				),
-			));
-		}
-		if resp.arrow_payload.is_some() {
-			return Err(Error::new(
-				ErrorKind::InvalidData,
-				"STATUS_RESP must not carry an Arrow payload",
-			));
-		}
-		wire::decode::<ClusterStatusWire>(&resp.meta)
-	}
-
 	fn candidate_order(&self, preferred: &[NodeId]) -> Vec<NodeId> {
 		let mut ordered = Vec::with_capacity(preferred.len() + self.bootstrap.len());
 		for node in preferred.iter().chain(self.bootstrap.iter()) {
@@ -310,13 +322,17 @@ impl TopologySource for ControlRingTopologySource {
 		self.fetch_from_candidates(&[]).await
 	}
 
+	fn own_peers(&self) -> usize {
+		self.bootstrap.len()
+	}
+
 	async fn fetch_from_candidates(
 		&self,
 		candidates: &[NodeId],
 	) -> std::io::Result<ClusterStatusWire> {
 		let mut last_err: Option<Error> = None;
 		for peer in self.candidate_order(candidates) {
-			match self.fetch_from(peer).await {
+			match request_status(&self.factory, &self.pool, peer).await {
 				Ok(snapshot) => return Ok(snapshot),
 				Err(e) => last_err = Some(e),
 			}
@@ -344,10 +360,23 @@ impl TopologySource for ControlRingTopologySource {
 			.candidate_order(candidates)
 			.into_iter()
 			.filter(|peer| !excluded.iter().any(|node| node.id == peer.id));
+		let addressed = self.factory.membership_snapshot();
 		for peer in permitted {
+			// This source may know fewer addresses than its caller. A peer that it cannot ask
+			// is not one that did not answer.
+			if !addressed.peers.contains_key(&peer) {
+				last_err.get_or_insert_with(|| {
+					Error::new(
+						ErrorKind::NotFound,
+						format!("no address of node {} for a topology refresh", peer.id),
+					)
+				});
+				continue;
+			}
 			let limit = match deadline {
 				Some(deadline) => {
-					let left = deadline.saturating_duration_since(std::time::Instant::now());
+					let now = tokio::time::Instant::now().into_std();
+					let left = deadline.saturating_duration_since(now);
 					if left.is_zero() {
 						last_err = Some(Error::new(
 							ErrorKind::TimedOut,
@@ -359,7 +388,8 @@ impl TopologySource for ControlRingTopologySource {
 				}
 				None => per_candidate,
 			};
-			match tokio::time::timeout(limit, self.fetch_from(peer)).await {
+			match tokio::time::timeout(limit, request_status(&self.factory, &self.pool, peer)).await
+			{
 				Ok(Ok(snapshot)) => return (Ok(snapshot), unanswered),
 				Ok(Err(error)) => {
 					unanswered.push(peer);

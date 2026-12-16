@@ -5608,14 +5608,11 @@ impl WendelonControlServer {
 	}
 
 	async fn cluster_status_leases(&self) -> Vec<LeaseDescriptor> {
+		// ADR 0159: every quiet read asks for this, so only the leases are copied.
 		let mut leases: Vec<LeaseDescriptor> = self
 			.state_machine
-			.state_snapshot()
-			.await
-			.leases
-			.values()
-			.copied()
-			.collect();
+			.read_state(|state| state.leases.values().copied().collect())
+			.await;
 		leases.sort_by_key(|lease| (lease.range_start, lease.range_end, lease.holder.id));
 		leases
 	}

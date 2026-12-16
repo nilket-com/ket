@@ -48,6 +48,14 @@
     "withdraw_noop": true
   },
   {
+    "file": "crates/wendelon/src/client/read_route/tests.rs",
+    "implementation": "RefusingProvider",
+    "retains_publication": false,
+    "withdrawal": "test-only wrapper: withdrawal delegates to the simulated provider; nothing is published through it",
+    "overrides_publish": false,
+    "withdraw_noop": false
+  },
+  {
     "file": "crates/wendelon/src/consensus/raft_network.rs",
     "implementation": "Scripted",
     "retains_publication": false,

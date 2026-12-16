@@ -65,30 +65,49 @@ pub fn hex32(bytes: [u8; 32]) -> String {
 	})
 }
 
+/// A port from `pick` that this process has not handed out before. Each is released before its
+/// daemon binds it, so the kernel may offer it again for the next one.
+fn never_twice(pick: impl Fn() -> u16) -> u16 {
+	static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+		std::sync::Mutex::new(std::collections::BTreeSet::new());
+	loop {
+		let port = pick();
+		if HANDED_OUT.lock().unwrap().insert(port) {
+			return port;
+		}
+	}
+}
+
 /// Reserves one loopback port unused on both UDP and TCP (Wendelon QUIC + TCP-TLS listeners
 /// share the node's advertised port). Released immediately before daemon spawn.
 pub fn reserve_shared_port() -> u16 {
-	let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve UDP loopback port");
-	let port = udp.local_addr().unwrap().port();
-	std::net::TcpListener::bind(("127.0.0.1", port))
-		.unwrap_or_else(|error| panic!("TCP port {port} unavailable beside UDP port: {error}"));
-	port
+	never_twice(|| {
+		let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve UDP loopback port");
+		let port = udp.local_addr().unwrap().port();
+		std::net::TcpListener::bind(("127.0.0.1", port))
+			.unwrap_or_else(|error| panic!("TCP port {port} unavailable beside UDP port: {error}"));
+		port
+	})
 }
 
 pub fn reserve_tcp_port() -> u16 {
-	std::net::TcpListener::bind("127.0.0.1:0")
-		.expect("reserve TCP loopback port")
-		.local_addr()
-		.unwrap()
-		.port()
+	never_twice(|| {
+		std::net::TcpListener::bind("127.0.0.1:0")
+			.expect("reserve TCP loopback port")
+			.local_addr()
+			.unwrap()
+			.port()
+	})
 }
 
 pub fn reserve_udp_port() -> u16 {
-	std::net::UdpSocket::bind("127.0.0.1:0")
-		.expect("reserve UDP loopback port")
-		.local_addr()
-		.unwrap()
-		.port()
+	never_twice(|| {
+		std::net::UdpSocket::bind("127.0.0.1:0")
+			.expect("reserve UDP loopback port")
+			.local_addr()
+			.unwrap()
+			.port()
+	})
 }
 
 #[derive(Clone)]

@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use wendelon::client::{
-	ClusterPeerWire, ClusterStatusWire, TopologySource, WendelonClient, WendelonClientConfig,
-	WriteRequest,
+	ClusterPeerWire, ClusterStatusWire, CounterReadRequest, TopologySource, WendelonClient,
+	WendelonClientConfig, WriteRequest,
 };
 #[cfg(feature = "test-support")]
 use wendelon::consensus::WendelonRequest;
@@ -45,8 +45,9 @@ use wendelon::node::{
 	ClusterBootstrapConfig, NodeBootstrapConfig, SeedNodeConfig, TransportTlsConfig, WendelonNode,
 };
 use wendelon::schema::{
-	ClientWriteId, DurabilityLevel, FrameHeader, HybridTimestamp, Identity, Locality, MsgType,
-	NodeId, TenantId, WriteRequestMeta, WriteResponseMeta, WriteStatus, write_payload_schema,
+	ClientWriteId, CounterReadRequestMeta, CounterReadResponseMeta, DurabilityLevel, FrameHeader,
+	HybridTimestamp, Identity, Locality, MsgType, NodeId, ReadStatus, TenantId, WriteRequestMeta,
+	WriteResponseMeta, WriteStatus, write_payload_schema,
 };
 #[cfg(feature = "test-support")]
 use wendelon::schema::{
@@ -865,6 +866,146 @@ async fn listener_overload_sheds_excess_handshakes_while_retry_redirect_succeeds
 	client_endpoint.wait_idle().await;
 	node1_endpoint.wait_idle().await;
 	node2_endpoint.wait_idle().await;
+}
+
+/// Answers each counter read with its node's ID after `answers_after`.
+struct SlowCounters {
+	id: u32,
+	answers_after: std::time::Duration,
+	reads: AtomicUsize,
+	others: AtomicUsize,
+}
+
+#[async_trait]
+impl HrftService for SlowCounters {
+	async fn handle_frame(
+		&self,
+		_context: RequestContext,
+		frame: HrftFrame,
+	) -> std::io::Result<Option<HrftFrame>> {
+		if MsgType(frame.header.msg_type) != MsgType::COUNTER_READ_REQ {
+			self.others.fetch_add(1, Ordering::SeqCst);
+			return Err(ErrorKind::Unsupported.into());
+		}
+		self.reads.fetch_add(1, Ordering::SeqCst);
+		tokio::time::sleep(self.answers_after).await;
+		let mut meta: CounterReadResponseMeta = bytemuck::Zeroable::zeroed();
+		meta.status = ReadStatus::OK;
+		meta.value = u64::from(self.id);
+		Ok(Some(HrftFrame {
+			header: FrameHeader {
+				magic: HRFT_MAGIC,
+				version: 1,
+				msg_type: MsgType::COUNTER_READ_RESP.0,
+				flags: 0,
+				stream_id: frame.header.stream_id,
+				meta_len: std::mem::size_of::<CounterReadResponseMeta>() as u32,
+				arrow_len: 0,
+				trailing_len: 0,
+			},
+			meta: PooledBuf::orphan(bytemuck::bytes_of(&meta).to_vec()),
+			arrow_payload: None,
+			trailing: None,
+		}))
+	}
+}
+
+/// ADR 0159, decision 1: slow reads can hold every stream that a node allows one connection. It
+/// then refuses the STATUS that asks whether it is alive. The refusal comes from a live node, so
+/// the reads stay there and are answered.
+#[tokio::test]
+async fn a_node_that_refuses_the_status_for_want_of_a_stream_is_not_left() {
+	let root = fresh_dir("busy-node-is-alive");
+	let pki = tls_pki::write_test_pki(&root.join("pki"));
+	let load = |cert, key| TlsMaterial::load(cert, key, &pki.ca_cert).unwrap();
+	let material = [
+		load(&pki.server_cert, &pki.server_key),
+		load(&pki.data_client_cert, &pki.data_client_key),
+	];
+	let bind = |material| endpoint_from_tls(material, "127.0.0.1:0".parse().unwrap()).unwrap();
+	let client_endpoint = bind(&material[0]);
+	let endpoints = [bind(&material[0]), bind(&material[1])];
+	let addresses = [0, 1].map(|at| endpoints[at].local_addr().unwrap().to_string());
+	const STREAMS: usize = 2;
+	let nodes = [(1, 2_500), (2, 0)].map(|(id, millis)| {
+		Arc::new(SlowCounters {
+			id,
+			answers_after: std::time::Duration::from_millis(millis),
+			reads: AtomicUsize::new(0),
+			others: AtomicUsize::new(0),
+		})
+	});
+	let lifecycle = ServerLifecycle::new();
+	let servers = [0, 1].map(|at| {
+		tokio::spawn(serve_with_admission(
+			endpoints[at].clone(),
+			nodes[at].clone(),
+			BufPool::new(8, 1024),
+			lifecycle.clone(),
+			ServerAdmissionConfig {
+				max_inbound_streams_per_connection: STREAMS,
+				..ServerAdmissionConfig::default()
+			},
+			tls_pki::CLUSTER_DOMAIN,
+			None,
+			None,
+		))
+	});
+
+	let members = snapshot(1, Some(1), 2, &[(1, &addresses[0]), (2, &addresses[1])]);
+	let mut providers: HashMap<TransportTier, Arc<dyn TransportProvider>> = HashMap::new();
+	providers.insert(
+		TransportTier::QuicIoUring,
+		Arc::new(QuicTransportProvider::with_cluster_domain(
+			Arc::new(client_endpoint.clone()),
+			canonical_server_name_resolver(tls_pki::CLUSTER_DOMAIN),
+			tls_pki::CLUSTER_DOMAIN,
+		)),
+	);
+	let client = WendelonClient::new(WendelonClientConfig {
+		local_tiers: TransportTierSet::empty().with(TransportTier::QuicIoUring),
+		providers,
+		bootstrap: members.clone(),
+		topology: Arc::new(CountingTopologySource::new(members.clone())),
+		pool_max_retained: 64,
+		pool_max_cap_bytes: 1024 * 1024,
+	});
+	let ring = RingRouter::new(RingState::build(&members.to_membership(), 2));
+	let key_identity = (0..1_000u32)
+		.map(|key| Identity::blake3_tenant(tenant(), &key.to_le_bytes()))
+		.find(|key| ring.replicas_for_locality(Locality::from(*key)).first() == Some(&node(1)))
+		.expect("a key that node 1 is asked for first");
+
+	let mut reads = tokio::task::JoinSet::new();
+	for _ in 0..STREAMS {
+		let client = client.clone();
+		reads.spawn(async move {
+			let mut meta: CounterReadRequestMeta = bytemuck::Zeroable::zeroed();
+			meta.expected_epoch = 1;
+			meta.key_identity = key_identity;
+			client.counter_read(CounterReadRequest { meta }).await
+		});
+	}
+	let mut values = Vec::new();
+	while let Some(read) = reads.join_next().await {
+		values.push(read.unwrap().unwrap().response.value);
+	}
+	let seen = [0, 1].map(|at| nodes[at].reads.load(Ordering::SeqCst));
+	assert_eq!((values, seen), (vec![1; STREAMS], [STREAMS, 0]));
+	assert_eq!(
+		nodes[0].others.load(Ordering::SeqCst),
+		0,
+		"premise: node 1 had no stream left for a STATUS"
+	);
+
+	client_endpoint.close(0u32.into(), b"done");
+	lifecycle.begin_drain();
+	for endpoint in &endpoints {
+		endpoint.close(0u32.into(), b"done");
+	}
+	for server in servers {
+		server.await.unwrap().unwrap();
+	}
 }
 
 #[tokio::test]

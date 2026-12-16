@@ -2166,6 +2166,64 @@ pub(crate) mod tests {
 		assert!(snapshot.recent_decisions.is_empty());
 	}
 
+	/// Every counter that this store has reads as `value`.
+	struct OneValue {
+		value: std::sync::atomic::AtomicU64,
+	}
+
+	#[async_trait::async_trait]
+	impl EvidenceStore for OneValue {
+		async fn counter_fetch_add(&self, _: &[u8], _: u64) -> Result<u64, EvidenceStoreError> {
+			panic!("a refresh adds nothing")
+		}
+
+		async fn counter_read(&self, _: &[u8]) -> Result<Option<u64>, EvidenceStoreError> {
+			match self.value.load(std::sync::atomic::Ordering::SeqCst) {
+				0 => Ok(None),
+				value => Ok(Some(value)),
+			}
+		}
+	}
+
+	/// Wendelon ADR 0159: a refresh can be answered by a replica that is behind, with an older
+	/// value or with none. It takes back nothing that an earlier refresh has shown.
+	#[tokio::test]
+	async fn a_refresh_from_a_replica_that_is_behind_lowers_no_count() {
+		let store = Arc::new(OneValue {
+			value: std::sync::atomic::AtomicU64::new(0),
+		});
+		let evidence = OptimizerRuntimeEvidence {
+			binding: Some(EvidenceStoreBinding::new(
+				Arc::clone(&store) as Arc<dyn EvidenceStore>,
+				Duration::from_secs(5),
+			)),
+			..OptimizerRuntimeEvidence::local_only_with_window_id(9)
+		};
+		for (read, shown) in [(5, 5), (3, 5), (0, 5), (7, 7)] {
+			store.value.store(read, std::sync::atomic::Ordering::SeqCst);
+			let report = evidence.refresh_durable_cache().await;
+			assert!(!report.failed, "read {read}");
+			let state = evidence.state.lock().unwrap();
+			let caches: [Vec<u64>; 4] = [
+				state.durable_cache.values().copied().collect(),
+				state.decision_durable_cache.values().copied().collect(),
+				state
+					.probe_linearity_durable_cache
+					.values()
+					.copied()
+					.collect(),
+				state.window_durable_cache.values().copied().collect(),
+			];
+			for counts in caches {
+				assert!(!counts.is_empty(), "read {read}");
+				assert!(
+					counts.iter().all(|count| *count == shown),
+					"read {read}: {counts:?}"
+				);
+			}
+		}
+	}
+
 	#[test]
 	fn decline_reason_is_preserved_in_durable_key() {
 		let keys = all_decision_counter_keys();

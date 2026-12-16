@@ -153,6 +153,23 @@ fn map_conn_err(e: quinn::ConnectionError) -> Error {
 	}
 }
 
+/// Whether `error` is the peer's own refusal of one stream ([`TransportStream::reject`]: a reset
+/// or a stop), at any depth. Only a live peer sends one; a lost connection is another error.
+pub(crate) fn stream_refused_by_peer(error: &Error) -> bool {
+	let Some(inner) = error.get_ref() else {
+		return false;
+	};
+	matches!(
+		inner.downcast_ref::<quinn::ReadError>(),
+		Some(quinn::ReadError::Reset(_))
+	) || matches!(
+		inner.downcast_ref::<quinn::WriteError>(),
+		Some(quinn::WriteError::Stopped(_))
+	) || inner
+		.downcast_ref::<Error>()
+		.is_some_and(stream_refused_by_peer)
+}
+
 // ============================================================
 //  PROVIDER (DIAL SIDE)
 // ============================================================

@@ -39,6 +39,9 @@
 //! can re-target requests after leadership changes or stale views
 //! without forcing callers to hand-roll redirect logic.
 
+use crate::client::read_route::{
+	ABANDON_CANCEL_WAIT, Asked, AttemptError, ReadCall, ReadRange, StatusProbes,
+};
 use crate::client::topology::{ClusterStatusWire, TopologySource};
 use crate::integration::compute::{
 	SchemaUpdateEnvelope, decode_logical_type_definition, decode_logical_type_definitions,
@@ -57,7 +60,7 @@ use crate::network::pool::BufPool;
 use crate::network::ring::{RingRouter, RingState};
 use crate::network::transport::{
 	CapabilityResolver, EpochCapabilityResolver, MembershipEpoch, NodeCapability, NodeRole,
-	TransportProvider, TransportStream, TransportTier, TransportTierSet,
+	NodeRoleSet, TransportProvider, TransportStream, TransportTier, TransportTierSet,
 };
 use crate::schema::table::decode_table_schema_descriptors;
 use crate::schema::table::encode_descriptor_wire_name;
@@ -121,7 +124,7 @@ fn remaining_duration_millis(deadline: Option<Instant>) -> u64 {
 	let Some(deadline) = deadline else {
 		return 0;
 	};
-	let remaining = deadline.saturating_duration_since(Instant::now());
+	let remaining = deadline.saturating_duration_since(now());
 	u64::try_from(remaining.as_millis())
 		.unwrap_or(u64::MAX)
 		.max(1)
@@ -143,13 +146,18 @@ pub(crate) const MUTATION_CANDIDATE_BUDGET: Duration = Duration::from_secs(1);
 /// comes, so one that withholds its answer does not keep the next from being asked.
 pub(crate) const MUTATION_RESOLVE_BUDGET: Duration = Duration::from_secs(10);
 
-fn deadline_passed(deadline: Option<Instant>) -> bool {
-	deadline.is_some_and(|deadline| Instant::now() >= deadline)
+/// The time that the client's waits run on.
+fn now() -> Instant {
+	tokio::time::Instant::now().into_std()
+}
+
+pub(super) fn deadline_passed(deadline: Option<Instant>) -> bool {
+	deadline.is_some_and(|deadline| now() >= deadline)
 }
 
 /// Which bound ended a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bound {
+pub(super) enum Bound {
 	/// The step's own budget, with the caller's deadline still ahead.
 	Budget,
 	/// The caller's deadline.
@@ -159,12 +167,12 @@ enum Bound {
 /// ADR 0729: `step`, cut at the caller's deadline and, when given, at
 /// `budget`, whichever is first. With neither it runs as before. The step is
 /// dropped where it stood; nothing is detached.
-async fn bounded<T>(
+pub(super) async fn bounded<T>(
 	deadline: Option<Instant>,
 	budget: Option<Duration>,
 	step: impl std::future::Future<Output = T>,
 ) -> Result<T, Bound> {
-	let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+	let left = deadline.map(|deadline| deadline.saturating_duration_since(now()));
 	let limit = match (left, budget) {
 		(None, None) => return Ok(step.await),
 		(Some(left), None) => left,
@@ -389,6 +397,8 @@ pub struct WendelonClient {
 	rf: RwLock<usize>,
 	/// Cached epoch from the latest topology fetch.
 	epoch: RwLock<u64>,
+	/// ADR 0159: the STATUS requests of quiet reads that run now.
+	pub(super) status_probes: StatusProbes,
 	/// Test-only negative control: skip the attempt-horizon check made just
 	/// before a counter add is sent, keeping only the check at the top of the
 	/// retry loop (before connection setup).
@@ -437,6 +447,7 @@ impl WendelonClient {
 			leader: RwLock::new(leader),
 			rf: RwLock::new(rf),
 			epoch: RwLock::new(epoch),
+			status_probes: StatusProbes::default(),
 			#[cfg(test)]
 			skip_counter_send_recheck: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(test)]
@@ -489,6 +500,27 @@ impl WendelonClient {
 	/// against a leaderful snapshot.
 	pub fn leader(&self) -> Option<NodeId> {
 		*self.leader.read().unwrap()
+	}
+
+	pub(super) fn remember_leader(&self, leader: NodeId) {
+		*self.leader.write().unwrap() = Some(leader);
+	}
+
+	/// The known members with their roles, by id.
+	pub(super) fn members(&self) -> Vec<(NodeId, NodeRoleSet)> {
+		let mut members: Vec<_> = self
+			.topology_tx
+			.borrow()
+			.peers
+			.iter()
+			.map(|(node, peer)| (*node, peer.roles))
+			.collect();
+		members.sort_unstable_by_key(|(node, _)| node.id);
+		members
+	}
+
+	pub(super) fn topology_source(&self) -> &Arc<dyn TopologySource> {
+		&self.topology_source
 	}
 
 	/// Current replication factor as reported by the latest
@@ -766,11 +798,23 @@ pub struct ReadResult {
 	pub value: Option<RecordBatch>,
 }
 
+/// The parts of a catalog answer that every catalog read decides on.
+struct CatalogAnswer<T> {
+	accepted: u8,
+	reason_code: u8,
+	leader_hint: NodeId,
+	found: T,
+}
+
+fn catalog_read_failed(request_name: &str, reason_code: u8) -> Error {
+	Error::other(format!("{request_name} failed: reason_code={reason_code}"))
+}
+
 #[derive(Clone, Copy, Debug)]
-struct RetryDirective {
-	preferred_target: Option<NodeId>,
-	backoff: Option<Duration>,
-	refresh_topology: bool,
+pub(super) struct RetryDirective {
+	pub(super) preferred_target: Option<NodeId>,
+	pub(super) backoff: Option<Duration>,
+	pub(super) refresh_topology: bool,
 	migration_incomplete: bool,
 }
 
@@ -1316,58 +1360,96 @@ impl WendelonClient {
 				status: ReadStatus::QUERY_DEADLINE_EXCEEDED,
 			})
 		};
-		let mut preferred_target = None;
-		for attempt in 0..DATA_RETRY_BUDGET {
-			if deadline_passed(deadline) {
-				return Err(expired());
-			}
-			let target = preferred_target.unwrap_or(self.target_for_locality(route_locality)?);
-			let effective_stats_pruning =
-				self.slab_stats_pruning_for_target(target, requested_stats_pruning);
-			let mut attempt_request = if effective_stats_pruning == requested_stats_pruning {
-				request.clone()
-			} else {
-				let mut adjusted = request.clone();
-				adjusted.meta._pad[0] |= QUERY_REQUEST_FLAG_DISABLE_STATS_PRUNING;
-				adjusted
-			};
-			attempt_request.meta.request_id = TableQueryRequestId::random();
-			validate_table_query_request(&attempt_request)?;
-			let attempt_guard = match hook.as_deref_mut() {
-				Some(hook) => Some(hook(TableQueryAttempt {
-					target,
-					tenant_id: attempt_request.meta.tenant_id,
-					request_id: attempt_request.meta.request_id,
-				})?),
-				None => None,
-			};
-			// The attempt, through its stream handoff, inside the deadline; on expiry
-			// it is dropped where it stands, its guard with it.
-			let attempted = bounded(
-				deadline,
-				None,
-				self.table_query_once(target, &attempt_request, attempt_guard, deadline),
-			)
-			.await
-			.map_err(|_| expired())?;
-			match attempted? {
-				QueryOutcome::Ok(result) => return Ok(result),
-				QueryOutcome::Redirect(retry) => {
-					if attempt + 1 == DATA_RETRY_BUDGET {
-						return Err(retry.exhausted_query_error());
-					}
-					bounded(
-						deadline,
-						None,
-						self.prepare_retry(Some(route_locality), retry),
+		let mut call = ReadCall::new(ReadRange::Data(route_locality), deadline);
+		let (abandon, abandoned) = tokio::sync::mpsc::unbounded_channel();
+		let reading = async {
+			for attempt in 0..DATA_RETRY_BUDGET {
+				if deadline_passed(deadline) {
+					return Err(expired());
+				}
+				let last = attempt + 1 == DATA_RETRY_BUDGET;
+				let target = self.read_target(&mut call).await?;
+				let effective_stats_pruning =
+					self.slab_stats_pruning_for_target(target, requested_stats_pruning);
+				let mut attempt_request = if effective_stats_pruning == requested_stats_pruning {
+					request.clone()
+				} else {
+					let mut adjusted = request.clone();
+					adjusted.meta._pad[0] |= QUERY_REQUEST_FLAG_DISABLE_STATS_PRUNING;
+					adjusted
+				};
+				attempt_request.meta.request_id = TableQueryRequestId::random();
+				validate_table_query_request(&attempt_request)?;
+				let attempt_guard = match hook.as_deref_mut() {
+					Some(hook) => Some(hook(TableQueryAttempt {
+						target,
+						tenant_id: attempt_request.meta.tenant_id,
+						request_id: attempt_request.meta.request_id,
+					})?),
+					None => None,
+				};
+				// The attempt, through its stream handoff; when the call leaves it, it is
+				// dropped where it stands, its guard with it.
+				let asked = self
+					.ask(
+						&mut call,
+						target,
+						last,
+						self.table_query_once(target, &attempt_request, attempt_guard, deadline),
 					)
-					.await
-					.map_err(|_| expired())??;
-					preferred_target = retry.preferred_target;
+					.await;
+				match asked {
+					Asked::Answered(answer) => match answer? {
+						QueryOutcome::Ok(result) => return Ok(result),
+						QueryOutcome::Redirect(retry) => {
+							if last {
+								return Err(retry.exhausted_query_error());
+							}
+							self.prepare_read_retry(&mut call, retry).await?;
+						}
+					},
+					Asked::Moved { abandoned: true } => {
+						let _ = abandon.send(TableQueryAttempt {
+							target,
+							tenant_id: attempt_request.meta.tenant_id,
+							request_id: attempt_request.meta.request_id,
+						});
+					}
+					Asked::Moved { abandoned: false } => {}
 				}
 			}
+			unreachable!("bounded retry loop must return within budget")
+		};
+		let call = async {
+			tokio::select! {
+				biased;
+				done = reading => done,
+				never = self.cancel_abandoned(abandoned, deadline) => match never {},
+			}
+		};
+		bounded(deadline, None, call)
+			.await
+			.unwrap_or_else(|_| Err(expired()))
+	}
+
+	/// ADR 0159: one cancel for each table query that the call has abandoned, beside the rest of
+	/// the call and ended with it. It is asked of the node that the attempt was sent to, and its
+	/// answer changes nothing. A call abandons the next attempt no sooner than
+	/// [`ABANDON_CANCEL_WAIT`] after the last, so the cancels never queue.
+	async fn cancel_abandoned(
+		&self,
+		mut abandoned: tokio::sync::mpsc::UnboundedReceiver<TableQueryAttempt>,
+		deadline: Option<Instant>,
+	) -> std::convert::Infallible {
+		while let Some(left) = abandoned.recv().await {
+			if deadline_passed(deadline) {
+				break;
+			}
+			let cancel =
+				self.cancel_table_query_attempt(left.target, left.tenant_id, left.request_id);
+			let _ = tokio::time::timeout(ABANDON_CANCEL_WAIT, cancel).await;
 		}
-		unreachable!("bounded retry loop must return within budget")
+		std::future::pending().await
 	}
 
 	pub async fn cancel_table_query_attempt(
@@ -1469,6 +1551,60 @@ impl WendelonClient {
 		})
 	}
 
+	/// One catalog read from the Control Ring leader: `None` when it has no such record. ADR
+	/// 0159: a silent node is left for the leader of a refreshed topology, or for a Control
+	/// peer whose answer or hint is then used.
+	async fn catalog_read<T, F>(
+		&self,
+		request_name: &'static str,
+		once: impl Fn(NodeId) -> F,
+	) -> std::io::Result<Option<T>>
+	where
+		F: Future<Output = Result<CatalogAnswer<T>, AttemptError>>,
+	{
+		let asks = request_name.trim_start_matches("Wendelon ");
+		let mut call = ReadCall::new(ReadRange::Control(asks), None);
+		for attempt in 0..DATA_RETRY_BUDGET {
+			let last = attempt + 1 == DATA_RETRY_BUDGET;
+			let target = self.read_target(&mut call).await?;
+			let answer = match self.ask(&mut call, target, last, once(target)).await {
+				Asked::Answered(answer) => answer?,
+				Asked::Moved { .. } => continue,
+			};
+			self.observe_read_leader(&call, answer.leader_hint);
+			match answer.reason_code {
+				code if answer.accepted == 1 && code == CONTROL_REASON_GRANTED => {
+					return Ok(Some(answer.found));
+				}
+				CONTROL_REASON_NOT_FOUND => return Ok(None),
+				CONTROL_REASON_NOT_LEADER => {
+					if last {
+						return Err(Error::new(
+							ErrorKind::NotConnected,
+							format!("{request_name} retry budget exhausted"),
+						));
+					}
+					let retry = RetryDirective::redirect(nonzero_node_id(answer.leader_hint));
+					self.prepare_read_retry(&mut call, retry).await?;
+				}
+				CONTROL_REASON_AUTHORIZATION_FAILED => {
+					return Err(Error::new(
+						ErrorKind::PermissionDenied,
+						format!("{request_name} authorization failed"),
+					));
+				}
+				CONTROL_REASON_INVALID_CONFIG => {
+					return Err(Error::new(
+						ErrorKind::InvalidInput,
+						format!("{request_name} request was invalid"),
+					));
+				}
+				other => return Err(catalog_read_failed(request_name, other)),
+			}
+		}
+		unreachable!("bounded retry loop must return within budget")
+	}
+
 	/// Fetch the latest authoritative table descriptor by exact
 	/// tenant/namespace/table name from the Control Ring leader.
 	pub async fn get_table_schema_descriptor(
@@ -1482,62 +1618,17 @@ impl WendelonClient {
 			namespace: encode_descriptor_wire_name("namespace", namespace)?,
 			table_name: encode_descriptor_wire_name("table name", table_name)?,
 		};
-		let mut preferred_target = self.leader();
-		for attempt in 0..DATA_RETRY_BUDGET {
-			let target = match preferred_target.or_else(|| self.leader()) {
-				Some(target) => target,
-				None => {
-					self.refresh_topology().await?;
-					self.leader().ok_or_else(|| {
-						Error::new(
-							ErrorKind::NotConnected,
-							"table descriptor get requires a known Control Ring leader",
-						)
-					})?
-				}
-			};
+		self.catalog_read("Wendelon table descriptor get", |target| async move {
 			let result = self.table_descriptor_get_once(target, &request).await?;
-			if result.response.leader_hint.id != 0 {
-				*self.leader.write().unwrap() = Some(result.response.leader_hint);
-			}
-			match result.response.reason_code {
-				code if result.response.accepted == 1 && code == CONTROL_REASON_GRANTED => {
-					return Ok(result.descriptor);
-				}
-				CONTROL_REASON_NOT_FOUND => return Ok(None),
-				CONTROL_REASON_NOT_LEADER => {
-					if attempt + 1 == DATA_RETRY_BUDGET {
-						return Err(Error::new(
-							ErrorKind::NotConnected,
-							"Wendelon table descriptor get retry budget exhausted",
-						));
-					}
-					let retry =
-						RetryDirective::redirect(nonzero_node_id(result.response.leader_hint));
-					self.prepare_retry(None, retry).await?;
-					preferred_target = retry.preferred_target.or_else(|| self.leader());
-				}
-				CONTROL_REASON_AUTHORIZATION_FAILED => {
-					return Err(Error::new(
-						ErrorKind::PermissionDenied,
-						"Wendelon table descriptor get authorization failed",
-					));
-				}
-				CONTROL_REASON_INVALID_CONFIG => {
-					return Err(Error::new(
-						ErrorKind::InvalidInput,
-						"Wendelon table descriptor get request was invalid",
-					));
-				}
-				other => {
-					return Err(Error::new(
-						ErrorKind::Other,
-						format!("Wendelon table descriptor get failed: reason_code={other}"),
-					));
-				}
-			}
-		}
-		unreachable!("bounded retry loop must return within budget")
+			Ok(CatalogAnswer {
+				accepted: result.response.accepted,
+				reason_code: result.response.reason_code,
+				leader_hint: result.response.leader_hint,
+				found: result.descriptor,
+			})
+		})
+		.await
+		.map(Option::flatten)
 	}
 
 	/// Fetch advisory optimizer facts for a descriptor identity from
@@ -1558,64 +1649,19 @@ impl WendelonClient {
 			schema_generation: descriptor.schema_generation,
 			physical_descriptor_fingerprint: *descriptor.physical_descriptor_fingerprint.as_bytes(),
 		};
-		let mut preferred_target = self.leader();
-		for attempt in 0..DATA_RETRY_BUDGET {
-			let target = match preferred_target.or_else(|| self.leader()) {
-				Some(target) => target,
-				None => {
-					self.refresh_topology().await?;
-					self.leader().ok_or_else(|| {
-						Error::new(
-							ErrorKind::NotConnected,
-							"table optimizer facts get requires a known Control Ring leader",
-						)
-					})?
-				}
-			};
+		self.catalog_read("table optimizer facts get", |target| async move {
 			let result = self
 				.table_optimizer_facts_get_once(target, &request)
 				.await?;
-			if result.response.leader_hint.id != 0 {
-				*self.leader.write().unwrap() = Some(result.response.leader_hint);
-			}
-			match result.response.reason_code {
-				code if result.response.accepted == 1 && code == CONTROL_REASON_GRANTED => {
-					return Ok(result.facts);
-				}
-				CONTROL_REASON_NOT_FOUND => return Ok(None),
-				CONTROL_REASON_NOT_LEADER => {
-					if attempt + 1 == DATA_RETRY_BUDGET {
-						return Err(Error::new(
-							ErrorKind::NotConnected,
-							"table optimizer facts get retry budget exhausted",
-						));
-					}
-					let retry =
-						RetryDirective::redirect(nonzero_node_id(result.response.leader_hint));
-					self.prepare_retry(None, retry).await?;
-					preferred_target = retry.preferred_target.or_else(|| self.leader());
-				}
-				CONTROL_REASON_AUTHORIZATION_FAILED => {
-					return Err(Error::new(
-						ErrorKind::PermissionDenied,
-						"table optimizer facts get authorization failed",
-					));
-				}
-				CONTROL_REASON_INVALID_CONFIG => {
-					return Err(Error::new(
-						ErrorKind::InvalidInput,
-						"table optimizer facts get request was invalid",
-					));
-				}
-				other => {
-					return Err(Error::new(
-						ErrorKind::Other,
-						format!("table optimizer facts get failed: reason_code={other}"),
-					));
-				}
-			}
-		}
-		unreachable!("bounded retry loop must return within budget")
+			Ok(CatalogAnswer {
+				accepted: result.response.accepted,
+				reason_code: result.response.reason_code,
+				leader_hint: result.response.leader_hint,
+				found: result.facts,
+			})
+		})
+		.await
+		.map(Option::flatten)
 	}
 
 	/// Fetch the latest authoritative table descriptors for a tenant
@@ -1625,61 +1671,18 @@ impl WendelonClient {
 		tenant_id: TenantId,
 	) -> std::io::Result<Vec<TableSchemaDescriptor>> {
 		let request = TableDescriptorListRequestMeta { tenant_id };
-		let mut preferred_target = self.leader();
-		for attempt in 0..DATA_RETRY_BUDGET {
-			let target = match preferred_target.or_else(|| self.leader()) {
-				Some(target) => target,
-				None => {
-					self.refresh_topology().await?;
-					self.leader().ok_or_else(|| {
-						Error::new(
-							ErrorKind::NotConnected,
-							"table descriptor list requires a known Control Ring leader",
-						)
-					})?
-				}
-			};
+		let request_name = "Wendelon table descriptor list";
+		self.catalog_read(request_name, |target| async move {
 			let result = self.table_descriptor_list_once(target, &request).await?;
-			if result.response.leader_hint.id != 0 {
-				*self.leader.write().unwrap() = Some(result.response.leader_hint);
-			}
-			match result.response.reason_code {
-				code if result.response.accepted == 1 && code == CONTROL_REASON_GRANTED => {
-					return Ok(result.descriptors);
-				}
-				CONTROL_REASON_NOT_LEADER => {
-					if attempt + 1 == DATA_RETRY_BUDGET {
-						return Err(Error::new(
-							ErrorKind::NotConnected,
-							"Wendelon table descriptor list retry budget exhausted",
-						));
-					}
-					let retry =
-						RetryDirective::redirect(nonzero_node_id(result.response.leader_hint));
-					self.prepare_retry(None, retry).await?;
-					preferred_target = retry.preferred_target.or_else(|| self.leader());
-				}
-				CONTROL_REASON_AUTHORIZATION_FAILED => {
-					return Err(Error::new(
-						ErrorKind::PermissionDenied,
-						"Wendelon table descriptor list authorization failed",
-					));
-				}
-				CONTROL_REASON_INVALID_CONFIG => {
-					return Err(Error::new(
-						ErrorKind::InvalidInput,
-						"Wendelon table descriptor list request was invalid",
-					));
-				}
-				other => {
-					return Err(Error::new(
-						ErrorKind::Other,
-						format!("Wendelon table descriptor list failed: reason_code={other}"),
-					));
-				}
-			}
-		}
-		unreachable!("bounded retry loop must return within budget")
+			Ok(CatalogAnswer {
+				accepted: result.response.accepted,
+				reason_code: result.response.reason_code,
+				leader_hint: result.response.leader_hint,
+				found: result.descriptors,
+			})
+		})
+		.await?
+		.ok_or_else(|| catalog_read_failed(request_name, CONTROL_REASON_NOT_FOUND))
 	}
 
 	/// Submit a typed schema-update envelope over the existing Control Ring
@@ -1820,62 +1823,17 @@ impl WendelonClient {
 			tenant_id,
 			name: encode_descriptor_wire_name("logical type name", name)?,
 		};
-		let mut preferred_target = self.leader();
-		for attempt in 0..DATA_RETRY_BUDGET {
-			let target = match preferred_target.or_else(|| self.leader()) {
-				Some(target) => target,
-				None => {
-					self.refresh_topology().await?;
-					self.leader().ok_or_else(|| {
-						Error::new(
-							ErrorKind::NotConnected,
-							"logical type get requires a known Control Ring leader",
-						)
-					})?
-				}
-			};
+		self.catalog_read("Wendelon logical type get", |target| async move {
 			let result = self.logical_type_get_once(target, &request).await?;
-			if result.response.leader_hint.id != 0 {
-				*self.leader.write().unwrap() = Some(result.response.leader_hint);
-			}
-			match result.response.reason_code {
-				code if result.response.accepted == 1 && code == CONTROL_REASON_GRANTED => {
-					return Ok(result.definition);
-				}
-				CONTROL_REASON_NOT_FOUND => return Ok(None),
-				CONTROL_REASON_NOT_LEADER => {
-					if attempt + 1 == DATA_RETRY_BUDGET {
-						return Err(Error::new(
-							ErrorKind::NotConnected,
-							"Wendelon logical type get retry budget exhausted",
-						));
-					}
-					let retry =
-						RetryDirective::redirect(nonzero_node_id(result.response.leader_hint));
-					self.prepare_retry(None, retry).await?;
-					preferred_target = retry.preferred_target.or_else(|| self.leader());
-				}
-				CONTROL_REASON_AUTHORIZATION_FAILED => {
-					return Err(Error::new(
-						ErrorKind::PermissionDenied,
-						"Wendelon logical type get authorization failed",
-					));
-				}
-				CONTROL_REASON_INVALID_CONFIG => {
-					return Err(Error::new(
-						ErrorKind::InvalidInput,
-						"Wendelon logical type get request was invalid",
-					));
-				}
-				other => {
-					return Err(Error::new(
-						ErrorKind::Other,
-						format!("Wendelon logical type get failed: reason_code={other}"),
-					));
-				}
-			}
-		}
-		unreachable!("bounded retry loop must return within budget")
+			Ok(CatalogAnswer {
+				accepted: result.response.accepted,
+				reason_code: result.response.reason_code,
+				leader_hint: result.response.leader_hint,
+				found: result.definition,
+			})
+		})
+		.await
+		.map(Option::flatten)
 	}
 
 	/// Fetch all tenant logical type definitions from the Control Ring
@@ -1885,61 +1843,18 @@ impl WendelonClient {
 		tenant_id: TenantId,
 	) -> std::io::Result<Vec<crate::integration::compute::LogicalTypeDefinition>> {
 		let request = LogicalTypeListRequestMeta { tenant_id };
-		let mut preferred_target = self.leader();
-		for attempt in 0..DATA_RETRY_BUDGET {
-			let target = match preferred_target.or_else(|| self.leader()) {
-				Some(target) => target,
-				None => {
-					self.refresh_topology().await?;
-					self.leader().ok_or_else(|| {
-						Error::new(
-							ErrorKind::NotConnected,
-							"logical type list requires a known Control Ring leader",
-						)
-					})?
-				}
-			};
+		let request_name = "Wendelon logical type list";
+		self.catalog_read(request_name, |target| async move {
 			let result = self.logical_type_list_once(target, &request).await?;
-			if result.response.leader_hint.id != 0 {
-				*self.leader.write().unwrap() = Some(result.response.leader_hint);
-			}
-			match result.response.reason_code {
-				code if result.response.accepted == 1 && code == CONTROL_REASON_GRANTED => {
-					return Ok(result.definitions);
-				}
-				CONTROL_REASON_NOT_LEADER => {
-					if attempt + 1 == DATA_RETRY_BUDGET {
-						return Err(Error::new(
-							ErrorKind::NotConnected,
-							"Wendelon logical type list retry budget exhausted",
-						));
-					}
-					let retry =
-						RetryDirective::redirect(nonzero_node_id(result.response.leader_hint));
-					self.prepare_retry(None, retry).await?;
-					preferred_target = retry.preferred_target.or_else(|| self.leader());
-				}
-				CONTROL_REASON_AUTHORIZATION_FAILED => {
-					return Err(Error::new(
-						ErrorKind::PermissionDenied,
-						"Wendelon logical type list authorization failed",
-					));
-				}
-				CONTROL_REASON_INVALID_CONFIG => {
-					return Err(Error::new(
-						ErrorKind::InvalidInput,
-						"Wendelon logical type list request was invalid",
-					));
-				}
-				other => {
-					return Err(Error::new(
-						ErrorKind::Other,
-						format!("Wendelon logical type list failed: reason_code={other}"),
-					));
-				}
-			}
-		}
-		unreachable!("bounded retry loop must return within budget")
+			Ok(CatalogAnswer {
+				accepted: result.response.accepted,
+				reason_code: result.response.reason_code,
+				leader_hint: result.response.leader_hint,
+				found: result.definitions,
+			})
+		})
+		.await?
+		.ok_or_else(|| catalog_read_failed(request_name, CONTROL_REASON_NOT_FOUND))
 	}
 
 	/// Issue one `READ_REQ` over HRFT and surface the exact
@@ -2031,7 +1946,7 @@ impl WendelonClient {
 			.collect()
 	}
 
-	fn target_for_locality(&self, locality: Locality) -> std::io::Result<NodeId> {
+	pub(super) fn target_for_locality(&self, locality: Locality) -> std::io::Result<NodeId> {
 		self.pick_target(locality).ok_or_else(|| {
 			Error::new(
 				ErrorKind::NotFound,
@@ -2167,26 +2082,31 @@ impl WendelonClient {
 	}
 
 	/// Point-read a counter over HRFT (ADR 075 cut-5b). Routes to the counter key's
-	/// owner and retries redirect/backpressure; `KEY_NOT_FOUND` is an absent counter.
+	/// owner and retries redirect/backpressure; `KEY_NOT_FOUND` is an absent counter. ADR 0159:
+	/// a silent owner is left for another replica, whose committed value can lag.
 	pub async fn counter_read(
 		&self,
 		request: CounterReadRequest,
 	) -> std::io::Result<CounterReadResult> {
 		let key_locality = Locality::from(request.meta.key_identity);
-		let mut preferred_target = None;
+		let mut call = ReadCall::new(ReadRange::Data(key_locality), None);
 		for attempt in 0..DATA_RETRY_BUDGET {
-			let target = preferred_target.unwrap_or(self.target_for_locality(key_locality)?);
-			let result = self.counter_read_once(target, &request).await?;
+			let last = attempt + 1 == DATA_RETRY_BUDGET;
+			let target = self.read_target(&mut call).await?;
+			let once = self.counter_read_once(target, &request);
+			let result = match self.ask(&mut call, target, last, once).await {
+				Asked::Answered(result) => result?,
+				Asked::Moved { .. } => continue,
+			};
 			let Some(retry) =
 				retry_read_status(result.response.status, result.response.leader_hint)
 			else {
 				return Ok(result);
 			};
-			if attempt + 1 == DATA_RETRY_BUDGET {
+			if last {
 				return Ok(result);
 			}
-			self.prepare_retry(Some(key_locality), retry).await?;
-			preferred_target = retry.preferred_target;
+			self.prepare_read_retry(&mut call, retry).await?;
 		}
 		unreachable!("bounded retry loop must return within budget")
 	}
@@ -2195,9 +2115,13 @@ impl WendelonClient {
 		&self,
 		target: NodeId,
 		request: &CounterReadRequest,
-	) -> std::io::Result<CounterReadResult> {
-		let conn = self.factory.get_connection(target).await?;
-		let mut stream = conn.open_bi().await?;
+	) -> Result<CounterReadResult, AttemptError> {
+		let conn = self
+			.factory
+			.get_connection(target)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		let mut stream = conn.open_bi().await.map_err(AttemptError::of_exchange)?;
 		let header = FrameHeader {
 			magic: HRFT_MAGIC,
 			version: 1,
@@ -2215,13 +2139,16 @@ impl WendelonClient {
 			None,
 			None,
 		)
-		.await?;
+		.await
+		.map_err(AttemptError::of_exchange)?;
 		stream
 			.finish()
 			.await
-			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-		let frame = read_frame(&mut *stream, &self.pool).await?;
-		decode_counter_read_response_frame(frame)
+			.map_err(|e| AttemptError::Transport(Error::new(ErrorKind::BrokenPipe, e)))?;
+		let frame = read_frame(&mut *stream, &self.pool)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		Ok(decode_counter_read_response_frame(frame)?)
 	}
 
 	/// ADR 0729: a mutation attempt's stream to `target`, before anything is
@@ -2524,9 +2451,13 @@ impl WendelonClient {
 		&self,
 		target: NodeId,
 		request: &TableDescriptorGetRequestMeta,
-	) -> std::io::Result<TableDescriptorGetResult> {
-		let conn = self.factory.get_connection(target).await?;
-		let mut stream = conn.open_bi().await?;
+	) -> Result<TableDescriptorGetResult, AttemptError> {
+		let conn = self
+			.factory
+			.get_connection(target)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		let mut stream = conn.open_bi().await.map_err(AttemptError::of_exchange)?;
 		let header = FrameHeader {
 			magic: HRFT_MAGIC,
 			version: 1,
@@ -2544,13 +2475,16 @@ impl WendelonClient {
 			None,
 			None,
 		)
-		.await?;
+		.await
+		.map_err(AttemptError::of_exchange)?;
 		stream
 			.finish()
 			.await
-			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-		let frame = read_frame(&mut *stream, &self.pool).await?;
-		decode_table_descriptor_get_response_frame(frame)
+			.map_err(|e| AttemptError::Transport(Error::new(ErrorKind::BrokenPipe, e)))?;
+		let frame = read_frame(&mut *stream, &self.pool)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		Ok(decode_table_descriptor_get_response_frame(frame)?)
 	}
 
 	/// ADR 0167: tenant administration over the control ring. The request is
@@ -2777,9 +2711,13 @@ impl WendelonClient {
 		&self,
 		target: NodeId,
 		request: &TableDescriptorListRequestMeta,
-	) -> std::io::Result<TableDescriptorListResult> {
-		let conn = self.factory.get_connection(target).await?;
-		let mut stream = conn.open_bi().await?;
+	) -> Result<TableDescriptorListResult, AttemptError> {
+		let conn = self
+			.factory
+			.get_connection(target)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		let mut stream = conn.open_bi().await.map_err(AttemptError::of_exchange)?;
 		let header = FrameHeader {
 			magic: HRFT_MAGIC,
 			version: 1,
@@ -2797,22 +2735,29 @@ impl WendelonClient {
 			None,
 			None,
 		)
-		.await?;
+		.await
+		.map_err(AttemptError::of_exchange)?;
 		stream
 			.finish()
 			.await
-			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-		let frame = read_frame(&mut *stream, &self.pool).await?;
-		decode_table_descriptor_list_response_frame(frame)
+			.map_err(|e| AttemptError::Transport(Error::new(ErrorKind::BrokenPipe, e)))?;
+		let frame = read_frame(&mut *stream, &self.pool)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		Ok(decode_table_descriptor_list_response_frame(frame)?)
 	}
 
 	async fn table_optimizer_facts_get_once(
 		&self,
 		target: NodeId,
 		request: &TableOptimizerFactsGetRequestMeta,
-	) -> std::io::Result<TableOptimizerFactsGetResult> {
-		let conn = self.factory.get_connection(target).await?;
-		let mut stream = conn.open_bi().await?;
+	) -> Result<TableOptimizerFactsGetResult, AttemptError> {
+		let conn = self
+			.factory
+			.get_connection(target)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		let mut stream = conn.open_bi().await.map_err(AttemptError::of_exchange)?;
 		let header = FrameHeader {
 			magic: HRFT_MAGIC,
 			version: 1,
@@ -2830,22 +2775,29 @@ impl WendelonClient {
 			None,
 			None,
 		)
-		.await?;
+		.await
+		.map_err(AttemptError::of_exchange)?;
 		stream
 			.finish()
 			.await
-			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-		let frame = read_frame(&mut *stream, &self.pool).await?;
-		decode_table_optimizer_facts_get_response_frame(frame)
+			.map_err(|e| AttemptError::Transport(Error::new(ErrorKind::BrokenPipe, e)))?;
+		let frame = read_frame(&mut *stream, &self.pool)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		Ok(decode_table_optimizer_facts_get_response_frame(frame)?)
 	}
 
 	async fn logical_type_get_once(
 		&self,
 		target: NodeId,
 		request: &LogicalTypeGetRequestMeta,
-	) -> std::io::Result<LogicalTypeGetResult> {
-		let conn = self.factory.get_connection(target).await?;
-		let mut stream = conn.open_bi().await?;
+	) -> Result<LogicalTypeGetResult, AttemptError> {
+		let conn = self
+			.factory
+			.get_connection(target)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		let mut stream = conn.open_bi().await.map_err(AttemptError::of_exchange)?;
 		let header = FrameHeader {
 			magic: HRFT_MAGIC,
 			version: 1,
@@ -2863,22 +2815,29 @@ impl WendelonClient {
 			None,
 			None,
 		)
-		.await?;
+		.await
+		.map_err(AttemptError::of_exchange)?;
 		stream
 			.finish()
 			.await
-			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-		let frame = read_frame(&mut *stream, &self.pool).await?;
-		decode_logical_type_get_response_frame(frame)
+			.map_err(|e| AttemptError::Transport(Error::new(ErrorKind::BrokenPipe, e)))?;
+		let frame = read_frame(&mut *stream, &self.pool)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		Ok(decode_logical_type_get_response_frame(frame)?)
 	}
 
 	async fn logical_type_list_once(
 		&self,
 		target: NodeId,
 		request: &LogicalTypeListRequestMeta,
-	) -> std::io::Result<LogicalTypeListResult> {
-		let conn = self.factory.get_connection(target).await?;
-		let mut stream = conn.open_bi().await?;
+	) -> Result<LogicalTypeListResult, AttemptError> {
+		let conn = self
+			.factory
+			.get_connection(target)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		let mut stream = conn.open_bi().await.map_err(AttemptError::of_exchange)?;
 		let header = FrameHeader {
 			magic: HRFT_MAGIC,
 			version: 1,
@@ -2896,13 +2855,16 @@ impl WendelonClient {
 			None,
 			None,
 		)
-		.await?;
+		.await
+		.map_err(AttemptError::of_exchange)?;
 		stream
 			.finish()
 			.await
-			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-		let frame = read_frame(&mut *stream, &self.pool).await?;
-		decode_logical_type_list_response_frame(frame)
+			.map_err(|e| AttemptError::Transport(Error::new(ErrorKind::BrokenPipe, e)))?;
+		let frame = read_frame(&mut *stream, &self.pool)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		Ok(decode_logical_type_list_response_frame(frame)?)
 	}
 
 	/// Test-support only (wendelon ADR 0105): ONE `TABLE_QUERY_REQ` to exactly
@@ -2957,9 +2919,13 @@ impl WendelonClient {
 		request: &TableQueryRequest,
 		attempt_guard: Option<TableQueryAttemptGuard>,
 		deadline: Option<Instant>,
-	) -> std::io::Result<QueryOutcome> {
-		let conn = self.factory.get_connection(target).await?;
-		let mut stream = conn.open_bi().await?;
+	) -> Result<QueryOutcome, AttemptError> {
+		let conn = self
+			.factory
+			.get_connection(target)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		let mut stream = conn.open_bi().await.map_err(AttemptError::of_exchange)?;
 
 		let runtime_filter_bytes = request
 			.runtime_filter
@@ -3009,28 +2975,32 @@ impl WendelonClient {
 		let mut meta = request.meta;
 		if deadline.is_some() {
 			if deadline_passed(deadline) {
-				return Err(Error::other(QueryStatusError {
+				return Err(AttemptError::Final(Error::other(QueryStatusError {
 					status: ReadStatus::QUERY_DEADLINE_EXCEEDED,
-				}));
+				})));
 			}
 			meta.deadline_remaining_millis = remaining_duration_millis(deadline);
 		}
 		let meta_bytes = bytemuck::bytes_of(&meta);
-		write_frame(&mut *stream, &header, meta_bytes, None, trailing).await?;
+		write_frame(&mut *stream, &header, meta_bytes, None, trailing)
+			.await
+			.map_err(AttemptError::of_exchange)?;
 		stream
 			.finish()
 			.await
-			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
+			.map_err(|e| AttemptError::Transport(Error::new(ErrorKind::BrokenPipe, e)))?;
 
-		let resp = read_frame(&mut *stream, &self.pool).await?;
-		decode_initial_query_response(
+		let resp = read_frame(&mut *stream, &self.pool)
+			.await
+			.map_err(AttemptError::of_exchange)?;
+		Ok(decode_initial_query_response(
 			resp,
 			stream,
 			self.pool.clone(),
 			MsgType::TABLE_QUERY_RESP,
 			StreamingQueryMetaMode::TerminalMetadata,
 			attempt_guard,
-		)
+		)?)
 	}
 
 	async fn bulk_write_group(
@@ -3102,7 +3072,7 @@ impl WendelonClient {
 				candidates,
 				excluded,
 				Duration::from_millis(400),
-				Some(Instant::now() + budget),
+				Some(now() + budget),
 			)
 			.await
 	}
@@ -3135,7 +3105,7 @@ impl WendelonClient {
 		Ok(())
 	}
 
-	fn retry_candidates(
+	pub(super) fn retry_candidates(
 		&self,
 		locality: Option<Locality>,
 		preferred: Option<NodeId>,
@@ -4012,7 +3982,7 @@ fn validate_table_query_request(request: &TableQueryRequest) -> std::io::Result<
 	Ok(())
 }
 
-fn table_query_route_locality(
+pub(super) fn table_query_route_locality(
 	tenant_id: TenantId,
 	descriptor: &TableSchemaDescriptor,
 ) -> std::io::Result<Locality> {
@@ -5125,7 +5095,11 @@ mod tests {
 
 	fn role_bits() -> u8 {
 		use crate::network::transport::{NodeRole, NodeRoleSet};
-		NodeRoleSet::empty().with(NodeRole::Data).as_u8()
+		// As every node advertises them.
+		NodeRoleSet::empty()
+			.with(NodeRole::Data)
+			.with(NodeRole::Control)
+			.as_u8()
 	}
 
 	fn test_config(initial: ClusterStatusWire) -> WendelonClientConfig {
