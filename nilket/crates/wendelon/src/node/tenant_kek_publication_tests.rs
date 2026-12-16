@@ -96,6 +96,20 @@ async fn default_tenant_active_kek(node: &WendelonNode) -> crate::schema::Tenant
 	}
 }
 
+/// One pass that finds its source free. A pass skips a slab whose rewrite claim is held
+/// elsewhere, as by the node's own maintenance, and leaves it to the next scan.
+async fn sweep_a_free_source(
+	sweeper: Arc<SlabSweeper>,
+) -> std::io::Result<crate::storage::sweeper::SweepReport> {
+	loop {
+		let report = sweeper.sweep_once().await?;
+		if report.skipped_source_busy == 0 {
+			return Ok(report);
+		}
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+}
+
 #[tokio::test]
 async fn a_publication_whose_key_was_retired_while_held_is_rejected_and_its_row_stays_readable() {
 	let dir = crate::test_support::TestDir::new("dc231-held-publication");
@@ -157,10 +171,7 @@ async fn a_publication_whose_key_was_retired_while_held_is_rejected_and_its_row_
 			max_dek_rewraps_per_pass: 0,
 		},
 	));
-	let pass = tokio::spawn({
-		let sweeper = sweeper.clone();
-		async move { sweeper.sweep_once().await }
-	});
+	let pass = tokio::spawn(sweep_a_free_source(sweeper.clone()));
 	// The barrier: the object is encrypted, uploaded and verified, the binding
 	// check has passed, the operation is allocated; the ring has not seen it.
 	tokio::time::timeout(Duration::from_secs(30), committer.reached.notified())
@@ -219,10 +230,13 @@ async fn a_publication_whose_key_was_retired_while_held_is_rejected_and_its_row_
 
 	// One more pass, with nothing held: the slab is sealed again under the
 	// active version and published.
-	let report = tokio::time::timeout(Duration::from_secs(60), sweeper.sweep_once())
-		.await
-		.expect("the second pass ended")
-		.unwrap();
+	let report = tokio::time::timeout(
+		Duration::from_secs(60),
+		sweep_a_free_source(sweeper.clone()),
+	)
+	.await
+	.expect("the second pass ended")
+	.unwrap();
 	let pointer = node
 		.state_machine
 		.read_state(move |state| state.tiered_slabs.get(&slab).cloned())
