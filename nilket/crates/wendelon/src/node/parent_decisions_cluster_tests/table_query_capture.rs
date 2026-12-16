@@ -254,6 +254,17 @@ async fn a_refused_reserve_is_bound_to_its_watched_key_command_and_floor() {
 	);
 	let mismatch = watched.report(echoed.client_uuid, echoed.sequence_no + 1);
 	assert!(mismatch.contains("ATTRIBUTION REFUSED"), "{mismatch}");
+	// Every member's apply reports a refusal: all have, before this watch ends, so the next
+	// watch of the key starts empty.
+	// The state machines say how far: a node answers a refusal before its metrics show it.
+	let mut through = first.log_index;
+	for id in NODES {
+		let applied = cluster.node(id).state_machine.last_applied_log_index();
+		through = through.max(applied.await.unwrap_or(0));
+	}
+	for id in NODES {
+		until_applied(&cluster, id, through).await;
+	}
 	let key = watched.key();
 	drop(watched);
 	assert!(
