@@ -3,7 +3,6 @@ Description=Polariton telemetry sampler - internal telemetry landed in Toron
 # The sampler tolerates the deployment being down (it retries), so it only wants
 # the service ordering, never a hard binding that would gap the record on restart.
 After=nilket-local.service
-Wants=nilket-local.service
 
 [Service]
 Type=exec
