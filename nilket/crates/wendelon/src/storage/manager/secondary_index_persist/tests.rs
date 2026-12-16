@@ -1194,6 +1194,14 @@ async fn pd22_equivalent_noncanonical_alias_deletion_preserves_a_referenced_file
 
 #[tokio::test]
 async fn pd22_republish_legacy_row_reclaims_only_its_unreferenced_old_path() {
+	// It asserts an exact change of a process-wide gauge.
+	let alone = crate::test_support::alone_in_its_process(
+		module_path!(),
+		"pd22_republish_legacy_row_reclaims_only_its_unreferenced_old_path",
+	);
+	if !alone.await {
+		return;
+	}
 	let dir = fresh_dir("pd22-legacy-republish");
 	let manager = initialize_manager_at_dir(
 		dir.to_path_buf(),
@@ -1301,6 +1309,14 @@ async fn publication_refuses_when_persistent_index_is_unavailable() {
 
 #[tokio::test]
 async fn failed_sidecar_cleanup_counts_and_exports_retained_new_final() {
+	// It asserts an exact change of a process-wide gauge.
+	let alone = crate::test_support::alone_in_its_process(
+		module_path!(),
+		"failed_sidecar_cleanup_counts_and_exports_retained_new_final",
+	);
+	if !alone.await {
+		return;
+	}
 	let dir = fresh_dir("sidecar-failed-cleanup-gauge");
 	let gate = Arc::new(ParkFirstSidecarTmpOpen {
 		inner: Arc::new(BlockingFileOps),

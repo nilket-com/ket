@@ -34152,6 +34152,14 @@ async fn dc126_failed_same_key_sidecar_upsert_preserves_published_file() {
 
 #[tokio::test]
 async fn dc126_replacement_retains_old_sidecar_and_counts_its_bytes() {
+	// It asserts an exact change of a process-wide gauge.
+	let alone = crate::test_support::alone_in_its_process(
+		module_path!(),
+		"dc126_replacement_retains_old_sidecar_and_counts_its_bytes",
+	);
+	if !alone.await {
+		return;
+	}
 	let (dir, manager) = fresh_manager().await;
 	let key = id(0xd127);
 	let location = manager

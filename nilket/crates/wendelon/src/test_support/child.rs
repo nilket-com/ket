@@ -113,6 +113,34 @@ pub(crate) async fn run_test_child(command: &mut Command, bound: Duration) -> io
 	})
 }
 
+/// For a test that asserts an exact change of process-wide state, such as a gauge, which other
+/// tests of this binary change too. Runs the test `name` of `module` again with no other test
+/// in its process, and passes on its failure. Whether this is that process: elsewhere the
+/// caller returns.
+pub(crate) async fn alone_in_its_process(module: &str, name: &str) -> bool {
+	const ALONE: &str = "WENDELON_TEST_ALONE_IN_ITS_PROCESS";
+	let test = format!("{}::{name}", module.trim_start_matches("wendelon::"));
+	if std::env::var_os(ALONE).is_some_and(|alone| alone == *test) {
+		return true;
+	}
+	let mut command = Command::new(std::env::current_exe().unwrap());
+	command
+		.args([&test, "--exact", "--nocapture"])
+		.env(ALONE, &test);
+	let output = run_test_child(&mut command, Duration::from_secs(120))
+		.await
+		.unwrap();
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	// A name that matches no test also exits with success.
+	assert!(
+		output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+		"{test}, alone: {}\nstdout: {stdout}\nstderr: {}",
+		output.status,
+		String::from_utf8_lossy(&output.stderr)
+	);
+	false
+}
+
 #[tokio::test]
 async fn guard_reaps_on_deadline_and_async_cancellation() {
 	const CHILD: &str = "WENDELON_CHILD_GUARD_CONTROL";

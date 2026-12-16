@@ -1,6 +1,6 @@
 //! Test-only helpers shared by the unit tests.
 mod child;
-pub(crate) use child::run_test_child;
+pub(crate) use child::{alone_in_its_process, run_test_child};
 
 mod test_dir;
 pub(crate) use test_dir::TestDir;
