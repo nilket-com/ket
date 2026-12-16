@@ -95,7 +95,22 @@ pub(crate) async fn recovered_rows_in(
 	cfg: &NodeBootstrapConfig,
 	descriptor: &crate::schema::TableSchemaDescriptor,
 ) -> std::io::Result<RecoveredRowsForTest> {
+	let generations =
+		crate::network::data_server::child_writes::SchemaGenerations::single(descriptor.clone());
+	recovered_rows_across(cfg, &generations).await
+}
+
+/// [`recovered_rows_in`] over a table's retained generations (wendelon ADR 0156
+/// D1): each stored copy is verified and projected at the generation its
+/// committed digest resolves at. A child of another table is not looked at: its rows
+/// resolve among that table's generations.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn recovered_rows_across(
+	cfg: &NodeBootstrapConfig,
+	generations: &crate::network::data_server::child_writes::SchemaGenerations,
+) -> std::io::Result<RecoveredRowsForTest> {
 	use crate::storage::index::parent_intents::ParentIntentState;
+	let table = generations.latest().table_object_id;
 	let owner = DataDirectoryOwner::acquire_existing(&cfg.data_dir)?;
 	let found = async {
 		let slab = replacement_recovery::open_recovery_storage(cfg, &owner).await?;
@@ -122,18 +137,21 @@ pub(crate) async fn recovered_rows_in(
 				.parent_intent(*rsv, *ordinal)
 				.await?
 				.ok_or_else(|| std::io::Error::other("a listed intent is missing"))?;
+			if intent.manifest.iter().all(|version| version.table != table) {
+				continue;
+			}
 			if let Err(why) = crate::network::data_server::child_writes::verify_owned_rows(
-				&slab, &index, &intent, descriptor,
+				&slab,
+				&index,
+				&intent,
+				generations,
 			)
 			.await
 			{
 				unverified.push(format!("({rsv}, {ordinal}): {why:?}"));
 			}
 			for version in &intent.manifest {
-				if version.table != descriptor.table_object_id
-					|| crate::network::data_server::deletes::is_tombstone_version(
-						descriptor, version,
-					) {
+				if version.table != table || generations.is_tombstone(version) {
 					continue;
 				}
 				for row in slab
@@ -145,14 +163,16 @@ pub(crate) async fn recovered_rows_in(
 					)
 					.await?
 				{
+					let Some(resolved) = generations.resolve(&row, version.row_digest) else {
+						unverified.push(format!(
+							"({rsv}, {ordinal}) version {:?}: a stored copy resolves at no generation",
+							version.key_identity
+						));
+						continue;
+					};
 					rows.entry((version.key_identity, version.hlc))
 						.or_insert_with(Vec::new)
-						.push(
-							crate::network::data_server::child_writes::stored_row_projected(
-								descriptor, &row,
-							)
-							.map_err(std::io::Error::other)?,
-						);
+						.push(resolved.project(&row).map_err(std::io::Error::other)?);
 				}
 			}
 		}
@@ -168,7 +188,7 @@ pub(crate) async fn recovered_rows_in(
 			};
 			after = Some(last.key());
 			for entry in &page {
-				if entry.tombstone || entry.table != descriptor.table_object_id {
+				if entry.tombstone || entry.table != table {
 					continue;
 				}
 				let key = (entry.key_identity, entry.hlc);
@@ -188,22 +208,14 @@ pub(crate) async fn recovered_rows_in(
 					unverified.push(format!("base entry {:?}: not stored", entry.key_identity));
 				}
 				for row in stored {
-					if crate::network::data_server::child_writes::stored_row_digest(
-						descriptor, &row,
-					)
-					.map_err(std::io::Error::other)?
-						!= entry.row_digest
-					{
+					let Some(resolved) = generations.resolve(&row, entry.row_digest) else {
 						unverified.push(format!(
 							"base entry {:?}: a stored copy differs",
 							entry.key_identity
 						));
-					}
-					let projected =
-						crate::network::data_server::child_writes::stored_row_projected(
-							descriptor, &row,
-						)
-						.map_err(std::io::Error::other)?;
+						continue;
+					};
+					let projected = resolved.project(&row).map_err(std::io::Error::other)?;
 					base_rows.push(projected.clone());
 					if !from_child {
 						rows.entry(key).or_insert_with(Vec::new).push(projected);

@@ -7582,6 +7582,8 @@ mod ctas;
 mod dc269;
 #[path = "parent_decisions_cluster_tests/debt_before_append.rs"]
 mod debt_before_append;
+#[path = "parent_decisions_cluster_tests/delete_update_across_generations.rs"]
+mod delete_update_across_generations;
 #[path = "parent_decisions_cluster_tests/drop_exclusion.rs"]
 mod drop_exclusion;
 #[path = "parent_decisions_cluster_tests/drop_prepare.rs"]
@@ -7594,16 +7596,24 @@ mod lease_late_apply;
 mod maintenance_drain;
 #[path = "parent_decisions_cluster_tests/maintenance_step.rs"]
 mod maintenance_step;
+#[path = "parent_decisions_cluster_tests/mixed_generation_durability.rs"]
+mod mixed_generation_durability;
+#[path = "parent_decisions_cluster_tests/mixed_generation_reads.rs"]
+mod mixed_generation_reads;
 #[path = "parent_decisions_cluster_tests/multi_row_delete.rs"]
 mod multi_row_delete;
 #[path = "parent_decisions_cluster_tests/one_voter.rs"]
 mod one_voter;
 #[path = "parent_decisions_cluster_tests/query_cancel.rs"]
 mod query_cancel;
+#[path = "parent_decisions_cluster_tests/read_after_alter.rs"]
+mod read_after_alter;
 #[path = "parent_decisions_cluster_tests/resolve.rs"]
 mod resolve;
 #[path = "parent_decisions_cluster_tests/retention_window.rs"]
 mod retention_window;
+#[path = "parent_decisions_cluster_tests/schema_unservable.rs"]
+mod schema_unservable;
 #[path = "parent_decisions_cluster_tests/settlement_tests.rs"]
 mod settlement;
 #[path = "parent_decisions_cluster_tests/survivor_proofs_tests.rs"]

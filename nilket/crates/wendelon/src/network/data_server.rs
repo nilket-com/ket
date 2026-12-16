@@ -209,6 +209,7 @@ pub(crate) mod certification;
 // ADR 0699 S5b: a store's certified cleanup.
 mod cleanup;
 pub(crate) mod deletes;
+pub(crate) mod proved_rows;
 pub(crate) mod reader;
 pub(crate) mod repair;
 mod table_query;
@@ -12981,7 +12982,7 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 	// ADR 0733: with them, the tails the proof fetched; a base scan has none.
 	let (mut proved, tails) = match source {
 		reader::ScanSource::Base => (None, None),
-		reader::ScanSource::Proved(rows, tails) => (Some(rows.iter()), Some(tails)),
+		reader::ScanSource::Proved(rows, tails) => (Some(rows.ranges()), Some(tails)),
 	};
 	'ranges: for range in ranges {
 		if row_limit_satisfied(rows, row_limit) {
@@ -12997,17 +12998,9 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 			}
 		}
 		let phase_started = phase_trace.started();
-		let scanned = match proved.as_mut() {
-			None => slab.scan_as_of_with_identity_and_locality(
-				meta.tenant_id,
-				range.start,
-				range.end,
-				meta.as_of_hlc,
-			)?,
-			Some(rows) => rows.next().cloned().unwrap_or_default(),
-		};
+		let scanned = proved_rows::RangeRows::next_range(proved.as_mut(), slab, meta, range)?;
 		phase_trace.record(ScanPhase::IndexEntries, phase_started);
-		for (key_identity, locality, location) in scanned {
+		for (key_identity, locality, location, stored_at) in scanned {
 			// Examining a location is progress whatever its disposition — pruned,
 			// filtered, duplicate, mismatched and zero-result locations are work
 			// done, and a healthy large no-match scan must never read as a stall.
@@ -13170,7 +13163,8 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 						location,
 						descriptor,
 						program,
-						&projected_execution,
+						// Wendelon ADR 0156 D2: none for a row of an earlier generation.
+						stored_at.fast_path(&projected_execution),
 					))
 					.await
 				{
@@ -13291,7 +13285,8 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 			let materialized =
 				materialize_record_location_batch(&storage_batch, location.record_row_index);
 			phase_trace.record(ScanPhase::Materialize, phase_started);
-			let mut batch = materialized?;
+			// Wendelon ADR 0156 D2: projected before any step that reads the row's schema.
+			let mut batch = stored_at.at_read_schema(materialized?)?;
 			let batch_row_key_ids = if row_identity_projection == RowIdentityProjection::Append {
 				vec![key_identity; batch.num_rows()]
 			} else {
@@ -13329,6 +13324,8 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 				);
 				phase_trace.record(ScanPhase::DescriptorMatch, phase_started);
 				if !matches_descriptor? {
+					// Wendelon ADR 0156 D3: a proved row refuses the statement instead.
+					stored_at.skip_mismatch()?;
 					continue;
 				}
 			}

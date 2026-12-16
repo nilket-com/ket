@@ -34,6 +34,9 @@ struct Work {
 struct ClosedChild {
 	tenant: TenantId,
 	table: TableObjectId,
+	/// The table's latest generation when the closed set was read: the one a
+	/// repair of this child names. Its stored rows resolve among every retained
+	/// generation (wendelon ADR 0156 D1).
 	generation: u64,
 	recorded: super::reader::AcceptedChild,
 }
@@ -1076,10 +1079,13 @@ impl StoreCertification<'_> {
 				return Err(BuildRefusal::Stopped);
 			}
 			let (tenant, table, generation) = (child.tenant, child.table, child.generation);
-			let descriptor = self
+			// Wendelon ADR 0156 D1: the table's retained generations, its recorded
+			// one among them; every survivor of the table resolves among them.
+			let generations = self
 				.state_machine
 				.read_state(move |state| {
-					super::child_writes::recorded_table_descriptor(state, tenant, table, generation)
+					super::child_writes::recorded_table_generations(state, tenant, table)
+						.filter(|generations| generations.at(generation).is_some())
 				})
 				.await
 				.ok_or(BuildRefusal::NotInPlan)?;
@@ -1088,7 +1094,7 @@ impl StoreCertification<'_> {
 				.await
 				.map_err(unproved)?;
 			for version in &manifest {
-				let tombstone = super::deletes::is_tombstone_version(&descriptor, version);
+				let tombstone = generations.is_tombstone(version);
 				let candidate = BaseEntry {
 					tenant,
 					table,
@@ -1114,7 +1120,7 @@ impl StoreCertification<'_> {
 					}
 				}
 			}
-			descriptors.insert((tenant, table), descriptor);
+			descriptors.insert((tenant, table), generations);
 		}
 		// The frozen policy holds for every table in the candidate.
 		let state = self.state_machine.state_snapshot().await;
@@ -1212,13 +1218,18 @@ impl StoreCertification<'_> {
 					continue;
 				};
 				let child = &children[at];
-				let descriptor = &descriptors[&(entry.tenant, entry.table)];
+				let generations = &descriptors[&(entry.tenant, entry.table)];
+				// A survivor's position is derived at the child's recorded generation,
+				// as before; its stored copies resolve among every retained one.
+				let descriptor = generations
+					.at(child.generation)
+					.unwrap_or_else(|| generations.latest());
 				let key = Identity::new(entry.key_identity);
 				let prove = || {
 					super::reader::proved_location_in(
 						self.slab,
 						entry.tenant,
-						descriptor,
+						generations,
 						key,
 						entry.hlc,
 						entry.row_digest,
@@ -1329,9 +1340,9 @@ pub(crate) async fn entry_is_stored(
 		return Ok(());
 	}
 	let (tenant, table) = (entry.tenant, entry.table);
-	let descriptor = state_machine
+	let generations = state_machine
 		.read_state(move |state| {
-			super::child_writes::recorded_latest_table_descriptor(state, tenant, table)
+			super::child_writes::recorded_table_generations(state, tenant, table)
 		})
 		.await
 		.ok_or("a certified entry's table is unknown")?;
@@ -1342,10 +1353,12 @@ pub(crate) async fn entry_is_stored(
 	if stored.is_empty() {
 		return Err("a certified entry has no stored row".into());
 	}
-	for row in &stored {
-		if super::child_writes::stored_row_digest(&descriptor, row)? != entry.row_digest {
-			return Err("a certified entry's stored content differs".into());
-		}
+	// Wendelon ADR 0156 D1: every copy at the one generation the entry's digest resolves at.
+	if generations
+		.resolve_copies(&stored, entry.row_digest)
+		.is_none()
+	{
+		return Err("a certified entry's stored content differs".into());
 	}
 	Ok(())
 }

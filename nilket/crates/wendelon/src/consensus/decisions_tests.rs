@@ -5087,6 +5087,103 @@ fn each_unsupported_shape_refuses_the_roster_by_name() {
 	assert_eq!(roster(&state, held).unwrap().indexes, vec![(TENANT, index)]);
 }
 
+/// Wendelon ADR 0156 D6: a table whose retained generations ParentDecisions cannot serve
+/// refuses the roster by name and terminally: with an index across an ALTER, or with an
+/// ALTER-introduced default outside the grammar. A supported default is on the roster.
+#[test]
+fn an_unservable_table_refuses_the_roster_by_name() {
+	use crate::logical_backup::roster::RosterRefusal;
+	use crate::schema::{IndexObjectId, TABLE_FIELD_DEFAULT_METADATA_KEY};
+	use arrow::datatypes::{DataType, Field, Schema};
+	let altered = |added: Field| {
+		crate::schema::TableSchemaDescriptor::new_with_layout(
+			TABLE,
+			2,
+			"fixture",
+			"rows",
+			&Schema::new(vec![
+				Field::new("id", DataType::Int64, false),
+				Field::new("v", DataType::Utf8, true),
+				added,
+			]),
+			crate::schema::RowIdentityPolicy::PrimaryKey(
+				crate::schema::PrimaryKeyDescriptor::single("id"),
+			),
+			crate::schema::LocalityPolicy::IdentityProjection,
+			crate::schema::RecordLayoutPolicy::SingleRow,
+			crate::schema::SchemaEvolutionPolicy::AdditiveOnly,
+		)
+		.unwrap()
+	};
+	let with_default = |default: &str| {
+		Field::new("count", DataType::Int32, false).with_metadata(
+			[(
+				TABLE_FIELD_DEFAULT_METADATA_KEY.to_owned(),
+				default.to_owned(),
+			)]
+			.into(),
+		)
+	};
+	let settled = || {
+		let mut state = base(3);
+		grant_all(&mut state);
+		with_fixture_table(&mut state);
+		let held = token(begin_hold(&mut state, 9));
+		assert!(roster(&state, held).is_ok());
+		(state, held)
+	};
+	let unsafe_table = Err(RosterRefusal::SchemaGenerationsUnsafe {
+		tenant_id: TENANT,
+		table_object_id: TABLE,
+	});
+
+	// A ready index, then an ALTER.
+	let (mut state, held) = settled();
+	let index = crate::schema::SecondaryIndexDescriptor::for_table_column(
+		IndexObjectId::new([0x3f; 16]),
+		"by_v",
+		&fixture_table(),
+		"v",
+	)
+	.unwrap();
+	state
+		.secondary_indexes
+		.create(TENANT, index.clone(), &state.table_schemas.clone())
+		.unwrap();
+	for voter in 1..=3 {
+		state
+			.secondary_indexes
+			.mark_backfill_complete(
+				TENANT,
+				index.index_object_id,
+				node(voter),
+				&[1, 2, 3].into_iter().collect(),
+			)
+			.unwrap();
+	}
+	state
+		.table_schemas
+		.upsert(TENANT, altered(Field::new("note", DataType::Utf8, true)))
+		.unwrap();
+	assert_eq!(roster(&state, held), unsafe_table);
+
+	// An ALTER-introduced default outside the grammar, with no index.
+	let (mut state, held) = settled();
+	state
+		.table_schemas
+		.upsert(TENANT, altered(with_default("1.5")))
+		.unwrap();
+	assert_eq!(roster(&state, held), unsafe_table);
+
+	// A supported ALTER-introduced default is not refused for its schema.
+	let (mut state, held) = settled();
+	state
+		.table_schemas
+		.upsert(TENANT, altered(with_default("-7")))
+		.unwrap();
+	assert_ne!(roster(&state, held), unsafe_table);
+}
+
 // ============================================================
 //  ADR 0104 (wendelon): RAFT INSTANCES, GRANTS AND REPLACEMENT
 // ============================================================

@@ -3617,6 +3617,25 @@ impl SmState {
 				.table_drop_tombstones
 				.contains(tenant_id, table_object_id)
 	}
+
+	/// Wendelon ADR 0156 D6: the one unsafe-table predicate, over this applied state. Under
+	/// ParentDecisions a table is unservable while it has a secondary-index row (any state,
+	/// until removed) and more than one retained generation, or while a column an ALTER
+	/// introduced has a default outside the D5 grammar. Reads, fresh writes and fresh
+	/// DELETEs, and logical backup refuse it; index drop, index removal and table drop do
+	/// not. Not an apply rule: no apply consults it.
+	pub fn table_schema_unservable(
+		&self,
+		tenant_id: crate::schema::TenantId,
+		table_object_id: crate::schema::TableObjectId,
+	) -> Option<crate::schema::TableSchemaUnservable> {
+		let index_rows = self
+			.secondary_indexes
+			.for_table(tenant_id, table_object_id)
+			.len();
+		self.table_schemas
+			.unservable_under_parent_decisions(tenant_id, table_object_id, index_rows)
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4328,6 +4347,10 @@ struct SnapshotRuntime {
 	/// so readers of the applied state are never blocked by it.
 	#[cfg(test)]
 	before_lease_batch_apply: Arc<std::sync::Mutex<Option<LeaseApplyHold>>>,
+	/// Test-only (Wendelon ADR 0156), this state machine's own: the same one-shot hold, of the
+	/// live apply of the next batch holding a `SchemaUpdate` entry, before the state lock.
+	#[cfg(test)]
+	before_schema_update_apply: Arc<std::sync::Mutex<Option<LeaseApplyHold>>>,
 	#[cfg(test)]
 	fresh_lease_trace: Arc<std::sync::OnceLock<FreshLeaseTrace>>,
 	/// Wendelon ADR 0149: the next lease batch apply this store observes.
@@ -4347,11 +4370,12 @@ pub(crate) struct LeaseApplyObservation {
 	pub(crate) grants: Arc<std::sync::Mutex<Vec<crate::schema::LeaseDescriptor>>>,
 }
 
-/// Test-only (DC-287 lease control): see [`WendelonStateMachine::hold_next_lease_batch_apply_for_test`].
+/// Test-only (DC-287 lease control): see [`WendelonStateMachine::hold_next_lease_batch_apply_for_test`]
+/// and, for a `SchemaUpdate` entry, [`WendelonStateMachine::hold_next_schema_update_apply_for_test`].
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct LeaseApplyHold {
-	/// The held `AcquireLeases` entry's log id, set at the hold's entry.
+	/// The held entry's log id, set at the hold's entry.
 	pub(crate) log_id: Arc<std::sync::Mutex<Option<LogId<u32>>>>,
 	pub(crate) entered: Arc<tokio::sync::Notify>,
 	pub(crate) release: Arc<tokio::sync::Notify>,
@@ -4386,6 +4410,8 @@ impl SnapshotRuntime {
 			after_joint_membership: Arc::new(std::sync::Mutex::new(None)),
 			#[cfg(test)]
 			before_lease_batch_apply: Arc::new(std::sync::Mutex::new(None)),
+			#[cfg(test)]
+			before_schema_update_apply: Arc::new(std::sync::Mutex::new(None)),
 			#[cfg(test)]
 			fresh_lease_trace: Default::default(),
 			#[cfg(test)]
@@ -5078,6 +5104,21 @@ impl WendelonStateMachine {
 		hold
 	}
 
+	/// Test-only (Wendelon ADR 0156): holds the live apply of the next batch that carries a
+	/// `SchemaUpdate` entry, as [`Self::hold_next_lease_batch_apply_for_test`] holds a lease
+	/// batch: after Raft handed it to this state machine, before the state lock. Readers of
+	/// the applied state are not blocked, and the applied index does not advance past it.
+	#[cfg(test)]
+	pub(crate) fn hold_next_schema_update_apply_for_test(&self) -> LeaseApplyHold {
+		let hold = LeaseApplyHold::default();
+		*self
+			.snapshot_runtime
+			.before_schema_update_apply
+			.lock()
+			.unwrap() = Some(hold.clone());
+		hold
+	}
+
 	/// Wendelon ADR 0149: numbers the apply of this store's next `AcquireLeases` entry granting
 	/// the range at `range_start` on `sequence`.
 	#[cfg(test)]
@@ -5676,7 +5717,8 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 		let mut pending_key_authority: Option<crate::crypto::KeyAuthority> = None;
 		let mut pending_finalizations: Vec<FinalizationMarker> = Vec::new();
 		let mut pending_drop_settlements: Vec<TableDropSettlementRequest> = Vec::new();
-		// DC-287 lease control (test-only): the held batch waits here, before the state lock.
+		// DC-287 lease control and Wendelon ADR 0156 (test-only): the held batch waits here,
+		// before the state lock.
 		#[cfg(test)]
 		let entries: Vec<Entry<WendelonTypeConfig>> = {
 			let entries: Vec<Entry<WendelonTypeConfig>> = entries.into_iter().collect();
@@ -5689,13 +5731,26 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 					)
 				})
 				.map(|entry| entry.log_id);
-			if let Some(log_id) = lease_entry {
-				let hold = self
-					.snapshot_runtime
-					.before_lease_batch_apply
-					.lock()
-					.unwrap()
-					.take();
+			let schema_entry = entries
+				.iter()
+				.find(|entry| {
+					matches!(
+						entry.payload,
+						EntryPayload::Normal(WendelonRequest::SchemaUpdate(_))
+					)
+				})
+				.map(|entry| entry.log_id);
+			for (log_id, slot) in [
+				(lease_entry, &self.snapshot_runtime.before_lease_batch_apply),
+				(
+					schema_entry,
+					&self.snapshot_runtime.before_schema_update_apply,
+				),
+			] {
+				let Some(log_id) = log_id else {
+					continue;
+				};
+				let hold = slot.lock().unwrap().take();
 				if let Some(hold) = hold {
 					*hold.log_id.lock().unwrap() = Some(log_id);
 					let released = hold.release.notified();
@@ -15186,6 +15241,63 @@ mod schema_state_tests {
 		.unwrap_err();
 		assert_eq!(err, SCHEMA_UPDATE_REJECT_INDEX_ALTER_UNSUPPORTED);
 	}
+
+	/// Wendelon ADR 0156 D7: admission is the only new refusal. Applied directly, both
+	/// orders of index Create and ALTER are still accepted, in Today and under
+	/// ParentDecisions, and the applied state is then unservable by D6.
+	#[test]
+	fn apply_still_accepts_an_index_and_an_alter_in_either_order() {
+		let first = table_descriptor(1);
+		let second = table_descriptor_for_schema(
+			2,
+			&Schema::new(vec![
+				Field::new("id", DataType::Int64, false),
+				Field::new("age", DataType::Int64, true),
+				Field::new("note", DataType::Utf8, true),
+			]),
+		);
+		let alter = schema_envelope(&second, 1, 2, SchemaMutationKind::Alter);
+		for parent_decisions in [false, true] {
+			for index_first in [true, false] {
+				let mut state = state_with_descriptor(&first);
+				if parent_decisions {
+					state.decisions = Some(Default::default());
+				}
+				let index = index_descriptor(if index_first { &first } else { &second });
+				let create = index_schema_envelope(
+					&index,
+					0,
+					1,
+					SchemaMutationKind::Create,
+					encode_secondary_index_descriptor(&index).unwrap(),
+				);
+				let order = if index_first {
+					[&create, &alter]
+				} else {
+					[&alter, &create]
+				};
+				for bytes in order {
+					apply_schema_update(&mut state, bytes).unwrap_or_else(|error| {
+						panic!("pd={parent_decisions} index_first={index_first}: {error}")
+					});
+				}
+				assert_eq!(
+					state
+						.table_schemas
+						.generations_of(TenantId::new(7), first.table_object_id)
+						.len(),
+					2
+				);
+				assert!(
+					matches!(
+						state.table_schema_unservable(TenantId::new(7), first.table_object_id),
+						Some(crate::schema::TableSchemaUnservable::IndexedAcrossGenerations { .. })
+					),
+					"pd={parent_decisions} index_first={index_first}"
+				);
+			}
+		}
+	}
 }
 
 // ============================================================
@@ -17320,6 +17432,75 @@ mod recovery_tests {
 				.latest_by_name(TenantId::new(7), "analytics", "events"),
 			Some(&descriptor)
 		);
+	}
+
+	/// Wendelon ADR 0156 S5: an installed snapshot has every retained generation of an altered
+	/// table, also after a reopen. A stored row's generation is resolved among them.
+	#[tokio::test]
+	async fn an_installed_snapshot_keeps_every_generation_of_a_table() {
+		let mut fields = recovery_table_schema().fields().to_vec();
+		let mut generations = vec![recovery_table_descriptor(1)];
+		for (generation, name) in [(2, "note"), (3, "flag")] {
+			fields.push(Arc::new(Field::new(name, DataType::Utf8, true)));
+			generations.push(
+				TableSchemaDescriptor::new(
+					TableObjectId::new([8; 16]),
+					generation,
+					"analytics",
+					"events",
+					&Schema::new(fields.clone()),
+					RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+					LocalityPolicy::default_table_spread(),
+					SchemaEvolutionPolicy::AdditiveOnly,
+				)
+				.unwrap(),
+			);
+		}
+		let source_dir = tempdir("snapshot-generations-source");
+		let mut source_store = open_store(&source_dir).await;
+		let mut source_sm = source_store.recovered_state_machine().await.unwrap();
+		for descriptor in &generations {
+			let at = descriptor.schema_generation;
+			let mutation = if at == 1 {
+				SchemaMutationKind::Create
+			} else {
+				SchemaMutationKind::Alter
+			};
+			append_and_apply(
+				&mut source_store,
+				&mut source_sm,
+				schema_update_entry(at, descriptor, at - 1, at, mutation),
+			)
+			.await;
+		}
+		let newest_first: Vec<_> = generations.iter().rev().cloned().collect();
+		let tenant = TenantId::new(7);
+		let table = TableObjectId::new([8; 16]);
+		let retained = |state: &SmState| state.table_schemas.generations_of(tenant, table);
+		assert_eq!(retained(&source_sm.state_snapshot().await), newest_first);
+
+		let mut builder =
+			<WendelonStateMachine as RaftStateMachine<WendelonTypeConfig>>::get_snapshot_builder(
+				&mut source_sm,
+			)
+			.await;
+		let built = builder.build_snapshot().await.unwrap();
+		let target_dir = tempdir("snapshot-generations-target");
+		let target_store = open_store(&target_dir).await;
+		let mut target_sm = target_store.recovered_state_machine().await.unwrap();
+		let meta = built.meta.clone();
+		<WendelonStateMachine as RaftStateMachine<WendelonTypeConfig>>::install_snapshot(
+			&mut target_sm,
+			&meta,
+			built.snapshot,
+		)
+		.await
+		.unwrap();
+		assert_eq!(retained(&target_sm.state_snapshot().await), newest_first);
+
+		let reopened = open_store(&target_dir).await;
+		let reopened_sm = reopened.recovered_state_machine().await.unwrap();
+		assert_eq!(retained(&reopened_sm.state_snapshot().await), newest_first);
 	}
 
 	#[tokio::test]

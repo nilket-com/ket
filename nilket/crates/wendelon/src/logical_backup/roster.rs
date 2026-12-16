@@ -72,6 +72,15 @@ pub enum RosterRefusal {
 	KvDataPresent,
 	/// The store-side KV check could not conclude under one read authority.
 	KvCheckInconclusive { why: String },
+	/// Wendelon ADR 0156 D6: the table's retained schema generations cannot be served (a
+	/// secondary index across an ALTER, an ALTER-introduced default outside the supported
+	/// grammar, or (Amendment 1) generations that place a row at different ring
+	/// positions), so its rows cannot be exported. Terminal: the hold does not settle it;
+	/// for an index, dropping it (and its collection) does.
+	SchemaGenerationsUnsafe {
+		tenant_id: TenantId,
+		table_object_id: TableObjectId,
+	},
 }
 
 /// The roster at the state's applied index, for the hold `token`.
@@ -203,6 +212,16 @@ pub(crate) fn roster_at(
 			{
 				return Err(RosterRefusal::LifecycleNotSettled {
 					what: "a provisional table exists".into(),
+				});
+			}
+			// Wendelon ADR 0156 D6: an unservable table's rows cannot be read for export.
+			if state
+				.table_schema_unservable(tenant_id, table_object_id)
+				.is_some()
+			{
+				return Err(RosterRefusal::SchemaGenerationsUnsafe {
+					tenant_id,
+					table_object_id,
 				});
 			}
 			// Wendelon ADR 0121 D4: a governed table hides rows it still stores; an

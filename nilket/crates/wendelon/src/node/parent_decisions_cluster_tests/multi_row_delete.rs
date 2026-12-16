@@ -36,7 +36,7 @@ async fn lineage_of(cluster: &Cluster, position: u64) -> (u64, u32) {
 		.await
 }
 
-fn identity_of(
+pub(super) fn identity_of(
 	cluster: &Cluster,
 	leader: u32,
 	descriptor: &TableSchemaDescriptor,
@@ -53,7 +53,7 @@ fn identity_of(
 		.0
 }
 
-fn delete_meta_of(
+pub(super) fn delete_meta_of(
 	descriptor: &TableSchemaDescriptor,
 	rows: usize,
 ) -> crate::schema::TableDeleteRowsRequestMeta {
@@ -111,7 +111,10 @@ async fn recorded(cluster: &Cluster, key: ParentKey) -> bool {
 		.await
 }
 
-fn assert_delete_committed(response: &crate::schema::TableDeleteRowsResponseMeta, what: &str) {
+pub(super) fn assert_delete_committed(
+	response: &crate::schema::TableDeleteRowsResponseMeta,
+	what: &str,
+) {
 	assert_eq!(
 		response.write.status,
 		WriteStatus::OK,

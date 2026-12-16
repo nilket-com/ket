@@ -1057,7 +1057,9 @@ async fn dc276_a_tiered_stores_skipped_rebuild_keeps_the_debt_of_a_copy_only_in_
 		.unwrap();
 	let digests: Vec<_> = rows
 		.iter()
-		.map(|row| crate::network::data_server::child_writes::stored_row_digest(&descriptor, row))
+		.map(|row| {
+			crate::network::data_server::child_writes::stored_row_digest_for_test(&descriptor, row)
+		})
 		.collect();
 	eprintln!(
 		"DC-276 C3 after verification: durable_prefix_records={durable:?} in_memory={locations:?} digests={digests:?} tiered_slab={tiered:?}"

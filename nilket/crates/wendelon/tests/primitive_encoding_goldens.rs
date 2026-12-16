@@ -1967,7 +1967,7 @@ fn error_field_types_keep_their_forms() {
 //  Group 6: status codes and storage column names
 // ============================================================
 
-const WRITE_STATUSES: [WriteStatus; 27] = [
+const WRITE_STATUSES: [WriteStatus; 28] = [
 	WriteStatus::OK,
 	WriteStatus::EPOCH_STALE,
 	WriteStatus::NOT_LEADER,
@@ -1995,6 +1995,7 @@ const WRITE_STATUSES: [WriteStatus; 27] = [
 	WriteStatus::WRITE_KEY_CONFLICT,
 	WriteStatus::WRITE_IDENTITY_INVALID,
 	WriteStatus::WRITE_REFUSED,
+	WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE,
 ];
 
 const STORAGE_ROW_COLUMNS: [(&str, &str); 6] = [

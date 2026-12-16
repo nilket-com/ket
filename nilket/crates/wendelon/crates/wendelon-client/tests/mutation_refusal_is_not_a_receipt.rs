@@ -296,3 +296,32 @@ async fn a_receipt_needs_a_committed_answer_and_a_refusal_needs_known_non_commit
 		}
 	}
 }
+
+/// Wendelon ADR 0156 D6: a table write or delete refused because the table's retained
+/// schema generations cannot be served under ParentDecisions is a named stop: it names
+/// this operation and keeps the node's INDETERMINATE knowledge, and it is not retried.
+#[tokio::test]
+async fn an_unservable_table_refusal_names_the_operation_and_stays_indeterminate() {
+	for mutation in [Mutation::TableWrite, Mutation::TableDelete] {
+		let (result, wire) = answered(
+			mutation,
+			WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE,
+			MutationCommitKnowledge::INDETERMINATE,
+		)
+		.await;
+		let what = format!("{mutation:?}");
+		match result {
+			Err(ClientError::MutationStopped {
+				operation_id,
+				status,
+				knowledge,
+				..
+			}) => {
+				assert_eq!(status, WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE, "{what}");
+				assert_eq!(knowledge, MutationCommitKnowledge::INDETERMINATE, "{what}");
+				assert_eq!(operation_id, sent_identity(&wire), "{what}");
+			}
+			other => panic!("{what}: {other:?}"),
+		}
+	}
+}

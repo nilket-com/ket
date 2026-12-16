@@ -12,7 +12,7 @@
 
 use super::child_writes::{
 	ChildAuthority, ChildRefusal, ChildRole, ChildWriteMeta, MAX_CHILD_META_BYTES,
-	MAX_CHILD_ROWS_BYTES, child_facts, persist_locked, plan_child_rows, stored_row_projected,
+	MAX_CHILD_ROWS_BYTES, SchemaGenerations, child_facts, persist_locked, plan_child_rows,
 	verify_owned_rows,
 };
 use super::*;
@@ -41,7 +41,9 @@ pub(crate) enum ChildFetchResponse {
 
 /// The source's checks against its applied state: the parent is recorded
 /// Accepted with this claim, and both the requester and this store are in the
-/// child's recorded plan at their current registered incarnations.
+/// child's recorded plan at their current registered incarnations. With the
+/// table's retained generations, the fetch's named one among them, which the
+/// stored rows resolve among (wendelon ADR 0156 D1).
 fn fetch_source_check(
 	state: &SmState,
 	local: Signer,
@@ -50,7 +52,7 @@ fn fetch_source_check(
 ) -> Result<
 	(
 		crate::consensus::decisions::ChildClaim,
-		TableSchemaDescriptor,
+		SchemaGenerations,
 		TenantId,
 	),
 	ChildRefusal,
@@ -113,14 +115,17 @@ fn fetch_source_check(
 	if current(local.node) != Some(local.incarnation) || !named {
 		return Err(ChildRefusal::NotInPlan);
 	}
-	let descriptor = super::child_writes::recorded_table_descriptor(
+	super::child_writes::recorded_table_descriptor(
 		state,
 		body.claim.key.tenant,
 		table,
 		meta.schema_generation,
 	)
 	.ok_or(ChildRefusal::SchemaUnknown)?;
-	Ok((child.clone(), descriptor, body.claim.key.tenant))
+	let generations =
+		super::child_writes::recorded_table_generations(state, body.claim.key.tenant, table)
+			.ok_or(ChildRefusal::SchemaUnknown)?;
+	Ok((child.clone(), generations, body.claim.key.tenant))
 }
 
 impl WendelonDataServer {
@@ -211,7 +216,7 @@ impl WendelonDataServer {
 			.signer;
 		self.await_applied(meta.rsv).await?;
 		let checked_meta = meta.clone();
-		let (child, descriptor, tenant) = self
+		let (child, generations, tenant) = self
 			.state_machine
 			.read_state(move |state| fetch_source_check(state, local, requester, &checked_meta))
 			.await?;
@@ -235,14 +240,14 @@ impl WendelonDataServer {
 						&& intent.manifest.len() == child.rows as usize
 				})
 				.ok_or_else(|| ChildRefusal::Unverified("no complete intent to serve".into()))?;
-			verify_owned_rows(&slab, &index, &intent, &descriptor).await?;
+			verify_owned_rows(&slab, &index, &intent, &generations).await?;
 			// ADR 0699 S4b, wendelon ADR 0112: a delete child's payload is its row ids,
 			// in manifest (identity) order; its typed tombstones were just verified.
 			if !intent.manifest.is_empty()
 				&& intent
 					.manifest
 					.iter()
-					.all(|version| super::deletes::is_tombstone_version(&descriptor, version))
+					.all(|version| generations.is_tombstone(version))
 			{
 				let rows: Vec<Identity> = intent
 					.manifest
@@ -255,7 +260,11 @@ impl WendelonDataServer {
 					Vec::new(),
 				));
 			}
+			// Wendelon ADR 0156 D1: each row is served projected to the generation its
+			// manifest digest resolves at; a child's rows are written at one generation,
+			// and a child whose rows resolve at two is not served.
 			let mut rows = Vec::with_capacity(intent.manifest.len());
+			let mut served: Option<&TableSchemaDescriptor> = None;
 			for version in &intent.manifest {
 				let stored = slab
 					.stored_rows_at_version(
@@ -269,10 +278,22 @@ impl WendelonDataServer {
 				let first = stored
 					.first()
 					.ok_or_else(|| ChildRefusal::Unverified("a version vanished".into()))?;
-				rows.push(
-					stored_row_projected(&descriptor, first).map_err(ChildRefusal::Unverified)?,
-				);
+				// Every copy this read returned verifies at one generation, not only
+				// the one served.
+				let resolved = generations
+					.resolve_copies(&stored, version.row_digest)
+					.ok_or_else(|| {
+						ChildRefusal::Unverified("a stored copy differs from the manifest".into())
+					})?;
+				if served.is_some_and(|served| served.schema_generation != resolved.generation()) {
+					return Err(ChildRefusal::Unverified(
+						"a child's rows resolve at two generations".into(),
+					));
+				}
+				served = Some(resolved.descriptor());
+				rows.push(resolved.project(first).map_err(ChildRefusal::Unverified)?);
 			}
+			let descriptor = served.unwrap_or_else(|| generations.latest());
 			let schema = Arc::new(
 				descriptor
 					.arrow_schema()
@@ -403,6 +424,36 @@ pub(crate) struct RepairContext {
 	pub(crate) index_buffers: bool,
 }
 
+/// Wendelon ADR 0156 Amendment 4: the generations a repaired child's rows are checked at,
+/// newest first; the first at which they are the claim's recorded content is the child's.
+///
+/// `named` is the caller's, the table's latest or that of a DELETE request, which can be
+/// older than the row it must find. It says nothing about the child.
+/// A DELETE's generation is in its claim. A write's is in none, but its content binds it, so
+/// every retained one is a candidate. The default KV table has the one it is named by.
+fn repair_generations(
+	state: &SmState,
+	claim: &crate::consensus::decisions::Claim,
+	named: u64,
+) -> Vec<u64> {
+	if let crate::consensus::decisions::Operation::Delete { request, .. } = &claim.operation {
+		return vec![request.schema_generation];
+	}
+	let table = super::child_writes::parent_table(claim.key.namespace);
+	if table == TableObjectId::DEFAULT_KV {
+		return vec![named];
+	}
+	super::child_writes::recorded_table_generations(state, claim.key.tenant, table)
+		.map(|generations| {
+			generations
+				.newest_first()
+				.iter()
+				.map(|descriptor| descriptor.schema_generation)
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
 /// Repairs `local`'s copy of an Accepted child from the other members of its
 /// recorded plan, holder first, one bounded attempt per source. The rows are
 /// checked against the recorded claim and persisted as a repair: no ack.
@@ -427,10 +478,11 @@ pub(crate) async fn repair_child_in(
 			sources.retain(|node| *node != local.node);
 			let mut seen = std::collections::BTreeSet::new();
 			sources.retain(|node| seen.insert(*node));
-			Some((body.claim_digest, sources))
+			let generations = repair_generations(state, &body.claim, schema_generation);
+			Some((body.claim_digest, sources, generations))
 		})
 		.await;
-	let Some((claim_digest, sources)) = found else {
+	let Some((claim_digest, sources, generations)) = found else {
 		return Err(ChildRefusal::NotAccepted);
 	};
 	let meta = ChildFetchMeta {
@@ -457,28 +509,35 @@ pub(crate) async fn repair_child_in(
 				continue;
 			}
 		};
-		let write = ChildWriteMeta {
-			rsv,
-			ordinal,
-			claim_digest,
-			schema_generation,
-		};
 		// Wendelon ADR 0108 D5: the index admission guard is taken after the
 		// fetch and before the plan reads its descriptors; a failed plan drops
-		// it before the next source is asked.
+		// it before the next generation or source is tried.
 		// Wendelon ADR 0149: the rows are planned with the state guard released.
-		let plan = super::child_writes::AdmittedPlan::admit(
-			&ctx.slab,
-			&ctx.state_machine,
-			|state| {
-				child_facts(state, local, source, ChildRole::Repair, &write, |_, _| {
-					false
-				})
-			},
-			move |facts| plan_child_rows(facts, local, batch, given),
-		)
-		.await;
-		let plan = match plan {
+		let mut planned = Err(ChildRefusal::SchemaUnknown);
+		for generation in &generations {
+			let write = ChildWriteMeta {
+				rsv,
+				ordinal,
+				claim_digest,
+				schema_generation: *generation,
+			};
+			let (batch, given) = (batch.clone(), given.clone());
+			planned = super::child_writes::AdmittedPlan::admit(
+				&ctx.slab,
+				&ctx.state_machine,
+				|state| {
+					child_facts(state, local, source, ChildRole::Repair, &write, |_, _| {
+						false
+					})
+				},
+				move |facts| plan_child_rows(facts, local, batch, given),
+			)
+			.await;
+			if planned.is_ok() {
+				break;
+			}
+		}
+		let plan = match planned {
 			Ok(plan) if ctx.index_buffers => plan,
 			Ok(plan) => plan.without_index_buffers(),
 			Err(refusal) => {

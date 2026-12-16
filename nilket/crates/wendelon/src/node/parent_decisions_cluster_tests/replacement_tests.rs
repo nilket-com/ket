@@ -2612,10 +2612,13 @@ async fn a_recovered_replacement_reports_and_its_generations_commit() {
 	);
 
 	// Recovery is unblocked; the first answer to its report is lost (control 4).
-	crate::network::data_server::base_fetch::TAMPERED_SOURCES
-		.lock()
-		.unwrap()
-		.clear();
+	// Only this cluster's sources: other tests of the process have theirs in the same map.
+	for source in NODES.iter().filter(|id| **id != lost) {
+		crate::network::data_server::base_fetch::TAMPERED_SOURCES
+			.lock()
+			.unwrap()
+			.remove(&cluster.configs[source].data_dir);
+	}
 	crate::node::replacement_preparation::LOSE_REPORT_ANSWERS
 		.lock()
 		.unwrap()

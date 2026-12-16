@@ -3150,3 +3150,6 @@ mod verifier_charge;
 
 #[path = "admission_split/tests.rs"]
 mod admission_split;
+
+#[path = "generation_resolution/tests.rs"]
+mod generation_resolution;

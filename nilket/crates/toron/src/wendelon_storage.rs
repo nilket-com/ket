@@ -153,6 +153,18 @@ fn map_wendelon_client_error_to_storage(
 		wendelon_client::ClientError::TableDescriptorEvolved { .. } => {
 			StorageError::DescriptorEvolved { table_id }
 		}
+		// Wendelon ADR 0156 D6: a fresh write or DELETE on a table whose retained schema
+		// generations ParentDecisions cannot serve. Named as the read refusal of the same
+		// table is (`table_schema_unservable`, in its message and its class), with no new
+		// error variant; not transient, never retried. The source keeps the operation, the
+		// write status and its INDETERMINATE knowledge.
+		source @ wendelon_client::ClientError::MutationStopped {
+			status: nilket_primitives::schema::WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE,
+			..
+		} => StorageError::QueryFailed {
+			status: nilket_primitives::schema::ReadStatus::TABLE_SCHEMA_UNSERVABLE,
+			source: Box::new(source),
+		},
 		other => storage_error_from_client(other),
 	}
 }
@@ -967,6 +979,12 @@ mod table_error_mapping_tests {
 					status: ReadStatus::QUERY_BUDGET_EXCEEDED,
 				},
 			),
+			(
+				"query_failed_table_schema_unservable",
+				ClientError::QueryFailed {
+					status: ReadStatus::TABLE_SCHEMA_UNSERVABLE,
+				},
+			),
 			("quota_exceeded", ClientError::QuotaExceeded { tenant_id }),
 			(
 				"tenant_suspended",
@@ -1011,6 +1029,15 @@ mod table_error_mapping_tests {
 					status: WriteStatus::INTERNAL_ERROR,
 					reason: MutationStopReason::DEADLINE,
 					knowledge: MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
+				},
+			),
+			(
+				"mutation_stopped_table_schema_unservable",
+				ClientError::MutationStopped {
+					operation_id,
+					status: WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE,
+					reason: MutationStopReason::NONE,
+					knowledge: MutationCommitKnowledge::INDETERMINATE,
 				},
 			),
 			(
@@ -1127,5 +1154,51 @@ mod table_error_mapping_tests {
 			}
 		}
 		fixture.finish();
+	}
+	/// Wendelon ADR 0156 D6: a write or DELETE refused because its table's retained schema
+	/// generations are unservable surfaces named: its message and its audit class say
+	/// `table_schema_unservable`, its source keeps the operation, the write status and the
+	/// INDETERMINATE knowledge, and its kind is terminal (never retried).
+	#[test]
+	fn an_unservable_table_write_is_named_and_terminal() {
+		let operation_id = ClientWriteId {
+			client_uuid: [0x56; 16],
+			sequence_no: 3,
+			idempotency_ttl_ms: 1_000,
+			_pad: 0,
+		};
+		let refused = ClientError::MutationStopped {
+			operation_id,
+			status: WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE,
+			reason: MutationStopReason::NONE,
+			knowledge: MutationCommitKnowledge::INDETERMINATE,
+		};
+		assert_eq!(
+			refused.storage_status_kind(),
+			wendelon::integration::compute::StorageStatusKind::TerminalStorageError
+		);
+		let error = super::map_wendelon_client_error_to_storage(TableId(1), refused);
+		assert_eq!(
+			toron_core::error::storage_error_class(&error),
+			"table_schema_unservable"
+		);
+		assert!(
+			error.to_string().contains("table_schema_unservable"),
+			"{error}"
+		);
+		let Some(ClientError::MutationStopped {
+			operation_id: kept,
+			status,
+			knowledge,
+			..
+		}) = error
+			.source()
+			.and_then(|source| source.downcast_ref::<ClientError>())
+		else {
+			panic!("the source is not the stopped mutation: {error:?}");
+		};
+		assert_eq!(*kept, operation_id);
+		assert_eq!(*status, WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE);
+		assert_eq!(*knowledge, MutationCommitKnowledge::INDETERMINATE);
 	}
 }

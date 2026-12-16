@@ -741,3 +741,165 @@ async fn a_previous_builds_today_profile_reopens_and_takes_a_new_ctas() {
 	third.stop();
 	std::fs::remove_dir_all(harness).expect("remove the fixture");
 }
+
+/// A statement's rows in answer order, each value as text; `None` is NULL.
+async fn cells(client: &ToronClient, statement: &str) -> Vec<Vec<Option<String>>> {
+	let result = sql(client, statement).await;
+	let mut rows = Vec::new();
+	for bytes in &result.batches {
+		let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+			.expect("an IPC stream");
+		for batch in reader {
+			let batch = batch.expect("a batch");
+			let columns: Vec<_> = batch
+				.columns()
+				.iter()
+				.map(|column| arrow::compute::cast(column, &DataType::Utf8).expect("as text"))
+				.collect();
+			for row in 0..batch.num_rows() {
+				rows.push(
+					columns
+						.iter()
+						.map(|column| {
+							let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+							column.is_valid(row).then(|| column.value(row).to_owned())
+						})
+						.collect(),
+				);
+			}
+		}
+	}
+	rows
+}
+
+/// Wendelon ADR 0156 S4: SQL over a table whose rows are stored at two schema generations.
+/// The rows stored before the ALTER read its nullable column as NULL and its NOT NULL
+/// column as the default, in every projection, predicate, count and limit. Toron has no
+/// ALTER TABLE: the schema update is the public Wendelon client's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts the live local profile on its fixed ports; needs WENDELON_SMOKE_NILKET_BIN"]
+async fn a_parent_decisions_profile_answers_exact_sql_over_two_schema_generations() {
+	let nilket = binary("WENDELON_SMOKE_NILKET_BIN");
+	let harness = fresh_dir("generations");
+	let profile = harness.join("profile");
+	init(&nilket, &profile, "parent-decisions");
+	let live = Live::spawn(&nilket, &profile, &harness.join("local.stderr.log"));
+	let client = ToronClient::loopback(live.sql.to_string()).expect("public client");
+	sql(
+		&client,
+		"CREATE TABLE mixed (id BIGINT NOT NULL PRIMARY KEY, v TEXT)",
+	)
+	.await;
+	sql(
+		&client,
+		"INSERT INTO mixed (id, v) VALUES (1, 'old'), (2, 'old'), (3, NULL)",
+	)
+	.await;
+
+	let wendelon = profile_wendelon(&profile.join("pki")).await;
+	let before = wendelon
+		.list_table_schema_descriptors(TENANT)
+		.await
+		.expect("the tables")
+		.into_iter()
+		.find(|descriptor| descriptor.table_name == "mixed")
+		.expect("the table");
+	let mut fields: Vec<Field> = before
+		.arrow_schema()
+		.unwrap()
+		.fields()
+		.iter()
+		.map(|field| field.as_ref().clone())
+		.collect();
+	fields.push(Field::new("note", DataType::Utf8, true));
+	fields.push(
+		Field::new("country", DataType::Utf8, false)
+			.with_metadata([("wendelon.default.v1".to_owned(), "US".to_owned())].into()),
+	);
+	let after = TableSchemaDescriptor::new_with_layout(
+		before.table_object_id,
+		before.schema_generation + 1,
+		&before.namespace,
+		&before.table_name,
+		&Schema::new(fields),
+		before.row_identity_policy.clone(),
+		before.locality_policy.clone(),
+		before.record_layout_policy.clone(),
+		before.evolution_policy,
+	)
+	.expect("the altered table");
+	wendelon
+		.submit_table_schema_update(wendelon_client::TableSchemaUpdateRequest::alter(
+			TENANT,
+			after,
+			before.schema_generation,
+			wendelon_client::SchemaIntentId::new([0x56; 16]),
+		))
+		.await
+		.expect("the ALTER is accepted");
+
+	let row = |values: &[Option<&str>]| -> Vec<Option<String>> {
+		values
+			.iter()
+			.map(|value| value.map(str::to_owned))
+			.collect()
+	};
+	let old = [
+		row(&[Some("1"), Some("old"), None, Some("US")]),
+		row(&[Some("2"), Some("old"), None, Some("US")]),
+		row(&[Some("3"), None, None, Some("US")]),
+	];
+	assert_eq!(
+		cells(&client, "SELECT * FROM mixed ORDER BY id").await,
+		old,
+		"old rows only"
+	);
+	sql(
+		&client,
+		"INSERT INTO mixed (id, v, note, country) VALUES (4, 'new', 'noted', 'CA'), (5, 'new', NULL, 'US')",
+	)
+	.await;
+	let all = [
+		&old[..],
+		&[
+			row(&[Some("4"), Some("new"), Some("noted"), Some("CA")]),
+			row(&[Some("5"), Some("new"), None, Some("US")]),
+		],
+	]
+	.concat();
+	let ids = |ids: &[&str]| -> Vec<Vec<Option<String>>> {
+		ids.iter().map(|id| vec![Some((*id).to_owned())]).collect()
+	};
+	for (statement, expected) in [
+		("SELECT id, v, note, country FROM mixed ORDER BY id", all),
+		(
+			"SELECT id FROM mixed WHERE note IS NULL ORDER BY id",
+			ids(&["1", "2", "3", "5"]),
+		),
+		(
+			"SELECT id FROM mixed WHERE country = 'US' ORDER BY id",
+			ids(&["1", "2", "3", "5"]),
+		),
+		("SELECT id FROM mixed WHERE country = 'CA'", ids(&["4"])),
+		("SELECT COUNT(note) FROM mixed", ids(&["1"])),
+		("SELECT COUNT(*) FROM mixed", ids(&["5"])),
+		(
+			"SELECT id FROM mixed ORDER BY id",
+			ids(&["1", "2", "3", "4", "5"]),
+		),
+	] {
+		assert_eq!(cells(&client, statement).await, expected, "{statement}");
+	}
+	let mut limited = cells(&client, "SELECT id FROM mixed LIMIT 4").await;
+	limited.sort();
+	limited.dedup();
+	assert_eq!(limited.len(), 4, "LIMIT 4: {limited:?}");
+	assert!(
+		limited
+			.iter()
+			.all(|row| ids(&["1", "2", "3", "4", "5"]).contains(row)),
+		"{limited:?}"
+	);
+	live.stop();
+	std::fs::remove_dir_all(&harness).unwrap();
+}

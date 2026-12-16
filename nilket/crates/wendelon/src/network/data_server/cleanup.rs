@@ -11,6 +11,7 @@
 //! left. Neither runs before this start's certified base is validated, nor
 //! behind the boundary; tiered slabs are never touched.
 
+use super::child_writes::SchemaGenerations;
 use super::*;
 use crate::consensus::TableDropLogicalFinalizeRequest;
 use crate::storage::index::certified_base::{CoherentFacts, DebtSource, VersionKey};
@@ -191,11 +192,12 @@ impl WendelonDataServer {
 	/// debt version are read together, each physical frame read, verified and
 	/// decoded once while its copies are visited
 	/// ([`SlabManager::stored_copies_reusing_frames`]), instead of once per
-	/// version it holds. Each version keeps the descriptor it resolved; equal
-	/// descriptors share one allocation. The refusals are unchanged and in the
-	/// same precedence: the first version (in candidate order) without a
-	/// descriptor ends the list, and refuses unless a copy of an earlier version
-	/// cannot be read.
+	/// version it holds. Each version keeps its table's retained generations
+	/// (wendelon ADR 0156 D1: a row copy's digest is checked at the generation
+	/// the debt record's digest resolves at); equal sets share one allocation.
+	/// The refusals are unchanged and in the same precedence: the first version
+	/// (in candidate order) without a descriptor ends the list, and refuses
+	/// unless a copy of an earlier version cannot be read.
 	async fn content_evidence(
 		&self,
 		facts: &CoherentFacts,
@@ -207,7 +209,7 @@ impl WendelonDataServer {
 			)
 		};
 		let mut checks = Vec::new();
-		let mut descriptors: Vec<Arc<TableSchemaDescriptor>> = Vec::new();
+		let mut descriptors: Vec<Arc<SchemaGenerations>> = Vec::new();
 		let mut no_descriptor = false;
 		for at in 0..facts.candidates().len() {
 			let fact = facts.get(at);
@@ -223,10 +225,10 @@ impl WendelonDataServer {
 			// The writer's, reader's and certifier's resolution: the reserved
 			// KV table's descriptor is synthetic, never in the catalog.
 			let (tenant, table) = (key.tenant, key.table);
-			let Some(descriptor) = self
+			let Some(generations) = self
 				.state_machine
 				.read_state(move |state| {
-					super::child_writes::recorded_latest_table_descriptor(state, tenant, table)
+					super::child_writes::recorded_table_generations(state, tenant, table)
 				})
 				.await
 			else {
@@ -235,16 +237,15 @@ impl WendelonDataServer {
 			};
 			let expected_tombstone = match debt.source {
 				DebtSource::DisplacedBase { tombstone } => tombstone,
-				DebtSource::RetiredIntent { .. } => super::deletes::is_tombstone_version(
-					&descriptor,
-					&key.as_owned(debt.row_digest),
-				),
+				DebtSource::RetiredIntent { .. } => {
+					generations.is_tombstone(&key.as_owned(debt.row_digest))
+				}
 			};
 			checks.push((
 				key,
 				debt,
 				expected_tombstone,
-				share(&mut descriptors, descriptor),
+				share(&mut descriptors, generations),
 			));
 		}
 		let copies = if checks.is_empty() {
@@ -292,10 +293,13 @@ impl WendelonDataServer {
 			.slab
 			.stored_copies_reusing_frames(&versions, |version, _, location, row| StoredCopy {
 				tombstone: location.is_tombstone,
+				// A copy carries the debt record's digest iff it resolves at a retained
+				// generation by it; every such copy is at that one generation.
 				row_digest: if location.is_tombstone {
 					None
 				} else {
-					super::child_writes::stored_row_digest(&checks[version].3, row).ok()
+					let committed = checks[version].1.row_digest;
+					checks[version].3.resolve(row, committed).map(|_| committed)
 				},
 			})
 			.await;
@@ -568,21 +572,21 @@ impl crate::storage::manager::certified_tier::CertifiedTierDecider for WendelonD
 	}
 }
 
-/// One debt version to check: its key and debt record, its expected kind, and the descriptor it
-/// resolved (shared with every version that resolved an equal one).
+/// One debt version to check: its key and debt record, its expected kind, and its table's
+/// retained generations (shared with every version that read an equal set).
 type EvidenceCheck<'a> = (
 	&'a VersionKey,
 	&'a crate::storage::index::certified_base::DebtRecord,
 	bool,
-	Arc<TableSchemaDescriptor>,
+	Arc<SchemaGenerations>,
 );
 
-/// `descriptor`, as one shared allocation with any equal descriptor already resolved in this
-/// call: the same value, so the same digest and kind rules, held once.
+/// `descriptor`, as one shared allocation with any equal set already read in this call: the
+/// same value, so the same digest and kind rules, held once.
 fn share(
-	descriptors: &mut Vec<Arc<TableSchemaDescriptor>>,
-	descriptor: TableSchemaDescriptor,
-) -> Arc<TableSchemaDescriptor> {
+	descriptors: &mut Vec<Arc<SchemaGenerations>>,
+	descriptor: SchemaGenerations,
+) -> Arc<SchemaGenerations> {
 	if let Some(shared) = descriptors.iter().find(|shared| ***shared == descriptor) {
 		return shared.clone();
 	}

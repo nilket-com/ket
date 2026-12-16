@@ -489,6 +489,41 @@ impl WendelonDataServer {
 		self.hlc.merge(client_hlc)
 	}
 
+	/// Wendelon ADR 0156 D6: why `table` is unservable at a fresh linearizable cut applied
+	/// here, or `None`; `Err` when the cut, or waiting (bounded) for its application here,
+	/// fails. Nothing is staged or proposed either way.
+	pub(super) async fn table_schema_unservable_at_cut(
+		&self,
+		proposals: &crate::network::decision_proposals::DecisionProposals,
+		tenant: TenantId,
+		table: crate::schema::TableObjectId,
+	) -> Result<Option<crate::schema::TableSchemaUnservable>, ()> {
+		let cut = proposals.cut().await;
+		#[cfg(test)]
+		let (cut, fault) = super::child_writes::faulted_cut(&self.decisions.mutation_cut_fault, cut);
+		let CutResponse::Cut(k) = cut else {
+			return Err(());
+		};
+		#[cfg(test)]
+		self.decisions
+			.pause_at(super::child_writes::PauseStage::AfterSchemaCut)
+			.await;
+		let applied = proposals.wait_applied(k, SCHEMA_CHECK_CATCH_UP).await;
+		#[cfg(test)]
+		let applied = match fault {
+			Some(super::child_writes::MutationCutFault::WaitApplied) => Err(std::io::Error::new(
+				std::io::ErrorKind::TimedOut,
+				"ADR 0156 seam: a failed wait",
+			)),
+			_ => applied,
+		};
+		applied.map_err(|_| ())?;
+		Ok(self
+			.state_machine
+			.read_state(move |state| state.table_schema_unservable(tenant, table))
+			.await)
+	}
+
 	fn settled_response(
 		&self,
 		meta: &TableWriteRequestMeta,
@@ -818,6 +853,10 @@ impl WendelonDataServer {
 		let mut phase_closed = false;
 		// This attempt's claim of its gate, once it has one.
 		let mut owned: Option<OwnedAttempt> = None;
+		// Wendelon ADR 0156 D6: a fresh table write's unservable-schema check, at most once
+		// safe; once unsafe, one ordered relookup, and a second eligible absence refuses.
+		let mut schema_safe = !matches!(namespace, ParentNamespace::Table(_));
+		let mut schema_unservable = false;
 		let positions = &positions;
 		let (claim, rsv, child_rows, owned) = loop {
 			let lookup = proposals
@@ -901,6 +940,36 @@ impl WendelonDataServer {
 					self.decisions
 						.pause_at(super::child_writes::PauseStage::AfterAbsent)
 						.await;
+					// Wendelon ADR 0156 D6: before the CTAS phase read, the claim and any
+					// Reserve. The absent lookup and the check are two observations: a copy
+					// of this request may have reserved or committed between them, so an
+					// unsafe table is looked up once more, ordered after the check, and its
+					// record answered by the arms above. Absent again, this attempt is
+					// refused, having staged and proposed nothing.
+					if schema_unservable {
+						diag!("schema: still absent after the relookup; refused");
+						return Settled::Refused(WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE);
+					}
+					if !schema_safe {
+						match self
+							.table_schema_unservable_at_cut(&proposals, tenant, table)
+							.await
+						{
+							Err(()) => return stalled,
+							Ok(None) => schema_safe = true,
+							Ok(Some(reason)) => {
+								diag!("schema: unservable at the cut: {reason}");
+								#[cfg(test)]
+								self.decisions
+									.pause_at(
+										super::child_writes::PauseStage::AfterSchemaUnservable,
+									)
+									.await;
+								schema_unservable = true;
+								continue;
+							}
+						}
+					}
 					// Wendelon ADR 0120 D7: a chain that left Dispatching admits no new
 					// chunk (the reducer refuses it too); recorded chunks replay above.
 					if let Some((op, _)) = credential {
@@ -1512,6 +1581,10 @@ pub(super) fn child_sections_fit(
 /// Wendelon ADR 0120 D6: how long a chunk's coordinator waits to apply a cut
 /// before it judges a credential whose chain it has not seen.
 const CTAS_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wendelon ADR 0156 D6: how long a fresh table write waits for its unservable-schema cut
+/// to be applied here before it answers stalled.
+const SCHEMA_CHECK_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Wendelon ADR 0120 D6: a CTAS chunk dispatch's credential: the operation and
 /// the owner's secret. Its `Debug` never prints the secret.

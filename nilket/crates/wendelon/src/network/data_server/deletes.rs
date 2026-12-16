@@ -33,7 +33,8 @@ use crate::storage::index::parent_intents::OwnedVersion;
 const ROW_ID: &str = "row_id";
 
 /// A tombstone's content commitment: the key's deletion in this table and
-/// generation, under its own derivation domain.
+/// generation, under its own derivation domain. A stored tombstone's generation
+/// is resolved from it ([`super::child_writes::SchemaGenerations::resolve_tombstone`]).
 pub(crate) fn tombstone_digest(table: TableObjectId, generation: u64, row: Identity) -> [u8; 32] {
 	let mut hasher = blake3::Hasher::new_derive_key("wendelon tombstone v1");
 	hasher.update(table.as_bytes());
@@ -83,19 +84,6 @@ pub(crate) fn child_manifest(
 	rows.iter()
 		.map(|row| tombstone_version(&request.target(*row), hlc))
 		.collect()
-}
-
-/// Whether a manifest version is a typed tombstone of this descriptor.
-pub(crate) fn is_tombstone_version(
-	descriptor: &TableSchemaDescriptor,
-	version: &OwnedVersion,
-) -> bool {
-	version.row_digest
-		== tombstone_digest(
-			descriptor.table_object_id,
-			descriptor.schema_generation,
-			Identity::new(version.key_identity),
-		)
 }
 
 /// A delete child's payload: its row ids, in order.
@@ -374,6 +362,9 @@ impl WendelonDataServer {
 		};
 		let digest = delete_request_digest(tenant, &request);
 		let mut proposed = false;
+		// Wendelon ADR 0156 D6: set once the evaluation saw the table unservable; the key is
+		// then looked up once more, and a second eligible absence refuses.
+		let mut schema_unservable = false;
 		let (claim, rsv) = loop {
 			// Recorded decisions replay before any coverage is required.
 			let lookup = proposals
@@ -483,6 +474,15 @@ impl WendelonDataServer {
 					}
 				}
 				LookupResponse::Found(Lookup::Absent { eligible: true }) if !proposed => {
+					// Wendelon ADR 0156 D6: the evaluation's cut saw the table unservable, and
+					// the relookup ordered after it found the key still absent: refused, with
+					// nothing proposed and nothing recorded under the identity.
+					if schema_unservable {
+						return DeleteSettled::Refused(
+							WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE,
+							PbcRejectCode::NONE,
+						);
+					}
 					let proposal = match self
 						.select_and_route(
 							meta,
@@ -496,6 +496,12 @@ impl WendelonDataServer {
 					{
 						Routed::Propose(build) => build,
 						Routed::Settled(settled) => return settled,
+						// A copy of this request may have been recorded since the absent
+						// lookup: its record, read again, answers through the arms above.
+						Routed::Unservable => {
+							schema_unservable = true;
+							continue;
+						}
 					};
 					// No fresh proposal from an evaluation that outlived its deadline.
 					if expired() {
@@ -715,7 +721,8 @@ impl WendelonDataServer {
 		)
 		.await
 		{
-			Some(Ok(selection)) => selection,
+			Some(Ok(Evaluated::Selection(selection))) => selection,
+			Some(Ok(Evaluated::Unservable)) => return Routed::Unservable,
 			Some(Err(())) => return stalled,
 			None => return Routed::Settled(DeleteSettled::Deadline),
 		};
@@ -823,26 +830,42 @@ impl WendelonDataServer {
 	/// The statement's evaluation at one fresh cut: for each row, the S4
 	/// reader's proved winner (repaired if this store lacks it), a proved
 	/// tombstone, or proved absence over the complete inventory. Any unproved
-	/// row makes the whole statement an error, never NotFound.
+	/// row makes the whole statement an error, never NotFound. Wendelon ADR 0156
+	/// D6: a table unservable at that cut evaluates no row.
 	async fn evaluate_delete(
 		&self,
 		tenant: TenantId,
 		descriptor: &TableSchemaDescriptor,
 		rows: &[Identity],
 		positions: &[u64],
-	) -> Result<DeleteSelection, ()> {
+	) -> Result<Evaluated, ()> {
 		let proposals = self.decisions.proposals.clone().ok_or(())?;
-		let CutResponse::Cut(k) = proposals.cut().await else {
+		let cut = proposals.cut().await;
+		#[cfg(test)]
+		let (cut, fault) = super::child_writes::faulted_cut(&self.decisions.mutation_cut_fault, cut);
+		let CutResponse::Cut(k) = cut else {
 			return Err(());
 		};
+		#[cfg(test)]
+		if fault == Some(super::child_writes::MutationCutFault::WaitApplied) {
+			return Err(());
+		}
 		proposals
 			.wait_applied(k, std::time::Duration::from_secs(5))
 			.await
 			.map_err(|_| ())?;
+		let table = descriptor.table_object_id;
+		let unservable = self
+			.state_machine
+			.read_state(move |state| state.table_schema_unservable(tenant, table).is_some())
+			.await;
 		#[cfg(test)]
 		self.decisions
 			.pause_at(super::child_writes::PauseStage::DeleteEvaluation)
 			.await;
+		if unservable {
+			return Ok(Evaluated::Unservable);
+		}
 		let mut outcomes = Vec::with_capacity(rows.len());
 		for (row, position) in rows.iter().zip(positions) {
 			outcomes.push(
@@ -851,14 +874,23 @@ impl WendelonDataServer {
 					.map_err(|_| ())?,
 			);
 		}
-		Ok(DeleteSelection { cut: k, outcomes })
+		Ok(Evaluated::Selection(DeleteSelection { cut: k, outcomes }))
 	}
+}
+
+/// What a fresh statement's evaluation at its cut found.
+enum Evaluated {
+	Selection(DeleteSelection),
+	/// Wendelon ADR 0156 D6: the table was unservable at the cut; no row was evaluated.
+	Unservable,
 }
 
 /// Where the routing rule ended for a fresh statement.
 enum Routed {
 	Propose(Proposed),
 	Settled(DeleteSettled),
+	/// Wendelon ADR 0156 D6: unservable at the evaluation's cut; nothing to propose.
+	Unservable,
 }
 
 /// What this node, as the statement's signer, proposes.

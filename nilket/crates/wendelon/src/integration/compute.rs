@@ -624,6 +624,8 @@ pub fn map_write_status_for_compute(status: WriteStatus) -> StorageStatusKind {
 		// A counter add's write id is not a presentable identity (not UUIDv7, or
 		// issued beyond the clock-skew allowance): the same id is refused again.
 		WriteStatus::WRITE_IDENTITY_INVALID => StorageStatusKind::TerminalStorageError,
+		// Wendelon ADR 0156: refused again while the table stays unservable; never a retry.
+		WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE => StorageStatusKind::TerminalStorageError,
 		_ => StorageStatusKind::TerminalStorageError,
 	}
 }
@@ -646,6 +648,8 @@ pub fn map_read_status_for_compute(status: ReadStatus) -> StorageStatusKind {
 		ReadStatus::TABLE_DESCRIPTOR_EVOLVED => StorageStatusKind::TerminalStorageError,
 		ReadStatus::QUERY_CANCELLED => StorageStatusKind::TerminalStorageError,
 		ReadStatus::INVALID_LEASE_SIGNATURE => StorageStatusKind::TerminalStorageError,
+		// Wendelon ADR 0156: a refresh does not help; refused while the table is unservable.
+		ReadStatus::TABLE_SCHEMA_UNSERVABLE => StorageStatusKind::TerminalStorageError,
 		_ => StorageStatusKind::TerminalStorageError,
 	}
 }

@@ -707,3 +707,69 @@ async fn a_successor_lacking_an_accepted_row_repairs_it_before_deleting_it() {
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
 	}
 }
+
+/// Wendelon ADR 0156 Amendment 4: a DELETE that names generation 1 finds a row written at
+/// generation 2, although the node that evaluates it never stored that row. Its repair is
+/// asked for at the request's generation, the older one here, and plans the row at its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stale_delete_repairs_a_later_generations_row_before_deleting_it() {
+	use super::delete_update_across_generations::alter;
+	use super::mixed_generation_reads::{batch_of, field, row};
+	use crate::schema::ReadStatus;
+	let (mut cluster, leader, g1) = ready().await;
+	let g2 = super::schema_unservable::with_column(&g1, field("note", DataType::Utf8, true));
+	alter(&cluster, &g1, &g2).await;
+	let (_, primary) = row_off_the_leader(&cluster, leader, &g1, 1).await;
+	let (range_start, _) = a_lineage_of(&cluster, leader, primary).await;
+	let id = rows_in_lineage(&cluster, leader, &g1, range_start, 1).await[0];
+	let successor = candidates_after(&cluster, leader, range_start, primary).await[0];
+	let key_identity = cluster
+		.node(leader)
+		.data_server
+		.row_identity_and_locality_for_test(TenantId::ZERO, &g1, &named_rows(&g1, &[(id, "x")]))
+		.0;
+
+	let refuse = cluster
+		.node(successor)
+		.data_server
+		.decision_peer_for_test()
+		.refuse_replicas
+		.clone();
+	refuse.store(true, Release);
+	let meta = write_meta(&g2, 1, uuid_v7());
+	let rows = [row([Some(&id.to_string()), Some("doomed"), Some("g2")])];
+	let written = write_through(&cluster, primary, meta, batch_of(&g2, &rows)).await;
+	assert_committed(&written, "with the future successor refusing its copy");
+	refuse.store(false, Release);
+	let record = record_of(&cluster, key_of(&g2, &meta)).await.unwrap();
+
+	cluster.stop(primary, false).await;
+	let after = until_taken_over(&cluster, leader, range_start, primary).await;
+	assert_eq!(after.holder.id, successor);
+	until_leased_by(&cluster, leader, range_start, successor).await;
+	assert!(
+		intent_of(&cluster, successor, record.rsv).await.is_none(),
+		"premise: the node that evaluates the DELETE holds no copy"
+	);
+
+	let deleted = delete_through(&cluster, leader, delete_meta(&g1), vec![key_identity]).await;
+	assert_eq!(deleted.write.status, WriteStatus::OK, "{deleted:?}");
+	assert_eq!(counts(&deleted), [1, 0, 0], "matched, not 'not found'");
+	assert!(deleted.write.commit_hlc > written.write.commit_hlc);
+	assert_eq!(
+		intent_of(&cluster, successor, record.rsv)
+			.await
+			.expect("repaired by the DELETE's evaluation")
+			.state,
+		crate::storage::index::parent_intents::ParentIntentState::Complete
+	);
+	for node in [leader, successor] {
+		let answer = read_at(&cluster, node, &g2).await;
+		assert_eq!(answer.status, Some(ReadStatus::OK), "at {node}: {answer:?}");
+		let rows: usize = answer.batches.iter().map(|batch| batch.num_rows()).sum();
+		assert_eq!(rows, 0, "at {node}");
+	}
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
+	}
+}

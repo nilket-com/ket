@@ -79,7 +79,8 @@ async fn verify(
 	let index = slab.persistent_index().unwrap();
 	let before = l1_reads();
 	let started = std::time::Instant::now();
-	let result = verify_owned_rows_waiting(slab, &index, intent, &r.descriptor, wait).await;
+	let generations = SchemaGenerations::single(r.descriptor.clone());
+	let result = verify_owned_rows_waiting(slab, &index, intent, &generations, wait).await;
 	(result, l1_reads() - before, started.elapsed())
 }
 

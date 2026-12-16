@@ -653,6 +653,9 @@ fn committed_answer(
 	}
 }
 
+/// The statuses answered as `MutationStopped`, naming the operation and carrying the
+/// node's knowledge. Wendelon ADR 0156: an unservable table's refusal is one; its knowledge
+/// is `INDETERMINATE`, because a copy of the same request may have crossed the check.
 fn mutation_stopped_status(status: WriteStatus) -> bool {
 	matches!(
 		status,
@@ -660,6 +663,7 @@ fn mutation_stopped_status(status: WriteStatus) -> bool {
 			| WriteStatus::WRITE_STALLED
 			| WriteStatus::WRITE_ATTEMPTS_EXHAUSTED
 			| WriteStatus::WRITE_OPERATION_EXPIRED
+			| WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE
 	)
 }
 

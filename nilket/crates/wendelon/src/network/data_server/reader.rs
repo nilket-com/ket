@@ -18,7 +18,11 @@
 //!   batch and before the success terminal. S5 attaches its certified
 //!   generation and K_min checks to [`ReadAuthority::check`].
 
-use super::child_writes::{child_request_meta, stored_row_digest, stored_row_projected, writer_of};
+use super::child_writes::{
+	ResolvedGeneration, SchemaGenerations, child_request_meta, recorded_table_generations,
+	writer_of,
+};
+use super::proved_rows::{GenerationProjections, ProvedRow, ProvedRows};
 use super::*;
 use crate::consensus::decision_mode::DecisionMode;
 use crate::consensus::decisions::{ParentNamespace, ParentStatus, Signer};
@@ -34,11 +38,9 @@ pub(crate) use super::tests::table_query_capture;
 #[derive(Clone, Copy)]
 pub(super) enum ScanSource<'a> {
 	Base,
-	/// The proved rows, and the tails the query's proof already fetched.
-	Proved(
-		&'a [Vec<(Identity, Locality, RecordLocation)>],
-		&'a QueryTails,
-	),
+	/// The proved rows, each with the generation it was stored at, and the tails the
+	/// query's proof already fetched.
+	Proved(&'a ProvedRows, &'a QueryTails),
 }
 
 /// How long a reader waits for its cut to be applied here.
@@ -652,11 +654,12 @@ fn accepted_children_in(
 /// same digest check of every stored copy, the same locality and selected location. `None`,
 /// with `witnesses` empty, when there is nothing to save: the version is not stored, is the
 /// typed tombstone case (which reads nothing), has a copy that is not a local store's or more
-/// copies than `witnesses` holds, or a stored copy differs.
+/// copies than `witnesses` holds, or a stored copy differs. Every copy is verified at the
+/// generation the first resolves at among `generations` (wendelon ADR 0156 D1).
 pub(super) async fn proved_location_witnessed(
 	slab: &SlabManager,
 	tenant: TenantId,
-	descriptor: &TableSchemaDescriptor,
+	generations: &SchemaGenerations,
 	key: Identity,
 	hlc: HybridTimestamp,
 	row_digest: [u8; 32],
@@ -671,7 +674,9 @@ pub(super) async fn proved_location_witnessed(
 	let Some(first) = locations.first().copied() else {
 		return Ok(None);
 	};
-	if locations.iter().all(|location| location.is_tombstone) {
+	// The typed tombstone case reads nothing; a version with both kinds of
+	// location is no proof (wendelon ADR 0156 D1). Either way, nothing to save.
+	if locations.iter().any(|location| location.is_tombstone) {
 		return Ok(None);
 	}
 	let Some(stored) = slab
@@ -682,17 +687,11 @@ pub(super) async fn proved_location_witnessed(
 		return Ok(None);
 	};
 	let proved = (|| {
-		for row in &stored {
-			match stored_row_digest(descriptor, row) {
-				Ok(digest) if digest == row_digest => {}
-				_ => return Ok(None),
-			}
-		}
-		let Some(row) = stored.first() else {
+		let Some(resolved) = generations.resolve_copies(&stored, row_digest) else {
 			return Ok(None);
 		};
 		Ok(Some((
-			version_locality(tenant, descriptor, key, hlc, row)?,
+			version_locality(tenant, resolved, key, hlc, &stored[0])?,
 			first,
 		)))
 	})();
@@ -720,14 +719,16 @@ pub(super) async fn still_proved(
 
 /// The routing locality of a selected version, derived from its own verified
 /// bytes by the admission the writer ran, never from the key's current
-/// locality, which a later version may have moved.
+/// locality, which a later version may have moved. Run at the generation the
+/// version's stored bytes resolved at (wendelon ADR 0156 D1).
 pub(super) fn version_locality(
 	tenant: TenantId,
-	descriptor: &TableSchemaDescriptor,
+	resolved: ResolvedGeneration<'_>,
 	key: Identity,
 	hlc: HybridTimestamp,
 	stored: &RecordBatch,
 ) -> Result<Locality, ReadRefusal> {
+	let descriptor = resolved.descriptor();
 	let fail = |why: String| ReadRefusal::Final(format!("a selected version's locality: {why}"));
 	// Wendelon ADR 0119 D2: an AppendOnly row's identity is stored, never derived
 	// again from its values. The stored key must be the selected key; its
@@ -742,7 +743,7 @@ pub(super) fn version_locality(
 		return crate::consensus::decisions::delete_row_locality(tenant, descriptor, key)
 			.ok_or_else(|| fail("no locality".into()));
 	}
-	let row = stored_row_projected(descriptor, stored).map_err(fail)?;
+	let row = resolved.project(stored).map_err(fail)?;
 	let probe = crate::consensus::decisions::ParentKey {
 		tenant,
 		namespace: ParentNamespace::Table(descriptor.table_object_id),
@@ -871,12 +872,32 @@ fn base_winner(entry: &crate::storage::index::certified_base::BaseEntry) -> Winn
 pub(super) async fn proved_location_in(
 	slab: &SlabManager,
 	tenant: TenantId,
-	descriptor: &TableSchemaDescriptor,
+	generations: &SchemaGenerations,
 	key: Identity,
 	hlc: HybridTimestamp,
 	row_digest: [u8; 32],
 	tails: Option<&QueryTails>,
 ) -> Result<Option<(Locality, RecordLocation)>, ReadRefusal> {
+	Ok(
+		proved_version_in(slab, tenant, generations, key, hlc, row_digest, tails)
+			.await?
+			.map(|(locality, location, _)| (locality, location)),
+	)
+}
+
+/// [`proved_location_in`], with the generation the version's stored copies
+/// resolved at among `generations` (wendelon ADR 0156 D1): every copy is
+/// verified at that one generation and the locality is derived at it. `None`
+/// for a typed tombstone, which is proved by its locations and reads nothing.
+pub(super) async fn proved_version_in(
+	slab: &SlabManager,
+	tenant: TenantId,
+	generations: &SchemaGenerations,
+	key: Identity,
+	hlc: HybridTimestamp,
+	row_digest: [u8; 32],
+	tails: Option<&QueryTails>,
+) -> Result<Option<(Locality, RecordLocation, Option<u64>)>, ReadRefusal> {
 	let transient = |error: std::io::Error| ReadRefusal::Transient(error.to_string());
 	let locations = slab
 		.version_locations(tenant, key, hlc)
@@ -884,27 +905,79 @@ pub(super) async fn proved_location_in(
 	let Some(first) = locations.first().copied() else {
 		return Ok(None);
 	};
-	if locations.iter().all(|location| location.is_tombstone) {
+	match version_kind(
+		generations,
+		key,
+		hlc,
+		row_digest,
+		locations.iter().map(|location| location.is_tombstone),
+	) {
 		// Suppressed: never placed in a range.
-		return Ok(Some((Locality::from(key), first)));
+		VersionKind::Tombstone => return Ok(Some((Locality::from(key), first, None))),
+		VersionKind::Unproved => return Ok(None),
+		VersionKind::Row => {}
 	}
 	let stored = slab
 		.stored_rows_at_version(tenant, key, hlc, tails)
 		.await
 		.map_err(transient)?;
-	for row in &stored {
-		match stored_row_digest(descriptor, row) {
-			Ok(digest) if digest == row_digest => {}
-			_ => return Ok(None),
-		}
-	}
-	let Some(row) = stored.first() else {
+	let Some(resolved) = generations.resolve_copies(&stored, row_digest) else {
 		return Ok(None);
 	};
 	Ok(Some((
-		version_locality(tenant, descriptor, key, hlc, row)?,
+		version_locality(tenant, resolved, key, hlc, &stored[0])?,
 		first,
+		Some(resolved.generation()),
 	)))
+}
+
+/// What one version's stored locations make of it (wendelon ADR 0156 D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VersionKind {
+	/// Every location is a typed tombstone, and the committed digest is this key's
+	/// tombstone digest at a retained generation: proved, and reads nothing.
+	Tombstone,
+	/// Every location is a row: proved only by its stored copies' digests.
+	Row,
+	/// Tombstone locations under a digest that is not this key's tombstone at any
+	/// retained generation, or both kinds of location: no proof.
+	Unproved,
+}
+
+/// The kind of the version `(key, hlc)` committed as `row_digest`, from whether
+/// each of its (at least one) stored locations is a typed tombstone.
+pub(super) fn version_kind(
+	generations: &SchemaGenerations,
+	key: Identity,
+	hlc: HybridTimestamp,
+	row_digest: [u8; 32],
+	tombstone_flags: impl Iterator<Item = bool>,
+) -> VersionKind {
+	let (mut tombstones, mut rows) = (0usize, 0usize);
+	for tombstone in tombstone_flags {
+		if tombstone {
+			tombstones += 1;
+		} else {
+			rows += 1;
+		}
+	}
+	match (tombstones, rows) {
+		(0, _) => VersionKind::Row,
+		(_, 0) => {
+			let version = crate::storage::index::parent_intents::OwnedVersion {
+				table: generations.latest().table_object_id,
+				key_identity: *key.as_bytes(),
+				hlc,
+				row_digest,
+			};
+			if generations.resolve_tombstone(&version).is_some() {
+				VersionKind::Tombstone
+			} else {
+				VersionKind::Unproved
+			}
+		}
+		_ => VersionKind::Unproved,
+	}
 }
 
 /// The child's complete local intent in `index`, checked against the recorded
@@ -1007,19 +1080,21 @@ impl WendelonDataServer {
 	}
 
 	/// The winner's stored location here, every copy checked against the
-	/// manifest's content. `None` when it is absent or differs.
+	/// manifest's content at the generation it resolves at among `generations`,
+	/// with that generation (`None` for a typed tombstone). `None` when it is
+	/// absent or differs.
 	async fn proved_location(
 		&self,
 		tenant: TenantId,
-		descriptor: &TableSchemaDescriptor,
+		generations: &SchemaGenerations,
 		key: Identity,
 		winner: &Winner,
 		tails: Option<&QueryTails>,
-	) -> Result<Option<(Locality, RecordLocation)>, ReadRefusal> {
-		proved_location_in(
+	) -> Result<Option<(Locality, RecordLocation, Option<u64>)>, ReadRefusal> {
+		proved_version_in(
 			&self.slab,
 			tenant,
-			descriptor,
+			generations,
 			key,
 			winner.hlc,
 			winner.row_digest,
@@ -1028,24 +1103,38 @@ impl WendelonDataServer {
 		.await
 	}
 
-	/// The statement's answer set: each key's newest Accepted version at K,
-	/// proved stored here, bucketed into the request's ranges.
+	/// Each key's newest Accepted version at K over the table's complete
+	/// inventory, proved stored here (its child repaired once if not), tombstones
+	/// included. `each` takes one winner as soon as it is proved: the key, its
+	/// winner, its locality and location, and where the generation a live row's stored
+	/// copies resolved at is among the returned generations (`None` for a typed
+	/// tombstone; wendelon ADR 0156 D1). The generations returned are the ones read at
+	/// K with the inventory. No second table-sized collection is built here. After an
+	/// error, the winners already given to `each` are not an answer: the caller
+	/// discards them.
 	#[allow(clippy::too_many_arguments)]
-	async fn prove_rows(
+	async fn proved_winners(
 		&self,
 		tenant: TenantId,
 		descriptor: &TableSchemaDescriptor,
-		ranges: &[QueryScanRange],
 		k: u64,
 		local: Signer,
 		max_versions: u64,
 		tails: &QueryTails,
-	) -> Result<Vec<Vec<(Identity, Locality, RecordLocation)>>, ReadRefusal> {
+		mut each: impl FnMut(Identity, &Winner, Locality, RecordLocation, Option<usize>) + Send,
+	) -> Result<SchemaGenerations, ReadRefusal> {
 		let table = descriptor.table_object_id;
-		let children = self
+		// Wendelon ADR 0156 D1: the table's retained generations, cloned with the
+		// inventory in one state read; each winner resolves among them.
+		let (children, generations) = self
 			.state_machine
 			.read_state(move |state| {
-				accepted_children(state, tenant, table, k, local, max_versions)
+				let children = accepted_children(state, tenant, table, k, local, max_versions)?;
+				let generations =
+					recorded_table_generations(state, tenant, table).ok_or_else(|| {
+						ReadRefusal::Transient("the table's generations are unknown".into())
+					})?;
+				Ok::<_, ReadRefusal>((children, generations))
 			})
 			.await?;
 		let index = self
@@ -1093,11 +1182,10 @@ impl WendelonDataServer {
 				"two parents hold one key at an equal full HLC: no winner".into(),
 			));
 		}
-		let mut buckets = vec![Vec::new(); ranges.len()];
 		let mut repaired = std::collections::BTreeSet::new();
 		for (key, winner) in &winners {
 			let mut proved = self
-				.proved_location(tenant, descriptor, *key, winner, Some(tails))
+				.proved_location(tenant, &generations, *key, winner, Some(tails))
 				.await?;
 			if proved.is_none()
 				&& let Some(at) = winner.child
@@ -1113,29 +1201,70 @@ impl WendelonDataServer {
 						))
 					})?;
 				proved = self
-					.proved_location(tenant, descriptor, *key, winner, Some(tails))
+					.proved_location(tenant, &generations, *key, winner, Some(tails))
 					.await?;
 			}
-			let Some((locality, location)) = proved else {
+			let Some((locality, location, generation)) = proved else {
 				return Err(ReadRefusal::Transient(
 					"an Accepted version is not stored here with its content".into(),
 				));
 			};
-			// A tombstone wins its key and suppresses it.
-			if location.is_tombstone {
-				continue;
-			}
-			if let Some(bucket) = ranges
-				.iter()
-				.position(|range| range.start <= locality && locality <= range.end)
-			{
-				buckets[bucket].push((*key, locality, location));
-			}
+			let resolved_at = match generation {
+				Some(generation) => Some(generations.position(generation).ok_or_else(|| {
+					ReadRefusal::Final(format!("generation {generation} is not retained"))
+				})?),
+				None => None,
+			};
+			each(*key, winner, locality, location, resolved_at);
 		}
-		for bucket in &mut buckets {
-			bucket.sort_by_key(|(key, locality, _)| (*locality, *key));
+		Ok(generations)
+	}
+
+	/// The statement's answer set: each key's newest Accepted version at K,
+	/// proved stored here ([`Self::proved_winners`]), bucketed into the
+	/// request's ranges, each row with the generation it was stored at (wendelon
+	/// ADR 0156 D2).
+	#[allow(clippy::too_many_arguments)]
+	async fn prove_rows(
+		&self,
+		tenant: TenantId,
+		descriptor: &TableSchemaDescriptor,
+		ranges: &[QueryScanRange],
+		k: u64,
+		local: Signer,
+		max_versions: u64,
+		tails: &QueryTails,
+	) -> Result<ProvedRows, ReadRefusal> {
+		let mut buckets: Vec<Vec<ProvedRow>> = ranges.iter().map(|_| Vec::new()).collect();
+		let generations = self
+			.proved_winners(
+				tenant,
+				descriptor,
+				k,
+				local,
+				max_versions,
+				tails,
+				|key, _winner, locality, location, resolved_at| {
+					// A tombstone wins its key and suppresses it.
+					let Some(resolved_at) = resolved_at else {
+						return;
+					};
+					if let Some(bucket) = ranges
+						.iter()
+						.position(|range| range.start <= locality && locality <= range.end)
+					{
+						buckets[bucket].push(ProvedRow::new(key, locality, location, resolved_at));
+					}
+				},
+			)
+			.await?;
+		#[cfg(test)]
+		if let Some(fault) = self.decisions.proved_row_fault.lock().unwrap().take() {
+			fault.apply(&mut buckets);
 		}
-		Ok(buckets)
+		let projections =
+			GenerationProjections::new(&generations, descriptor).map_err(ReadRefusal::Final)?;
+		ProvedRows::new(buckets, projections)
 	}
 
 	/// A table query under ParentDecisions. Only a streamed LINEARIZABLE read
@@ -1322,12 +1451,14 @@ impl WendelonDataServer {
 					.table_schemas
 					.latest_by_id(tenant, table)
 					.ok_or(ReadStatus::QUERY_INVALID_PROGRAM)?;
-				// Children do not record their generation; one generation per
-				// table is what this checkpoint reads.
-				if latest.schema_generation != generation
-					|| (1..generation)
-						.any(|older| state.table_schemas.get(tenant, table, older).is_some())
-				{
+				// Wendelon ADR 0156 D6: an unsafe table fails closed, before any row; a
+				// refresh does not help, so this precedes the evolved answer below.
+				if state.table_schema_unservable(tenant, table).is_some() {
+					return Err(ReadStatus::TABLE_SCHEMA_UNSERVABLE);
+				}
+				// Wendelon ADR 0156 D4: only the latest generation is served; rows stored
+				// at an earlier one are projected forward to it (D2).
+				if latest.schema_generation != generation {
 					return Err(ReadStatus::TABLE_DESCRIPTOR_EVOLVED);
 				}
 				let migrating = state
@@ -1486,7 +1617,7 @@ impl WendelonDataServer {
 	async fn winner_proved(
 		&self,
 		tenant: TenantId,
-		descriptor: &TableSchemaDescriptor,
+		generations: &SchemaGenerations,
 		row: Identity,
 		winner: &Winner,
 		typed_tombstone: bool,
@@ -1501,9 +1632,9 @@ impl WendelonDataServer {
 			);
 		}
 		Ok(self
-			.proved_location(tenant, descriptor, row, winner, None)
+			.proved_location(tenant, generations, row, winner, None)
 			.await?
-			.is_some_and(|(_, location)| !location.is_tombstone))
+			.is_some_and(|(_, location, _)| !location.is_tombstone))
 	}
 
 	/// ADR 0699 S4b: one row's proved state at `k`, for a delete's evaluation:
@@ -1544,10 +1675,14 @@ impl WendelonDataServer {
 		};
 		authority.check().await.map_err(ReadRefusal::Transient)?;
 		let (table, local) = (descriptor.table_object_id, signer.signer);
-		let children = self
+		// Wendelon ADR 0156 D1: the winner resolves among the table's retained
+		// generations at K, up to the newest (the ceiling), not at the request's
+		// generation: a stale-generation delete evaluates a newer winner or
+		// tombstone instead of stranding on it.
+		let (children, generations) = self
 			.state_machine
 			.read_state(move |state| {
-				accepted_children_in(
+				let children = accepted_children_in(
 					state,
 					tenant,
 					ParentNamespace::Table(table),
@@ -1555,7 +1690,12 @@ impl WendelonDataServer {
 					k,
 					local,
 					CHECKPOINT_MAX_VERSIONS,
-				)
+				)?;
+				let generations =
+					recorded_table_generations(state, tenant, table).ok_or_else(|| {
+						ReadRefusal::Transient("the table's generations are unknown".into())
+					})?;
+				Ok::<_, ReadRefusal>((children, generations))
 			})
 			.await?;
 		let index = self
@@ -1615,17 +1755,15 @@ impl WendelonDataServer {
 			return Ok(DeleteOutcome::NotFound);
 		}
 		let child = winner.child.map(|at| &children[at]);
-		let typed_tombstone = super::deletes::is_tombstone_version(
-			descriptor,
-			&crate::storage::index::parent_intents::OwnedVersion {
+		let typed_tombstone =
+			generations.is_tombstone(&crate::storage::index::parent_intents::OwnedVersion {
 				table,
 				key_identity: *row.as_bytes(),
 				hlc: winner.hlc,
 				row_digest: winner.row_digest,
-			},
-		);
+			});
 		if !self
-			.winner_proved(tenant, descriptor, row, &winner, typed_tombstone)
+			.winner_proved(tenant, &generations, row, &winner, typed_tombstone)
 			.await?
 		{
 			// A certified base winner has no retained parent to repair from.
@@ -1638,7 +1776,7 @@ impl WendelonDataServer {
 				.await
 				.map_err(|refusal| ReadRefusal::Transient(format!("{refusal:?}")))?;
 			if !self
-				.winner_proved(tenant, descriptor, row, &winner, typed_tombstone)
+				.winner_proved(tenant, &generations, row, &winner, typed_tombstone)
 				.await?
 			{
 				return Err(ReadRefusal::Transient(
@@ -1833,8 +1971,10 @@ impl WendelonDataServer {
 		if winner.conflict {
 			return unsupported("two parents hold the key at an equal full HLC");
 		}
+		// The default KV table has one implicit generation.
+		let kv_generations = SchemaGenerations::single(descriptor);
 		let mut proved = match self
-			.proved_location(tenant, &descriptor, identity, &winner, None)
+			.proved_location(tenant, &kv_generations, identity, &winner, None)
 			.await
 		{
 			Ok(proved) => proved,
@@ -1854,14 +1994,14 @@ impl WendelonDataServer {
 				return respond(ReadStatus::BACKPRESSURED);
 			}
 			proved = match self
-				.proved_location(tenant, &descriptor, identity, &winner, None)
+				.proved_location(tenant, &kv_generations, identity, &winner, None)
 				.await
 			{
 				Ok(proved) => proved,
 				Err(_) => return respond(ReadStatus::BACKPRESSURED),
 			};
 		}
-		let Some((_, location)) = proved else {
+		let Some((_, location, _)) = proved else {
 			return respond(ReadStatus::BACKPRESSURED);
 		};
 		if location.is_tombstone {
@@ -1979,8 +2119,108 @@ pub(crate) struct TestQueryAnswer {
 	pub(crate) batches: Vec<RecordBatch>,
 }
 
+/// Test-only (wendelon ADR 0156 S3): one key's proved winner, as a read proves it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProvedWinnerForTest {
+	pub(crate) hlc: HybridTimestamp,
+	pub(crate) tombstone: bool,
+	/// The generation the live row's stored copies, or the tombstone's digest,
+	/// resolved at.
+	pub(crate) generation: u64,
+}
+
 #[cfg(test)]
 impl WendelonDataServer {
+	/// Test-only (wendelon ADR 0156 S3): every key's winner over `table`'s complete
+	/// inventory at a fresh cut applied here, proved stored here by the read's own
+	/// proof ([`Self::proved_winners`]). It bypasses both of the read's schema
+	/// refusals: TABLE_DESCRIPTOR_EVOLVED, and D6's TABLE_SCHEMA_UNSERVABLE, so a
+	/// forced unservable table can be inspected. Keyed by the identity's bytes. A
+	/// refused proof is the `Err`.
+	pub(crate) async fn proved_winners_for_test(
+		&self,
+		tenant: TenantId,
+		table: TableObjectId,
+	) -> Result<std::collections::BTreeMap<[u8; 32], ProvedWinnerForTest>, String> {
+		let (Some(proposals), Some(signer)) = (
+			self.decisions.proposals.clone(),
+			self.decisions.signer.clone(),
+		) else {
+			return Err("no decision authority".into());
+		};
+		let CutResponse::Cut(k) = proposals.cut().await else {
+			return Err("no cut".into());
+		};
+		proposals
+			.wait_applied(k, CUT_BOUND)
+			.await
+			.map_err(|error| format!("the cut is not applied here: {error}"))?;
+		// The same read authority a read and a delete's evaluation check, before and
+		// after the proof.
+		let authority = ReadAuthority {
+			slab: self.slab.clone(),
+			state_machine: self.state_machine.clone(),
+			distrust: self.local_persistence_distrust_reason.clone(),
+			signer: signer.signer,
+			k,
+			index: self.slab.persistent_index(),
+			behind: self.decisions.behind_boundary.clone(),
+			validated: self.decisions.base_validated.clone(),
+			retention_window_ms: self.decisions.retention_window_ms,
+			checks_left: self.decisions.read_checks_left.clone(),
+			hold_checks: self.decisions.hold_read_checks.clone(),
+			hold_reached: self.decisions.held_read_checks_reached.clone(),
+		};
+		authority.check().await?;
+		let generations = self
+			.state_machine
+			.read_state(move |state| recorded_table_generations(state, tenant, table))
+			.await
+			.ok_or("the table's generations are unknown")?;
+		let tails = self.slab.query_tails();
+		let mut proved = Vec::new();
+		let generations = self
+			.proved_winners(
+				tenant,
+				generations.latest(),
+				k,
+				signer.signer,
+				CHECKPOINT_MAX_VERSIONS,
+				&tails,
+				|key, winner, _locality, location, resolved_at| {
+					proved.push((key, *winner, location.is_tombstone, resolved_at));
+				},
+			)
+			.await
+			.map_err(|refusal| format!("{refusal:?}"))?;
+		let mut winners = std::collections::BTreeMap::new();
+		for (key, winner, tombstone, resolved_at) in proved {
+			let generation = match resolved_at {
+				Some(at) => generations.newest_first()[at].schema_generation,
+				None => generations
+					.resolve_tombstone(&OwnedVersion {
+						table,
+						key_identity: *key.as_bytes(),
+						hlc: winner.hlc,
+						row_digest: winner.row_digest,
+					})
+					.ok_or("a proved tombstone resolves at no generation")?
+					.generation(),
+			};
+			winners.insert(
+				*key.as_bytes(),
+				ProvedWinnerForTest {
+					hlc: winner.hlc,
+					tombstone,
+					generation,
+				},
+			);
+		}
+		authority.check().await?;
+		Ok(winners)
+	}
+
 	/// A streamed table query through this server's real stream dispatch, as a
 	/// node actor. A dispatch refusal is the `Err`.
 	pub(crate) async fn table_query_for_test(
@@ -2015,6 +2255,66 @@ impl WendelonDataServer {
 		meta: TableQueryRequestMeta,
 		actor: ActorIdentity,
 	) -> std::io::Result<TestQueryAnswer> {
+		self.table_query_frame_for_test(meta, actor, Vec::new())
+			.await
+	}
+
+	/// Test-only (wendelon ADR 0156): `table_query_for_test` carrying `bytecode` and an
+	/// optional runtime filter, as a client's frame trails them.
+	pub(crate) async fn table_query_program_for_test(
+		&self,
+		mut meta: TableQueryRequestMeta,
+		bytecode: &[u8],
+		runtime_filter: Option<&RuntimeFilterDescriptor>,
+	) -> std::io::Result<TestQueryAnswer> {
+		let filter = runtime_filter
+			.map(postcard::to_allocvec)
+			.transpose()
+			.map_err(Error::other)?
+			.unwrap_or_default();
+		meta.bytecode_len = u32::try_from(bytecode.len()).map_err(Error::other)?;
+		meta.runtime_filter_len = u32::try_from(filter.len()).map_err(Error::other)?;
+		self.table_query_frame_for_test(
+			meta,
+			ActorIdentity::data_node(self.local_node),
+			[bytecode, filter.as_slice()].concat(),
+		)
+		.await
+	}
+
+	/// Test-only (wendelon ADR 0156 D2): whether the executor's statistics pruning keeps the
+	/// stored version `(key, hlc)` for `bytecode` at `descriptor`.
+	pub(crate) async fn stats_may_match_for_test(
+		&self,
+		tenant: TenantId,
+		descriptor: &TableSchemaDescriptor,
+		bytecode: &[u8],
+		(key, hlc): (Identity, HybridTimestamp),
+	) -> std::io::Result<bool> {
+		let location = *self
+			.slab
+			.version_locations(tenant, key, hlc)?
+			.first()
+			.ok_or_else(|| Error::new(ErrorKind::NotFound, "no stored location"))?;
+		let program = pbc::Program::compile(bytecode)?;
+		let mut cache = QueryStatsPruneCache::default();
+		table_stats_may_match_location(
+			&self.slab,
+			Some(descriptor),
+			&program,
+			&mut cache,
+			location,
+			None,
+		)
+		.await
+	}
+
+	async fn table_query_frame_for_test(
+		&self,
+		meta: TableQueryRequestMeta,
+		actor: ActorIdentity,
+		trailing: Vec<u8>,
+	) -> std::io::Result<TestQueryAnswer> {
 		use tokio::io::AsyncWriteExt;
 		let (mut client, server) = tokio::io::duplex(64 << 20);
 		let header = FrameHeader {
@@ -2025,9 +2325,10 @@ impl WendelonDataServer {
 			stream_id: 1,
 			meta_len: std::mem::size_of::<TableQueryRequestMeta>() as u32,
 			arrow_len: 0,
-			trailing_len: 0,
+			trailing_len: u32::try_from(trailing.len()).map_err(Error::other)?,
 		};
 		client.write_all(bytemuck::bytes_of(&meta)).await?;
+		client.write_all(&trailing).await?;
 		let context = RequestContext {
 			remote: Some(self.local_node),
 			actor,
@@ -2169,18 +2470,36 @@ mod append_only_locality_tests {
 			node_id: 1,
 		};
 		let key = Identity::new([7; 32]);
-		let placed = version_locality(tenant, &descriptor, key, hlc, &stored(Some([7; 32])))
-			.expect("its own stored key");
+		let placed = version_locality(
+			tenant,
+			ResolvedGeneration::assumed_for_test(&descriptor),
+			key,
+			hlc,
+			&stored(Some([7; 32])),
+		)
+		.expect("its own stored key");
 		assert_eq!(
 			Some(placed),
 			crate::consensus::decisions::delete_row_locality(tenant, &descriptor, key)
 		);
 		assert!(matches!(
-			version_locality(tenant, &descriptor, key, hlc, &stored(Some([8; 32]))),
+			version_locality(
+				tenant,
+				ResolvedGeneration::assumed_for_test(&descriptor),
+				key,
+				hlc,
+				&stored(Some([8; 32]))
+			),
 			Err(ReadRefusal::Final(_))
 		));
 		assert!(matches!(
-			version_locality(tenant, &descriptor, key, hlc, &stored(None)),
+			version_locality(
+				tenant,
+				ResolvedGeneration::assumed_for_test(&descriptor),
+				key,
+				hlc,
+				&stored(None)
+			),
 			Err(ReadRefusal::Final(_))
 		));
 		// A null stored key whose value buffer holds exactly the selected key's
@@ -2207,7 +2526,13 @@ mod append_only_locality_tests {
 			RecordBatch::try_new(Arc::new(schema), columns).unwrap()
 		};
 		assert!(matches!(
-			version_locality(tenant, &descriptor, key, hlc, &null_key),
+			version_locality(
+				tenant,
+				ResolvedGeneration::assumed_for_test(&descriptor),
+				key,
+				hlc,
+				&null_key
+			),
 			Err(ReadRefusal::Final(_))
 		));
 	}

@@ -111,6 +111,32 @@ pub(crate) static PAUSE_IN_VALIDATE: std::sync::Mutex<
 	std::collections::BTreeMap<PathBuf, ValidatePause>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Test-only (wendelon ADR 0156 Amendment 3): where a page's position correction stops.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CorrectionSide {
+	Before,
+	After,
+}
+
+/// Test-only: the store in this directory fails every page at this side of a correction,
+/// and notifies, until its entry is removed.
+#[cfg(test)]
+pub(crate) static INTERRUPT_CORRECTION: std::sync::Mutex<
+	std::collections::BTreeMap<PathBuf, (CorrectionSide, Arc<tokio::sync::Notify>)>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn interrupt_at_correction(slab: &SlabManager, side: CorrectionSide) -> Result<(), String> {
+	match INTERRUPT_CORRECTION.lock().unwrap().get(slab.data_dir()) {
+		Some((at, reached)) if *at == side => {
+			reached.notify_one();
+			Err(format!("interrupted {side:?} a correction"))
+		}
+		_ => Ok(()),
+	}
+}
+
 /// ADR 0108 (wendelon) test seam: an in-process replacement activates only
 /// where its test enables it (by store directory), so the ADR 0104 to 0107
 /// controls keep their ControlOnly member; the product always activates.
@@ -807,7 +833,15 @@ impl RecoveryDriver {
 		'pages: loop {
 			for (source, address) in &view.sources {
 				match self
-					.fetch_rows(view, &index, certificate, *source, address, after.clone())
+					.fetch_rows(
+						view,
+						&index,
+						&candidate,
+						certificate,
+						*source,
+						address,
+						after.clone(),
+					)
 					.await
 				{
 					Ok(Some(next)) => {
@@ -850,14 +884,14 @@ impl RecoveryDriver {
 		}
 	}
 
-	/// The table descriptor a page's entries name.
-	async fn page_descriptor(
+	/// The retained generations of the table a page's entries name.
+	async fn page_generations(
 		&self,
 		entry: crate::storage::index::certified_base::BaseEntry,
-	) -> Option<crate::schema::TableSchemaDescriptor> {
+	) -> Option<crate::network::data_server::child_writes::SchemaGenerations> {
 		self.state_machine
 			.read_state(move |state| {
-				crate::network::data_server::child_writes::recorded_latest_table_descriptor(
+				crate::network::data_server::child_writes::recorded_table_generations(
 					state,
 					entry.tenant,
 					entry.table,
@@ -890,11 +924,11 @@ impl RecoveryDriver {
 				BaseFetchAnswer::Refused(refusal) => return Err(format!("refused: {refusal:?}")),
 			};
 			if let Some(first) = entries.first().copied() {
-				let descriptor = self
-					.page_descriptor(first)
+				let generations = self
+					.page_generations(first)
 					.await
 					.ok_or("a page names an unknown table")?;
-				check_page(&request, &entries, &next, rows.as_ref(), &descriptor)
+				check_page(&request, &entries, &next, rows.as_ref(), &generations)
 					.map_err(|refusal| format!("page refused: {refusal:?}"))?;
 				match index
 					.stage_recovered_page(candidate.clone(), entries)
@@ -918,10 +952,16 @@ impl RecoveryDriver {
 	/// the verified staged ones and each row its entry's; only then are the rows
 	/// stored. `Ok(None)` at the end. A row larger than a normal page is asked
 	/// again at the largest page bound.
+	///
+	/// Wendelon ADR 0156 Amendment 3: a position phase 1 could not check is recomputed
+	/// from its row. If the staged one differs, the staging is corrected before the rows
+	/// are stored.
+	#[allow(clippy::too_many_arguments)]
 	async fn fetch_rows(
 		&self,
 		view: &View,
 		index: &crate::storage::index::PersistentLocalIndex,
+		candidate: &crate::storage::index::certified_base::StagedCandidate,
 		certificate: &crate::consensus::decisions::generations::Certificate,
 		source: u32,
 		address: &str,
@@ -929,7 +969,9 @@ impl RecoveryDriver {
 	) -> Result<Option<Vec<u8>>, String> {
 		use crate::network::data_server::base_fetch::{
 			BaseFetchAnswer, BaseFetchRefusal, MAX_PAGE_BYTES, MAX_ROW_PAGE_BYTES, check_page,
+			position_is_provisional,
 		};
+		use crate::storage::index::certified_base::BaseEntry;
 		let mut max_bytes = MAX_PAGE_BYTES;
 		let (request, entries, next, rows) = loop {
 			let request = self.request(view, certificate, after.clone(), max_bytes, true);
@@ -963,7 +1005,7 @@ impl RecoveryDriver {
 			.recovered_page(cursor, entries.len() + 1)
 			.await
 			.map_err(|error| error.to_string())?;
-		if staged.len() < entries.len() || staged[..entries.len()] != entries[..] {
+		if staged.len() < entries.len() {
 			return Err("a page is not the next verified entries".into());
 		}
 		if next.is_none() && staged.len() > entries.len() {
@@ -976,72 +1018,99 @@ impl RecoveryDriver {
 				Err("an empty page that is not the end".into())
 			};
 		};
-		let descriptor = self
-			.page_descriptor(first)
+		let generations = self
+			.page_generations(first)
 			.await
 			.ok_or("a page names an unknown table")?;
-		check_page(&request, &entries, &next, rows.as_ref(), &descriptor)
+		let mut corrections = Vec::new();
+		for (staged, entry) in staged.iter().zip(&entries) {
+			if staged == entry {
+				continue;
+			}
+			let moved = BaseEntry {
+				position: entry.position,
+				..*staged
+			};
+			if moved != *entry
+				|| staged.chunk() != entry.chunk()
+				|| !position_is_provisional(entry, generations.latest())
+			{
+				return Err("a page is not the next verified entries".into());
+			}
+			corrections.push((*staged, entry.position));
+		}
+		let checked = check_page(&request, &entries, &next, rows.as_ref(), &generations)
 			.map_err(|refusal| format!("page refused: {refusal:?}"))?;
-		self.ingest_page(&descriptor, &entries, rows.as_ref())
+		if !corrections.is_empty() {
+			#[cfg(test)]
+			interrupt_at_correction(&self.slab, CorrectionSide::Before)?;
+			tracing::warn!(
+				entries = corrections.len(),
+				"staged positions differ from their verified rows' and are corrected"
+			);
+			index
+				.correct_recovered_positions(candidate.clone(), corrections)
+				.await
+				.map_err(|error| error.to_string())?
+				.map_err(|refusal| format!("a position correction was refused: {refusal:?}"))?;
+			#[cfg(test)]
+			interrupt_at_correction(&self.slab, CorrectionSide::After)?;
+		}
+		self.ingest_page(generations.latest(), &entries, checked)
 			.await
 			.map_err(|error| error.to_string())?;
 		// The source's continuation, or none: the page just stored was the last.
 		Ok(next)
 	}
 
-	/// Stores a checked page's rows durably, at their exact versions, before
-	/// its entries are staged: rows grouped by HLC, tombstones one by one.
+	/// Stores a checked page's rows durably, at their exact versions, before its base is
+	/// published: tombstones one by one at the `latest` generation, then each generation's
+	/// rows at their own, grouped by HLC. Each row keeps its certified identity (wendelon
+	/// ADR 0119 D3: an append-only row's never follows from its place in a group).
 	async fn ingest_page(
 		&self,
-		descriptor: &crate::schema::TableSchemaDescriptor,
+		latest: &crate::schema::TableSchemaDescriptor,
 		entries: &[crate::storage::index::certified_base::BaseEntry],
-		rows: Option<&RecordBatch>,
+		checked: Vec<crate::network::data_server::base_fetch::CheckedRows<'_>>,
 	) -> std::io::Result<()> {
-		let mut row = 0_u32;
-		// Each HLC group's row indices and, index-aligned, their entries'
-		// identities (wendelon ADR 0119 D3: an append-only row keeps its certified
-		// identity, never one derived from its place in the group).
-		let mut by_hlc: std::collections::BTreeMap<
-			crate::schema::HybridTimestamp,
-			(Vec<u32>, Vec<crate::schema::Identity>),
-		> = std::collections::BTreeMap::new();
-		for entry in entries {
-			if entry.tombstone {
-				let delete = crate::consensus::decisions::TombstoneTarget {
-					table: descriptor.table_object_id,
-					schema_generation: descriptor.schema_generation,
-					row: crate::schema::Identity::new(entry.key_identity),
-				};
-				crate::network::data_server::deletes::append_tombstone(
-					&self.slab,
-					entry.tenant,
-					descriptor,
-					&delete,
-					entry.hlc,
-					&[],
-				)
-				.await?;
-			} else {
+		for entry in entries.iter().filter(|entry| entry.tombstone) {
+			let delete = crate::consensus::decisions::TombstoneTarget {
+				table: latest.table_object_id,
+				schema_generation: latest.schema_generation,
+				row: crate::schema::Identity::new(entry.key_identity),
+			};
+			crate::network::data_server::deletes::append_tombstone(
+				&self.slab,
+				entry.tenant,
+				latest,
+				&delete,
+				entry.hlc,
+				&[],
+			)
+			.await?;
+		}
+		for page in checked {
+			let mut by_hlc: std::collections::BTreeMap<
+				crate::schema::HybridTimestamp,
+				(Vec<u32>, Vec<crate::schema::Identity>),
+			> = std::collections::BTreeMap::new();
+			for (row, entry) in (0_u32..).zip(&page.entries) {
 				let group = by_hlc.entry(entry.hlc).or_default();
 				group.0.push(row);
 				group
 					.1
 					.push(crate::schema::Identity::new(entry.key_identity));
-				row += 1;
 			}
-		}
-		if let Some(rows) = rows {
-			let tenant = entries[0].tenant;
 			for (hlc, (indices, identities)) in by_hlc {
 				let batch = arrow::compute::take_record_batch(
-					rows,
+					&page.rows,
 					&arrow::array::UInt32Array::from(indices),
 				)
 				.map_err(Error::other)?;
 				crate::network::data_server::child_writes::ingest_recovered_rows(
 					&self.slab,
-					tenant,
-					descriptor,
+					page.entries[0].tenant,
+					page.descriptor,
 					&batch,
 					hlc,
 					&identities,
@@ -1146,22 +1215,24 @@ impl RecoveryDriver {
 				intent.tenant,
 				crate::network::data_server::child_writes::parent_table(namespace),
 			);
-			let descriptor = match self
+			// Wendelon ADR 0156 D1: the child's rows resolve among the table's
+			// retained generations.
+			let generations = match self
 				.at_generation(gid, "an owed child's table is unknown", move |state| {
-					crate::network::data_server::child_writes::recorded_latest_table_descriptor(
+					crate::network::data_server::child_writes::recorded_table_generations(
 						state, tenant, table,
 					)
 				})
 				.await?
 			{
-				Found::Here(descriptor) => descriptor,
+				Found::Here(generations) => generations,
 				Found::Moved(to) => return Ok(Validation::Moved { to }),
 			};
 			crate::network::data_server::child_writes::verify_owned_rows(
 				&self.slab,
 				&index,
 				&intent,
-				&descriptor,
+				&generations,
 			)
 			.await
 			.map_err(|refusal| Error::other(format!("{refusal:?}")))?;

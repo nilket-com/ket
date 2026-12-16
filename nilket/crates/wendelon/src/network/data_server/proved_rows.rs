@@ -1,0 +1,515 @@
+//! Wendelon ADR 0156 D2 and D3: the proved rows a ParentDecisions read hands its executor,
+//! and how a row stored at an earlier schema generation reaches the read's schema.
+//!
+//! - A row carries only where its generation is in the table's retained list. The list is
+//!   turned into one plan per generation, once per query: which columns a row of that
+//!   generation stores, and one shared one-row array for each column appended later.
+//! - A column appended later takes the default of the descriptor that introduced it (the
+//!   lowest retained generation that has it), or NULL when that descriptor has none. Only
+//!   the generation's own columns are taken from the stored row, so a stored field outside
+//!   them is never visible.
+//! - Anything that cannot be planned, projected or matched refuses the statement. A proved
+//!   row is never skipped.
+
+use super::child_writes::SchemaGenerations;
+use super::reader::ReadRefusal;
+use super::*;
+use crate::schema::table::{
+	FieldDefault, TABLE_FIELD_DEFAULT_METADATA_KEY, parse_field_default, repeated_column_refusal,
+};
+use crate::schema::{RecordRowIndex, SlabId};
+use arrow::array::{
+	BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+	LargeStringArray, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+	new_null_array,
+};
+use arrow::datatypes::SchemaRef;
+
+/// One proved live row: its key, its locality, its stored location, and where the
+/// generation it was stored at is among the table's retained ones (newest first).
+///
+/// The location is kept field by field, so that index takes padding and a row is no larger
+/// than its key, locality and location were.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProvedRow {
+	key: Identity,
+	locality: Locality,
+	slab_id: SlabId,
+	offset: u64,
+	length: u32,
+	hlc: HybridTimestamp,
+	record_row_index: RecordRowIndex,
+	is_tombstone: bool,
+	placement: PlacementSemantics,
+	partition: Option<PartitionId>,
+	resolved_at: u32,
+}
+
+impl ProvedRow {
+	pub(super) fn new(
+		key: Identity,
+		locality: Locality,
+		location: RecordLocation,
+		resolved_at: usize,
+	) -> Self {
+		let RecordLocation {
+			slab_id,
+			offset,
+			length,
+			hlc,
+			record_row_index,
+			is_tombstone,
+			placement,
+			partition,
+		} = location;
+		Self {
+			key,
+			locality,
+			slab_id,
+			offset,
+			length,
+			hlc,
+			record_row_index,
+			is_tombstone,
+			placement,
+			partition,
+			// An index past u32 is past every list: `ProvedRows::new` refuses it.
+			resolved_at: u32::try_from(resolved_at).unwrap_or(u32::MAX),
+		}
+	}
+
+	fn location(&self) -> RecordLocation {
+		RecordLocation {
+			slab_id: self.slab_id,
+			offset: self.offset,
+			length: self.length,
+			hlc: self.hlc,
+			record_row_index: self.record_row_index,
+			is_tombstone: self.is_tombstone,
+			placement: self.placement,
+			partition: self.partition,
+		}
+	}
+}
+
+/// A statement's proved rows, one list per scan range in `(locality, key)` order, with the
+/// plans that bring each row to the read's schema.
+pub(super) struct ProvedRows {
+	buckets: Vec<Vec<ProvedRow>>,
+	projections: GenerationProjections,
+}
+
+impl ProvedRows {
+	/// Orders each range's rows and checks them, once, where the proof becomes executor
+	/// input:
+	/// - a row repeated in a range at one locality refuses (D3). An identity repeated at
+	///   two localities, or in two ranges, is not seen here: the proof keeps one winner
+	///   per identity and gives each to one range.
+	/// - a row above the read's generation refuses as evolved. It cannot be reached: the
+	///   read's generation was the latest at or after the cut, and a write at a later one
+	///   follows the ALTER in the log.
+	pub(super) fn new(
+		mut buckets: Vec<Vec<ProvedRow>>,
+		projections: GenerationProjections,
+	) -> Result<Self, ReadRefusal> {
+		for bucket in &mut buckets {
+			bucket.sort_unstable_by_key(|row| (row.locality, row.key));
+			if bucket
+				.windows(2)
+				.any(|pair| (pair[0].locality, pair[0].key) == (pair[1].locality, pair[1].key))
+			{
+				return Err(ReadRefusal::Final(format!(
+					"table {}: a proved row repeats",
+					projections.table
+				)));
+			}
+			for row in bucket {
+				match projections.plans.get(row.resolved_at as usize) {
+					Some(plan) if matches!(plan.columns, PlanColumns::Newer) => {
+						return Err(ReadRefusal::Status(ReadStatus::TABLE_DESCRIPTOR_EVOLVED));
+					}
+					Some(_) => {}
+					None => {
+						return Err(ReadRefusal::Final(format!(
+							"table {}: a proved row's generation is not retained",
+							projections.table
+						)));
+					}
+				}
+			}
+		}
+		Ok(Self {
+			buckets,
+			projections,
+		})
+	}
+
+	/// Each scan range's rows, in range order.
+	pub(super) fn ranges(&self) -> impl Iterator<Item = RangeRows<'_>> {
+		self.buckets.iter().map(|rows| RangeRows::Proved {
+			rows: rows.iter(),
+			projections: &self.projections,
+		})
+	}
+}
+
+/// One scan range's rows as the executor takes them: a base scan's own, or a proof's,
+/// borrowed.
+pub(super) enum RangeRows<'a> {
+	Base(std::vec::IntoIter<(Identity, Locality, RecordLocation)>),
+	Proved {
+		rows: std::slice::Iter<'a, ProvedRow>,
+		projections: &'a GenerationProjections,
+	},
+}
+
+impl<'a> RangeRows<'a> {
+	/// The rows of `range`: the proof's next list, or a base scan of it. A range the proof
+	/// has no list for refuses.
+	pub(super) fn next_range(
+		proved: Option<&mut impl Iterator<Item = Self>>,
+		slab: &SlabManager,
+		meta: &QueryRequestMeta,
+		range: &QueryScanRange,
+	) -> std::io::Result<Self> {
+		match proved {
+			None => Ok(Self::Base(
+				slab.scan_as_of_with_identity_and_locality(
+					meta.tenant_id,
+					range.start,
+					range.end,
+					meta.as_of_hlc,
+				)?
+				.into_iter(),
+			)),
+			Some(proved) => proved.next().ok_or_else(|| {
+				Error::new(
+					ErrorKind::InvalidData,
+					"a scan range has no proved rows of its own",
+				)
+			}),
+		}
+	}
+}
+
+impl<'a> Iterator for RangeRows<'a> {
+	type Item = (Identity, Locality, RecordLocation, StoredAt<'a>);
+
+	fn next(&mut self) -> Option<Self::Item> {
+		match self {
+			Self::Base(rows) => rows
+				.next()
+				.map(|(key, locality, location)| (key, locality, location, StoredAt::Unresolved)),
+			Self::Proved { rows, projections } => rows.next().map(|row| {
+				let stored_at = StoredAt::Generation {
+					// In bounds: `ProvedRows::new` checked every row.
+					plan: &projections.plans[row.resolved_at as usize],
+					projections,
+				};
+				(row.key, row.locality, row.location(), stored_at)
+			}),
+		}
+	}
+}
+
+/// How rows of each retained generation reach the read's schema, newest generation first.
+#[derive(Debug)]
+pub(super) struct GenerationProjections {
+	/// The table, as a refusal names it.
+	table: String,
+	/// The read's generation and its exact Arrow schema.
+	read: u64,
+	schema: SchemaRef,
+	plans: Vec<GenerationPlan>,
+}
+
+#[derive(Debug)]
+pub(super) struct GenerationPlan {
+	generation: u64,
+	columns: PlanColumns,
+}
+
+#[derive(Debug)]
+enum PlanColumns {
+	/// Above the read's generation: never projected.
+	Newer,
+	/// The read's generation: the stored row as it is.
+	Read,
+	/// An earlier generation: each of the read's columns, in order.
+	Older(Vec<ColumnSource>),
+}
+
+#[derive(Clone, Debug)]
+enum ColumnSource {
+	/// The row's own value, an explicit NULL included.
+	Stored,
+	/// The column was appended after the row's generation: this one-row value.
+	Appended(ArrayRef),
+}
+
+impl GenerationProjections {
+	/// The plans of `generations`, the ones read with the proof's inventory, for a read at
+	/// `read`. Every schema is decoded and every default parsed here, once.
+	pub(super) fn new(
+		generations: &SchemaGenerations,
+		read: &TableSchemaDescriptor,
+	) -> Result<Self, String> {
+		let table = format!("{}.{}", read.namespace, read.table_name);
+		let refuse = |why: String| format!("table {table}: {why}");
+		let newest_first = generations.newest_first();
+		let read_at = generations
+			.position(read.schema_generation)
+			.filter(|at| newest_first[*at] == *read)
+			.ok_or_else(|| {
+				refuse(format!(
+					"generation {} is not the one the read was planned at",
+					read.schema_generation
+				))
+			})?;
+		// The read's generation, then every earlier one.
+		let schemas = newest_first[read_at..]
+			.iter()
+			.map(TableSchemaDescriptor::arrow_schema)
+			.collect::<Result<Vec<_>, _>>()
+			.map_err(|error| refuse(error.to_string()))?;
+		let schema = &schemas[0];
+		// An earlier generation's row is projected column by column, each found by its
+		// name. Wendelon ADR 0156 D6 (d) already refuses such a table at the read's cut.
+		if schemas.len() > 1
+			&& let Some(refusal) = repeated_column_refusal(read)
+		{
+			return Err(refuse(refusal.to_string()));
+		}
+		let stored_by_all = schemas.last().map_or(0, |earliest| earliest.fields().len());
+		let appended = schema
+			.fields()
+			.iter()
+			.enumerate()
+			.map(|(at, field)| {
+				// Every retained generation stores it; its default is never read.
+				if at < stored_by_all {
+					return Ok(None);
+				}
+				let value = appended_value(&schemas, field)?;
+				if value.is_null(0) && !field.is_nullable() {
+					return Err(format!(
+						"NOT NULL column {} was introduced without a default",
+						field.name()
+					));
+				}
+				Ok(Some(value))
+			})
+			.collect::<Result<Vec<_>, String>>()
+			.map_err(&refuse)?;
+		let plans = newest_first
+			.iter()
+			.enumerate()
+			.map(|(at, descriptor)| {
+				let generation = descriptor.schema_generation;
+				let columns = match at.cmp(&read_at) {
+					std::cmp::Ordering::Less => PlanColumns::Newer,
+					std::cmp::Ordering::Equal => PlanColumns::Read,
+					std::cmp::Ordering::Greater => PlanColumns::Older(
+						column_sources(&schemas[at - read_at], schema, &appended)
+							.map_err(|why| refuse(format!("generation {generation}: {why}")))?,
+					),
+				};
+				Ok(GenerationPlan {
+					generation,
+					columns,
+				})
+			})
+			.collect::<Result<Vec<_>, String>>()?;
+		Ok(Self {
+			read: read.schema_generation,
+			schema: Arc::new(schemas.into_iter().next().ok_or("no generation")?),
+			table,
+			plans,
+		})
+	}
+
+	/// A row's refusal of its statement, naming the table and the row's generation. The
+	/// stream answers it as QUERY_EXECUTION_FAILED.
+	fn refusal(&self, stored_at: &GenerationPlan, why: &str) -> Error {
+		Error::new(
+			ErrorKind::InvalidData,
+			format!(
+				"table {}: a proved row stored at generation {} cannot be answered at generation {}: {why}",
+				self.table, stored_at.generation, self.read
+			),
+		)
+	}
+}
+
+/// The value `field` has in a row stored before it was appended: the default of the
+/// earliest of `newest_first` that has it, or NULL. A later generation may relax the
+/// column's nullability, which never changes the value.
+fn appended_value(newest_first: &[Schema], field: &Field) -> Result<ArrayRef, String> {
+	let introducing = newest_first
+		.iter()
+		.rev()
+		.find_map(|schema| schema.field_with_name(field.name()).ok())
+		.unwrap_or(field);
+	let Some(text) = introducing.metadata().get(TABLE_FIELD_DEFAULT_METADATA_KEY) else {
+		return Ok(new_null_array(field.data_type(), 1));
+	};
+	parse_field_default(field.data_type(), text)
+		.map(one_row)
+		.map_err(|error| format!("column {}: {error}", field.name()))
+}
+
+fn one_row(default: FieldDefault) -> ArrayRef {
+	match default {
+		FieldDefault::Int8(value) => Arc::new(Int8Array::from(vec![value])),
+		FieldDefault::Int16(value) => Arc::new(Int16Array::from(vec![value])),
+		FieldDefault::Int32(value) => Arc::new(Int32Array::from(vec![value])),
+		FieldDefault::Int64(value) => Arc::new(Int64Array::from(vec![value])),
+		FieldDefault::UInt8(value) => Arc::new(UInt8Array::from(vec![value])),
+		FieldDefault::UInt16(value) => Arc::new(UInt16Array::from(vec![value])),
+		FieldDefault::UInt32(value) => Arc::new(UInt32Array::from(vec![value])),
+		FieldDefault::UInt64(value) => Arc::new(UInt64Array::from(vec![value])),
+		FieldDefault::Boolean(value) => Arc::new(BooleanArray::from(vec![value])),
+		FieldDefault::Utf8(value) => Arc::new(StringArray::from(vec![value])),
+		FieldDefault::LargeUtf8(value) => Arc::new(LargeStringArray::from(vec![value])),
+		FieldDefault::Float32(value) => Arc::new(Float32Array::from(vec![value])),
+		FieldDefault::Float64(value) => Arc::new(Float64Array::from(vec![value])),
+	}
+}
+
+/// Where each of the read's columns comes from for a row stored at `stored`, whose columns
+/// must be the read's first ones, in order and of the same types.
+fn column_sources(
+	stored: &Schema,
+	read: &Schema,
+	appended: &[Option<ArrayRef>],
+) -> Result<Vec<ColumnSource>, String> {
+	let stored = stored.fields();
+	let continued = stored.len() <= read.fields().len()
+		&& stored.iter().zip(read.fields()).all(|(stored, read)| {
+			stored.name() == read.name() && stored.data_type() == read.data_type()
+		});
+	if !continued {
+		return Err("its columns are not the read's first ones".into());
+	}
+	appended
+		.iter()
+		.enumerate()
+		.map(|(at, value)| match value {
+			_ if at < stored.len() => Ok(ColumnSource::Stored),
+			Some(value) => Ok(ColumnSource::Appended(Arc::clone(value))),
+			None => Err(format!("column {} has no value", read.field(at).name())),
+		})
+		.collect()
+}
+
+/// The generation an executor row was stored at, and what the executor does by it.
+#[derive(Clone, Copy)]
+pub(super) enum StoredAt<'a> {
+	/// A base scan's row: no proof resolved it, and it may be another table's or another
+	/// generation's.
+	Unresolved,
+	/// A proved row's generation.
+	Generation {
+		plan: &'a GenerationPlan,
+		projections: &'a GenerationProjections,
+	},
+}
+
+impl<'a> StoredAt<'a> {
+	/// The projected execution the row takes: none when it was stored before the read's
+	/// generation. Such a row is read whole and projected forward; the projected fast path
+	/// would read it as a row of the read's schema.
+	pub(super) fn fast_path(
+		self,
+		planned: &'a QueryProjectedExecution,
+	) -> &'a QueryProjectedExecution {
+		match self {
+			Self::Generation { plan, .. } if matches!(plan.columns, PlanColumns::Older(_)) => {
+				&QueryProjectedExecution::Disabled
+			}
+			_ => planned,
+		}
+	}
+
+	/// The stored one-row batch in exactly the read's schema: an earlier generation's row
+	/// projected forward, any other as it is stored.
+	pub(super) fn at_read_schema(self, stored: RecordBatch) -> std::io::Result<RecordBatch> {
+		let Self::Generation { plan, projections } = self else {
+			return Ok(stored);
+		};
+		let PlanColumns::Older(columns) = &plan.columns else {
+			return Ok(stored);
+		};
+		let refuse = |why: &str| projections.refusal(plan, why);
+		if stored.num_rows() != 1 {
+			return Err(refuse(&format!(
+				"{} stored rows, not one",
+				stored.num_rows()
+			)));
+		}
+		let schema = &projections.schema;
+		let columns = schema
+			.fields()
+			.iter()
+			.zip(columns)
+			.map(|(field, source)| match source {
+				ColumnSource::Stored => stored
+					.column_by_name(field.name())
+					.cloned()
+					.ok_or_else(|| refuse(&format!("no stored column {}", field.name()))),
+				ColumnSource::Appended(value) => Ok(Arc::clone(value)),
+			})
+			.collect::<std::io::Result<Vec<_>>>()?;
+		RecordBatch::try_new(Arc::clone(schema), columns)
+			.map_err(|error| refuse(&error.to_string()))
+	}
+
+	/// D3: whether a row that does not match the read's descriptor may be skipped. Only a
+	/// base scan's may; a proved row belongs to the answer, so its statement refuses.
+	pub(super) fn skip_mismatch(self) -> std::io::Result<()> {
+		match self {
+			Self::Unresolved => Ok(()),
+			Self::Generation { plan, projections } => {
+				Err(projections.refusal(plan, "it does not match the read's descriptor"))
+			}
+		}
+	}
+}
+
+/// Test-only: how a statement's proved rows are altered before the executor takes them.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProvedRowFault {
+	/// The first range with a row gives it twice.
+	RepeatARow,
+	/// The first row stored at the table's earliest generation is named by another
+	/// identity, so after its projection it is not the row its key names.
+	MisnameAnEarliestRow,
+}
+
+#[cfg(test)]
+impl ProvedRowFault {
+	pub(super) fn apply(self, buckets: &mut [Vec<ProvedRow>]) {
+		match self {
+			Self::RepeatARow => {
+				if let Some(bucket) = buckets.iter_mut().find(|bucket| !bucket.is_empty()) {
+					bucket.push(bucket[0]);
+				}
+			}
+			Self::MisnameAnEarliestRow => {
+				if let Some(row) = buckets
+					.iter_mut()
+					.flatten()
+					.max_by_key(|row| row.resolved_at)
+				{
+					let mut key = *row.key.as_bytes();
+					key[31] ^= 0xFF;
+					row.key = Identity::new(key);
+				}
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests;

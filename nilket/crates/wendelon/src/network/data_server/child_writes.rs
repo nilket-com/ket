@@ -305,6 +305,37 @@ pub(crate) fn row_versions_keyed(
 	keys: RowKeys<'_>,
 ) -> Result<Vec<OwnedVersion>, ManifestRefusal> {
 	let admission = keyed_admission(meta, batch, descriptor, commit_hlc, keys)?;
+	admitted_versions(batch, descriptor, commit_hlc, &admission)
+}
+
+/// [`row_versions_keyed`], each with the ring position a stored record of its row is placed
+/// by (wendelon ADR 0156 Amendment 3), for every placement, a column's included.
+pub(super) fn placed_versions_keyed(
+	meta: &TableWriteRequestMeta,
+	batch: &RecordBatch,
+	descriptor: &TableSchemaDescriptor,
+	commit_hlc: HybridTimestamp,
+	keys: RowKeys<'_>,
+) -> Result<Vec<(OwnedVersion, u64)>, ManifestRefusal> {
+	let admission = keyed_admission(meta, batch, descriptor, commit_hlc, keys)?;
+	admitted_versions(batch, descriptor, commit_hlc, &admission)?
+		.into_iter()
+		.zip(&admission.localities)
+		.map(|(version, locality)| {
+			super::coordinator::row_position(descriptor, *locality)
+				.map(|position| (version, position))
+				.map_err(|error| ManifestRefusal::Admission(error.to_string()))
+		})
+		.collect()
+}
+
+/// The versions of an admitted batch's rows, in row order.
+fn admitted_versions(
+	batch: &RecordBatch,
+	descriptor: &TableSchemaDescriptor,
+	commit_hlc: HybridTimestamp,
+	admission: &crate::schema::TableWriteAdmission,
+) -> Result<Vec<OwnedVersion>, ManifestRefusal> {
 	let mut manifest = Vec::with_capacity(admission.key_identities.len());
 	for (row, key_identity) in admission.key_identities.iter().enumerate() {
 		let canonical = crate::storage::content_hash::encode_row_canonical(descriptor, batch, row)
@@ -889,6 +920,32 @@ pub(crate) fn recorded_latest_table_descriptor(
 		})
 }
 
+/// Wendelon ADR 0156 D1: every retained generation of `table`, newest first, by the
+/// same resolution as [`recorded_latest_table_descriptor`]: the default KV table's
+/// single implicit generation, the public lookup, or only for an object a CTAS chain
+/// routes or retired, its provisional (retained) generations.
+pub(crate) fn recorded_table_generations(
+	state: &SmState,
+	tenant: TenantId,
+	table: TableObjectId,
+) -> Option<SchemaGenerations> {
+	if table == TableObjectId::DEFAULT_KV {
+		return table_descriptor(state, tenant, table, 0).map(SchemaGenerations::single);
+	}
+	let public = state.table_schemas.generations_of(tenant, table);
+	if !public.is_empty() {
+		return SchemaGenerations::new(public);
+	}
+	if !ctas_private(state, tenant, table) {
+		return None;
+	}
+	SchemaGenerations::new(
+		state
+			.table_schemas
+			.generations_of_including_provisional(tenant, table),
+	)
+}
+
 /// Wendelon ADR 0120 D6: an authenticated CTAS chunk dispatch's descriptor and its
 /// chain's immutable declaration: only when the operation's chain is over
 /// `table`, the key's client id is the operation, and the credential's
@@ -1139,7 +1196,10 @@ pub(crate) struct ChildAuthority {
 
 /// A stored row's content commitment, from its stored bytes: the row projected
 /// to the descriptor's columns, encoded canonically.
-pub(crate) fn stored_row_digest(
+///
+/// Private: a stored row is digested only at a generation it is being resolved
+/// at ([`SchemaGenerations`]) or was resolved at ([`ResolvedGeneration`]).
+fn stored_row_digest(
 	descriptor: &TableSchemaDescriptor,
 	stored: &RecordBatch,
 ) -> Result<[u8; 32], String> {
@@ -1154,8 +1214,10 @@ pub(crate) fn stored_row_digest(
 }
 
 /// A stored row projected to the descriptor's columns: the user row it was
-/// written as.
-pub(crate) fn stored_row_projected(
+/// written as. A stored field outside them is never part of the result.
+///
+/// Private, as [`stored_row_digest`]: reached through [`ResolvedGeneration::project`].
+fn stored_row_projected(
 	descriptor: &TableSchemaDescriptor,
 	stored: &RecordBatch,
 ) -> Result<RecordBatch, String> {
@@ -1177,16 +1239,231 @@ pub(crate) fn stored_row_projected(
 	RecordBatch::try_new(schema, columns).map_err(|error| error.to_string())
 }
 
+/// Test-only: a stored row's digest at a descriptor the test names, as a control
+/// computes the content it expects. Production code resolves the generation first.
+#[cfg(test)]
+pub(crate) fn stored_row_digest_for_test(
+	descriptor: &TableSchemaDescriptor,
+	stored: &RecordBatch,
+) -> Result<[u8; 32], String> {
+	stored_row_digest(descriptor, stored)
+}
+
+/// Wendelon ADR 0156 D1: a table's retained schema generations, newest first,
+/// among which a stored row's generation is resolved.
+///
+/// No claim, intent, manifest, base entry or slab header records a row's
+/// generation; its committed digest binds it ([`row_digest`]; a tombstone's,
+/// [`super::deletes::tombstone_digest`]). So a stored row is at the newest
+/// candidate whose digest of it equals the committed digest, and at none when
+/// no candidate's does. The newest retained generation is the ceiling: a row or
+/// a tombstone written at any retained generation resolves, whatever generation
+/// the request that evaluates it names.
+///
+/// Built from one state read ([`recorded_table_generations`]); resolution
+/// hashes outside any state lock.
+#[derive(Clone, Debug)]
+pub(crate) struct SchemaGenerations {
+	newest_first: Vec<TableSchemaDescriptor>,
+	/// Each candidate's Arrow schema, decoded at most once, for the pre-filter.
+	schemas: Vec<std::sync::OnceLock<Option<arrow::datatypes::SchemaRef>>>,
+}
+
+impl PartialEq for SchemaGenerations {
+	fn eq(&self, other: &Self) -> bool {
+		self.newest_first == other.newest_first
+	}
+}
+
+impl SchemaGenerations {
+	/// The candidates, newest first. `None` when there are none, or they are not
+	/// one table's generations in strictly descending order.
+	pub(crate) fn new(newest_first: Vec<TableSchemaDescriptor>) -> Option<Self> {
+		let first = newest_first.first()?;
+		let table = first.table_object_id;
+		let descending = newest_first
+			.windows(2)
+			.all(|pair| pair[0].schema_generation > pair[1].schema_generation);
+		if !descending
+			|| newest_first
+				.iter()
+				.any(|descriptor| descriptor.table_object_id != table)
+		{
+			return None;
+		}
+		let schemas = newest_first
+			.iter()
+			.map(|_| std::sync::OnceLock::new())
+			.collect();
+		Some(Self {
+			newest_first,
+			schemas,
+		})
+	}
+
+	/// One candidate: a table with a single generation (the default KV table's), or
+	/// the generation a write itself named and planned its rows at.
+	pub(crate) fn single(descriptor: TableSchemaDescriptor) -> Self {
+		Self {
+			newest_first: vec![descriptor],
+			schemas: vec![std::sync::OnceLock::new()],
+		}
+	}
+
+	/// The newest retained generation: the ceiling.
+	pub(crate) fn latest(&self) -> &TableSchemaDescriptor {
+		&self.newest_first[0]
+	}
+
+	/// Every candidate, newest first.
+	pub(crate) fn newest_first(&self) -> &[TableSchemaDescriptor] {
+		&self.newest_first
+	}
+
+	/// Where `generation` is in [`Self::newest_first`], if retained.
+	pub(crate) fn position(&self, generation: u64) -> Option<usize> {
+		self.newest_first
+			.iter()
+			.position(|descriptor| descriptor.schema_generation == generation)
+	}
+
+	/// The candidate at `generation`, if retained.
+	pub(crate) fn at(&self, generation: u64) -> Option<&TableSchemaDescriptor> {
+		self.newest_first
+			.iter()
+			.find(|descriptor| descriptor.schema_generation == generation)
+	}
+
+	/// Pre-filter: whether `stored` has every one of candidate `at`'s columns, by
+	/// name, with the same type. It only skips; the digest stays the authority.
+	/// A single candidate skips nothing here: its projection refuses a missing or
+	/// mistyped column itself.
+	fn admits(&self, at: usize, stored: &RecordBatch) -> bool {
+		if self.newest_first.len() == 1 {
+			return true;
+		}
+		let Some(schema) = self.schemas[at]
+			.get_or_init(|| self.newest_first[at].arrow_schema().ok().map(Arc::new))
+		else {
+			return false;
+		};
+		let stored = stored.schema();
+		schema.fields().iter().all(|field| {
+			stored
+				.field_with_name(field.name())
+				.is_ok_and(|found| found.data_type() == field.data_type())
+		})
+	}
+
+	/// The generation `stored` was written at: the newest candidate whose digest
+	/// of it is `committed`. `None` when no candidate's is.
+	pub(crate) fn resolve(
+		&self,
+		stored: &RecordBatch,
+		committed: [u8; 32],
+	) -> Option<ResolvedGeneration<'_>> {
+		self.newest_first
+			.iter()
+			.enumerate()
+			.filter(|(at, _)| self.admits(*at, stored))
+			.find(|(_, descriptor)| {
+				stored_row_digest(descriptor, stored).is_ok_and(|digest| digest == committed)
+			})
+			.map(|(_, descriptor)| ResolvedGeneration { descriptor })
+	}
+
+	/// The generation every stored copy of one version was written at: the first
+	/// copy's, with every other copy's digest at that same generation equal to
+	/// `committed`. `None` when there is no copy or any copy does not verify there.
+	pub(crate) fn resolve_copies(
+		&self,
+		copies: &[RecordBatch],
+		committed: [u8; 32],
+	) -> Option<ResolvedGeneration<'_>> {
+		let (first, rest) = copies.split_first()?;
+		let resolved = self.resolve(first, committed)?;
+		rest.iter()
+			.all(|copy| resolved.verifies(copy, committed))
+			.then_some(resolved)
+	}
+
+	/// The generation a typed tombstone version was published at: the newest
+	/// candidate whose tombstone digest of its key is the version's digest.
+	pub(crate) fn resolve_tombstone(
+		&self,
+		version: &OwnedVersion,
+	) -> Option<ResolvedGeneration<'_>> {
+		let row = Identity::new(version.key_identity);
+		self.newest_first
+			.iter()
+			.find(|descriptor| {
+				version.table == descriptor.table_object_id
+					&& super::deletes::tombstone_digest(
+						descriptor.table_object_id,
+						descriptor.schema_generation,
+						row,
+					) == version.row_digest
+			})
+			.map(|descriptor| ResolvedGeneration { descriptor })
+	}
+
+	/// Whether `version` is a typed tombstone of this table at any retained generation.
+	pub(crate) fn is_tombstone(&self, version: &OwnedVersion) -> bool {
+		self.resolve_tombstone(version).is_some()
+	}
+}
+
+/// The generation a stored row (or a tombstone) was resolved at: every check of
+/// its stored bytes, its locality and its projection run at this descriptor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolvedGeneration<'a> {
+	descriptor: &'a TableSchemaDescriptor,
+}
+
+impl<'a> ResolvedGeneration<'a> {
+	/// Test-only: a generation a control names as resolved, for a check whose
+	/// resolution is not what it tests.
+	#[cfg(test)]
+	pub(crate) fn assumed_for_test(descriptor: &'a TableSchemaDescriptor) -> Self {
+		Self { descriptor }
+	}
+
+	/// The resolved descriptor.
+	pub(crate) fn descriptor(&self) -> &'a TableSchemaDescriptor {
+		self.descriptor
+	}
+
+	/// The resolved generation.
+	pub(crate) fn generation(&self) -> u64 {
+		self.descriptor.schema_generation
+	}
+
+	/// Whether another stored copy carries `committed` at this generation.
+	pub(crate) fn verifies(&self, stored: &RecordBatch, committed: [u8; 32]) -> bool {
+		stored_row_digest(self.descriptor, stored).is_ok_and(|digest| digest == committed)
+	}
+
+	/// The stored row projected to this generation's columns, by name: a stored
+	/// field outside them is never visible.
+	pub(crate) fn project(&self, stored: &RecordBatch) -> Result<RecordBatch, String> {
+		stored_row_projected(self.descriptor, stored)
+	}
+}
+
 /// The proof an acknowledgement attests: every manifest version is stored, every
 /// stored copy of it carries the manifest's content, and every version is owned
 /// by this `(rsv, ordinal)`.
+///
+/// Wendelon ADR 0156 D1: each version's stored copies are verified at the
+/// generation its committed digest resolves among `generations`; a typed
+/// tombstone is recognized at any of them.
 pub(crate) async fn verify_owned_rows(
 	slab: &SlabManager,
 	index: &crate::storage::index::PersistentLocalIndex,
 	intent: &crate::storage::index::parent_intents::ParentIntent,
-	descriptor: &TableSchemaDescriptor,
+	generations: &SchemaGenerations,
 ) -> Result<(), ChildRefusal> {
-	verify_owned_rows_waiting(slab, index, intent, descriptor, RetirementWait::NONE).await
+	verify_owned_rows_waiting(slab, index, intent, generations, RetirementWait::NONE).await
 }
 
 /// One owned version's stored rows. With a wait, a holder's own read, whose location-list
@@ -1213,7 +1490,7 @@ pub(crate) async fn verify_owned_rows_waiting(
 	slab: &SlabManager,
 	index: &crate::storage::index::PersistentLocalIndex,
 	intent: &crate::storage::index::parent_intents::ParentIntent,
-	descriptor: &TableSchemaDescriptor,
+	generations: &SchemaGenerations,
 	wait: RetirementWait,
 ) -> Result<(), ChildRefusal> {
 	let unverified = |detail: String| ChildRefusal::Unverified(detail);
@@ -1229,7 +1506,7 @@ pub(crate) async fn verify_owned_rows_waiting(
 		let _ = position;
 		// ADR 0699 S4b: a typed tombstone is proved by its stored tombstone
 		// locations and owner, never by the absence of a row.
-		if super::deletes::is_tombstone_version(descriptor, version) {
+		if generations.is_tombstone(version) {
 			let owner = index
 				.version_owner(intent.tenant, *version)
 				.await
@@ -1271,10 +1548,11 @@ pub(crate) async fn verify_owned_rows_waiting(
 		if rows.is_empty() {
 			return Err(unverified("a manifest version is not stored".into()));
 		}
-		for row in &rows {
-			if stored_row_digest(descriptor, row).map_err(unverified)? != version.row_digest {
-				return Err(unverified("a stored copy differs from the manifest".into()));
-			}
+		if generations
+			.resolve_copies(&rows, version.row_digest)
+			.is_none()
+		{
+			return Err(unverified("a stored copy differs from the manifest".into()));
 		}
 	}
 	Ok(())
@@ -1611,7 +1889,10 @@ pub(super) async fn persist_locked(
 			}
 		}
 		// The proof the acknowledgement attests, for a new and a retried Complete.
-		verify_owned_rows_waiting(&slab, &index, &plan.intent, &plan.descriptor, wait).await?;
+		// Wendelon ADR 0156 D1: the rows are verified at the generation this write
+		// names, the one its plan derived the manifest's digests at.
+		let generations = SchemaGenerations::single(plan.descriptor.clone());
+		verify_owned_rows_waiting(&slab, &index, &plan.intent, &generations, wait).await?;
 		if !recorded_complete {
 			index
 				.set_parent_intent_state(rsv, ordinal, &[Intent], Complete)
@@ -1808,6 +2089,14 @@ pub(crate) struct DecisionPeer {
 	pub(crate) leaderless_table_cuts_left: Arc<std::sync::atomic::AtomicUsize>,
 	#[cfg(test)]
 	pub(crate) leaderless_table_cuts_made: Arc<std::sync::atomic::AtomicUsize>,
+	/// Test-only (Wendelon ADR 0156): the next fresh mutation's unservable-schema cut at this
+	/// member fails as given (a write's own cut, or a DELETE's evaluation cut).
+	#[cfg(test)]
+	pub(crate) mutation_cut_fault: Arc<std::sync::Mutex<Option<MutationCutFault>>>,
+	/// Test-only (Wendelon ADR 0156 D3): the next table query proved at this member hands
+	/// its rows to the executor altered as given.
+	#[cfg(test)]
+	pub(crate) proved_row_fault: Arc<std::sync::Mutex<Option<super::proved_rows::ProvedRowFault>>>,
 	/// Test-only (Wendelon ADR 0130): what each certification build's survivor proofs did, in
 	/// the order the builds began, and each build refusal's reason, in order.
 	#[cfg(test)]
@@ -1862,6 +2151,36 @@ pub(crate) struct ChildHold {
 	pub(crate) held: Arc<std::sync::Mutex<Option<ChildWriteMeta>>>,
 }
 
+/// Test-only (Wendelon ADR 0156): how a fresh mutation's unservable-schema cut fails.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MutationCutFault {
+	/// The cut answers indeterminate.
+	Cut,
+	/// The cut succeeds and waiting for its local application fails.
+	WaitApplied,
+}
+
+/// Test-only (Wendelon ADR 0156): the cut, as the armed fault (taken once) leaves it.
+#[cfg(test)]
+pub(crate) fn faulted_cut(
+	fault: &std::sync::Mutex<Option<MutationCutFault>>,
+	cut: crate::network::decision_proposals::CutResponse,
+) -> (
+	crate::network::decision_proposals::CutResponse,
+	Option<MutationCutFault>,
+) {
+	match fault.lock().unwrap().take() {
+		Some(MutationCutFault::Cut) => (
+			crate::network::decision_proposals::CutResponse::Indeterminate(
+				"ADR 0156 seam: a failed cut".into(),
+			),
+			Some(MutationCutFault::Cut),
+		),
+		other => (cut, other),
+	}
+}
+
 /// Where a test may pause a coordinated write.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1885,8 +2204,14 @@ pub(crate) enum PauseStage {
 	ReaderAfterCut,
 	/// In a reader, before it repairs a child it lacks.
 	ReaderBeforeRepair,
-	/// In a delete, after its cut and before its evaluation.
+	/// In a delete, after its cut and its unservable-schema check, before its evaluation.
 	DeleteEvaluation,
+	/// Wendelon ADR 0156: in a fresh write, after it saw its table unservable at its cut,
+	/// before its ordered relookup.
+	AfterSchemaUnservable,
+	/// Wendelon ADR 0156: in a fresh write's unservable-schema check, after its cut and
+	/// before it waits for that cut to be applied here.
+	AfterSchemaCut,
 	/// In a certification step, holding its lifecycle permit.
 	CertificationStep,
 	/// ADR 0707: in a certification step, after its candidate is durably
@@ -2073,6 +2398,10 @@ impl Default for DecisionPeer {
 			leaderless_table_cuts_left: Default::default(),
 			#[cfg(test)]
 			leaderless_table_cuts_made: Default::default(),
+			#[cfg(test)]
+			mutation_cut_fault: Default::default(),
+			#[cfg(test)]
+			proved_row_fault: Default::default(),
 		}
 	}
 }

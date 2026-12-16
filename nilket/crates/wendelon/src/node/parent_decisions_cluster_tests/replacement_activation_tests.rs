@@ -8,6 +8,8 @@
 use super::*;
 #[path = "replacement_election/tests.rs"]
 mod election_observation;
+#[path = "mixed_generation_recovery.rs"]
+mod mixed_generations;
 use crate::node::replacement_preparation::{PANIC_AFTER_ACTIVATION, PAUSE_BEFORE_ACTIVATION};
 use crate::node::replacement_recovery::ACTIVATION_ENABLED;
 

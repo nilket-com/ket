@@ -7834,7 +7834,7 @@ fn adr073_table_query_checks_cancel_at_execution_boundaries() {
 	assert!(plan.contains("pull_migration_range"));
 	assert!(plan.contains("plan_table_query_execution_by_secondary_index"));
 	assert!(ranged.contains("for range in ranges"));
-	assert!(ranged.contains("for (key_identity, locality, location) in scanned"));
+	assert!(ranged.contains("for (key_identity, locality, location, stored_at) in scanned"));
 	assert!(ranged.contains(".push(result, stream_writer.as_deref_mut(), &mut batches)"));
 }
 
@@ -8485,7 +8485,7 @@ fn adr118_wendelon_table_query_checks_cancellation_during_production() {
 	// production stay cancellation-bounded.
 	let scan_loop = source_region(
 		producer,
-		"for (key_identity, locality, location) in scanned",
+		"for (key_identity, locality, location, stored_at) in scanned",
 		"// 4. Empty result is a legitimate answer.",
 	);
 	assert!(
@@ -9678,6 +9678,9 @@ fn adr077_data_server_source_concatenates_submodules() {
 			// reconciler's sweep, the duplicate replay, the late import) and the checks
 			// they share, carved out of the bounded root.
 			"pending_reconcile.rs",
+			// Wendelon ADR 0156 D2: a ParentDecisions read's proved rows and their
+			// projection from the generation each was stored at, out of the bounded root.
+			"proved_rows.rs",
 			// ADR 541's two clocks and its bounded encode quanta: self-contained
 			// mechanisms with their own invariants, carved so the bounded root
 			// keeps ratcheting down rather than absorbing each new one.
@@ -13702,5 +13705,61 @@ fn only_ring_apply_writes_a_committed_tier_or_terminal_set() {
 	assert_eq!(
 		sites, expected,
 		"the writers of a committed tier record or terminal set"
+	);
+}
+
+/// Wendelon ADR 0156 D2: a row stored at an earlier schema generation is projected forward
+/// only after the executor's aggregate branch, so no ParentDecisions statement may reach
+/// that branch:
+/// - both data entry points refuse a message outside the mode's served ones first, and the
+///   aggregate request is not one of those;
+/// - the mode's own read, the only statement over proved rows, never asks for an aggregate.
+#[test]
+fn adr0156_the_aggregate_path_is_unreachable_under_parent_decisions() {
+	let data_server = data_server_workspace_source();
+	let served = source_region(&data_server, "const SERVED: [MsgType; 13] = [", "];");
+	assert!(served.contains("MsgType::TABLE_QUERY_REQ,"));
+	assert!(!served.contains("AGG_REQ"), "{served}");
+	for entry in [
+		"async fn handle_data_frame(",
+		"async fn handle_data_stream(",
+	] {
+		let before = source_region(
+			&data_server,
+			entry,
+			"return Err(self.decision_mode.service_refusal());",
+		);
+		assert!(
+			before.contains("if self.decision_mode.refuses_service() && !self.decisions.opens("),
+			"{entry} refuses by the served list"
+		);
+		for served_first in ["match ", ".await", "?;"] {
+			assert!(
+				!before.contains(served_first),
+				"{entry} does nothing before it refuses"
+			);
+		}
+	}
+	assert!(
+		data_server.contains("MsgType::AGG_REQ => {"),
+		"premise: the aggregate request is served by that entry"
+	);
+
+	let read = source_region(
+		&data_server,
+		"pub(super) async fn parent_decisions_table_query(",
+		"/// Test-only: cancel a registered table query",
+	);
+	let planned: Vec<&str> = read
+		.split("QueryProjectedExecution::")
+		.skip(1)
+		.map(|rest| rest.split(|c: char| !c.is_alphanumeric()).next().unwrap())
+		.collect();
+	assert_eq!(planned, ["Pbc", "Disabled"]);
+	assert_eq!(read.matches("ScanSource::Proved(").count(), 1);
+	assert_eq!(
+		data_server.matches("ScanSource::Proved(").count(),
+		2,
+		"proved rows come from that read alone; the other mention is the executor's match"
 	);
 }

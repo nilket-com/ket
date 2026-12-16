@@ -197,13 +197,18 @@ async fn source_with(
 
 /// One table write as tenant 1's storage client; it must commit.
 async fn write(clients: &Clients, descriptor: &TableSchemaDescriptor, rows: &[(i64, &str)]) {
-	let mut meta = write_meta(descriptor, rows.len(), uuid_v7());
+	write_batch(clients, descriptor, named_rows(descriptor, rows)).await;
+}
+
+/// [`write`] for rows already in `descriptor`'s schema.
+async fn write_batch(clients: &Clients, descriptor: &TableSchemaDescriptor, rows: RecordBatch) {
+	let mut meta = write_meta(descriptor, rows.num_rows(), uuid_v7());
 	meta.tenant_id = TENANT;
 	let result = clients.data[&TENANT]
 		.table_write(TableWriteRequest {
 			meta,
 			descriptor: descriptor.clone(),
-			payload: named_rows(descriptor, rows),
+			payload: rows,
 			deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
 		})
 		.await
@@ -327,6 +332,121 @@ async fn a_backup_restores_into_a_fresh_cluster_that_then_takes_new_writes() {
 		restore::verify(&dir, PASSPHRASE),
 		Err(RestoreError::Refused(RestoreRefusal::Artifact { .. }))
 	));
+}
+
+/// Wendelon ADR 0156 S5: rows of three generations are backed up as the latest one reads them,
+/// with their NULLs and defaults, and restored into a table that has only that generation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_backup_of_rows_of_three_generations_restores_them_exactly_at_one() {
+	use super::mixed_generation_reads::{Row, batch_of, defaulted, field, row, rows_of, sorted};
+	use super::schema_unservable::{table_update, with_column};
+	async fn retained(cluster: &Cluster, node: u32, table: TableObjectId) -> Vec<u64> {
+		cluster
+			.node(node)
+			.state_machine
+			.read_state(move |state| {
+				state
+					.table_schemas
+					.generations_of(TENANT, table)
+					.iter()
+					.map(|descriptor| descriptor.schema_generation)
+					.collect()
+			})
+			.await
+	}
+	async fn all(clients: &Clients, descriptor: &TableSchemaDescriptor) -> Vec<Row> {
+		let mut result = export::query_table(&clients.data[&TENANT], TENANT, descriptor)
+			.await
+			.unwrap();
+		let mut batches = Vec::new();
+		while let Some(batch) = result.next_batch().await.unwrap() {
+			batches.push(batch);
+		}
+		rows_of(&batches)
+	}
+	let (source, clients, g1) = source_with_table().await;
+	let table = g1.table_object_id;
+	let g2 = with_column(&g1, field("note", DataType::Utf8, true));
+	let g3 = with_column(&g2, defaulted("score", DataType::Int64, false, "-7"));
+	let put = |descriptor: &TableSchemaDescriptor, rows: &[Row]| {
+		let (clients, descriptor) = (&clients, descriptor.clone());
+		let batch = batch_of(&descriptor, rows);
+		async move { write_batch(clients, &descriptor, batch).await }
+	};
+	for id in ["1", "2"] {
+		put(&g1, &[row([Some(id), Some("g1")])]).await;
+	}
+	for (previous, next) in [(&g1, &g2), (&g2, &g3)] {
+		let mut update = table_update(previous, next);
+		update.tenant_id = TENANT;
+		clients
+			.admin
+			.submit_schema_update_envelope(&update)
+			.await
+			.unwrap();
+		let by = tokio::time::Instant::now() + BOUND;
+		for node in NODES {
+			while retained(&source, node, table).await.first() != Some(&next.schema_generation) {
+				assert!(
+					tokio::time::Instant::now() < by,
+					"node {node} never applied the ALTER"
+				);
+				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+			}
+		}
+		if next.schema_generation == 2 {
+			put(&g2, &[row([Some("3"), Some("g2"), Some("noted")])]).await;
+			put(&g2, &[row([Some("4"), Some("g2"), None])]).await;
+		}
+	}
+	// Row 2 is superseded at generation 3: only its newest version is backed up.
+	put(
+		&g3,
+		&[row([Some("2"), Some("g3"), Some("again"), Some("2")])],
+	)
+	.await;
+	put(&g3, &[row([Some("5"), Some("g3"), None, Some("5")])]).await;
+	let mut expected = vec![
+		row([Some("1"), Some("g1"), None, Some("-7")]),
+		row([Some("2"), Some("g3"), Some("again"), Some("2")]),
+		row([Some("3"), Some("g2"), Some("noted"), Some("-7")]),
+		row([Some("4"), Some("g2"), None, Some("-7")]),
+		row([Some("5"), Some("g3"), None, Some("5")]),
+	];
+	assert_eq!(all(&clients, &g3).await, sorted(&expected));
+
+	let root = crate::test_support::TestDir::new("adr0156-artifact");
+	let dir = root.to_path_buf().join("backup");
+	let report = export::export(&clients, &dir, PASSPHRASE)
+		.await
+		.unwrap_or_else(|error| panic!("export: {error}"));
+	assert_eq!((report.tables, report.rows), (1, 5), "{report:?}");
+	let verified = restore::verify(&dir, PASSPHRASE).unwrap();
+	assert_eq!(verified.manifest.roster.tables[0].descriptor, g3);
+
+	let target = Cluster::start().await;
+	until_ready(&target, None).await;
+	let target_clients = self::clients(&target).await;
+	let restored = restore::restore(&target_clients, &dir, &verified)
+		.await
+		.unwrap_or_else(|error| panic!("restore: {error}"));
+	assert_eq!((restored.tables, restored.rows), (1, 5), "{restored:?}");
+	assert_eq!(all(&target_clients, &g3).await, sorted(&expected));
+	let leader = target.leader().await;
+	assert_eq!(
+		retained(&target, leader, table).await,
+		[3],
+		"one generation, the latest"
+	);
+	let added = row([Some("6"), Some("new"), None, Some("6")]);
+	write_batch(
+		&target_clients,
+		&g3,
+		batch_of(&g3, std::slice::from_ref(&added)),
+	)
+	.await;
+	expected.push(added);
+	assert_eq!(all(&target_clients, &g3).await, sorted(&expected));
 }
 
 #[derive(Debug)]

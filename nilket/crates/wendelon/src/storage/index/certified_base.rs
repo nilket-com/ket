@@ -392,6 +392,9 @@ pub enum InstallRefusal {
 	ConflictingEntry,
 	/// The staged entries do not hash to the certificate's chunks.
 	SumsMismatch,
+	/// A corrected position lies in another chunk than the staged one, which the
+	/// certificate binds (wendelon ADR 0156 Amendment 3).
+	PositionOutsideChunk,
 }
 
 /// A key's certified version.
@@ -931,6 +934,68 @@ impl PersistentLocalIndex {
 				meta_table
 					.insert(BASE_RECOVERY_KEY, encode(&certificate)?.as_slice())
 					.map_err(redb_to_io)?;
+				drop(meta_table);
+				tx.commit().map_err(redb_to_io)?;
+				Ok(Ok(()))
+			})
+			.await
+	}
+
+	/// Wendelon ADR 0156 Amendment 3: gives each staged recovered entry of `corrections` the
+	/// position recomputed from its verified row, all in one durable transaction.
+	///
+	/// A certificate binds a position only by its chunk, so a wrong one can be staged under
+	/// matching sums, and every honest page then differs from the staging. Nothing changes
+	/// unless the store is pristine, the staging is `certificate`'s, each entry is staged
+	/// exactly as given and no position leaves its chunk: the staging still hashes to the
+	/// certificate afterwards. [`Self::stage_recovered_page`] keeps refusing a changed entry.
+	pub(crate) async fn correct_recovered_positions(
+		&self,
+		certificate: StagedCandidate,
+		corrections: Vec<(BaseEntry, u64)>,
+	) -> std::io::Result<Result<(), InstallRefusal>> {
+		let _guard = self.write_lock.lock().await;
+		self.db
+			.run(move |db| {
+				let tx = db.begin_write().map_err(redb_to_io)?;
+				let meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
+				let meta = read_meta(&meta_table)?;
+				let active_empty = tx
+					.open_table(BASE_ACTIVE_TABLE)
+					.map_err(redb_to_io)?
+					.first()
+					.map_err(redb_to_io)?
+					.is_none();
+				if meta.active_gid != 0 || meta.staged.is_some() || !active_empty {
+					return Ok(Err(InstallRefusal::NotPristine));
+				}
+				let staged: Option<StagedCandidate> = meta_table
+					.get(BASE_RECOVERY_KEY)
+					.map_err(redb_to_io)?
+					.map(|bytes| postcard::from_bytes(bytes.value()))
+					.transpose()
+					.map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+				if staged.as_ref() != Some(&certificate) {
+					return Ok(Err(InstallRefusal::OtherCertificate));
+				}
+				let mut recovery = tx.open_table(BASE_RECOVERY_TABLE).map_err(redb_to_io)?;
+				for (expected, position) in &corrections {
+					let corrected = BaseEntry {
+						position: *position,
+						..*expected
+					};
+					if corrected.chunk() != expected.chunk() {
+						return Ok(Err(InstallRefusal::PositionOutsideChunk));
+					}
+					let as_staged = encode(expected)?;
+					let replaced = recovery
+						.insert(corrected.key().as_slice(), encode(&corrected)?.as_slice())
+						.map_err(redb_to_io)?;
+					if replaced.is_none_or(|replaced| replaced.value() != as_staged.as_slice()) {
+						return Ok(Err(InstallRefusal::ConflictingEntry));
+					}
+				}
+				drop(recovery);
 				drop(meta_table);
 				tx.commit().map_err(redb_to_io)?;
 				Ok(Ok(()))
@@ -2869,6 +2934,124 @@ mod tests {
 			.await
 			.unwrap();
 		assert_cut(&index, 7, 2, 9).await;
+	}
+
+	/// Wendelon ADR 0156 Amendment 3: a staged position is corrected durably, whether the
+	/// store stops before or after the correction, and the published base holds it exactly.
+	/// Every refusal changes nothing, also when another correction of the same call is good:
+	/// another certificate, an entry not staged as given, a key never staged, and a position
+	/// in another chunk.
+	#[tokio::test]
+	async fn a_staged_position_is_corrected_durably_and_only_within_its_chunk() {
+		let (dir, mut index) = open("corrected-position").await;
+		let right = vec![
+			entry(1, 5, 0),
+			BaseEntry {
+				position: (7 << 56) | 0x1234,
+				..entry(2, 6, 7)
+			},
+		];
+		let wrong = BaseEntry {
+			position: right[1].position ^ 1,
+			..right[1]
+		};
+		let certificate = candidate(4, 3, &right);
+		index
+			.stage_recovered_page(certificate.clone(), vec![right[0], wrong])
+			.await
+			.unwrap()
+			.unwrap();
+		let good = (wrong, right[1].position);
+		let expect_staged = async |index: &PersistentLocalIndex, entry: BaseEntry| {
+			assert_eq!(
+				index.recovered_page(None, 8).await.unwrap(),
+				[right[0], entry]
+			);
+			assert!(
+				index
+					.recovered_staging_matches(certificate.clone())
+					.await
+					.unwrap(),
+				"the certificate does not bind the rest of a position"
+			);
+		};
+		let not_as_staged = BaseEntry {
+			row_digest: [0xEE; 32],
+			..right[0]
+		};
+		for (what, named, corrections, refusal) in [
+			(
+				"another certificate",
+				candidate(5, 4, &right),
+				vec![good],
+				InstallRefusal::OtherCertificate,
+			),
+			(
+				"an entry not staged as given",
+				certificate.clone(),
+				vec![good, (not_as_staged, 1)],
+				InstallRefusal::ConflictingEntry,
+			),
+			(
+				"a key never staged",
+				certificate.clone(),
+				vec![good, (entry(9, 5, 0), 1)],
+				InstallRefusal::ConflictingEntry,
+			),
+			(
+				"another chunk",
+				certificate.clone(),
+				vec![good, (right[0], 1 << 56)],
+				InstallRefusal::PositionOutsideChunk,
+			),
+		] {
+			assert_eq!(
+				index
+					.correct_recovered_positions(named, corrections)
+					.await
+					.unwrap(),
+				Err(refusal),
+				"{what}"
+			);
+			expect_staged(&index, wrong).await;
+		}
+		let reopen = async |index: PersistentLocalIndex| {
+			drop(index);
+			PersistentLocalIndex::open(dir.join("index.redb"))
+				.await
+				.unwrap()
+		};
+		index = reopen(index).await;
+		expect_staged(&index, wrong).await;
+		index
+			.correct_recovered_positions(certificate.clone(), vec![good])
+			.await
+			.unwrap()
+			.unwrap();
+		index = reopen(index).await;
+		expect_staged(&index, right[1]).await;
+		assert_eq!(
+			index
+				.correct_recovered_positions(certificate.clone(), vec![good])
+				.await
+				.unwrap(),
+			Err(InstallRefusal::ConflictingEntry),
+			"the staged entry is no longer the wrong one"
+		);
+		index
+			.publish_recovered(certificate.clone(), 7)
+			.await
+			.unwrap()
+			.unwrap();
+		index = reopen(index).await;
+		assert_eq!(index.base_entries(false).await.unwrap(), right);
+		assert_eq!(
+			index
+				.correct_recovered_positions(certificate, vec![(right[1], right[1].position)])
+				.await
+				.unwrap(),
+			Err(InstallRefusal::NotPristine)
+		);
 	}
 
 	/// DC-269: the compatibility boundary. A base installed by an earlier build

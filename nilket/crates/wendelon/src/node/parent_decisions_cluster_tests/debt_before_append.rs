@@ -544,7 +544,7 @@ async fn refused_version_across_activation_sweep_and_reopen(fail_publication: bo
 					.into_iter()
 					.zip(rows)
 					.filter(|(_, row)| {
-						crate::network::data_server::child_writes::stored_row_digest(
+						crate::network::data_server::child_writes::stored_row_digest_for_test(
 							&descriptor,
 							row,
 						)
@@ -582,7 +582,10 @@ async fn refused_version_across_activation_sweep_and_reopen(fail_publication: bo
 		"premise: one recovered copy"
 	);
 	assert_eq!(
-		crate::network::data_server::child_writes::stored_row_digest(&descriptor, &rows[0]),
+		crate::network::data_server::child_writes::stored_row_digest_for_test(
+			&descriptor,
+			&rows[0]
+		),
 		Ok(version.row_digest),
 		"premise: its digest is the manifest's"
 	);

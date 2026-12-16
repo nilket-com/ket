@@ -2452,6 +2452,25 @@ impl WendelonControlServer {
 					.map(|id| NodeId { id, _reserved: 0 }),
 			);
 		}
+		// Wendelon ADR 0156 D7: under ParentDecisions, a schema update that would make a
+		// table unservable is refused here, best effort; apply is unchanged.
+		if self.decision_mode == crate::consensus::decision_mode::DecisionMode::ParentDecisions {
+			let admitted = envelope.clone();
+			if let Some(message) = self
+				.state_machine
+				.read_state(move |state| {
+					schema_admission::parent_decisions_schema_refusal(state, &admitted)
+				})
+				.await
+			{
+				return self.schema_update_rejection(
+					&frame,
+					CONTROL_REASON_INVALID_CONFIG,
+					message,
+					None,
+				);
+			}
+		}
 
 		let descriptor_metric = if envelope.object.kind
 			== crate::integration::compute::SchemaObjectKind::Table
@@ -7105,6 +7124,9 @@ fn join_forwarding_address(
 
 #[cfg(test)]
 mod join_forwarding_tests;
+
+// Wendelon ADR 0156 D7: the ParentDecisions admission of a schema update.
+mod schema_admission;
 
 /// Current completed-state idempotence, not recognition of a historical actor
 /// key or operation receipt. The caller supplies a fresh quorum/applied fence.

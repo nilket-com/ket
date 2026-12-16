@@ -41,7 +41,13 @@ async fn a_refusal_between_versions_returns_the_calls_charge() {
 		let (slab, descriptor) = (slab.clone(), r.descriptor.clone());
 		tokio::spawn(async move {
 			let index = slab.persistent_index().unwrap();
-			verify_owned_rows(&slab, &index, &intent, &descriptor).await
+			verify_owned_rows(
+				&slab,
+				&index,
+				&intent,
+				&SchemaGenerations::single(descriptor),
+			)
+			.await
 		})
 	};
 	bounded("the pause between versions", reached.notified()).await;

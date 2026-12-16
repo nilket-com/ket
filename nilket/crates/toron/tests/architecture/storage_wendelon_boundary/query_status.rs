@@ -72,6 +72,11 @@ pub(crate) fn adr540_query_statuses_cross_the_boundary_typed() {
 		const_count, list_count,
 		"a ReadStatus constant exists without an ALL_NAMED entry"
 	);
+	// Wendelon ADR 0156 D6: the unservable-schema refusal is named and listed.
+	assert!(
+		list.contains("Self::TABLE_SCHEMA_UNSERVABLE"),
+		"TABLE_SCHEMA_UNSERVABLE is not in ALL_NAMED"
+	);
 	let named_arms = block.matches("=> \"").count();
 	assert_eq!(
 		named_arms,

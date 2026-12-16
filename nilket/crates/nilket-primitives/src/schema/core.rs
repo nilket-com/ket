@@ -166,6 +166,14 @@ impl WriteStatus {
 	/// ADR 0732: this operation's recorded outcome is a refusal; it did not commit and
 	/// will not under this identity. Always with knowledge `KNOWN_NOT_COMMITTED`.
 	pub const WRITE_REFUSED: Self = Self(26);
+	/// Wendelon ADR 0156 D6: under ParentDecisions the table's retained schema generations
+	/// cannot be served (a secondary index across an ALTER, or an ALTER-introduced default
+	/// outside the supported grammar). This attempt staged and proposed nothing, and nothing
+	/// is recorded under its identity; a copy of the same request that crossed the check may
+	/// still commit, so it is always sent with knowledge `INDETERMINATE`. Retrying the same
+	/// identity answers that copy's outcome, is refused again while the table stays unsafe,
+	/// and proceeds once the index rows are gone. Not retryable as-is.
+	pub const WRITE_TABLE_SCHEMA_UNSERVABLE: Self = Self(27);
 
 	pub const fn as_str(self) -> &'static str {
 		match self {
@@ -196,6 +204,7 @@ impl WriteStatus {
 			Self::WRITE_KEY_CONFLICT => "write_key_conflict",
 			Self::WRITE_IDENTITY_INVALID => "write_identity_invalid",
 			Self::WRITE_REFUSED => "write_refused",
+			Self::WRITE_TABLE_SCHEMA_UNSERVABLE => "write_table_schema_unservable",
 			_ => "unknown",
 		}
 	}
@@ -270,11 +279,17 @@ impl ReadStatus {
 	/// that dies mid-stream names itself rather than surfacing as `early eof`.
 	pub const QUERY_EXECUTION_FAILED: Self = Self(19);
 
+	/// Wendelon ADR 0156 D6: under ParentDecisions the table's retained schema generations
+	/// cannot be served (a secondary index across an ALTER, or an ALTER-introduced default
+	/// outside the supported grammar). Refused before any row; a refresh does not help, and
+	/// the table serves again once its index rows are gone.
+	pub const TABLE_SCHEMA_UNSERVABLE: Self = Self(20);
+
 	/// The canonical named-status list. ADR 540's totality guard holds the mapping
 	/// honest: a new status constant added without an entry here (and an `as_str`
 	/// name) fails the guard, because a status the server can emit but the boundary
 	/// cannot name is how failures collapse into generic errors.
-	pub const ALL_NAMED: [Self; 20] = [
+	pub const ALL_NAMED: [Self; 21] = [
 		Self::OK,
 		Self::KEY_NOT_FOUND,
 		Self::EPOCH_STALE,
@@ -295,6 +310,7 @@ impl ReadStatus {
 		Self::QUERY_STALLED,
 		Self::QUERY_DEADLINE_EXCEEDED,
 		Self::QUERY_EXECUTION_FAILED,
+		Self::TABLE_SCHEMA_UNSERVABLE,
 	];
 
 	pub const fn as_str(self) -> &'static str {
@@ -319,6 +335,7 @@ impl ReadStatus {
 			Self::QUERY_STALLED => "query_stalled",
 			Self::QUERY_DEADLINE_EXCEEDED => "query_deadline_exceeded",
 			Self::QUERY_EXECUTION_FAILED => "query_execution_failed",
+			Self::TABLE_SCHEMA_UNSERVABLE => "table_schema_unservable",
 			_ => "unknown",
 		}
 	}
@@ -342,5 +359,21 @@ mod adr540_read_status_tests {
 			assert!(codes.insert(status.0), "duplicate code {}", status.0);
 			assert!(names.insert(status.as_str()), "duplicate name");
 		}
+	}
+
+	/// Wendelon ADR 0156 D6: the unservable-schema refusals keep their codes and names.
+	#[test]
+	fn the_unservable_schema_statuses_keep_their_codes_and_names() {
+		assert_eq!(ReadStatus::TABLE_SCHEMA_UNSERVABLE.0, 20);
+		assert_eq!(
+			ReadStatus::TABLE_SCHEMA_UNSERVABLE.as_str(),
+			"table_schema_unservable"
+		);
+		assert!(ReadStatus::ALL_NAMED.contains(&ReadStatus::TABLE_SCHEMA_UNSERVABLE));
+		assert_eq!(WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE.0, 27);
+		assert_eq!(
+			WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE.as_str(),
+			"write_table_schema_unservable"
+		);
 	}
 }

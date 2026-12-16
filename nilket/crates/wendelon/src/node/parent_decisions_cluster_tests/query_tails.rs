@@ -69,7 +69,7 @@ async fn one_object_per_row(
 }
 
 /// The logged requests that name one of `uris`, in order.
-fn of_objects(log: &RequestLog, uris: &[String]) -> Vec<Request> {
+pub(super) fn of_objects(log: &RequestLog, uris: &[String]) -> Vec<Request> {
 	log.take()
 		.into_iter()
 		.filter(|request| {

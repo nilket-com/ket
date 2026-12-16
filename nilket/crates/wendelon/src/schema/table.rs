@@ -70,6 +70,13 @@ const TABLE_APPEND_ROW_DOMAIN: &[u8] = b"table.append-row";
 const TABLE_APPEND_LOCALITY_DOMAIN: &[u8] = b"table.append-locality.v1";
 
 pub const TABLE_FIELD_DEFAULT_METADATA_KEY: &str = "wendelon.default.v1";
+
+// Wendelon ADR 0156 D5/D6: the default grammar and the unservable-table predicate.
+mod servability;
+pub use servability::{
+	FieldDefault, FieldDefaultError, TableSchemaUnservable, alter_introduced_default_refusal,
+	parse_field_default, partition_width_refusal, repeated_column_refusal,
+};
 pub const COLUMN_PROJECTION_RANGE_ARC_BUDGET: usize = 1024;
 
 #[derive(
@@ -1746,6 +1753,46 @@ impl TableSchemaCatalog {
 			.range(start..=end)
 			.next_back()
 			.map(|(_, descriptor)| descriptor)
+	}
+
+	/// Every retained generation of a live (non-provisional) table, newest first.
+	/// An ALTER keeps the earlier generations until the table's drop settles, and a
+	/// stored row's generation is resolved among them by its committed digest.
+	pub fn generations_of(
+		&self,
+		tenant_id: TenantId,
+		table_object_id: TableObjectId,
+	) -> Vec<TableSchemaDescriptor> {
+		if self
+			.provisional_by_id
+			.contains(&(tenant_id, table_object_id))
+		{
+			return Vec::new();
+		}
+		self.generations_of_including_provisional(tenant_id, table_object_id)
+	}
+
+	/// [`Self::generations_of`], a provisional table's included.
+	pub fn generations_of_including_provisional(
+		&self,
+		tenant_id: TenantId,
+		table_object_id: TableObjectId,
+	) -> Vec<TableSchemaDescriptor> {
+		let start = TableSchemaCatalogKey {
+			tenant_id,
+			table_object_id,
+			schema_generation: 0,
+		};
+		let end = TableSchemaCatalogKey {
+			tenant_id,
+			table_object_id,
+			schema_generation: u64::MAX,
+		};
+		self.by_id
+			.range(start..=end)
+			.rev()
+			.map(|(_, descriptor)| descriptor.clone())
+			.collect()
 	}
 
 	pub fn unbind_latest_name(
@@ -4188,6 +4235,67 @@ mod tests {
 		);
 		catalog.upsert(tenant, descriptor.clone()).unwrap();
 		assert_eq!(catalog.len(), 1);
+	}
+
+	/// Every retained generation of one table, newest first; another table's and a
+	/// provisional table's (unless asked for) are not among them.
+	#[test]
+	fn catalog_lists_a_tables_retained_generations_newest_first() {
+		let tenant = TenantId::new(9);
+		let first = descriptor_for_generation(&table_schema(DataType::Int64, false), 1);
+		let second = descriptor_for_generation(&table_schema(DataType::Int64, false), 2);
+		let third = descriptor_for_generation(&table_schema(DataType::Int64, false), 3);
+		let other = TableSchemaDescriptor::new(
+			TableObjectId::new([8; 16]),
+			1,
+			"analytics",
+			"customers",
+			&table_schema(DataType::Int64, false),
+			RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+			LocalityPolicy::default_table_spread(),
+			SchemaEvolutionPolicy::AdditiveOnly,
+		)
+		.unwrap();
+		let mut catalog = TableSchemaCatalog::default();
+		for descriptor in [&first, &second, &third, &other] {
+			catalog.upsert(tenant, descriptor.clone()).unwrap();
+		}
+		assert_eq!(
+			catalog.generations_of(tenant, first.table_object_id),
+			vec![third.clone(), second.clone(), first.clone()]
+		);
+		assert_eq!(
+			catalog.generations_of(tenant, other.table_object_id),
+			vec![other.clone()]
+		);
+		assert!(
+			catalog
+				.generations_of(TenantId::new(10), first.table_object_id)
+				.is_empty()
+		);
+		let provisional = TableSchemaDescriptor::new(
+			TableObjectId::new([6; 16]),
+			1,
+			"analytics",
+			"staged",
+			&table_schema(DataType::Int64, false),
+			RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+			LocalityPolicy::default_table_spread(),
+			SchemaEvolutionPolicy::AdditiveOnly,
+		)
+		.unwrap();
+		catalog
+			.insert_provisional(tenant, provisional.clone())
+			.unwrap();
+		assert!(
+			catalog
+				.generations_of(tenant, provisional.table_object_id)
+				.is_empty()
+		);
+		assert_eq!(
+			catalog.generations_of_including_provisional(tenant, provisional.table_object_id),
+			vec![provisional]
+		);
 	}
 
 	#[test]

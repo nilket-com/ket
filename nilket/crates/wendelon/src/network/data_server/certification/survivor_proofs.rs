@@ -20,13 +20,13 @@
 use super::{BuildRefusal, CandidateBuild};
 #[cfg(test)]
 use crate::network::data_server::child_writes::PauseStage;
+use crate::network::data_server::child_writes::SchemaGenerations;
 use crate::network::data_server::reader::{self, ReadRefusal};
-use crate::schema::{Identity, Locality, TableObjectId, TableSchemaDescriptor, TenantId};
+use crate::schema::{Identity, Locality, TableObjectId, TenantId};
 use crate::storage::core::RecordLocation;
 use crate::storage::index::certified_base::BaseEntry;
 use crate::storage::manager::SlabManager;
 use crate::storage::manager::{CopyWitness, WEAK_STORE_BYTES};
-use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -188,12 +188,12 @@ impl ProofWindow {
 	/// else (a refusal, a missing or differing copy, a copy that is not a local store's, too many
 	/// copies or stores) saves nothing and is left to the logical loop. The stop is observed
 	/// before every listing and every proof.
-	pub(super) async fn prove_early<D: Borrow<TableSchemaDescriptor>>(
+	pub(super) async fn prove_early(
 		&mut self,
 		slab: &SlabManager,
 		winners: &Winners,
 		from: Bound<Slot>,
-		descriptors: &BTreeMap<(TenantId, TableObjectId), D>,
+		descriptors: &BTreeMap<(TenantId, TableObjectId), SchemaGenerations>,
 		build: &CandidateBuild<'_>,
 	) -> Result<(), BuildRefusal> {
 		self.slots.clear();
@@ -254,11 +254,11 @@ impl ProofWindow {
 			}
 			let index = self.hints[at].index as usize;
 			let (entry, _) = &winners[&self.slots[index]];
-			let descriptor = descriptors[&(entry.tenant, entry.table)].borrow();
+			let generations = &descriptors[&(entry.tenant, entry.table)];
 			let proved = reader::proved_location_witnessed(
 				slab,
 				entry.tenant,
-				descriptor,
+				generations,
 				Identity::new(entry.key_identity),
 				entry.hlc,
 				entry.row_digest,
