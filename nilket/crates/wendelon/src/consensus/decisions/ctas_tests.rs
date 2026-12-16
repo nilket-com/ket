@@ -5,6 +5,9 @@ use super::*;
 use crate::consensus::decisions::tests as fixture;
 use crate::consensus::decisions::{DecisionCommand, DecisionResult};
 use crate::consensus::{WendelonRequest, WendelonResponse};
+use fixture::clock_bound::{
+	LAST_CLOCK, answers_at_any_stamp, reads_back, stops_at_the_last_clock, unchanged,
+};
 use fixture::{T0, TENANT};
 
 const SECRET: [u8; 32] = [5; 32];
@@ -2094,4 +2097,260 @@ fn maintenance_proposes_only_what_conclude_can_decide_under_a_hold() {
 		16,
 		"released: the held chains are proposed, one batch at a time"
 	);
+}
+
+// ============================================================
+//  WENDELON ADR 0157 D1: THE LAST CLOCK A CTAS COMMAND COMMITS
+// ============================================================
+
+fn renew_of(secret: [u8; 32]) -> impl Fn(u64) -> DecisionCommand {
+	move |stamp_ms| DecisionCommand::CtasRenew {
+		tenant: TENANT,
+		op: op(1),
+		epoch: 1,
+		owner: owner(secret),
+		stamp_ms,
+	}
+}
+
+fn recover_to(new_epoch: u64) -> impl Fn(u64) -> DecisionCommand {
+	move |stamp_ms| DecisionCommand::CtasRecover {
+		tenant: TENANT,
+		op: op(1),
+		new_epoch,
+		stamp_ms,
+	}
+}
+
+fn publish_of(epoch: u64) -> impl Fn(u64) -> DecisionCommand {
+	move |stamp_ms| DecisionCommand::CtasPublish {
+		tenant: TENANT,
+		op: op(1),
+		epoch,
+		owner: owner(SECRET),
+		stamp_ms,
+	}
+}
+
+fn conclude_of(epoch: u64) -> impl Fn(u64) -> DecisionCommand {
+	move |stamp_ms| DecisionCommand::CtasConclude {
+		tenant: TENANT,
+		op: op(1),
+		epoch,
+		stamp_ms,
+	}
+}
+
+fn abandon_of(epoch: u64) -> impl Fn(u64) -> DecisionCommand {
+	move |stamp_ms| DecisionCommand::CtasAbandon {
+		tenant: TENANT,
+		op: op(1),
+		epoch,
+		owner: owner(SECRET),
+		cause: CtasAbandonCause::Deadline,
+		stamp_ms,
+	}
+}
+
+/// A chain whose one declared chunk is accepted.
+fn complete() -> SmState {
+	let mut state = begun(&[D0]);
+	let claim = chunk(&state, op(1), object(1), 0, D0);
+	accept(&mut state, &claim);
+	state
+}
+
+/// `state` with the chain's name bound by an ordinary table.
+fn name_taken(mut state: SmState) -> SmState {
+	create(
+		&mut state,
+		descriptor_of(object(7), "copy", arrow::datatypes::DataType::Utf8),
+	)
+	.unwrap();
+	state
+}
+
+fn recovering(mut state: SmState) -> SmState {
+	assert_eq!(
+		recover(&mut state, LAPSED),
+		DecisionResult::CtasRecovering { epoch: 2 }
+	);
+	state
+}
+
+fn replayed(answer: DecisionResult) -> DecisionResult {
+	match answer {
+		DecisionResult::CtasPublished {
+			tenant,
+			object,
+			visible_from,
+			..
+		} => DecisionResult::CtasPublished {
+			tenant,
+			object,
+			visible_from,
+			replayed: true,
+		},
+		DecisionResult::CtasConflict { at, .. } => {
+			DecisionResult::CtasConflict { at, replayed: true }
+		}
+		DecisionResult::CtasAbandoned { cause, at, .. } => DecisionResult::CtasAbandoned {
+			cause,
+			at,
+			replayed: true,
+		},
+		other => panic!("not terminal: {other:?}"),
+	}
+}
+
+/// A Begin is judged on its operation's issuance, 48 bits of milliseconds, so it commits no clock
+/// past that by more than its window; recorded, it answers whatever its stamp.
+#[test]
+fn a_begun_operations_clock_stops_at_its_window() {
+	let state = granted();
+	let last_op = fixture::uuid_v7((1 << 48) - 1, 1);
+	let last = (1 << 48) - 1 + CTAS_OPERATION_WINDOW_MS;
+	let begin = |stamp_ms| {
+		begin_with(
+			last_op,
+			descriptor(object(1)),
+			1,
+			decl(&[D0]),
+			SECRET,
+			stamp_ms,
+		)
+	};
+	let mut accepted = state.clone();
+	assert!(matches!(
+		fixture::decide(&mut accepted, begin(last)),
+		DecisionResult::CtasBegun {
+			replayed: false,
+			..
+		}
+	));
+	assert_eq!(accepted.decisions.as_ref().unwrap().clock_ms(), last);
+	reads_back(&accepted, "a chain begun at its last clock");
+	answers_at_any_stamp(
+		&accepted,
+		begin,
+		DecisionResult::CtasBegun {
+			tenant: TENANT,
+			object: object(1),
+			replayed: true,
+		},
+	);
+	for stamp_ms in [last + 1, LAST_CLOCK, LAST_CLOCK + 1, u64::MAX] {
+		let mut after = state.clone();
+		assert_eq!(
+			fixture::decide(&mut after, begin(stamp_ms)),
+			refused(CtasRefusal::OperationExpired),
+			"stamped {stamp_ms}"
+		);
+		unchanged(&after, &state, "an expired operation");
+	}
+}
+
+#[test]
+fn a_ctas_renewal_stops_at_the_last_clock() {
+	let state = begun(&[D0]);
+	let (_, answer) = stops_at_the_last_clock(&state, renew_of(SECRET));
+	assert!(
+		matches!(answer, DecisionResult::CtasRenewed { .. }),
+		"{answer:?}"
+	);
+	answers_at_any_stamp(
+		&state,
+		renew_of(OTHER_SECRET),
+		refused(CtasRefusal::NotOwner),
+	);
+}
+
+#[test]
+fn a_ctas_takeover_stops_at_the_last_clock() {
+	let mut state = begun(&[D0]);
+	// Past the lease, so its other refusals are met at every stamp below.
+	assert!(matches!(
+		fixture::decide(
+			&mut state,
+			DecisionCommand::AdvanceFloor {
+				floor_ms: 1,
+				stamp_ms: LAPSED,
+			}
+		),
+		DecisionResult::FloorAdvanced { .. }
+	));
+	answers_at_any_stamp(&state, recover_to(3), refused(CtasRefusal::StaleEpoch));
+	let (recovering, answer) = stops_at_the_last_clock(&state, recover_to(2));
+	assert_eq!(answer, DecisionResult::CtasRecovering { epoch: 2 });
+	answers_at_any_stamp(&recovering, recover_to(2), answer);
+}
+
+#[test]
+fn a_ctas_publication_stops_at_the_last_clock_with_the_catalog_unchanged() {
+	for (state, conflict) in [(complete(), false), (name_taken(complete()), true)] {
+		let (terminal, answer) = stops_at_the_last_clock(&state, publish_of(1));
+		match answer {
+			DecisionResult::CtasPublished { .. } => assert!(!conflict),
+			DecisionResult::CtasConflict { .. } => assert!(conflict),
+			other => panic!("{other:?}"),
+		}
+		let recorded = replayed(answer);
+		answers_at_any_stamp(&terminal, recover_to(2), recorded);
+		answers_at_any_stamp(&terminal, conclude_of(2), recorded);
+		if !conflict {
+			answers_at_any_stamp(&terminal, publish_of(1), recorded);
+		}
+		let mut held = state;
+		fixture::decide(&mut held, DecisionCommand::BeginBackupHold { id: 9 });
+		answers_at_any_stamp(
+			&held,
+			publish_of(1),
+			DecisionResult::Refused(DecisionRefusal::BackupHold),
+		);
+	}
+}
+
+#[test]
+fn a_ctas_conclusion_stops_at_the_last_clock() {
+	type Expected = fn(&DecisionResult) -> bool;
+	let cases: [(&str, SmState, Expected); 3] = [
+		("a publication", recovering(complete()), |answer| {
+			matches!(answer, DecisionResult::CtasPublished { .. })
+		}),
+		(
+			"a name conflict",
+			name_taken(recovering(complete())),
+			|answer| matches!(answer, DecisionResult::CtasConflict { .. }),
+		),
+		("an abandonment", recovering(begun(&[D0])), |answer| {
+			matches!(
+				answer,
+				DecisionResult::CtasAbandoned {
+					cause: CtasAbandonCause::SourceBytesLost,
+					..
+				}
+			)
+		}),
+	];
+	for (what, state, expected) in cases {
+		answers_at_any_stamp(&state, conclude_of(1), refused(CtasRefusal::StaleEpoch));
+		let (terminal, answer) = stops_at_the_last_clock(&state, conclude_of(2));
+		assert!(expected(&answer), "{what}: {answer:?}");
+		answers_at_any_stamp(&terminal, conclude_of(2), replayed(answer));
+	}
+}
+
+#[test]
+fn a_ctas_abandonment_stops_at_the_last_clock() {
+	let mut state = begun(&[D0]);
+	// A chunk still Reserved, which the abandonment concludes.
+	let claim = chunk(&state, op(1), object(1), 0, D0);
+	reserved(&mut state, &claim);
+	answers_at_any_stamp(&state, abandon_of(2), refused(CtasRefusal::StaleEpoch));
+	let (abandoned, answer) = stops_at_the_last_clock(&state, abandon_of(1));
+	assert!(
+		matches!(answer, DecisionResult::CtasAbandoned { .. }),
+		"{answer:?}"
+	);
+	answers_at_any_stamp(&abandoned, abandon_of(1), replayed(answer));
 }

@@ -45,6 +45,7 @@ const _: () = assert!(DECISION_CLOCK_SKEW_MS <= DECISION_ATTEMPT_HORIZON_MS);
 /// the decision clock gate's own bound. It bounds admission of future physical
 /// timestamps only; it is not a real-time ordering guarantee.
 pub(crate) const DECISION_COMMIT_HLC_LEAD_MS: u64 = crate::consensus::monitor::MAX_OFFSET_MS;
+const _: () = assert!(DECISION_COMMIT_HLC_LEAD_MS <= DECISION_CLOCK_SKEW_MS);
 const _: () = assert!(
 	DECISION_EXPIRY_MS
 		>= COUNTER_INCARNATION_LIFETIME_MS + DECISION_ATTEMPT_HORIZON_MS + DECISION_CLOCK_SKEW_MS
@@ -1417,6 +1418,11 @@ pub struct DecisionState {
 	/// Wendelon ADR 0121 D1: the bound retention window; required before the
 	/// first admitted Reserve, never cleared.
 	retention: Option<RetentionBinding>,
+	/// Wendelon ADR 0157 D1: the greatest commit HLC of any claim this ring admitted, zero
+	/// before the first one. One value for every table, key and range, raised where a Reserve
+	/// commits and never lowered: no pruning, certification or key retirement touches it, so it
+	/// can be above every version still recorded here.
+	commit_high: HybridTimestamp,
 	/// Wendelon ADR 0113: the table each retained TABLE key's operation identity
 	/// (tenant, client UUID, sequence) is recorded under. A table operation identity
 	/// is tenant-wide across tables. Derived from `keys`: never serialized, rebuilt
@@ -1443,6 +1449,14 @@ pub struct DecisionState {
 	pub(crate) pressure_fixture: Option<(u64, u64, u64)>,
 }
 
+/// Wendelon ADR 0157 D1: the high-water of a ring that admitted no write. No admitted commit HLC
+/// equals it: each is above its lineage's floor.
+const NO_COMMIT_HLC: HybridTimestamp = HybridTimestamp {
+	physical_ms: 0,
+	logical: 0,
+	node_id: 0,
+};
+
 impl Default for DecisionState {
 	fn default() -> Self {
 		Self {
@@ -1464,6 +1478,7 @@ impl Default for DecisionState {
 			index_receipts: BTreeMap::new(),
 			ctas: ctas::CtasState::default(),
 			retention: None,
+			commit_high: NO_COMMIT_HLC,
 			table_operations: BTreeMap::new(),
 			live_by_table: BTreeMap::new(),
 			settleable: BTreeSet::new(),
@@ -1474,6 +1489,11 @@ impl Default for DecisionState {
 }
 
 impl DecisionState {
+	/// Wendelon ADR 0157 D1: the greatest commit HLC ever admitted, zero before the first one.
+	pub fn commit_high(&self) -> HybridTimestamp {
+		self.commit_high
+	}
+
 	/// Wendelon ADR 0120: the CTAS chains.
 	pub fn ctas(&self) -> &ctas::CtasState {
 		&self.ctas
@@ -1611,6 +1631,19 @@ impl DecisionState {
 	pub fn clock_ms(&self) -> u64 {
 		self.clock_ms
 	}
+
+	/// Wendelon ADR 0157 D1: the clock a command stamped `stamp_ms` commits, the later of the two.
+	/// Refused where the commit high-water's bound on it is not a time, a state
+	/// `validate_commit_high` refuses. Asked after a command's other refusals and before its first
+	/// change, so it changes no answer that leaves the clock alone.
+	fn raised_clock(&self, stamp_ms: u64) -> Result<u64, DecisionRefusal> {
+		let clock_ms = self.clock_ms.max(stamp_ms);
+		clock_ms
+			.checked_add(DECISION_COMMIT_HLC_LEAD_MS)
+			.ok_or(DecisionRefusal::CounterOverflow)?;
+		Ok(clock_ms)
+	}
+
 	pub fn retained_claim_bytes(&self) -> u64 {
 		self.retained_claim_bytes
 	}
@@ -2070,6 +2103,43 @@ impl DecisionState {
 		if settlement::derive_settleable(&self.bodies) != self.settleable {
 			return Err("decisions: the settleable index does not match the bodies".into());
 		}
+		self.validate_commit_high()
+	}
+
+	/// Wendelon ADR 0157 D1: what this state alone can show of the commit high-water. It is not
+	/// required to equal the greatest retained HLC: the claim that set it may be pruned.
+	fn validate_commit_high(&self) -> Result<(), String> {
+		if self.sealed.is_none() && self.commit_high != NO_COMMIT_HLC {
+			return Err("decisions: a commit high-water and no admitted write".into());
+		}
+		if self.sealed.is_some() && self.commit_high == NO_COMMIT_HLC {
+			return Err("decisions: writes were admitted and the commit high-water is zero".into());
+		}
+		if self
+			.bodies
+			.values()
+			.any(|body| body.claim.commit_hlc > self.commit_high)
+		{
+			return Err("decisions: a retained claim is above the commit high-water".into());
+		}
+		if self.keys.values().any(|entry| {
+			matches!(
+				entry.record,
+				RecordKind::Settled(Settlement::Accepted { commit_hlc, .. })
+					if commit_hlc > self.commit_high
+			)
+		}) {
+			return Err("decisions: a settled receipt is above the commit high-water".into());
+		}
+		// Every admitted HLC was at most this far ahead of its own stamp (ADR 0700), and
+		// `clock_ms` is at least every stamp.
+		let latest = self
+			.clock_ms
+			.checked_add(DECISION_COMMIT_HLC_LEAD_MS)
+			.ok_or("decisions: the commit high-water's bound overflows")?;
+		if self.commit_high.physical_ms > latest {
+			return Err("decisions: the commit high-water is ahead of the clock's bound".into());
+		}
 		Ok(())
 	}
 }
@@ -2275,6 +2345,7 @@ pub(crate) fn admit_lease_grant(
 	let generation = decisions.next_generation;
 	generation.checked_add(1).ok_or(())?;
 	let clock_ms = decisions.clock_ms.max(stamp_ms);
+	// The sum `raised_clock` checks (Wendelon ADR 0157 D1), kept as the generation's floor.
 	let floor_ms = clock_ms
 		.checked_add(DECISION_COMMIT_HLC_LEAD_MS)
 		.ok_or(())?;
@@ -2471,6 +2542,7 @@ fn take_over(
 		})
 		.unwrap_or(TAKEOVER_PROTECT_DEFAULT_MS)
 		.clamp(TAKEOVER_PROTECT_MIN_MS, TAKEOVER_PROTECT_MAX_MS);
+	// The sum `raised_clock` checks (Wendelon ADR 0157 D1), kept as the generation's floor.
 	let floor_ms = now
 		.checked_add(DECISION_COMMIT_HLC_LEAD_MS)
 		.ok_or(CounterOverflow)?;
@@ -3467,6 +3539,9 @@ fn reserve(
 		decisions.sealed = seal;
 	}
 	decisions.clock_ms = clock_ms;
+	// Wendelon ADR 0157 D1: raised by every admission, a write's, a CTAS chunk's and a matched
+	// DELETE's alike, and never lowered by one with a lower HLC.
+	decisions.commit_high = decisions.commit_high.max(claim.commit_hlc);
 	decisions.retained_claim_bytes = retained;
 	decisions.live += 1;
 	decisions.retained_key_bytes = key_bytes;
@@ -3597,6 +3672,8 @@ fn fresh_clock(
 ) -> Result<u64, DecisionRefusal> {
 	let clock_ms = decisions.clock_ms.max(stamp_ms);
 	let issued = key.issued_ms().ok_or(DecisionRefusal::InvalidIdentity)?;
+	// The skew is at least the commit lead, so this refuses every clock `raised_clock` does
+	// (Wendelon ADR 0157 D1).
 	let latest = clock_ms
 		.checked_add(DECISION_CLOCK_SKEW_MS)
 		.ok_or(DecisionRefusal::CounterOverflow)?;
@@ -4234,8 +4311,9 @@ fn advance_floor(
 	floor_ms: u64,
 	stamp_ms: u64,
 ) -> Result<DecisionResult, DecisionRefusal> {
-	let clock_ms = decisions.clock_ms.max(stamp_ms);
-	let limit = clock_ms
+	let limit = decisions
+		.clock_ms
+		.max(stamp_ms)
 		.checked_sub(DECISION_EXPIRY_MS)
 		.ok_or(DecisionRefusal::FloorTooRecent)?;
 	if floor_ms <= decisions.floor_ms {
@@ -4254,7 +4332,7 @@ fn advance_floor(
 	{
 		return Err(DecisionRefusal::CounterOverflow);
 	}
-	decisions.clock_ms = clock_ms;
+	decisions.clock_ms = decisions.raised_clock(stamp_ms)?;
 	decisions.floor_ms = floor_ms;
 	let bodies = &decisions.bodies;
 	let before = decisions.keys.len();
@@ -4293,6 +4371,9 @@ pub enum Lookup {
 	/// No record; `eligible` is false when the key can no longer be presented.
 	Absent {
 		eligible: bool,
+		/// Wendelon ADR 0157 D2: [`DecisionState::commit_high`] in the state that showed the
+		/// absence. A fresh claim acting on this answer is stamped strictly above it.
+		commit_high: HybridTimestamp,
 	},
 	Recorded {
 		record: ParentRecord,
@@ -4336,8 +4417,10 @@ pub fn lookup_parent(
 		},
 		Ok(None) => match unrecorded(decisions, key) {
 			DecisionRefusal::InvalidIdentity => Lookup::InvalidIdentity,
-			DecisionRefusal::OutcomeUnavailable => Lookup::Absent { eligible: false },
-			_ => Lookup::Absent { eligible: true },
+			refusal => Lookup::Absent {
+				eligible: refusal != DecisionRefusal::OutcomeUnavailable,
+				commit_high: decisions.commit_high,
+			},
 		},
 	}
 }

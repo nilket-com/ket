@@ -538,8 +538,10 @@ pub(super) fn apply_begin(
 		return Err(DecisionRefusal::TenantNotWritable);
 	}
 	// Judged on the committed decision clock, as a Reserve's issuance is: the
-	// applied clock or this stamp, whichever is later, never the stamp alone.
-	let clock = decisions.clock_ms.max(begin.stamp_ms);
+	// applied clock or this stamp, whichever is later, never the stamp alone. What
+	// passes the window below is at most that window past a 48-bit issuance, so it
+	// needs no `raised_clock` (Wendelon ADR 0157 D1).
+	let clock = committed_clock(decisions, begin.stamp_ms);
 	let issued = crate::schema::uuid_v7_unix_millis(op).ok_or(CtasRefusal::OperationExpired)?;
 	if issued > clock.saturating_add(super::DECISION_CLOCK_SKEW_MS)
 		|| issued.saturating_add(CTAS_OPERATION_WINDOW_MS) < clock
@@ -694,7 +696,7 @@ pub(super) fn renew(
 	owner: &[u8; 32],
 	stamp_ms: u64,
 ) -> Result<DecisionResult, DecisionRefusal> {
-	let clock = committed_clock(decisions, stamp_ms);
+	let clock = decisions.raised_clock(stamp_ms);
 	let chain = chain_mut(decisions, tenant, op)?;
 	if !named_owner(chain, owner) {
 		return Err(CtasRefusal::NotOwner.into());
@@ -705,6 +707,7 @@ pub(super) fn renew(
 	if chain.phase != CtasPhase::Dispatching {
 		return Err(CtasRefusal::WrongPhase.into());
 	}
+	let clock = clock?;
 	chain.lease_until_ms = chain
 		.lease_until_ms
 		.max(clock.saturating_add(CTAS_OWNER_LEASE_MS));
@@ -723,6 +726,7 @@ pub(super) fn recover(
 	stamp_ms: u64,
 ) -> Result<DecisionResult, DecisionRefusal> {
 	let clock = committed_clock(decisions, stamp_ms);
+	let raised = decisions.raised_clock(stamp_ms);
 	let chain = chain_mut(decisions, tenant, op)?;
 	if let Some(answer) = terminal_answer(tenant, chain) {
 		return Ok(answer);
@@ -739,9 +743,10 @@ pub(super) fn recover(
 	if chain.epoch.checked_add(1) != Some(new_epoch) {
 		return Err(CtasRefusal::StaleEpoch.into());
 	}
+	let raised = raised?;
 	chain.phase = CtasPhase::Recovering;
 	chain.epoch = new_epoch;
-	decisions.clock_ms = clock;
+	decisions.clock_ms = raised;
 	Ok(DecisionResult::CtasRecovering { epoch: new_epoch })
 }
 
@@ -796,9 +801,9 @@ pub(super) fn apply_conclude(
 		return Err(CtasRefusal::StaleEpoch.into());
 	}
 	match conclude_outcome(decisions, tenant, op) {
-		ConcludeOutcome::Abandon(cause) => Ok(abandon_now(
-			decisions, tenant, op, cause, stamp_ms, log_index,
-		)),
+		ConcludeOutcome::Abandon(cause) => {
+			abandon_now(decisions, tenant, op, cause, stamp_ms, log_index)
+		}
 		ConcludeOutcome::Publish => {
 			publish_or_conflict(state, decisions, tenant, op, stamp_ms, log_index)
 		}
@@ -876,9 +881,7 @@ pub(super) fn abandon(
 	if chain.epoch != epoch {
 		return Err(CtasRefusal::StaleEpoch.into());
 	}
-	Ok(abandon_now(
-		decisions, tenant, op, cause, stamp_ms, log_index,
-	))
+	abandon_now(decisions, tenant, op, cause, stamp_ms, log_index)
 }
 
 /// Publishes when the name is still unbound, otherwise ends in Conflict. Under a
@@ -903,12 +906,13 @@ fn publish_or_conflict(
 		.get_including_provisional(tenant, object, 1)
 		.filter(|_| state.table_schemas.is_provisional(tenant, object))
 		.ok_or(CtasRefusal::Descriptor)?;
+	// Before the catalog, or the decisions, change either way.
+	let clock = decisions.raised_clock(stamp_ms)?;
 	if state
 		.table_schemas
 		.latest_by_name(tenant, &descriptor.namespace, &descriptor.table_name)
 		.is_some()
 	{
-		let clock = committed_clock(decisions, stamp_ms);
 		decisions.clock_ms = clock;
 		close(decisions, tenant, op, log_index);
 		let chain = decisions
@@ -941,7 +945,6 @@ fn publish_or_conflict(
 			node_id: 0,
 		},
 	);
-	let clock = committed_clock(decisions, stamp_ms);
 	decisions.clock_ms = clock;
 	let chain = decisions
 		.ctas
@@ -974,8 +977,8 @@ fn abandon_now(
 	cause: CtasAbandonCause,
 	stamp_ms: u64,
 	log_index: u64,
-) -> DecisionResult {
-	let clock = committed_clock(decisions, stamp_ms);
+) -> Result<DecisionResult, DecisionRefusal> {
+	let clock = decisions.raised_clock(stamp_ms)?;
 	decisions.clock_ms = clock;
 	close(decisions, tenant, op, log_index);
 	let chain = decisions
@@ -993,15 +996,15 @@ fn abandon_now(
 		.ctas
 		.retired
 		.insert((tenant, object), CtasRetired { op, at: log_index });
-	DecisionResult::CtasAbandoned {
+	Ok(DecisionResult::CtasAbandoned {
 		cause,
 		at: log_index,
 		replayed: false,
-	}
+	})
 }
 
-/// The committed decision clock a stamped CTAS command is judged on and raises:
-/// the applied clock or its stamp, whichever is later.
+/// The committed decision clock a stamped CTAS command is judged on: the applied
+/// clock or its stamp, whichever is later. `raised_clock` says which it may commit.
 fn committed_clock(decisions: &DecisionState, stamp_ms: u64) -> u64 {
 	decisions.clock_ms.max(stamp_ms)
 }

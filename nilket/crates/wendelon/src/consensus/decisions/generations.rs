@@ -294,7 +294,7 @@ pub(super) fn propose_target(
 	}
 	let digest = target_digest(&target);
 	let gid = target.gid;
-	decisions.clock_ms = clock;
+	decisions.clock_ms = decisions.raised_clock(target.retention.stamp_ms)?;
 	// A new target supersedes an uncommitted one; its reports are refused hereafter.
 	decisions.generations.pending = Some(Pending {
 		target,

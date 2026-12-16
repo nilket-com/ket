@@ -834,7 +834,6 @@ fn previous_builds_lookup_frames() -> (Vec<u8>, Vec<u8>) {
 #[tokio::test]
 async fn the_previous_builds_lookup_frames_are_refused_before_their_bodies() {
 	use crate::consensus::decision_mode::RAFT_FRAME_VERSION_PARENT_DECISIONS;
-	use crate::consensus::decisions::Lookup;
 	use crate::network::core::read_frame;
 	use crate::network::decision_proposals::{
 		LookupRequest, LookupResponse, decode_bounded, decode_response,
@@ -847,11 +846,10 @@ async fn the_previous_builds_lookup_frames_are_refused_before_their_bodies() {
 		(reply.header.version, reply.header.msg_type),
 		(1, MsgType::DECISION_LOOKUP_RESP.0)
 	);
-	let body: LookupResponse = decode_bounded(reply.meta.as_ref()).unwrap();
 	assert_eq!(
-		body,
-		LookupResponse::Found(Lookup::Absent { eligible: true }),
-		"premise: the body is a well-formed answer"
+		decode_bounded::<PreviousAnswer>(reply.meta.as_ref()).unwrap(),
+		PreviousAnswer::Found(PreviousLookup::Absent { eligible: true }),
+		"premise: the body is a well-formed answer of that build"
 	);
 	assert!(
 		decode_response::<LookupResponse>(
@@ -883,6 +881,64 @@ async fn the_previous_builds_lookup_frames_are_refused_before_their_bodies() {
 		std::io::ErrorKind::PermissionDenied,
 		"the handler refuses the previous build's request before its body"
 	);
+}
+
+/// An absent answer's shape before wendelon ADR 0157 added the commit high-water.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum PreviousAnswer {
+	Found(PreviousLookup),
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum PreviousLookup {
+	Absent { eligible: bool },
+}
+
+/// Wendelon ADR 0157 D5: a version-30 peer's exact lookup request and answer (fixture, with
+/// provenance) are refused by the frame reader, by their version, before any body is read. The
+/// request's body did not move, so only the version can refuse it; the answer's body, which
+/// carries no commit high-water, is not one of this build's.
+#[tokio::test]
+async fn a_version_30_peers_lookup_frames_are_refused_before_their_bodies() {
+	use crate::consensus::raft_storage::decision_mode_tests::previous_builds;
+	use crate::network::core::read_frame;
+	let envelope = DecisionMode::ParentDecisions.raft_frame_version();
+	let pool = crate::network::pool::BufPool::new(4, 1 << 20);
+	const HEADER: usize = std::mem::size_of::<FrameHeader>();
+	for (name, msg_type) in [
+		("lookup_request", MsgType::DECISION_LOOKUP_REQ),
+		("lookup_reply", MsgType::DECISION_LOOKUP_RESP),
+	] {
+		let bytes = previous_builds(name);
+		let header: FrameHeader = bytemuck::pod_read_unaligned(&bytes[..HEADER]);
+		assert_eq!(
+			(header.version, header.msg_type),
+			(30, msg_type.0),
+			"{name}"
+		);
+		let error = read_frame(&mut bytes.as_slice(), &pool)
+			.await
+			.expect_err("refused");
+		assert!(
+			error
+				.to_string()
+				.contains("unsupported HRFT envelope version 30"),
+			"{name}: {error}"
+		);
+		assert!(DecisionMode::ParentDecisions.check_raft_frame(30).is_err());
+		assert!(check_response_frame(&header, msg_type, envelope).is_err());
+		let body = &bytes[HEADER..];
+		if name == "lookup_request" {
+			let request: LookupRequest = decode_bounded(body).unwrap();
+			assert_eq!(postcard::to_stdvec(&request).unwrap(), body, "unmoved");
+		} else {
+			assert_eq!(
+				decode_bounded::<PreviousAnswer>(body).unwrap(),
+				PreviousAnswer::Found(PreviousLookup::Absent { eligible: true })
+			);
+			assert!(decode_bounded::<LookupResponse>(body).is_err());
+		}
+	}
 }
 
 /// DC-296 (Codex 01a20716): the selected-step word. None before any selection, the selected step
@@ -954,10 +1010,10 @@ fn a_previous_version_lookup_answer_is_refused_before_its_body() {
 		"this build cannot read the previous record as one of its own"
 	);
 	let envelope = DecisionMode::ParentDecisions.raft_frame_version();
-	assert_eq!(envelope, 30);
+	assert_eq!(envelope, 31);
 	let header = FrameHeader {
 		magic: HRFT_MAGIC,
-		version: envelope - 1,
+		version: 29,
 		msg_type: MsgType::DECISION_LOOKUP_RESP.0,
 		flags: 0,
 		stream_id: 0,
@@ -970,9 +1026,5 @@ fn a_previous_version_lookup_answer_is_refused_before_its_body() {
 		"the previous version's answer is refused before its body"
 	);
 	// A Raft or forwarded-proposal frame of the previous version is refused the same way.
-	assert!(
-		DecisionMode::ParentDecisions
-			.check_raft_frame(envelope - 1)
-			.is_err()
-	);
+	assert!(DecisionMode::ParentDecisions.check_raft_frame(29).is_err());
 }

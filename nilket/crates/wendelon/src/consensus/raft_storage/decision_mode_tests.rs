@@ -119,14 +119,14 @@ fn a_new_mode_snapshot_is_refused_by_today_before_its_body_is_trusted() {
 }
 
 /// Wendelon ADR 0119 D6, then ADR 0120 D9, ADR 0121 D1, ADR 0122 D2 and ADR 0123 D6: a ParentDecisions build
-/// refuses a ParentDecisions snapshot of the previous format (wendelon ADR 0739: 36) and of a later one before
+/// refuses a ParentDecisions snapshot of the previous format (wendelon ADR 0157: 37) and of a later one before
 /// its body is trusted; snapshot install decodes through this same reader
 /// (`decode_snapshot_file`), so an install of either is refused before anything
 /// is published.
 #[test]
 fn a_parent_decisions_snapshot_of_another_format_is_refused_before_its_body_is_trusted() {
 	let new = DecisionMode::ParentDecisions;
-	assert_eq!(new.snapshot_format(), 37);
+	assert_eq!(new.snapshot_format(), 38);
 	let state = SmState {
 		decisions: Some(Default::default()),
 		..SmState::default()
@@ -247,6 +247,11 @@ async fn a_new_mode_store_writes_its_own_format_and_reopens() {
 
 use crate::consensus::decisions::tests as fixture;
 
+const PARENT_DECISIONS_V38_MANIFEST: &str =
+	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v38.txt");
+/// Wendelon ADR 0739 to ADR 0156's format-37 bodies, retained. Wendelon ADR 0157 moved only the
+/// decision state (its commit high-water, appended) and added the absent lookup answer, which
+/// carries it.
 const PARENT_DECISIONS_V37_MANIFEST: &str =
 	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v37.txt");
 /// Wendelon ADR 0123 to ADR 0738's format-36 bodies, retained. Wendelon ADR 0739 moved only the
@@ -353,7 +358,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn manifest() -> BTreeMap<String, String> {
-	parse(PARENT_DECISIONS_V37_MANIFEST)
+	parse(PARENT_DECISIONS_V38_MANIFEST)
 }
 
 /// ADR 0725: the three owner-signed operation kinds pinned in the format-18
@@ -522,7 +527,7 @@ fn entry(index: u64, request: WendelonRequest) -> Entry<WendelonTypeConfig> {
 }
 
 #[test]
-fn the_format_37_bodies_match_their_goldens_and_round_trip() {
+fn the_format_38_bodies_match_their_goldens_and_round_trip() {
 	let stored = manifest();
 	let state = golden_state();
 	let body = encode_state_body(DecisionMode::ParentDecisions, &state).unwrap();
@@ -785,6 +790,20 @@ fn the_format_37_bodies_match_their_goldens_and_round_trip() {
 	for (name, bytes) in golden_settlement_shapes() {
 		actual.push((name.to_owned(), hex(&bytes)));
 	}
+	// Wendelon ADR 0157: the absent answer, carrying this state's commit high-water.
+	let commit_high = state.decisions.as_ref().unwrap().commit_high();
+	actual.push((
+		"lookup_absent".to_owned(),
+		hex(
+			&postcard::to_stdvec(&crate::network::decision_proposals::LookupResponse::Found(
+				crate::consensus::decisions::Lookup::Absent {
+					eligible: true,
+					commit_high,
+				},
+			))
+			.unwrap(),
+		),
+	));
 	let moved: Vec<String> = actual
 		.iter()
 		.filter(|(name, hex)| stored.get(name) != Some(hex))
@@ -792,7 +811,7 @@ fn the_format_37_bodies_match_their_goldens_and_round_trip() {
 		.collect();
 	assert!(
 		moved.is_empty(),
-		"format-37 bodies moved or are missing; expected lines:\n{}",
+		"format-38 bodies moved or are missing; expected lines:\n{}",
 		moved.join("\n")
 	);
 	assert_eq!(stored.len(), actual.len());
@@ -824,8 +843,34 @@ fn the_format_37_bodies_match_their_goldens_and_round_trip() {
 	// record against the format-36 record shape, and in total length); the settlement
 	// command and a parent refused by an elapsed grace were added.
 	const ADDED_0739: [&str; 2] = ["settle_reserved", "parent_refused_grace_elapsed"];
+	// Wendelon ADR 0157: against the format-37 corpus only the decision state moved, by exactly
+	// its appended commit high-water; the absent lookup answer was added.
+	const ADDED_0157: [&str; 1] = ["lookup_absent"];
+	let retained_v37 = parse(PARENT_DECISIONS_V37_MANIFEST);
+	assert_eq!(stored.len(), retained_v37.len() + ADDED_0157.len());
+	assert_eq!(commit_high, decisions.commit_high());
+	assert_eq!(
+		commit_high.physical_ms,
+		fixture::T0,
+		"the history's writes'"
+	);
+	for (name, body) in &retained_v37 {
+		let appended = if name == "decisions_golden_history" {
+			hex(&postcard::to_stdvec(&commit_high).unwrap())
+		} else {
+			String::new()
+		};
+		assert_eq!(
+			stored.get(name),
+			Some(&format!("{body}{appended}")),
+			"{name}"
+		);
+	}
+	for name in ADDED_0157 {
+		assert!(stored.contains_key(name), "{name}");
+	}
 	let retained_v36 = parse(PARENT_DECISIONS_V36_MANIFEST);
-	assert_eq!(stored.len(), retained_v36.len() + ADDED_0739.len());
+	assert_eq!(retained_v37.len(), retained_v36.len() + ADDED_0739.len());
 	let mut appended = 0usize;
 	for body in decisions.bodies().values() {
 		let now = postcard::to_stdvec(body).unwrap();
@@ -853,13 +898,13 @@ fn the_format_37_bodies_match_their_goldens_and_round_trip() {
 	);
 	for (name, hex) in &retained_v36 {
 		if name == "decisions_golden_history" {
-			assert_eq!(stored[name].len(), hex.len() + 2 * appended, "{name}");
+			assert_eq!(retained_v37[name].len(), hex.len() + 2 * appended, "{name}");
 		} else {
-			assert_eq!(stored.get(name), Some(hex), "{name}");
+			assert_eq!(retained_v37.get(name), Some(hex), "{name}");
 		}
 	}
 	for name in ADDED_0739 {
-		assert!(stored.contains_key(name), "{name}");
+		assert!(retained_v37.contains_key(name), "{name}");
 	}
 	// Wendelon ADR 0123: against the format-35 corpus only the decision state moved, by
 	// exactly two inserted zero bytes (its key charge, 0 at the Disabled window, and its
@@ -3316,12 +3361,12 @@ fn a_snapshot_restores_the_admission_facts_and_rebuilds_the_settleable_index() {
 	assert_eq!(decisions, state.decisions.as_ref().unwrap());
 }
 
-/// Wendelon ADR 0739 control 16: a previous-format (36) ParentDecisions control log is
+/// Wendelon ADR 0739 control 16, then ADR 0157 D5: a previous-format (37) ParentDecisions control log is
 /// refused by this build's open, and no file changes.
 #[tokio::test]
 async fn a_previous_format_parent_decisions_log_refuses_to_open_without_mutation() {
 	let new = DecisionMode::ParentDecisions;
-	assert_eq!(new.wal_format(), 37);
+	assert_eq!(new.wal_format(), 38);
 	let dir = crate::test_support::TestDir::new("adr0739-previous-format-log");
 	let page = serialize_entry_page_as(&blank(1), new.wal_format() - 1).unwrap();
 	write_segment(&dir, &[page]);
@@ -3437,4 +3482,286 @@ fn one_reservation_tells_a_settlement_from_an_abort_after_a_format_round_trip() 
 	);
 	unchanged(&mut state, fixture::abort_command(&claim, rsv), aborted);
 	state.decisions.as_ref().unwrap().validate().unwrap();
+}
+
+// ============================================================
+//  WENDELON ADR 0157: THE COMMIT HIGH-WATER, AND THE FORMATS THAT CARRY IT
+// ============================================================
+
+use crate::consensus::decisions::tests::commit_high as high_water;
+
+/// A whole snapshot artifact of `state`, as this build writes one, applied through index 1.
+fn snapshot_artifact(mut state: SmState) -> (Vec<u8>, SnapshotMeta<u32, openraft::BasicNode>) {
+	let new = DecisionMode::ParentDecisions;
+	state.last_applied_log_id = Some(blank(1).log_id);
+	let body = encode_state_body(new, &state).unwrap();
+	let header = SnapshotHeader {
+		state_sha256: control_artifact_digest_32(&body),
+		..snapshot_header_template_as(&state, new.snapshot_format())
+	};
+	let mut bytes = bytemuck::bytes_of(&header).to_vec();
+	bytes.extend_from_slice(&body);
+	let meta = SnapshotMeta {
+		last_log_id: state.last_applied_log_id,
+		last_membership: state.last_membership.clone(),
+		..Default::default()
+	};
+	(bytes, meta)
+}
+
+/// What the one snapshot reader makes of `state`'s own snapshot.
+pub(crate) fn read_back(state: &SmState) -> Result<SmState, String> {
+	decode_snapshot_reader_as(
+		DecisionMode::ParentDecisions,
+		snapshot_artifact(state.clone()).0.as_slice(),
+	)
+	.map(|(_, state, _, _)| state)
+}
+
+/// `bytes` offered by the leader to a fresh machine: the answer, and what the machine then
+/// holds, if the install was published.
+async fn install(
+	bytes: &[u8],
+	meta: &SnapshotMeta<u32, openraft::BasicNode>,
+) -> (Result<(), String>, Option<SmState>) {
+	use openraft::storage::RaftStateMachine;
+	let new = DecisionMode::ParentDecisions;
+	let dir = crate::test_support::TestDir::new("commit-high-install");
+	let offered = dir.to_path_buf().join("offered");
+	std::fs::write(&offered, bytes).unwrap();
+	let store = open_store(&dir, new).await.unwrap();
+	let mut machine = store.recovered_state_machine().await.unwrap();
+	let offered = SnapshotDataFile::open(Arc::new(crate::storage::BlockingFileOps), offered)
+		.await
+		.unwrap();
+	let answer = RaftStateMachine::<WendelonTypeConfig>::install_snapshot(
+		&mut machine,
+		meta,
+		Box::new(offered),
+	)
+	.await
+	.map_err(|error| error.to_string());
+	let published = dir.to_path_buf().join("snapshot.wnd").exists();
+	assert_eq!(answer.is_ok(), published, "{answer:?}");
+	let held = if published {
+		Some(machine.state_snapshot().await)
+	} else {
+		None
+	};
+	(answer, held)
+}
+
+/// A store holding `bytes` as its snapshot, opened: refused, with no file changed.
+async fn refused_at_open(bytes: &[u8]) -> String {
+	let new = DecisionMode::ParentDecisions;
+	let dir = crate::test_support::TestDir::new("commit-high-open");
+	let store = open_store(&dir, new).await.unwrap();
+	store.write_identity(IDENTITY).await.unwrap();
+	drop(store);
+	std::fs::write(dir.to_path_buf().join("snapshot.wnd"), bytes).unwrap();
+	let before = file_bytes(&dir);
+	let error = open_store(&dir, new).await.err().expect("not opened");
+	assert_eq!(file_bytes(&dir), before, "no file changed");
+	error.to_string()
+}
+
+/// `state` is refused for `reason` by the one snapshot reader, and so by an open and by an
+/// install, which publishes nothing.
+async fn refused_everywhere(state: SmState, reason: &str) {
+	let (bytes, meta) = snapshot_artifact(state);
+	let decoded = decode_snapshot_reader_as(DecisionMode::ParentDecisions, bytes.as_slice())
+		.map(|_| ())
+		.expect_err("decoded");
+	assert!(decoded.contains(reason), "{decoded}");
+	let opened = refused_at_open(&bytes).await;
+	assert!(opened.contains(reason), "{opened}");
+	let (installed, held) = install(&bytes, &meta).await;
+	let installed = installed.expect_err("installed");
+	assert!(installed.contains(reason), "{installed}");
+	assert!(held.is_none());
+}
+
+#[tokio::test]
+async fn a_commit_high_water_with_no_admitted_write_is_refused() {
+	refused_everywhere(
+		high_water::raised_with_no_admitted_write(),
+		"a commit high-water and no admitted write",
+	)
+	.await;
+}
+
+#[tokio::test]
+async fn a_zero_commit_high_water_after_an_admitted_write_is_refused() {
+	refused_everywhere(
+		high_water::zero_after_an_admitted_write(),
+		"the commit high-water is zero",
+	)
+	.await;
+}
+
+#[tokio::test]
+async fn a_commit_high_water_below_a_retained_claim_is_refused() {
+	refused_everywhere(
+		high_water::below_a_retained_claim(),
+		"a retained claim is above the commit high-water",
+	)
+	.await;
+}
+
+#[tokio::test]
+async fn a_commit_high_water_below_a_settled_receipt_is_refused() {
+	refused_everywhere(
+		high_water::below_a_settled_receipt(),
+		"a settled receipt is above the commit high-water",
+	)
+	.await;
+}
+
+/// The greatest HLC an admission at the clock allows is decoded; the next millisecond is not.
+#[tokio::test]
+async fn a_commit_high_water_past_the_clocks_bound_is_refused() {
+	let (bytes, _) = snapshot_artifact(high_water::past_the_clocks_bound(0));
+	decode_snapshot_reader_as(DecisionMode::ParentDecisions, bytes.as_slice())
+		.map(|_| ())
+		.expect("the bound itself");
+	refused_everywhere(
+		high_water::past_the_clocks_bound(1),
+		"the commit high-water is ahead of the clock's bound",
+	)
+	.await;
+}
+
+#[tokio::test]
+async fn a_commit_high_water_whose_bound_overflows_is_refused() {
+	refused_everywhere(
+		high_water::with_an_overflowing_bound(),
+		"the commit high-water's bound overflows",
+	)
+	.await;
+}
+
+/// D1: a snapshot taken after the write that set the high-water left no body and no key is
+/// installed and opened, its value intact.
+#[tokio::test]
+async fn a_snapshot_keeps_the_commit_high_water_of_a_pruned_write() {
+	let (state, admitted) = high_water::pruned_of_every_write();
+	let (bytes, meta) = snapshot_artifact(state);
+	let (answer, held) = install(&bytes, &meta).await;
+	answer.expect("installed");
+	let held = held.unwrap();
+	let decisions = held.decisions.as_ref().unwrap();
+	assert_eq!(
+		(decisions.retained_bodies(), decisions.retry_keys()),
+		(0, 0)
+	);
+	assert_eq!(decisions.commit_high(), admitted);
+
+	let new = DecisionMode::ParentDecisions;
+	let dir = crate::test_support::TestDir::new("commit-high-reopen");
+	let store = open_store(&dir, new).await.unwrap();
+	store.write_identity(IDENTITY).await.unwrap();
+	drop(store);
+	std::fs::write(dir.to_path_buf().join("snapshot.wnd"), &bytes).unwrap();
+	let store = open_store(&dir, new).await.unwrap();
+	let machine = store.recovered_state_machine().await.unwrap();
+	let reopened = machine.state_snapshot().await;
+	assert_eq!(reopened.decisions.as_ref().unwrap().commit_high(), admitted);
+}
+
+/// A file the previous build wrote (fixture, with provenance), whole.
+pub(crate) fn previous_builds(name: &str) -> Vec<u8> {
+	const PAGE: usize = 4096;
+	let raw =
+		include_str!("../../../tests/fixtures/consensus_body/previous_build_v37_94dd8c96.txt");
+	let (_, file) = raw
+		.lines()
+		.filter_map(|line| line.split_once('='))
+		.find(|(stored, _)| *stored == name)
+		.unwrap_or_else(|| panic!("{name}"));
+	let (length, pages) = file.split_once(':').unwrap();
+	let mut bytes = Vec::new();
+	for (at, page) in pages.split(',').enumerate() {
+		bytes.resize(at * PAGE, 0);
+		bytes.extend(
+			(0..page.len())
+				.step_by(2)
+				.map(|at| u8::from_str_radix(&page[at..at + 2], 16).unwrap()),
+		);
+	}
+	bytes.resize(length.parse().unwrap(), 0);
+	bytes
+}
+
+/// D5: a store the previous build wrote that has no snapshot yet. Nothing in its log's bodies
+/// differs from this build's, and the log alone refuses it: whether or not its marker is there,
+/// by its format, with no file changed. The previous build opens these bytes (the fixture's
+/// provenance), so nothing else is wrong with them.
+#[tokio::test]
+async fn the_previous_builds_log_is_refused_without_a_marker_or_a_snapshot() {
+	const SEGMENT: &str = "control.wal.00000000000000000000.seg";
+	let new = DecisionMode::ParentDecisions;
+	for marked in [true, false] {
+		let dir = crate::test_support::TestDir::new("previous-build-log");
+		for file in [SEGMENT, "vote.wnd"] {
+			let bytes = previous_builds(&format!("store_log/{file}"));
+			std::fs::write(dir.to_path_buf().join(file), bytes).unwrap();
+		}
+		if marked {
+			let marker = previous_builds("store_log/PARENT_DECISIONS");
+			std::fs::write(dir.to_path_buf().join("PARENT_DECISIONS"), marker).unwrap();
+			for mode in [DecisionMode::Today, new] {
+				assert!(mode.admit_store(&dir).is_err(), "the marker, {mode:?}");
+			}
+		}
+		let before = file_bytes(&dir);
+		let error = open_store(&dir, new).await.err().expect("not opened");
+		assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+		assert!(names_both_formats(&error.to_string()), "{error}");
+		assert_eq!(file_bytes(&dir), before, "no file changed");
+	}
+	// The other way round: that build requires the version its own log carries, and this
+	// build's carries another.
+	let header = |page: &[u8]| -> WALRecordHeader {
+		*bytemuck::from_bytes(&page[..std::mem::size_of::<WALRecordHeader>()])
+	};
+	let theirs = previous_builds(&format!("store_log/{SEGMENT}"));
+	assert_eq!(header(&theirs).format_version, 37);
+	let ours = serialize_entry_page_as(&blank(0), new.wal_format()).unwrap();
+	assert_eq!(header(ours.as_slice()).format_version, 38);
+}
+
+/// Whether a refusal names the previous build's format and this build's.
+fn names_both_formats(error: &str) -> bool {
+	error.contains("37") && error.contains("38")
+}
+
+/// D5: the previous build's snapshot, opened in a store that is otherwise this build's, and
+/// offered for install: refused by its format before its body is trusted, nothing published.
+#[tokio::test]
+async fn the_previous_builds_snapshot_is_refused_opened_and_installed() {
+	let new = DecisionMode::ParentDecisions;
+	let theirs = previous_builds("store_snapshot/snapshot.wnd");
+	let opened = refused_at_open(&theirs).await;
+	assert!(names_both_formats(&opened), "{opened}");
+	let (ours, meta) = snapshot_artifact(golden_state());
+	let (installed, held) = install(&theirs, &meta).await;
+	let installed = installed.expect_err("installed");
+	assert!(names_both_formats(&installed), "{installed}");
+	assert!(held.is_none());
+	// The same state as this build writes it is installed.
+	let (answer, held) = install(&ours, &meta).await;
+	answer.expect("installed");
+	assert!(held.is_some());
+	// The other way round: that build requires the version its own artifact carries.
+	let version = |bytes: &[u8]| {
+		bytemuck::pod_read_unaligned::<SnapshotHeader>(
+			&bytes[..std::mem::size_of::<SnapshotHeader>()],
+		)
+		.format_version
+	};
+	assert_eq!(
+		(version(&theirs), version(&ours)),
+		(37, new.snapshot_format())
+	);
+	assert_eq!(new.snapshot_format(), 38);
 }

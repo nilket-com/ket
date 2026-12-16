@@ -7588,6 +7588,8 @@ mod delete_update_across_generations;
 mod drop_exclusion;
 #[path = "parent_decisions_cluster_tests/drop_prepare.rs"]
 mod drop_prepare;
+#[path = "parent_decisions_cluster_tests/fresh_write_order.rs"]
+mod fresh_write_order;
 #[path = "parent_decisions_cluster_tests/holder_retirement_wait_tests.rs"]
 mod holder_retirement_wait;
 #[path = "parent_decisions_cluster_tests/lease_late_apply_tests.rs"]

@@ -2204,6 +2204,9 @@ pub(crate) enum PauseStage {
 	ReaderAfterCut,
 	/// In a reader, before it repairs a child it lacks.
 	ReaderBeforeRepair,
+	/// Wendelon ADR 0157: in a delete, after its lookup found the key absent and eligible,
+	/// before its evaluation's cut.
+	DeleteAfterAbsent,
 	/// In a delete, after its cut and its unservable-schema check, before its evaluation.
 	DeleteEvaluation,
 	/// Wendelon ADR 0156: in a fresh write, after it saw its table unservable at its cut,

@@ -361,9 +361,10 @@ fn every_site_and_holder_refusal_has_its_own_code() {
 		Reserve,
 		Lookup,
 		Finalize,
+		ClaimStamp,
 	];
 	let codes: std::collections::BTreeSet<u8> = sites.iter().map(|site| *site as u8).collect();
-	assert_eq!(codes, (1..=17).collect());
+	assert_eq!(codes, (1..=18).collect());
 	let refusals = [
 		ChildRefusal::ModeToday,
 		ChildRefusal::NotCaughtUp,

@@ -9,6 +9,11 @@ use crate::consensus::{
 };
 use crate::network::ring::ReplicaSegment;
 
+#[path = "decisions/clock_bound_tests.rs"]
+pub(crate) mod clock_bound;
+#[path = "decisions/commit_high_tests.rs"]
+pub(crate) mod commit_high;
+
 pub(crate) const TENANT: TenantId = TenantId(7);
 /// The table generic fixture parents write to. A KV parent has its own shape
 /// (one key), so generic multi-child parents are table parents.
@@ -1925,10 +1930,23 @@ fn a_lookup_returns_the_original_claim_or_says_whether_a_new_one_may_be_made() {
 	));
 	// A fresh key may be claimed; one past the cutoff may not; a non-v7 key is invalid.
 	let fresh = self::claim(key(T0, 99), claim.children.clone(), 0);
-	assert_eq!(lookup(&state, &fresh), Lookup::Absent { eligible: true });
+	let commit_high = claim.commit_hlc;
+	assert_eq!(
+		lookup(&state, &fresh),
+		Lookup::Absent {
+			eligible: true,
+			commit_high
+		}
+	);
 	let mut aged = state.clone();
 	aged.decisions.as_mut().unwrap().floor_ms = T0 + 1;
-	assert_eq!(lookup(&aged, &fresh), Lookup::Absent { eligible: false });
+	assert_eq!(
+		lookup(&aged, &fresh),
+		Lookup::Absent {
+			eligible: false,
+			commit_high
+		}
+	);
 	let mut invalid = fresh.clone();
 	invalid.key.client_uuid[6] = 0x40;
 	assert_eq!(lookup(&state, &invalid), Lookup::InvalidIdentity);
@@ -8851,7 +8869,10 @@ fn a_key_retired_between_proposal_and_commit_leaves_no_receipt() {
 	);
 	assert_eq!(
 		lookup_parent(decisions(&state), &c.key, &c.request_digest),
-		Lookup::Absent { eligible: false }
+		Lookup::Absent {
+			eligible: false,
+			commit_high: c.commit_hlc
+		}
 	);
 	decisions(&state).validate().unwrap();
 }

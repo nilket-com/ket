@@ -473,7 +473,14 @@ impl WendelonDataServer {
 						}
 					}
 				}
-				LookupResponse::Found(Lookup::Absent { eligible: true }) if !proposed => {
+				LookupResponse::Found(Lookup::Absent {
+					eligible: true,
+					commit_high,
+				}) if !proposed => {
+					#[cfg(test)]
+					self.decisions
+						.pause_at(super::child_writes::PauseStage::DeleteAfterAbsent)
+						.await;
 					// Wendelon ADR 0156 D6: the evaluation's cut saw the table unservable, and
 					// the relookup ordered after it found the key still absent: refused, with
 					// nothing proposed and nothing recorded under the identity.
@@ -490,6 +497,7 @@ impl WendelonDataServer {
 							&descriptor,
 							&request,
 							&positions,
+							commit_high,
 							deadline,
 						)
 						.await
@@ -570,7 +578,9 @@ impl WendelonDataServer {
 						None => return DeleteSettled::Deadline,
 					}
 				}
-				LookupResponse::Found(Lookup::Absent { eligible: false }) => {
+				LookupResponse::Found(Lookup::Absent {
+					eligible: false, ..
+				}) => {
 					return DeleteSettled::Indeterminate(WriteStatus::WRITE_OPERATION_EXPIRED);
 				}
 				LookupResponse::Found(Lookup::Conflict) => {
@@ -679,6 +689,8 @@ impl WendelonDataServer {
 	/// matched position (F if none matched): S proposes, another node sends it to
 	/// S if S covers it. Anything else is unsupported, typed, with no proposal.
 	/// A placement change during the evaluation stalls, never proposes.
+	/// `commit_high` is the absent answer's (wendelon ADR 0157 D2).
+	#[allow(clippy::too_many_arguments)]
 	async fn select_and_route(
 		&self,
 		meta: &TableDeleteRowsRequestMeta,
@@ -686,6 +698,7 @@ impl WendelonDataServer {
 		descriptor: &TableSchemaDescriptor,
 		request: &DeleteRequest,
 		positions: &[u64],
+		commit_high: HybridTimestamp,
 		deadline: Option<std::time::Instant>,
 	) -> Routed {
 		let stalled = Routed::Settled(DeleteSettled::Indeterminate(WriteStatus::WRITE_STALLED));
@@ -781,7 +794,8 @@ impl WendelonDataServer {
 			));
 		}
 		// ADR 0729: above every child lineage's floor, and strictly above every
-		// selected winner.
+		// selected winner. Wendelon ADR 0157 D3: and strictly above every commit reserved
+		// before the absent answer this statement acts on.
 		let floor_ms = children
 			.iter()
 			.map(|(first, _)| view.placed[*first].lineage.floor_ms)
@@ -792,7 +806,7 @@ impl WendelonDataServer {
 		};
 		let Some(commit_hlc) = tombstone_hlc(
 			&self.hlc,
-			winner,
+			winner.max(commit_high),
 			super::coordinator::above_floor(meta.client_hlc, floor_ms),
 		) else {
 			return stalled;
@@ -1057,17 +1071,18 @@ async fn bounded<T>(
 	}
 }
 
-/// A tombstone's commit HLC: strictly above the selected winner on any clock.
-/// The winner is merged first, so a coordinator whose clock is behind it still
-/// mints above it; `None` only if the result is somehow not above.
+/// A tombstone's commit HLC: strictly above `bound` on any clock, which is the greater of the
+/// selected winner and the commit high-water of the statement's lookup (wendelon ADR 0157 D3).
+/// The winner can have been reserved after that lookup, and the high-water can be an unrelated
+/// write's, above every winner. `bound` is merged first, so a coordinator whose clock is behind
+/// it still mints above it; `None` only if the result is somehow not above.
 fn tombstone_hlc(
 	hlc: &crate::consensus::hlc::HybridLogicalClockDriver,
-	winner_hlc: HybridTimestamp,
+	bound: HybridTimestamp,
 	client_hlc: HybridTimestamp,
 ) -> Option<HybridTimestamp> {
-	hlc.merge(winner_hlc);
-	let commit_hlc = hlc.merge(client_hlc);
-	(commit_hlc > winner_hlc).then_some(commit_hlc)
+	hlc.merge(bound);
+	hlc.merge_above(client_hlc, bound)
 }
 
 #[cfg(test)]

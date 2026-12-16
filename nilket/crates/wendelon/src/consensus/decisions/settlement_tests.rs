@@ -506,6 +506,21 @@ fn ctas_descriptor(object: crate::schema::TableObjectId) -> crate::schema::Table
 /// first), then a chain begun under `U` for a new table B and one of B's declared chunks
 /// reserved. Returns the state, A's claim, A's and the chunk's reservations.
 pub(crate) fn two_admissions_state() -> (SmState, Claim, u64, u64) {
+	let (mut state, a_claim, a, chunk) = begun_chunk();
+	let DecisionResult::Reserved { reservation: b } = fixture::reserve(&mut state, &chunk, T0)
+	else {
+		panic!("B's chunk reserves");
+	};
+	(state, a_claim, a, b)
+}
+
+/// [`two_admissions_state`] before its chunk is reserved: the state and the declared chunk.
+pub(crate) fn begun_chunk_state() -> (SmState, Claim) {
+	let (state, _, _, chunk) = begun_chunk();
+	(state, chunk)
+}
+
+fn begun_chunk() -> (SmState, Claim, u64, Claim) {
 	let mut state = fixture::base(3);
 	fixture::grant_all(&mut state);
 	let uuid = fixture::uuid_v7(T0, 0x39);
@@ -567,11 +582,7 @@ pub(crate) fn two_admissions_state() -> (SmState, Claim, u64, u64) {
 		0,
 	);
 	chunk.request_digest = chunk_digest;
-	let DecisionResult::Reserved { reservation: b } = fixture::reserve(&mut state, &chunk, T0)
-	else {
-		panic!("B's chunk reserves");
-	};
-	(state, a_claim, a, b)
+	(state, a_claim, a, chunk)
 }
 
 #[test]

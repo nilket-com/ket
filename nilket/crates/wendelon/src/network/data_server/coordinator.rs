@@ -935,7 +935,10 @@ impl WendelonDataServer {
 						break (record.claim, record.rsv, rows, owned);
 					}
 				},
-				LookupResponse::Found(Lookup::Absent { eligible: true }) if !reserved_once => {
+				LookupResponse::Found(Lookup::Absent {
+					eligible: true,
+					commit_high,
+				}) if !reserved_once => {
 					#[cfg(test)]
 					self.decisions
 						.pause_at(super::child_writes::PauseStage::AfterAbsent)
@@ -1008,7 +1011,16 @@ impl WendelonDataServer {
 						.state_machine
 						.read_state(move |state| tenure_floor(state, &floor_positions))
 						.await;
-					let commit_hlc = self.merge_commit_hlc(above_floor(meta.client_hlc, floor_ms));
+					// Wendelon ADR 0157 D3: and strictly above every commit reserved before the
+					// absent answer this claim acts on, whichever node stamped it. A clock that
+					// cannot say so proposes nothing.
+					let Some(commit_hlc) = self
+						.hlc
+						.merge_above(above_floor(meta.client_hlc, floor_ms), commit_high)
+					else {
+						diag!("claim: no commit HLC above {commit_high:?}");
+						return attempt.stall(Site::ClaimStamp, || StallAnswer::STATE);
+					};
 					let local = signer.signer;
 					let claim_descriptor = descriptor.clone();
 					// Wendelon ADR 0149: the facts under the state guard, the rows after it.
@@ -1159,7 +1171,9 @@ impl WendelonDataServer {
 						}
 					}
 				}
-				LookupResponse::Found(Lookup::Absent { eligible: false }) => {
+				LookupResponse::Found(Lookup::Absent {
+					eligible: false, ..
+				}) => {
 					return Settled::Indeterminate(WriteStatus::WRITE_OPERATION_EXPIRED);
 				}
 				// Wendelon ADR 0123 D3: an erased record's live key answers its actual

@@ -79,6 +79,18 @@ impl HybridLogicalClockDriver {
 		*guard = next;
 		next
 	}
+
+	/// Wendelon ADR 0157 D3: one merge, with the greater of `remote` and `bound`. `None` when the
+	/// result is not strictly above `bound`, compared as the full HLC: the clock has no later HLC
+	/// to give.
+	pub fn merge_above(
+		&self,
+		remote: HybridTimestamp,
+		bound: HybridTimestamp,
+	) -> Option<HybridTimestamp> {
+		let stamped = self.merge(remote.max(bound));
+		(stamped > bound).then_some(stamped)
+	}
 }
 
 #[cfg(test)]
@@ -113,6 +125,41 @@ mod tests {
 		assert_eq!(merged.physical_ms, 5_000);
 		assert_eq!(merged.logical, 5);
 		assert_eq!(merged.node_id, 7);
+	}
+
+	/// Wendelon ADR 0157 D3: a stamp is strictly above its bound, compared as the full HLC,
+	/// whichever of the clock, the remote HLC and the bound is greatest; a clock with no later
+	/// HLC to give says so.
+	#[test]
+	fn a_merge_above_a_bound_is_above_it_or_refused() {
+		let at = |physical_ms, logical, node_id| HybridTimestamp {
+			physical_ms,
+			logical,
+			node_id,
+		};
+		let behind = || HybridLogicalClockDriver::new(nid(7), Arc::new(FakeClock::new(1_000)));
+		// The clock's own time passes the bound.
+		let stamped = behind().merge_above(at(10, 0, 0), at(900, 5, 9)).unwrap();
+		assert_eq!(stamped, at(1_000, 1, 7));
+		// The bound passes the clock and the remote HLC, by a logical counter or a node alone.
+		let bound = at(5_000, 4, 9);
+		assert_eq!(
+			behind().merge_above(at(5_000, 3, 99), bound),
+			Some(at(5_000, 5, 7))
+		);
+		// The remote HLC passes the bound.
+		assert_eq!(
+			behind().merge_above(at(6_000, 0, 0), bound),
+			Some(at(6_000, 1, 7))
+		);
+		// The logical counter's end rolls the physical time.
+		assert_eq!(
+			behind().merge_above(at(0, 0, 0), at(5_000, u32::MAX, 9)),
+			Some(at(5_001, 0, 7))
+		);
+		// The end of both has nothing above it.
+		let last = at(u64::MAX, u32::MAX, u32::MAX);
+		assert_eq!(behind().merge_above(at(0, 0, 0), last), None);
 	}
 
 	#[test]

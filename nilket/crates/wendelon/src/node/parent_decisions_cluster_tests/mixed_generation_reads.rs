@@ -157,32 +157,8 @@ pub(super) async fn create(cluster: &Cluster, descriptor: &TableSchemaDescriptor
 	}
 }
 
-/// The greatest commit HLC recorded so far, for the next write to carry and so order after.
-///
-/// A write's commit HLC comes from its own coordinator's clock, the holder of its first
-/// row's range, and a write does not read the version it replaces. Two batches that share a
-/// key can have two coordinators, so an overwrite that carries no HLC can order below an
-/// already acknowledged version. These tests are about the rows' generations, not that order.
-async fn latest_commit(cluster: &Cluster) -> HybridTimestamp {
-	let leader = cluster.leader().await;
-	cluster
-		.node(leader)
-		.state_machine
-		.read_state(|state| {
-			state
-				.decisions
-				.as_ref()
-				.into_iter()
-				.flat_map(|decisions| decisions.bodies().values())
-				.map(|body| body.claim.commit_hlc)
-				.max()
-		})
-		.await
-		.unwrap_or_else(bytemuck::Zeroable::zeroed)
-}
-
-/// A committed write of `rows` naming `descriptor`'s generation, ordered after every
-/// earlier commit; its commit HLC.
+/// A committed write of `rows` naming `descriptor`'s generation; its commit HLC. It orders after
+/// every earlier commit whichever nodes stamped them (wendelon ADR 0157 D3).
 pub(super) async fn write(
 	cluster: &Cluster,
 	descriptor: &TableSchemaDescriptor,
@@ -200,17 +176,14 @@ pub(super) async fn write_as(
 	rows: &[Row],
 	what: &str,
 ) -> HybridTimestamp {
-	let mut meta = write_meta(descriptor, rows.len(), client_uuid);
-	meta.client_hlc = latest_commit(cluster).await;
 	let response = write_through(
 		cluster,
 		cluster.leader().await,
-		meta,
+		write_meta(descriptor, rows.len(), client_uuid),
 		batch_of(descriptor, rows),
 	)
 	.await;
 	assert_committed(&response, what);
-	assert!(response.write.commit_hlc > meta.client_hlc, "{what}");
 	response.write.commit_hlc
 }
 

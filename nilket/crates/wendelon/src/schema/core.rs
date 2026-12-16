@@ -2337,7 +2337,10 @@ pub const SNAPSHOT_FORMAT_VERSION: u8 = 21;
 ///
 /// Wendelon ADR 0739: 37, whose parent records carry their reservation clock and admission
 /// (36 was wendelon ADR 0123 to ADR 0738's).
-pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 37;
+///
+/// Wendelon ADR 0157: 38, whose decision state keeps the greatest commit HLC it admitted
+/// (37 was wendelon ADR 0739 to ADR 0156's).
+pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 38;
 
 /// Shape of the Control Ring WAL record bodies this build writes, including the
 /// `postcard(Entry<..>)` payload of a log record. ADR 0697 version 6 carries
@@ -2416,7 +2419,11 @@ pub const WAL_FORMAT_VERSION: u8 = 21;
 /// Wendelon ADR 0739: 37. A Reserve records its admission clock and branch, and a
 /// coordinator's settlement of a Reserved parent is a decision; an earlier log is refused
 /// whole (36 was wendelon ADR 0123 to ADR 0738's).
-pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 37;
+///
+/// Wendelon ADR 0157: 38. A Reserve raises the commit high-water, which fresh writes are
+/// stamped above. No entry's body moved, but an earlier build orders writes differently, so an
+/// earlier log is refused whole (37 was wendelon ADR 0739 to ADR 0156's).
+pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 38;
 
 // Static assertions to ensure all our size calculations remain exactly correct
 const _: () = assert!(std::mem::size_of::<HybridTimestamp>() == 16);

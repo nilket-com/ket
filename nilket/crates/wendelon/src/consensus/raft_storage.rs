@@ -12401,7 +12401,7 @@ fn _unused_request_type_witness(_r: WendelonRequest, _s: WendelonResponse) {}
 
 #[cfg(test)]
 #[path = "raft_storage/decision_mode_tests.rs"]
-mod decision_mode_tests;
+pub(crate) mod decision_mode_tests;
 
 #[cfg(test)]
 #[path = "raft_storage/owner_op_tests.rs"]

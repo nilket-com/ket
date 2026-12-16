@@ -164,8 +164,9 @@ pub(crate) fn settle_reserved(
 	if now < threshold {
 		return Err(DecisionRefusal::NotYetSettleable);
 	}
-	// 9. The clock, then the terminal status; neither can fail after step 6.
-	decisions.clock_ms = now;
+	// 9. The clock, refused with nothing changed where the commit high-water's bound on it is not
+	// a time (Wendelon ADR 0157 D1); then the terminal status, which cannot fail after step 6.
+	decisions.clock_ms = decisions.raised_clock(stamp_ms)?;
 	conclude(
 		decisions,
 		entry.reservation,

@@ -282,7 +282,7 @@ async fn chunk_stream_into(
 
 /// One chunk write on its stream with `secret`, following redirects to its
 /// coordinator and retrying a stall, as a client must.
-async fn chunk_through(
+pub(super) async fn chunk_through(
 	cluster: &Cluster,
 	entry: u32,
 	meta: TableWriteRequestMeta,
@@ -340,7 +340,7 @@ async fn last_index(cluster: &Cluster, node: u32) -> u64 {
 
 /// Every node answers a read of `descriptor` OK with exactly `expected`, as a
 /// sorted multiset (an AppendOnly table keeps equal rows).
-async fn read_multiset_everywhere(
+pub(super) async fn read_multiset_everywhere(
 	cluster: &Cluster,
 	descriptor: &TableSchemaDescriptor,
 	expected: &[(i64, &str)],
@@ -1037,7 +1037,7 @@ pub(super) fn pause_ctas_maintenance(cluster: &Cluster) {
 }
 
 /// The owner's Publish through the route, as the given operation.
-async fn publish_as_owner(cluster: &Cluster, leader: u32, op: [u8; 16]) {
+pub(super) async fn publish_as_owner(cluster: &Cluster, leader: u32, op: [u8; 16]) {
 	assert!(matches!(
 		decided(
 			ctas_command(

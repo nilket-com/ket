@@ -100,6 +100,8 @@ pub(crate) enum StallSite {
 	Lookup = 16,
 	/// The Finalize proposal was not applied as Terminal.
 	Finalize = 17,
+	/// Wendelon ADR 0157 D3: this clock has no commit HLC above the absent answer's high-water.
+	ClaimStamp = 18,
 }
 
 impl StallSite {
@@ -210,8 +212,10 @@ impl StallAnswer {
 /// 5 invalid identity, 6 noop, 7 settled.
 pub(crate) fn lookup_code(found: &Lookup) -> u8 {
 	match found {
-		Lookup::Absent { eligible: true } => 1,
-		Lookup::Absent { eligible: false } => 2,
+		Lookup::Absent { eligible: true, .. } => 1,
+		Lookup::Absent {
+			eligible: false, ..
+		} => 2,
 		Lookup::Recorded { .. } => 3,
 		Lookup::Conflict => 4,
 		Lookup::InvalidIdentity => 5,

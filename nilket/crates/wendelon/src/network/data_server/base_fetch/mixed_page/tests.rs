@@ -317,6 +317,72 @@ fn a_page_of_every_generation_is_kept_with_each_row_at_its_own() {
 	}
 }
 
+/// A page's schema moved inside an unchanged frame, so only the exchange version tells the
+/// builds apart (Landing). The frame reader refuses the request and the page of a version-30
+/// peer, and of a later one, from the header alone: no byte of the body has arrived. The other
+/// direction is `decision_mode`'s `the_previous_builds_receiver_rule_refuses_this_builds_frames`.
+#[tokio::test]
+async fn a_page_at_another_exchange_version_is_refused_before_its_body() {
+	use crate::consensus::decision_mode::RAFT_FRAME_VERSION_PARENT_DECISIONS;
+	use crate::network::core::{read_frame, write_frame};
+	let generations = retained(Placed::ByKey, 4);
+	let held: Vec<Held> = (1..=4)
+		.map(|at| live(generations.at(at).unwrap(), 100 * at as i64))
+		.collect();
+	let (entries, rows) = page(&in_key_order(held), &generations);
+	let answer = BaseFetchAnswer::Page {
+		entries,
+		next: None,
+	};
+	let payload = crate::storage::multirow::encode_batch(&rows.unwrap()).unwrap();
+	let pool = crate::network::pool::BufPool::new(4, 1 << 20);
+	for (msg_type, meta, rows) in [
+		(
+			MsgType::TABLE_BASE_FETCH_REQ,
+			postcard::to_stdvec(&request(true)).unwrap(),
+			None,
+		),
+		(
+			MsgType::TABLE_BASE_FETCH_RESP,
+			postcard::to_stdvec(&answer).unwrap(),
+			Some(payload.as_slice()),
+		),
+	] {
+		let mut header = FrameHeader {
+			magic: HRFT_MAGIC,
+			version: RAFT_FRAME_VERSION_PARENT_DECISIONS,
+			msg_type: msg_type.0,
+			flags: 0,
+			stream_id: 1,
+			meta_len: meta.len() as u32,
+			arrow_len: rows.map_or(0, |rows| rows.len() as u32),
+			trailing_len: 0,
+		};
+		let mut whole = Vec::new();
+		write_frame(&mut whole, &header, &meta, rows, None)
+			.await
+			.unwrap();
+		let read = read_frame(&mut whole.as_slice(), &pool).await.unwrap();
+		assert_eq!(
+			read.meta.as_ref(),
+			meta,
+			"premise: the frame is well formed"
+		);
+		for version in [30_u8, 32] {
+			header.version = version;
+			let refused = read_frame(&mut bytemuck::bytes_of(&header), &pool)
+				.await
+				.expect_err("refused");
+			assert!(
+				refused
+					.to_string()
+					.contains(&format!("unsupported HRFT envelope version {version}")),
+				"{msg_type:?}: {refused}"
+			);
+		}
+	}
+}
+
 /// A tombstone before an older row, and a page of tombstones only: that one has no payload,
 /// and one of zero rows refuses it.
 #[test]
