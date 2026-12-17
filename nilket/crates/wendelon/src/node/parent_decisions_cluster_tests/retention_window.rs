@@ -4452,7 +4452,7 @@ async fn aged_cleanup_owner(background: bool) {
 	let server = &node.data_server;
 	let pause = &server.decision_peer_for_test().pause_cleanup;
 	let wake = time.wakes(id);
-	let calls = wake.maintenance.watch_cleanup();
+	let calls = wake.data.watch_cleanup();
 	let deadline = tokio::time::Instant::now() + BOUND;
 	let copies = || {
 		node.slab
@@ -4494,8 +4494,8 @@ async fn aged_cleanup_owner(background: bool) {
 		)
 		.await
 		.unwrap();
-		let (entered, release) = wake.maintenance.hold_after_next_pass();
-		wake.maintenance.request();
+		let (entered, release) = wake.data.hold_after_next_pass();
+		wake.data.request();
 		super::time_advance::within(deadline, "maintenance parked", entered.acquire())
 			.await
 			.unwrap()
@@ -4512,8 +4512,8 @@ async fn aged_cleanup_owner(background: bool) {
 		assert_eq!(result, 0);
 		Some(release)
 	} else {
-		let ticket = wake.maintenance.request();
-		wake.maintenance.completed(ticket, deadline).await.unwrap();
+		let ticket = wake.data.request();
+		wake.data.completed(ticket, deadline).await.unwrap();
 		assert!(
 			calls
 				.lock()

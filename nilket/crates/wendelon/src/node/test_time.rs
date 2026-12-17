@@ -9,7 +9,7 @@
 //! deadlines, clock-sample age) stays real. Nothing here shortens a duration, an expiry, a
 //! TTL or a skew bound, or disables a check.
 //!
-//! The pass wakes ask an existing owner (the clock probe, decision maintenance, the lease manager) for
+//! The pass wakes ask an existing owner (the clock probe, decision control, data maintenance, the lease manager) for
 //! one more pass of its own work, consumed by that same owner; they never run the work from a
 //! second caller, so the owner's cursor, probe and in-flight state stay single-owned.
 
@@ -303,7 +303,8 @@ impl PassWake {
 #[derive(Default)]
 pub(crate) struct NodeWakes {
 	pub(crate) probe: Arc<PassWake>,
-	pub(crate) maintenance: Arc<PassWake>,
+	pub(crate) control: Arc<PassWake>,
+	pub(crate) data: Arc<PassWake>,
 	pub(crate) leases: Arc<PassWake>,
 }
 

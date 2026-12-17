@@ -13147,6 +13147,26 @@ fn every_lifecycle_permit_site_has_an_owner_that_outlives_cancellation() {
 		"stop both, drain both, then drain transports and stop Raft: {order:?}"
 	);
 	let drain = source_region(&node, "async fn drain_lifecycle_services(", "\n\t}\n");
+	// ADR 0162. The data task owns the permitted decision work. Both
+	// independent owners must subscribe to the same startup stop signal.
+	let control = source_region(
+		&node,
+		"let control = DecisionTask {",
+		"let data = DecisionTask {",
+	);
+	let data = source_region(
+		&node,
+		"let data = DecisionTask {",
+		"// 13. Ring-aware dispatch",
+	);
+	assert!(control.contains("stop: stop.clone(),") && control.contains("control.run_control("));
+	assert!(data.lines().any(|line| line.trim() == "stop,") && data.contains("data.run_data()"));
+	assert!(
+		control.contains("set_decision_control(") && data.contains("set_decision_maintenance(")
+	);
+	assert!(
+		!source_region(&node, "async fn run_control(", "\n\t}\n").contains("lifecycle_permit(")
+	);
 	for service in LIFECYCLE_PERMIT_CENSUS
 		.iter()
 		.filter_map(|(_, _, owner)| match owner {
@@ -13495,8 +13515,8 @@ fn clock_probe_has_an_independent_stop_biased_owner() {
 	assert_eq!(node.matches(".clock_probe_step(").count(), 1);
 	let register = source_region(
 		&node,
-		"let mut stop = data_server.decision_maintenance_stop();",
-		"scope.handles().set_decision_maintenance(",
+		"let stop = data_server.decision_maintenance_stop();",
+		"let control = DecisionTask {",
 	);
 	assert!(register.contains("set_clock_probe("));
 	assert!(register.contains("tokio::spawn(run_clock_probe("));
@@ -13519,48 +13539,70 @@ fn clock_probe_has_an_independent_stop_biased_owner() {
 fn decision_maintenance_proposes_only_through_its_stop_aware_path() {
 	let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 	let node = fs::read_to_string(src.join("node.rs")).unwrap();
-	let maintenance = source_region(
-		&node,
-		"let maintenance = crate::network::decision_proposals::MaintenanceProposals::new(",
-		"certified_cleanup_step",
-	);
-	let order: Vec<_> = [
-		"biased;",
-		"stop.wait_for(|stopping| *stopping)",
-		"ticker.tick()",
-	]
-	.iter()
-	.map(|step| {
-		maintenance
-			.find(step)
-			.unwrap_or_else(|| panic!("the maintenance loop lacks `{step}`"))
-	})
-	.collect();
-	assert!(
-		order.windows(2).all(|pair| pair[0] < pair[1]),
-		"a ready stop wins over a ready tick: {order:?}"
-	);
+	let control = source_region(&node, "async fn run_control(", "\n\t}\n");
+	let data = source_region(&node, "async fn run_data(self)", "\n\t}\n");
+	let drain = source_region(&node, "async fn drain_lifecycle_services(", "\n\t}\n");
+	for (owner, handle, observer) in [
+		(control, "self.decision_control.take()", "&observe_control"),
+		(
+			data,
+			"self.decision_maintenance.take()",
+			"&observe_decisions",
+		),
+	] {
+		let mut rest = owner;
+		for token in [
+			"MaintenanceProposals::new(&proposals, stop.clone(), step)",
+			"biased;",
+			"stop.wait_for(|stopping| *stopping)",
+			"ticker.tick()",
+			"pass_requested(&wake)",
+			"pass_begin(&wake)",
+			"pass_finish(&wake, begun)",
+		] {
+			rest = rest
+				.split_once(token)
+				.unwrap_or_else(|| panic!("{handle} lacks or misorders {token}"))
+				.1;
+		}
+		assert!(source_region(drain, handle, observer).contains("(drain_start, deadline)"));
+		for direct in [
+			".propose(",
+			".commit(",
+			"proposals.ensure_signer_once",
+			"proposals.generation_step",
+		] {
+			assert!(
+				!owner.contains(direct),
+				"{handle} bypassed stop via {direct}"
+			);
+		}
+	}
 	for step in [
 		"maintenance.ensure_signer_once(",
 		"maintenance.advance_floor_once()",
-		"maintenance\n\t\t\t\t\t\t\t.resolve_closed_once(",
+		".takeover_step(&maintenance,",
+		".resolve_closed_once(",
+		".settle_step(",
+		"maintenance.ctas_step(",
 		"maintenance.generation_step()",
-		"data_server.certification_step(&maintenance)",
+		"maintenance.replacement_step(",
 	] {
 		assert!(
-			maintenance.contains(step),
-			"the maintenance loop proposes through its capability: `{step}`"
+			control.contains(step) && !data.contains(step),
+			"only control owns {step}"
 		);
 	}
-	for direct in [
-		".propose(",
-		".commit(",
-		"proposals.ensure_signer_once",
-		"proposals.generation_step",
+	for step in [
+		".sweep_refused_intents()",
+		".validate_certified_base()",
+		"data_server.certification_step(&maintenance)",
+		".certified_cleanup_step()",
+		".debt_sweep_step()",
 	] {
 		assert!(
-			!maintenance.contains(direct),
-			"no maintenance proposal bypasses the stop: `{direct}`"
+			data.contains(step) && !control.contains(step),
+			"only data owns {step}"
 		);
 	}
 	let certification =

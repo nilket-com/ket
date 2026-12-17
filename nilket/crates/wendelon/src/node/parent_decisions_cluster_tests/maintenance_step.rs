@@ -91,6 +91,13 @@ async fn a_certification_step_held_past_the_drain_bound_captures_its_entry() {
 		.expect("a certification step holds its permit");
 	drop(server);
 	let capture = close_past_the_bound(take_node(&mut cluster, leader)).await;
+	assert!(
+		!cluster.configs[&leader]
+			.data_dir
+			.join("CLEAN_SHUTDOWN")
+			.exists(),
+		"aborted permit revoked clean close"
+	);
 	assert_eq!(selected(&capture), MaintenanceStep::CertifyActivate);
 	for node in cluster.nodes {
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
@@ -133,8 +140,8 @@ async fn a_pass_held_at_its_end_past_the_drain_bound_captures_the_pass_end() {
 	let _ = cluster.leader().await;
 	let id = NODES[2];
 	let wakes = time.wakes(id);
-	let (entered, _never_released) = wakes.maintenance.hold_after_next_pass();
-	let _ = wakes.maintenance.request();
+	let (entered, _never_released) = wakes.data.hold_after_next_pass();
+	let _ = wakes.data.request();
 	tokio::time::timeout(std::time::Duration::from_secs(30), entered.acquire())
 		.await
 		.expect("the owner reached the hold after a pass")
@@ -159,9 +166,50 @@ async fn a_certifying_pass_selects_its_phases_in_order() {
 		.decision_maintenance_step_for_test()
 		.expect("a ParentDecisions node has the word");
 	word.record_for_test();
+	let control = cluster
+		.node(leader)
+		.handles
+		.decision_control_step
+		.clone()
+		.unwrap();
+	control.record_for_test();
 	rows_and_a_due_target(&cluster, leader, &descriptor).await;
 	until_active(&cluster, 1).await;
+	use MaintenanceStep as S;
+	let order = [
+		S::Signer,
+		S::Retention,
+		S::Floor,
+		S::Takeover,
+		S::Resolve,
+		S::Settle,
+		S::Ctas,
+		S::Generation,
+		S::Replacement,
+		S::PassEnd,
+	];
+	// Recording can start mid-pass. Wait for a whole pass on this owner
+	// instead of inferring its end from activation on the other owner.
+	let control_trace = tokio::time::timeout(BOUND, async {
+		loop {
+			let trace = control.trace_for_test();
+			if trace.windows(order.len()).any(|w| w == order) {
+				break trace;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("incomplete control order: {:?}", control.trace_for_test()));
 	let trace = word.trace_for_test();
+	let data = [
+		S::Head,
+		S::RefusedIntents,
+		S::ValidateBase,
+		S::CertifyActivate,
+	];
+	assert!(trace.windows(data.len()).any(|w| w == data), "{trace:?}");
+	assert!(!trace.contains(&S::Takeover) && !control_trace.contains(&S::RefusedIntents));
 	let phases = [
 		MaintenanceStep::CertifyActivate,
 		MaintenanceStep::CertifyClosedSet,
@@ -169,6 +217,8 @@ async fn a_certifying_pass_selects_its_phases_in_order() {
 		MaintenanceStep::CertifyStage,
 		MaintenanceStep::CertifyReport,
 		MaintenanceStep::Cleanup,
+		MaintenanceStep::DebtSweep,
+		MaintenanceStep::PassEnd,
 	];
 	assert!(
 		trace.windows(phases.len()).any(|window| window == phases),
@@ -193,6 +243,8 @@ async fn a_clean_close_captures_nothing_and_clears_the_step() {
 		word.selected().is_some(),
 		"premise: the task selected steps"
 	);
+	let control = node.handles.decision_control_step.clone().unwrap();
+	assert!(control.selected().is_some());
 	let probe = node
 		.handles
 		.clock_probe_step
@@ -207,6 +259,7 @@ async fn a_clean_close_captures_nothing_and_clears_the_step() {
 		.expect("an orderly close");
 	assert!(captures.lock().unwrap().is_empty(), "no drain timed out");
 	assert_eq!(probe.selected(), None, "probe ended");
+	assert_eq!(control.selected(), None, "control ended");
 	assert_eq!(word.selected(), None, "cleared when the task ended");
 	assert_eq!(
 		probe.trace_for_test().last(),
@@ -297,6 +350,67 @@ async fn a_clock_probe_timeout_names_the_probe_and_joins_its_owner() {
 		let captures = captures.lock().unwrap();
 		let [("clock probe", capture)] = captures.as_slice() else {
 			panic!("expected a clock probe timeout only: {captures:?}");
+		};
+		assert_eq!(selected(capture), MaintenanceStep::PassEnd);
+	}
+	for node in cluster.nodes {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
+	}
+}
+
+/// A test pass holds the control task past the shared deadline. The captured word
+/// belongs to the control task and is cleared even on cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_control_timeout_names_the_control_task_and_joins_its_owner() {
+	let time = crate::node::test_time::TestTime::new();
+	let mut cluster = Cluster::start_with(|_, cfg| {
+		cfg.test_time = Some(time.clone());
+		None
+	})
+	.await;
+	let _ = cluster.leader().await;
+	let id = NODES[2];
+	let wake = time.wakes(id);
+	let (entered, _held) = wake.control.hold_after_next_pass();
+	wake.control.request();
+	tokio::time::timeout(BOUND, entered.acquire())
+		.await
+		.unwrap()
+		.unwrap()
+		.forget();
+	let mut node = take_node(&mut cluster, id);
+	let owner = node
+		.handles
+		.decision_control
+		.as_ref()
+		.unwrap()
+		.abort_handle();
+	let step = node.handles.decision_control_step.clone().unwrap();
+	let captures = node.handles.drain_captures_for_test();
+	node.handles
+		.set_lifecycle_drain_bound_for_test(std::time::Duration::from_secs(2));
+	let error = tokio::time::timeout(BOUND, node.shutdown())
+		.await
+		.unwrap()
+		.unwrap_err();
+	assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+	assert!(error.to_string().contains("decision control"), "{error}");
+	assert!(owner.is_finished());
+	assert!(
+		cluster.configs[&id]
+			.data_dir
+			.join("CLEAN_SHUTDOWN")
+			.exists(),
+		"control cancellation alone does not interrupt a storage permit"
+	);
+	assert_eq!(step.selected(), None);
+	{
+		let captures = captures.lock().unwrap();
+		let [("decision control", capture)] = captures.as_slice() else {
+			panic!("expected a decision control timeout only: {captures:?}");
 		};
 		assert_eq!(selected(capture), MaintenanceStep::PassEnd);
 	}

@@ -7810,7 +7810,7 @@ async fn a_join_after_the_first_write_is_refused_and_adds_no_member() {
 }
 
 /// DST stage 1 (Codex 01a1e607, 01a1e616 R2): a ParentDecisions cluster carrying one
-/// cluster's test time. Every member's existing maintenance owner and lease owner answer a
+/// cluster's test time. Every member's control, data and lease owners each answer a
 /// requested pass (the same owner runs it; the answer is a pass begun after the request).
 /// A member closed with a maintenance request outstanding closes in order within its bound,
 /// and answers nothing after the close returned. Its lease owner has no stop branch: it ends
@@ -7832,11 +7832,13 @@ async fn a_clusters_pass_wakes_are_answered_by_their_own_owners_and_none_after_a
 	let by = || tokio::time::Instant::now() + std::time::Duration::from_secs(30);
 	for id in NODES {
 		let wakes = time.wakes(id);
-		let maintenance = wakes.maintenance.request();
+		let control = wakes.control.request();
+		let data = wakes.data.request();
 		let leases = wakes.leases.request();
+		wakes.control.completed(control, by()).await.unwrap();
 		wakes
-			.maintenance
-			.completed(maintenance, by())
+			.data
+			.completed(data, by())
 			.await
 			.unwrap_or_else(|why| panic!("node {id} maintenance: {why}"));
 		wakes
@@ -7847,11 +7849,13 @@ async fn a_clusters_pass_wakes_are_answered_by_their_own_owners_and_none_after_a
 	}
 	let closing = NODES[2];
 	let wakes = time.wakes(closing);
-	let ticket = wakes.maintenance.request();
+	let control = wakes.control.request();
+	let ticket = wakes.data.request();
 	tokio::time::timeout(std::time::Duration::from_secs(60), cluster.close(closing))
 		.await
 		.expect("a requested pass never holds a close");
-	let answered_at_close = wakes.maintenance.answered(ticket);
+	let control_at_close = wakes.control.answered(control);
+	let answered_at_close = wakes.data.answered(ticket);
 	let lease_after_close = wakes.leases.request();
 	assert!(
 		wakes
@@ -7864,8 +7868,9 @@ async fn a_clusters_pass_wakes_are_answered_by_their_own_owners_and_none_after_a
 			.is_err(),
 		"a closed node's lease owner answered a request"
 	);
+	assert_eq!(wakes.control.answered(control), control_at_close);
 	assert_eq!(
-		wakes.maintenance.answered(ticket),
+		wakes.data.answered(ticket),
 		answered_at_close,
 		"no pass is answered after the close returned"
 	);
@@ -7901,7 +7906,14 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 	let _ = cluster.leader().await;
 	let id = NODES[2];
 	let wakes = time.wakes(id);
-	let (first, entered, release) = wakes.maintenance.request_and_hold();
+	let (first, entered, release) = wakes.data.request_and_hold();
+	let (control_first, control_entered, control_release) = wakes.control.request_and_hold();
+	tokio::time::timeout(BOUND, control_entered.acquire())
+		.await
+		.unwrap()
+		.unwrap()
+		.forget();
+	assert!(wakes.control.answered(control_first));
 	let (probe_first, probe_entered, probe_release) = wakes.probe.request_and_hold();
 	tokio::time::timeout(BOUND, probe_entered.acquire())
 		.await
@@ -7915,7 +7927,7 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 		.unwrap()
 		.forget();
 	assert!(
-		wakes.maintenance.answered(first),
+		wakes.data.answered(first),
 		"the held pass answered the first request"
 	);
 	let at = cluster
@@ -7932,7 +7944,9 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 	.await
 	.expect("the stop is visible")
 	.unwrap();
-	let second = wakes.maintenance.request();
+	let second = wakes.data.request();
+	let control_second = wakes.control.request();
+	control_release.add_permits(1);
 	let probe_second = wakes.probe.request();
 	probe_release.add_permits(1);
 	release.add_permits(1);
@@ -7943,6 +7957,12 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 			.as_ref()
 			.expect("the maintenance owner")
 			.is_finished()
+			|| !cluster.nodes[at]
+				.handles
+				.decision_control
+				.as_ref()
+				.expect("the control owner")
+				.is_finished()
 			|| !cluster.nodes[at]
 				.handles
 				.clock_probe
@@ -7959,10 +7979,12 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 		"the owner did not end after a ready stop"
 	);
 	assert!(
-		!wakes.maintenance.answered(second),
+		!wakes.data.answered(second),
 		"a ready wake ran instead of the stop"
 	);
-	assert_eq!(wakes.maintenance.outstanding(), 1);
+	assert_eq!(wakes.data.outstanding(), 1);
+	assert!(!wakes.control.answered(control_second));
+	assert_eq!(wakes.control.outstanding(), 1);
 	assert!(!wakes.probe.answered(probe_second));
 	assert_eq!(wakes.probe.outstanding(), 1);
 	for node in cluster.nodes.drain(..) {

@@ -1289,7 +1289,7 @@ impl NodeBootstrapConfig {
 /// as leader, the retry floor.
 const DECISION_MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 /// ADR 0699 S5a, ADR 0706: how long an orderly close waits, in all, for the
-/// lifecycle services (the clock probe, decision maintenance and LSM compaction)
+/// lifecycle services (clock probe, decision control, data maintenance and LSM compaction)
 /// to finish their current step. One deadline shared by all, drained
 /// concurrently. Past it a service is aborted and joined, and an interrupted
 /// lifecycle permit then revokes the clean record, as it must.
@@ -1323,8 +1323,10 @@ pub struct NodeHandles {
 	/// ADR 0161: the probe shares the maintenance stop signal, never its schedule.
 	clock_probe: Option<JoinHandle<()>>,
 	clock_probe_step: Option<crate::network::decision_proposals::MaintenanceStepCell>,
-	/// ADR 0699 S3a: ParentDecisions only. `None` once an orderly close
-	/// drained it.
+	decision_control: Option<JoinHandle<()>>,
+	decision_control_step: Option<crate::network::decision_proposals::MaintenanceStepCell>,
+	/// ADR 0162: the original service name and handle stay with the data task,
+	/// which owns the lifecycle permits. Only present under ParentDecisions.
 	pub decision_maintenance: Option<JoinHandle<()>>,
 	/// DC-296 (Codex 01a20716): the read side of decision maintenance's selected step, while it
 	/// runs (`None`: no such task).
@@ -1425,6 +1427,9 @@ impl NodeHandles {
 		if let Some(handle) = &self.clock_probe {
 			handle.abort();
 		}
+		if let Some(handle) = &self.decision_control {
+			handle.abort();
+		}
 		if let Some(handle) = &self.decision_maintenance {
 			handle.abort();
 		}
@@ -1471,8 +1476,14 @@ impl NodeHandles {
 				(None, TierDetail::NotApplicable, maintenance)
 			};
 		let observe_decisions = || observe_step(&self.decision_maintenance_step);
+		let observe_control = || observe_step(&self.decision_control_step);
 		let observe_probe = || observe_step(&self.clock_probe_step);
-		let ((lsm, lsm_capture), (decisions, decisions_capture), (probe, probe_capture)) = tokio::join!(
+		let (
+			(lsm, lsm_capture),
+			(decisions, decisions_capture),
+			(probe, probe_capture),
+			(control_result, control_capture),
+		) = tokio::join!(
 			drain_lifecycle_service(
 				self.lsm_compaction.take(),
 				(drain_start, deadline),
@@ -1491,11 +1502,18 @@ impl NodeHandles {
 				"clock probe",
 				&observe_probe,
 			),
+			drain_lifecycle_service(
+				self.decision_control.take(),
+				(drain_start, deadline),
+				"decision control",
+				&observe_control,
+			),
 		);
 		for (service, capture) in [
 			("LSM compaction", lsm_capture),
 			("decision maintenance", decisions_capture),
 			("clock probe", probe_capture),
+			("decision control", control_capture),
 		] {
 			if let Some(capture) = capture {
 				crate::metrics::global().set_lifecycle_drain_timeout(service, capture.fields());
@@ -1503,7 +1521,7 @@ impl NodeHandles {
 				self.drain_captures.lock().unwrap().push((service, capture));
 			}
 		}
-		lsm.and(decisions).and(probe)
+		lsm.and(decisions).and(probe).and(control_result)
 	}
 
 	/// Test-only: this node's close progress, to be taken before the close.
@@ -1596,6 +1614,9 @@ impl NodeHandles {
 		join_all_way!(self.checkpoint_emitter, "checkpoint emitter");
 		if let Some(handle) = self.clock_probe {
 			join_all_way!(handle, "clock probe");
+		}
+		if let Some(handle) = self.decision_control {
+			join_all_way!(handle, "decision control");
 		}
 		if let Some(handle) = self.decision_maintenance {
 			join_all_way!(handle, "decision maintenance");
@@ -2082,22 +2103,37 @@ pub(crate) type PassWakeHandle = Option<Arc<test_time::PassWake>>;
 pub(crate) type PassWakeHandle = ();
 
 #[cfg(test)]
-fn node_wakes(cfg: &NodeBootstrapConfig) -> (PassWakeHandle, PassWakeHandle, PassWakeHandle) {
+fn node_wakes(
+	cfg: &NodeBootstrapConfig,
+) -> (
+	PassWakeHandle,
+	PassWakeHandle,
+	PassWakeHandle,
+	PassWakeHandle,
+) {
 	match &cfg.test_time {
 		Some(time) => {
 			let wakes = time.wakes(cfg.node_id);
 			(
 				Some(wakes.probe.clone()),
-				Some(wakes.maintenance.clone()),
+				Some(wakes.control.clone()),
+				Some(wakes.data.clone()),
 				Some(wakes.leases.clone()),
 			)
 		}
-		None => (None, None, None),
+		None => (None, None, None, None),
 	}
 }
 #[cfg(not(test))]
-fn node_wakes(_: &NodeBootstrapConfig) -> (PassWakeHandle, PassWakeHandle, PassWakeHandle) {
-	((), (), ())
+fn node_wakes(
+	_: &NodeBootstrapConfig,
+) -> (
+	PassWakeHandle,
+	PassWakeHandle,
+	PassWakeHandle,
+	PassWakeHandle,
+) {
+	((), (), (), ())
 }
 
 /// Resolves when a pass is requested; never, in a production build.
@@ -2142,6 +2178,150 @@ async fn pass_after(wake: &PassWakeHandle) {
 }
 #[cfg(not(test))]
 async fn pass_after(_: &PassWakeHandle) {}
+
+/// ADR 0162. Each decision owner answers only tickets observed at the
+/// beginning of its own pass. Neither loop waits for the other.
+struct DecisionTask {
+	data_server: Arc<WendelonDataServer>,
+	proposals: Arc<crate::network::decision_proposals::DecisionProposals>,
+	stop: tokio::sync::watch::Receiver<bool>,
+	step: crate::network::decision_proposals::MaintenanceStepCell,
+	wake: PassWakeHandle,
+}
+
+impl DecisionTask {
+	async fn run_control(
+		self,
+		incarnation: crate::consensus::StoreIncarnation,
+		settle_signer: Option<Arc<crate::network::data_server::child_writes::DecisionSigner>>,
+		decision_lease_ttl: std::time::Duration,
+	) {
+		use crate::network::decision_proposals::{MaintenanceProposals, MaintenanceStep as Step};
+		let Self {
+			data_server,
+			proposals,
+			mut stop,
+			step,
+			wake,
+		} = self;
+		let _clear = step.clear_on_exit();
+		let mut ticker = tokio::time::interval(DECISION_MAINTENANCE_INTERVAL);
+		ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		let maintenance = MaintenanceProposals::new(&proposals, stop.clone(), step);
+		// Settlement's cursor lives for exactly one coordinator lifetime.
+		let mut settle_laps = crate::network::decision_proposals::SettleLaps::default();
+		loop {
+			maintenance.select(Step::Head);
+			tokio::select! {
+				biased;
+				_ = stop.wait_for(|stopping| *stopping) => return,
+				_ = ticker.tick() => {},
+				_ = pass_requested(&wake) => {},
+			}
+			let begun = pass_begin(&wake);
+			maintenance.select(Step::Signer);
+			let _ = maintenance.ensure_signer_once(incarnation).await;
+			// Wendelon ADR 0121 D1: bind the window before any write.
+			maintenance.select(Step::Retention);
+			#[cfg(test)]
+			if !proposals
+				.retention_bind_paused
+				.load(std::sync::atomic::Ordering::Acquire)
+			{
+				let _ = maintenance.ensure_retention_once().await;
+			}
+			#[cfg(not(test))]
+			let _ = maintenance.ensure_retention_once().await;
+			maintenance.select(Step::Floor);
+			let _ = maintenance.advance_floor_once().await;
+			// ADR 0729: take the ranges of a holder that stopped
+			// renewing, then resolve what it left reserved.
+			maintenance.select(Step::Takeover);
+			let _ = data_server
+				.takeover_step(&maintenance, decision_lease_ttl)
+				.await;
+			maintenance.select(Step::Resolve);
+			let _ = maintenance
+				.resolve_closed_once(DECISION_RESOLVE_BATCH)
+				.await;
+			// Wendelon ADR 0739 D10: settle this store's own eligible Reserved parents.
+			maintenance.select(Step::Settle);
+			if let Some(signer) = settle_signer.as_deref()
+				&& !proposals.settle_loop_paused()
+			{
+				let _ = maintenance
+					.settle_step(&mut settle_laps, &signer.key, signer.signer)
+					.await;
+			}
+			// Wendelon ADR 0120 D9: CTAS recovery, conclusion and prune.
+			maintenance.select(Step::Ctas);
+			let _ = maintenance.ctas_step(DECISION_RESOLVE_BATCH).await;
+			maintenance.select(Step::Generation);
+			let _ = maintenance.generation_step().await;
+			// ADR 0104 (wendelon): the replacement controller, leader only.
+			maintenance.select(Step::Replacement);
+			let step = maintenance.replacement_step().await;
+			if !matches!(
+				step,
+				crate::network::decision_proposals::ReplacementStep::Idle
+			) {
+				tracing::info!(?step, "member replacement");
+			}
+			maintenance.select(Step::PassEnd);
+			pass_finish(&wake, begun);
+			pass_after(&wake).await;
+		}
+	}
+
+	/// Keep the index scan and parent stripes of the refused-intent sweep
+	/// on the same serial owner as activation. Reports remain stop-aware.
+	async fn run_data(self) {
+		use crate::network::decision_proposals::{MaintenanceProposals, MaintenanceStep as Step};
+		let Self {
+			data_server,
+			proposals,
+			mut stop,
+			step,
+			wake,
+		} = self;
+		let _clear = step.clear_on_exit();
+		let mut ticker = tokio::time::interval(DECISION_MAINTENANCE_INTERVAL);
+		ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		let maintenance = MaintenanceProposals::new(&proposals, stop.clone(), step);
+		loop {
+			maintenance.select(Step::Head);
+			tokio::select! {
+				biased;
+				_ = stop.wait_for(|stopping| *stopping) => return,
+				_ = ticker.tick() => {},
+				_ = pass_requested(&wake) => {},
+			}
+			let begun = pass_begin(&wake);
+			maintenance.select(Step::RefusedIntents);
+			let _ = data_server.sweep_refused_intents().await;
+			maintenance.select(Step::ValidateBase);
+			let _ = data_server.validate_certified_base().await;
+			// The step selects its own later phases through `maintenance`.
+			maintenance.select(Step::CertifyActivate);
+			let _ = data_server.certification_step(&maintenance).await;
+			// ADR 0699 S5b: one bounded cleanup step and one debt
+			// sweep page, once the base is validated.
+			maintenance.select(Step::Cleanup);
+			{
+				let _cleanup = data_server.certified_cleanup_step().await;
+				#[cfg(test)]
+				if let Some(wake) = &wake {
+					wake.record_cleanup(begun, &_cleanup);
+				}
+			}
+			maintenance.select(Step::DebtSweep);
+			let _ = data_server.debt_sweep_step().await;
+			maintenance.select(Step::PassEnd);
+			pass_finish(&wake, begun);
+			pass_after(&wake).await;
+		}
+	}
+}
 
 /// ADR 0161. A long certification pass cannot delay the next follower CUT.
 /// The owner joins its one in-flight probe on stop. Forced cancellation also
@@ -3139,7 +3319,7 @@ impl WendelonNode {
 		//    internal server, the drift monitor, and the eviction
 		//    watchdog.
 		let clock: Arc<dyn PhysicalClock> = node_clock(&cfg);
-		let (probe_wake, maintenance_wake, lease_wake) = node_wakes(&cfg);
+		let (probe_wake, control_wake, data_wake, lease_wake) = node_wakes(&cfg);
 		let hlc = Arc::new(HybridLogicalClockDriver::new(local_node, clock.clone()));
 		let tracker = Arc::new(NodeTracker::new(local_node, clock.clone()));
 		let audit_materialization = Arc::new(AuditMaterializationTracker::new());
@@ -3478,7 +3658,7 @@ impl WendelonNode {
 					.store(true, std::sync::atomic::Ordering::Release);
 			}
 			let decision_lease_ttl = cfg.data_ring_lease_ttl;
-			let mut stop = data_server.decision_maintenance_stop();
+			let stop = data_server.decision_maintenance_stop();
 			let probe_step = crate::network::decision_proposals::MaintenanceStepCell::default();
 			scope.handles().set_clock_probe(
 				tokio::spawn(run_clock_probe(
@@ -3489,121 +3669,31 @@ impl WendelonNode {
 				)),
 				probe_step,
 			);
-			// DC-296 (Codex 01a20716): the task's selected step; the node keeps the read side
-			// for the drain's timeout branch.
-			let step_word = crate::network::decision_proposals::MaintenanceStepCell::default();
-			let task_step_word = step_word.clone();
-			scope.handles().set_decision_maintenance(
-				tokio::spawn(async move {
-					use crate::network::decision_proposals::MaintenanceStep as Step;
-					// Cleared when this task returns or is cancelled.
-					let _clear = task_step_word.clear_on_exit();
-					let mut ticker = tokio::time::interval(DECISION_MAINTENANCE_INTERVAL);
-					ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-					// ADR 0707: this loop's own proposals wait for their answer
-					// only until the node stops; once the stop is set no later
-					// step of the admitted tick submits one, and the tick's
-					// remaining local work finishes under the drain bound.
-					let maintenance = crate::network::decision_proposals::MaintenanceProposals::new(
-						&proposals,
-						stop.clone(),
-						task_step_word,
-					);
-					// Wendelon ADR 0739 D10: this lifetime's laps; a restart begins before the lowest entry.
-					let mut settle_laps = crate::network::decision_proposals::SettleLaps::default();
-					loop {
-						maintenance.select(Step::Head);
-						// ADR 0707: a ready stop wins over a ready tick.
-						let stopping = tokio::select! {
-							biased;
-							_ = stop.wait_for(|stopping| *stopping) => true,
-							_ = ticker.tick() => false,
-							// DST stage 1: a test's request for one more pass (never, in
-							// production); stop still wins.
-							_ = pass_requested(&maintenance_wake) => false,
-						};
-						if stopping {
-							return;
-						}
-						let begun = pass_begin(&maintenance_wake);
-						maintenance.select(Step::Signer);
-						let _ = maintenance.ensure_signer_once(incarnation).await;
-						// Wendelon ADR 0121 D1: bind the window before any write.
-						maintenance.select(Step::Retention);
-						#[cfg(test)]
-						if !proposals
-							.retention_bind_paused
-							.load(std::sync::atomic::Ordering::Acquire)
-						{
-							let _ = maintenance.ensure_retention_once().await;
-						}
-						#[cfg(not(test))]
-						let _ = maintenance.ensure_retention_once().await;
-						maintenance.select(Step::Floor);
-						let _ = maintenance.advance_floor_once().await;
-						// ADR 0729: take the ranges of a holder that stopped
-						// renewing, then resolve what it left reserved.
-						maintenance.select(Step::Takeover);
-						let _ = data_server
-							.takeover_step(&maintenance, decision_lease_ttl)
-							.await;
-						maintenance.select(Step::Resolve);
-						let _ = maintenance
-							.resolve_closed_once(DECISION_RESOLVE_BATCH)
-							.await;
-						// Wendelon ADR 0739 D10: settle this store's own eligible Reserved parents.
-						maintenance.select(Step::Settle);
-						if let Some(signer) = settle_signer.as_deref()
-							&& !proposals.settle_loop_paused()
-						{
-							let _ = maintenance
-								.settle_step(&mut settle_laps, &signer.key, signer.signer)
-								.await;
-						}
-						// Wendelon ADR 0120 D9: CTAS recovery, conclusion and prune.
-						maintenance.select(Step::Ctas);
-						let _ = maintenance.ctas_step(DECISION_RESOLVE_BATCH).await;
-						maintenance.select(Step::RefusedIntents);
-						let _ = data_server.sweep_refused_intents().await;
-						// ADR 0699 S5a: certified generations; reads wait for the
-						// base to validate after each start.
-						// Validation (activation of a committed staged candidate
-						// first) precedes any new build or report.
-						maintenance.select(Step::Generation);
-						let _ = maintenance.generation_step().await;
-						// ADR 0104 (wendelon): the replacement controller, leader only.
-						maintenance.select(Step::Replacement);
-						let step = maintenance.replacement_step().await;
-						if !matches!(
-							step,
-							crate::network::decision_proposals::ReplacementStep::Idle
-						) {
-							tracing::info!(?step, "member replacement");
-						}
-						maintenance.select(Step::ValidateBase);
-						let _ = data_server.validate_certified_base().await;
-						// The step selects its own later phases through `maintenance`.
-						maintenance.select(Step::CertifyActivate);
-						let _ = data_server.certification_step(&maintenance).await;
-						// ADR 0699 S5b: one bounded cleanup step and one debt
-						// sweep page, once the base is validated.
-						maintenance.select(Step::Cleanup);
-						{
-							let _cleanup = data_server.certified_cleanup_step().await;
-							#[cfg(test)]
-							if let Some(wake) = &maintenance_wake {
-								wake.record_cleanup(begun, &_cleanup);
-							}
-						}
-						maintenance.select(Step::DebtSweep);
-						let _ = data_server.debt_sweep_step().await;
-						maintenance.select(Step::PassEnd);
-						pass_finish(&maintenance_wake, begun);
-						pass_after(&maintenance_wake).await;
-					}
-				}),
-				step_word,
+			// ADR 0162. Register each owner before spawning the next. They
+			// share a stop signal but have independent clocks, steps and tickets.
+			let control = DecisionTask {
+				data_server: data_server.clone(),
+				proposals: proposals.clone(),
+				stop: stop.clone(),
+				step: Default::default(),
+				wake: control_wake,
+			};
+			let control_step = control.step.clone();
+			scope.handles().set_decision_control(
+				tokio::spawn(control.run_control(incarnation, settle_signer, decision_lease_ttl)),
+				control_step,
 			);
+			let data = DecisionTask {
+				data_server,
+				proposals,
+				stop,
+				step: Default::default(),
+				wake: data_wake,
+			};
+			let data_step = data.step.clone();
+			scope
+				.handles()
+				.set_decision_maintenance(tokio::spawn(data.run_data()), data_step);
 		}
 
 		// 13. Ring-aware dispatch — the single `HrftService` the QUIC

@@ -2414,11 +2414,13 @@ async fn failed_and_cancelled_startup_release_the_clock_probe() {
 			crate::storage::ownership::StartupCleanupStatus::Complete
 		));
 		cleanup.join_finished().await;
-		let (_, probe) = snapshot
-			.tasks
-			.iter()
-			.find(|(name, _)| *name == "clock_probe")
-			.expect("clock probe owned by startup");
-		assert!(probe.is_finished(), "{mode:?} left the clock probe running");
+		for task in ["clock_probe", "decision_control", "decision_maintenance"] {
+			let (_, handle) = snapshot
+				.tasks
+				.iter()
+				.find(|(name, _)| *name == task)
+				.unwrap_or_else(|| panic!("startup must own {task}"));
+			assert!(handle.is_finished(), "{mode:?} left {task} running");
+		}
 	}
 }

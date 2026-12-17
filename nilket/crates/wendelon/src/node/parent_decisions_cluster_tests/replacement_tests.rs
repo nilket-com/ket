@@ -2451,8 +2451,7 @@ async fn replaced_after_gid_one_probed(
 	ControlOnlyNode,
 	Option<crate::network::data_server::child_writes::registry_probe::Probe>,
 ) {
-	let (mut cluster, leader, descriptor) = ready().await;
-	let lost = *NODES[1..].iter().find(|id| **id != leader).unwrap();
+	let (cluster, leader, descriptor) = ready().await;
 	let now = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.unwrap()
@@ -2461,6 +2460,22 @@ async fn replaced_after_gid_one_probed(
 	jump_floor(&cluster, now + 60_000).await;
 	until_active(&cluster, 1).await;
 	write_at(&cluster, &descriptor, now + 60_001, &[(3, "c")]).await;
+	replace_after_writes(cluster, leader, descriptor, now, block_recovery, probe).await
+}
+
+async fn replace_after_writes(
+	mut cluster: Cluster,
+	leader: u32,
+	descriptor: TableSchemaDescriptor,
+	now: u64,
+	block_recovery: bool,
+	probe: bool,
+) -> (
+	Replaced,
+	ControlOnlyNode,
+	Option<crate::network::data_server::child_writes::registry_probe::Probe>,
+) {
+	let lost = *NODES[1..].iter().find(|id| **id != leader).unwrap();
 	cluster.stop(lost, true).await;
 	let cfg = cluster.configs[&lost].clone();
 	lose_disk(&cfg.data_dir);
@@ -3773,4 +3788,96 @@ async fn placed_below_the_wall(
 		}
 	}
 	panic!("no operation at {at} places its rows in a lineage the wall clock admits");
+}
+
+/// ADR 0162. The leader's signed report is held across a real replacement.
+/// Replay that exact command from Raft while its successor is still pending.
+/// Evidence verification precedes the pending-target check in record_report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn split_tasks_replacement_supersedes_a_staged_report_during_build() {
+	use crate::consensus::decisions::DecisionRefusal;
+	use crate::network::data_server::child_writes::PauseStage;
+	let (cluster, leader, descriptor) = ready().await;
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	write_at(&cluster, &descriptor, now, &[(1, "a"), (2, "b")]).await;
+	jump_floor(&cluster, now + 60_000).await;
+	until_active(&cluster, 1).await;
+	write_at(&cluster, &descriptor, now + 60_001, &[(3, "c")]).await;
+	let server = cluster.node(leader).data_server.clone();
+	let (held, release) = server.pause_coordinator_for_test(PauseStage::CertificationBeforeReport);
+	jump_floor(&cluster, now + 75_000).await;
+	tokio::time::timeout(BOUND, held.notified())
+		.await
+		.expect("signed before replacement");
+	let staged = cluster
+		.node(leader)
+		.slab
+		.persistent_index()
+		.unwrap()
+		.base_meta()
+		.await
+		.unwrap()
+		.staged
+		.unwrap();
+	assert_eq!(staged.gid, 2);
+	assert_eq!(cluster.leader().await, leader);
+	let (
+		Replaced {
+			mut cluster, lost, ..
+		},
+		control,
+		_,
+	) = replace_after_writes(cluster, leader, descriptor, now, false, false).await;
+	assert_ne!(lost, leader);
+	let deadline = tokio::time::Instant::now() + BOUND;
+	loop {
+		if let Some((gid, reporters)) = pending_reports(&cluster).await
+			&& gid > staged.gid
+		{
+			assert_eq!(gid, staged.gid + 1);
+			assert!(!reporters.contains(&leader));
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"replacement did not supersede held target"
+		);
+		tokio::time::sleep(TICK).await;
+	}
+	let (next, release_next) = server.pause_coordinator_for_test(PauseStage::CertificationStep);
+	release.notify_one();
+	tokio::time::timeout(BOUND, next.notified())
+		.await
+		.expect("old report submitted");
+	let (entries, ()) = committed_with(&cluster, leader, |_| ()).await;
+	let command = entries
+		.iter()
+		.filter_map(decision_of)
+		.find(|command| {
+			matches!(command,
+		DecisionCommand::Report { report } if report.body.reporter.node == leader &&
+		report.body.gid == staged.gid && report.body.target_digest == staged.target_digest &&
+		report.body.chunks == staged.chunks)
+		})
+		.expect("surviving leader's exact staged report");
+	assert_eq!(pending_reports(&cluster).await.unwrap().0, staged.gid + 1);
+	assert_eq!(
+		decide(&cluster, command.clone()).await,
+		DecisionResult::Refused(DecisionRefusal::StaleGeneration)
+	);
+	release_next.notify_one();
+	let cert = until_certified_past(&cluster, 1, &control).await;
+	assert_eq!(cert.gid, staged.gid + 1);
+	until_replacement_active(&control.recovery_storage().await.unwrap(), &cert).await;
+	drop(server);
+	control.shutdown().await.unwrap();
+	for node in cluster.nodes.drain(..) {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
+	}
 }

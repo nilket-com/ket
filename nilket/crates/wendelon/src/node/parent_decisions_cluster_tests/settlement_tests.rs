@@ -1589,3 +1589,97 @@ async fn finalize_entries(cluster: &Cluster, leader: u32, key: ParentKey) -> Vec
 		.map(|entry| entry.log_id.index)
 		.collect()
 }
+
+/// ADR 0162. Hold a real build of an earlier row at its signed report.
+/// The retry leaves its child Complete while control settles its parent.
+/// The first data sweep after the hold must find and refuse that child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn split_tasks_settle_and_advance_floor_during_build_then_refuse_on_next_pass() {
+	use crate::network::data_server::child_writes::PauseStage;
+	use crate::storage::index::parent_intents::ParentIntentState::{Complete, Refused};
+	use std::sync::atomic::Ordering;
+	let time = TestTime::new();
+	let (cluster, node, descriptor) = one_voter_with(&time, CUT_WINDOW).await;
+	let client = public_client(&cluster, &[node], node);
+	let server = cluster.node(node).data_server.clone();
+	let proposals = server.decision_proposals_for_test();
+	proposals.generations_paused.store(true, Ordering::Release);
+	let seed = write_meta(&descriptor, 1, uuid_v7_at(time.clock.now_ms()));
+	assert_eq!(
+		client_write(&client, &descriptor, seed, &[7_301])
+			.await
+			.status,
+		WriteStatus::OK
+	);
+	let ids = [7_302_i64];
+	let meta = write_meta(&descriptor, 1, uuid_v7_at(time.clock.now_ms()));
+	let key = key_of(&descriptor, &meta);
+	let r = strand(&cluster, node, &client, &descriptor, meta, &ids).await;
+	settle_paused(&cluster, node, true);
+	advance(
+		&cluster,
+		&time,
+		&[node].into(),
+		r.reserved_ms + PARENT_SETTLEMENT_GRACE_MS + 2_000,
+	)
+	.await;
+	let (report, release_report) =
+		server.pause_coordinator_for_test(PauseStage::CertificationBeforeReport);
+	proposals.generations_paused.store(false, Ordering::Release);
+	reached("earlier row staged for certification", &report).await;
+	let (finalize, release_retry) = server.pause_coordinator_for_test(PauseStage::BeforeFinalize);
+	let retry = tokio::spawn(async move { client_write(&client, &descriptor, meta, &ids).await });
+	reached("retry before Finalize", &finalize).await;
+	let index = cluster.node(node).slab.persistent_index().unwrap();
+	let intent = || async { index.parent_intent(r.rsv, 0).await.unwrap().unwrap().state };
+	let floor = || {
+		cluster
+			.node(node)
+			.state_machine
+			.read_state(|s| s.decisions.as_ref().unwrap().floor_ms())
+	};
+	assert_eq!(intent().await, Complete);
+	let before = floor().await;
+	// The floor proposal uses whole milliseconds. Wait for a strictly later stamp.
+	tokio::time::timeout(BOUND, async {
+		while time.clock.now_ms() <= before + crate::consensus::decisions::DECISION_EXPIRY_MS {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.unwrap();
+	settle_paused(&cluster, node, false);
+	let wakes = time.wakes(node);
+	let ticket = wakes.control.request();
+	wakes
+		.control
+		.completed(ticket, tokio::time::Instant::now() + BOUND)
+		.await
+		.unwrap();
+	let status = until_terminal(&cluster, node, key, BOUND).await;
+	assert!(
+		matches!(
+			status,
+			crate::consensus::decisions::ParentStatus::Refused {
+				cause: RefusalCause::GraceElapsed,
+				..
+			}
+		),
+		"{status:?}"
+	);
+	assert!(floor().await > before);
+	assert_eq!(intent().await, Complete);
+	let (swept, release_data) = server.pause_coordinator_for_test(PauseStage::CertificationStep);
+	release_report.notify_one();
+	reached("first certification after the held build", &swept).await;
+	assert_eq!(intent().await, Refused);
+	release_data.notify_one();
+	release_retry.notify_one();
+	let answer = tokio::time::timeout(BOUND, retry).await.unwrap().unwrap();
+	assert_eq!(
+		answer.mutation_commit_knowledge(),
+		MutationCommitKnowledge::KNOWN_NOT_COMMITTED
+	);
+	drop(server);
+	shut_down_on(cluster, &time).await;
+}

@@ -10,7 +10,7 @@
 //!   (renew interval + 500 ms) of wall life.
 //! - **After it**, each Full follower without a post-step sample sends the ordinary
 //!   authenticated CUT (the test-directed sampling entry); each current Full lifetime's
-//!   maintenance owner, then its lease owner, answers a fresh ticket.
+//!   control owner, then data owner, then lease owner, answers a fresh ticket.
 //! - **Restoration**, all observed together in one observation at one leader (ADR 0147), no
 //!   later than the step's one real deadline (clamped by the lease slack and the overall
 //!   deadline):
@@ -1546,15 +1546,19 @@ async fn one_step(
 				restore_deadline,
 			)
 			.await?;
-			restoration.enter("maintenance passes");
+			// A control pass may create a target. Issue the data tickets only
+			// after that pass, without ordering the production loops.
+			restoration.enter("control passes");
 			passes(
 				time,
 				full,
-				|wakes| &*wakes.maintenance,
-				"maintenance",
+				|wakes| &*wakes.control,
+				"control",
 				restore_deadline,
 			)
 			.await?;
+			restoration.enter("data passes");
+			passes(time, full, |wakes| &*wakes.data, "data", restore_deadline).await?;
 			phase(record, 2);
 			restoration.enter("lease passes");
 			for id in full {
@@ -1588,11 +1592,20 @@ async fn one_step(
 					if cluster
 						.node(*id)
 						.handles
+						.decision_control
+						.as_ref()
+						.is_none_or(|task| task.is_finished())
+					{
+						return Err(format!("node {id}'s control owner is not running"));
+					}
+					if cluster
+						.node(*id)
+						.handles
 						.decision_maintenance
 						.as_ref()
 						.is_none_or(|task| task.is_finished())
 					{
-						return Err(format!("node {id}'s maintenance owner is not running"));
+						return Err(format!("node {id}'s data owner is not running"));
 					}
 				}
 				// One observation: every input from the current leader, bracketed by its own
@@ -1705,7 +1718,8 @@ async fn one_step(
 						for id in full {
 							time.wakes(*id).leases.request();
 						}
-						time.wakes(current.slot).maintenance.request();
+						time.wakes(current.slot).control.request();
+						time.wakes(current.slot).data.request();
 						tokio::time::sleep(Duration::from_millis(5)).await;
 					}
 				}

@@ -925,4 +925,147 @@ mod certification_progress {
 			"ADR 0161: leader must reserve during follower certification",
 		);
 	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+	async fn survivors_take_over_while_both_are_certifying() {
+		use crate::network::decision_proposals::CutResponse;
+		let (mut cluster, leader, descriptor) = ready().await;
+		let (_, old) = row_off_the_leader(&cluster, leader, &descriptor, 1).await;
+		let peer = NODES
+			.into_iter()
+			.find(|id| *id != leader && *id != old)
+			.unwrap();
+		let (start, before) = a_lineage_of(&cluster, leader, old).await;
+		let row = rows_in_lineage(&cluster, leader, &descriptor, start, 1).await[0];
+		let term = raft_role(&cluster, leader).1;
+		// The first admitted write seals placement. An unsealed cluster has
+		// no takeover candidates even after every lease has expired.
+		assert_committed(
+			&timeout(
+				BOUND,
+				write_through(
+					&cluster,
+					old,
+					write_meta(&descriptor, 1, uuid_v7()),
+					named_rows(&descriptor, &[(row, "old")]),
+				),
+			)
+			.await
+			.expect("first write"),
+			"seal placement before losing the holder",
+		);
+		assert!(
+			cluster
+				.node(leader)
+				.state_machine
+				.read_state(|state| state.decisions.as_ref().unwrap().sealed().is_some())
+				.await
+		);
+		same_leader(&cluster, leader, term);
+		let mut held = hold_pair(&cluster, old).await;
+		cluster.stop(old, false).await;
+		let cut = cluster.node(peer).data_server.decision_proposals_for_test();
+		let p = cluster
+			.node(leader)
+			.data_server
+			.decision_proposals_for_test();
+		let stagger = (u64::from(DEFAULT_DATA_RING_LEASE_TTL_MILLIS) / 3).max(1);
+		let began = Instant::now();
+		let mut eligible = 0;
+		let mut cuts = 0;
+		// Keep the gate healthy independently of the two held maintenance passes.
+		// Ask the actual selector about this range, including grace and staggering.
+		let took = timeout(BOUND, async {
+			loop {
+				let (to, response) = cut.test_directed_sample_routed().await;
+				assert_eq!(to, Some(leader));
+				assert!(matches!(response, CutResponse::Cut(_)));
+				cuts += 1;
+				same_leader(&cluster, leader, term);
+				let now = p
+					.decision_clock_now()
+					.await
+					.expect("gate healthy during takeover");
+				let at = lineage_at(&cluster, leader, start).await;
+				if at.holder.id != old {
+					assert!(at.generation > before.generation);
+					break true;
+				}
+				let due = cluster
+					.node(leader)
+					.state_machine
+					.read_state(move |state| {
+						crate::consensus::decisions::takeover_candidates(
+							state,
+							leader,
+							now,
+							stagger,
+							crate::schema::MAX_LEASES_PER_BATCH,
+						)
+						.contains(&(start, before.generation))
+					})
+					.await;
+				if due {
+					eligible += 1;
+				}
+				if began.elapsed() >= Duration::from_secs(12) {
+					assert!(eligible >= 3, "not enough eligible observations");
+					break false;
+				}
+				sleep(Duration::from_millis(400)).await;
+			}
+		})
+		.await
+		.expect("bounded observation");
+		eprintln!(
+			"range={start} old={old} leader={leader} term={term} cuts={cuts} eligible={eligible} takeover_held={took}"
+		);
+		let meta = write_meta(&descriptor, 1, uuid_v7());
+		let batch = rows(&descriptor, &[row]);
+		let write = async {
+			let after = until_taken_over(&cluster, leader, start, old).await;
+			until_leased_by(&cluster, leader, start, after.holder.id).await;
+			assert_committed(
+				&write_through(&cluster, after.holder.id, meta, batch).await,
+				"successor writes",
+			);
+			eprintln!(
+				"successor={} generation={}",
+				after.holder.id, after.generation
+			);
+		};
+		if took {
+			timeout(BOUND, write).await.expect("write while held");
+			drop(held);
+		} else {
+			// Release just the eligible leader. The other survivor still cannot
+			// take over. Continue supplying the same live clock traffic.
+			let i = held.0.iter().position(|(id, _)| *id == leader).unwrap();
+			held.0.remove(i).1.notify_one();
+			timeout(BOUND, async {
+				tokio::pin!(write);
+				loop {
+					tokio::select! {
+						() = &mut write => break,
+						() = sleep(Duration::from_millis(400)) => {
+							let (to, response) = cut.test_directed_sample_routed().await;
+							assert_eq!(to, Some(leader));
+							assert!(matches!(response, CutResponse::Cut(_)));
+						}
+					}
+				}
+			})
+			.await
+			.expect("write after releasing only the leader");
+			same_leader(&cluster, leader, term);
+			assert_eq!(lineage_at(&cluster, leader, start).await.holder.id, leader);
+			eprintln!("write committed after releasing only the eligible leader");
+			drop(held);
+		}
+		finish(cluster).await;
+		assert!(
+			took,
+			"ADR 0162: eligible survivors must take over during certification"
+		);
+	}
 }

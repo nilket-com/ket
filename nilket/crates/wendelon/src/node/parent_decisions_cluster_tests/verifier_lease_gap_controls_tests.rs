@@ -44,6 +44,7 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 	})
 	.await;
 	stop_test_task(&node.handles.lease_manager).await;
+	stop_test_task(node.handles.decision_control.as_ref().unwrap()).await;
 	stop_test_task(node.handles.decision_maintenance.as_ref().unwrap()).await;
 
 	let admission = expire_before_fresh.then(|| {
