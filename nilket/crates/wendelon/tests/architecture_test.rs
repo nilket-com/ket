@@ -7592,12 +7592,9 @@ fn adr072_prior_adr_guards_continue_to_pass() {
 	}
 }
 
-fn adr073_active_registry_region(data_server: &str) -> &str {
-	source_region(
-		data_server,
-		"struct ActiveTableQueryRegistry",
-		"#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum LeaseGateResult",
-	)
+/// Wendelon ADR 0160 moved the registry out of the data server's root into this file.
+fn adr073_active_registry_source() -> String {
+	read_workspace("crates/wendelon/src/network/data_server/active_queries.rs")
 }
 
 fn adr073_table_query_handler_region(data_server: &str) -> &str {
@@ -7759,21 +7756,20 @@ fn adr073_no_uni_stream_sidecar_listener_or_transport_redesign() {
 #[test]
 fn adr073_active_table_query_registry_is_tenant_scoped_raii_removed() {
 	let data_server = data_server_workspace_source();
-	let registry = adr073_active_registry_region(&data_server);
+	let registry = adr073_active_registry_source();
 	assert!(
 		data_server.contains("type TableQueryCancellationKey = (TenantId, TableQueryRequestId);")
 	);
 	assert!(registry.contains("struct ActiveTableQueryGuard"));
 	assert!(registry.contains("impl Drop for ActiveTableQueryGuard"));
 	assert!(registry.contains("state.active.remove(&key)"));
-	assert!(registry.contains("Arc::ptr_eq(active, token)"));
+	assert!(registry.contains("Arc::ptr_eq(active, query)"));
 	assert!(adr073_table_query_handler_region(&data_server).contains("let active_query = match"));
 }
 
 #[test]
 fn adr073_cancel_before_register_tombstone_is_bounded_and_consumed() {
-	let data_server = data_server_workspace_source();
-	let registry = adr073_active_registry_region(&data_server);
+	let registry = adr073_active_registry_source();
 	assert!(registry.contains("TABLE_QUERY_CANCEL_TOMBSTONE_TTL"));
 	assert!(registry.contains("TABLE_QUERY_CANCEL_TOMBSTONE_CAP"));
 	assert!(registry.contains("pending: HashMap<TableQueryCancellationKey, Instant>"));
@@ -7786,10 +7782,11 @@ fn adr073_cancel_before_register_tombstone_is_bounded_and_consumed() {
 fn adr073_cancellation_signal_uses_cancellation_token() {
 	let cargo = read_workspace("crates/wendelon/Cargo.toml");
 	let data_server = data_server_workspace_source();
-	let registry = adr073_active_registry_region(&data_server);
+	let registry = adr073_active_registry_source();
 	assert!(cargo.contains("tokio-util = \"0.7\""));
 	assert!(data_server.contains("use tokio_util::sync::CancellationToken;"));
-	assert!(registry.contains("Arc<CancellationToken>"));
+	assert!(registry.contains("active: HashMap<TableQueryCancellationKey, Arc<ActiveTableQuery>>"));
+	assert!(registry.contains("token: CancellationToken,"));
 	assert!(registry.contains("token.cancel();"));
 	assert!(!registry.contains("Notify"));
 	assert!(!registry.contains("notify_waiters"));
@@ -7797,9 +7794,8 @@ fn adr073_cancellation_signal_uses_cancellation_token() {
 
 #[test]
 fn adr073_cancel_is_idempotent_for_terminal_and_missing_requests() {
-	let data_server = data_server_workspace_source();
-	let registry = adr073_active_registry_region(&data_server);
-	let cancel = source_region(registry, "fn cancel(", "fn finish(");
+	let registry = adr073_active_registry_source();
+	let cancel = source_region(&registry, "fn cancel(", "fn finish(");
 	assert!(cancel.contains("state.active.get(&key)"));
 	assert!(cancel.contains("return TableQueryCancelStatus::ACCEPTED;"));
 	assert!(cancel.contains("state.terminal.contains_key(&key)"));
@@ -7870,7 +7866,7 @@ fn adr073_stream_drop_is_fallback_not_primary_mechanism() {
 fn adr073_cancel_releases_admission_buffers_and_scratch() {
 	let data_server = data_server_workspace_source();
 	let handler = adr073_table_query_handler_region(&data_server);
-	let registry = adr073_active_registry_region(&data_server);
+	let registry = adr073_active_registry_source();
 	assert!(handler.contains("let active_query = match"));
 	assert!(registry.contains("impl Drop for ActiveTableQueryGuard"));
 	assert!(registry.contains("state.active.remove(&key)"));
@@ -9636,6 +9632,9 @@ fn adr077_data_server_source_concatenates_submodules() {
 		basenames,
 		vec![
 			"data_server.rs",
+			// Wendelon ADR 0160: the running table queries, their cancellation and their
+			// end at a node's stop, out of the bounded root.
+			"active_queries.rs",
 			// Wendelon ADR 0106: a recovering replacement's certified-base pages.
 			"base_fetch.rs",
 			// Wendelon ADR 0130: a certification build's early survivor proofs
@@ -9867,14 +9866,17 @@ fn adr077_dispatch_and_struct_stay_in_root() {
 /// consumers, then carved that family (resolution, the reconciler's
 /// sweep, the duplicate replay, the late import, and their checks) into
 /// `pending_reconcile.rs`; the cap ratchets down to the size that left (15_907).
+/// Wendelon ADR 0160 added the end of the reads at a node's stop to the registry of the
+/// running table queries and carved that registry into `active_queries.rs`; the cap
+/// ratchets down to the size that left (15_745).
 #[test]
 fn adr077_root_is_bounded() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let root = fs::read_to_string(manifest_dir.join("src/network/data_server.rs")).unwrap();
 	let lines = root.lines().count();
 	assert!(
-		lines <= 15_907,
-		"data_server.rs root is {lines} lines (cap 15_907); carve more or justify a deliberate cap bump"
+		lines <= 15_745,
+		"data_server.rs root is {lines} lines (cap 15_745); carve more or justify a deliberate cap bump"
 	);
 }
 

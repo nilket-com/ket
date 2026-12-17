@@ -2807,6 +2807,22 @@ mod tests {
 			"wendelon query failed: query_budget_exceeded(11)"
 		);
 
+		// ADR 0160: so does the reason of a node that stops, and asking again can help.
+		let stopping =
+			table_query_client_error(std::io::Error::other(wendelon::client::QueryStatusError {
+				status: ReadStatus::NODE_DRAINING,
+			}));
+		assert!(matches!(
+			stopping,
+			ClientError::QueryFailed {
+				status: ReadStatus::NODE_DRAINING
+			}
+		));
+		assert_eq!(
+			stopping.storage_status_kind(),
+			wendelon::integration::compute::StorageStatusKind::RetryableRouteRefresh
+		);
+
 		// An unnamed raw status stays typed and keeps its numeric value.
 		let unknown = table_query_client_error(std::io::Error::new(
 			std::io::ErrorKind::Other,

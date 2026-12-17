@@ -2993,14 +2993,22 @@ impl WendelonClient {
 		let resp = read_frame(&mut *stream, &self.pool)
 			.await
 			.map_err(AttemptError::of_exchange)?;
-		Ok(decode_initial_query_response(
+		decode_initial_query_response(
 			resp,
 			stream,
 			self.pool.clone(),
 			MsgType::TABLE_QUERY_RESP,
 			StreamingQueryMetaMode::TerminalMetadata,
 			attempt_guard,
-		)?)
+		)
+		.map_err(|error| {
+			// ADR 0160: the node is stopping. The call leaves it as it leaves a failed exchange.
+			if is_node_draining(&error) {
+				AttemptError::Transport(error)
+			} else {
+				AttemptError::Final(error)
+			}
+		})
 	}
 
 	async fn bulk_write_group(
@@ -3795,7 +3803,14 @@ impl std::fmt::Display for QueryStatusError {
 
 impl std::error::Error for QueryStatusError {}
 
-fn query_failure_error(status: ReadStatus) -> Error {
+pub(super) fn is_node_draining(error: &Error) -> bool {
+	error
+		.get_ref()
+		.and_then(|source| source.downcast_ref::<QueryStatusError>())
+		.is_some_and(|failed| failed.status == ReadStatus::NODE_DRAINING)
+}
+
+pub(super) fn query_failure_error(status: ReadStatus) -> Error {
 	let kind = match status {
 		s if s == ReadStatus::QUERY_INVALID_PROGRAM => ErrorKind::InvalidInput,
 		s if s == ReadStatus::TABLE_DESCRIPTOR_EVOLVED => ErrorKind::InvalidData,

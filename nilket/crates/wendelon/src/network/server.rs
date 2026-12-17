@@ -122,8 +122,33 @@ struct LifecycleState {
 }
 
 struct LifecycleInner {
-	state: Mutex<LifecycleState>,
-	tx: watch::Sender<LifecycleState>,
+	/// ADR 0160: the only copy. It is changed in place, so a waiter never sees an older state
+	/// after a newer one.
+	state: watch::Sender<LifecycleState>,
+	/// ADR 0160: the connections and streams in flight, so that a stop can name what is left.
+	open: Mutex<std::collections::BTreeMap<u64, Arc<OpenWork>>>,
+	next_open: std::sync::atomic::AtomicU64,
+}
+
+/// One connection or stream in flight.
+struct OpenWork {
+	since: std::time::Instant,
+	/// The peer: its node if it has one, else its address.
+	peer: String,
+	/// A stream's message type once its header was read; 0 before that and for a connection.
+	msg_type: std::sync::atomic::AtomicU8,
+}
+
+tokio::task_local! {
+	static STREAM_WORK: Arc<OpenWork>;
+}
+
+/// The header of the stream that this task serves was read.
+pub(crate) fn note_stream_msg_type(msg_type: u8) {
+	let _ = STREAM_WORK.try_with(|work| {
+		work.msg_type
+			.store(msg_type, std::sync::atomic::Ordering::Relaxed);
+	});
 }
 
 /// Shared request-lifecycle gate for a published HRFT surface.
@@ -145,18 +170,17 @@ impl Default for ServerLifecycle {
 
 impl ServerLifecycle {
 	pub fn new() -> Self {
-		let initial = LifecycleState::default();
-		let (tx, _rx) = watch::channel(initial);
 		Self {
 			inner: Arc::new(LifecycleInner {
-				state: Mutex::new(initial),
-				tx,
+				state: watch::Sender::new(LifecycleState::default()),
+				open: Mutex::default(),
+				next_open: std::sync::atomic::AtomicU64::new(0),
 			}),
 		}
 	}
 
 	pub fn begin_drain(&self) {
-		self.update_state(|state| state.draining = true);
+		self.inner.state.send_modify(|state| state.draining = true);
 	}
 
 	pub fn is_draining(&self) -> bool {
@@ -168,17 +192,7 @@ impl ServerLifecycle {
 	}
 
 	fn subscribe(&self) -> watch::Receiver<LifecycleState> {
-		self.inner.tx.subscribe()
-	}
-
-	fn lock_state(&self) -> std::sync::MutexGuard<'_, LifecycleState> {
-		match self.inner.state.lock() {
-			Ok(guard) => guard,
-			Err(poisoned) => {
-				tracing::error!("recovering poisoned server lifecycle state");
-				poisoned.into_inner()
-			}
-		}
+		self.inner.state.subscribe()
 	}
 
 	pub async fn wait_for_quiescence(&self) {
@@ -194,43 +208,79 @@ impl ServerLifecycle {
 		}
 	}
 
+	/// Test-only: counts work whatever the state.
+	#[cfg(test)]
 	pub(crate) fn track_work(&self) -> LifecycleGuard {
-		self.update_state(|state| state.in_flight += 1);
+		self.inner.state.send_modify(|state| state.in_flight += 1);
 		LifecycleGuard {
 			lifecycle: self.clone(),
 		}
 	}
 
-	fn try_track_request(&self) -> std::io::Result<LifecycleGuard> {
-		let mut guard = self.lock_state();
-		if guard.draining {
-			return Err(draining_error());
-		}
-		guard.in_flight += 1;
-		let snapshot = *guard;
-		drop(guard);
-		let _ = self.inner.tx.send_replace(snapshot);
-		Ok(LifecycleGuard {
+	/// Counts new work, or refuses it once the drain has begun. So from then on the count only
+	/// falls, and quiescence is final.
+	fn try_track_work(&self) -> Option<LifecycleGuard> {
+		let admitted = self.inner.state.send_if_modified(|state| {
+			state.in_flight += usize::from(!state.draining);
+			!state.draining
+		});
+		admitted.then(|| LifecycleGuard {
 			lifecycle: self.clone(),
 		})
 	}
 
+	/// [`try_track_work`](Self::try_track_work) for a connection or a stream of `peer`, which
+	/// [`open_work`](Self::open_work) names while it is in flight.
+	fn try_track_open(&self, peer: String) -> Option<OpenWorkGuard> {
+		let tracked = self.try_track_work()?;
+		let work = Arc::new(OpenWork {
+			since: std::time::Instant::now(),
+			peer,
+			msg_type: std::sync::atomic::AtomicU8::new(0),
+		});
+		let id = self
+			.inner
+			.next_open
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		self.lock_open().insert(id, work.clone());
+		Some(OpenWorkGuard { id, work, tracked })
+	}
+
+	fn lock_open(
+		&self,
+	) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, Arc<OpenWork>>> {
+		self.inner
+			.open
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	/// The connections and streams in flight, oldest first: message type, peer and age.
+	pub(crate) fn open_work(&self) -> Vec<String> {
+		self.lock_open()
+			.values()
+			.map(|work| {
+				let age = work.since.elapsed();
+				match work.msg_type.load(std::sync::atomic::Ordering::Relaxed) {
+					0 => format!("no request read, {}, {age:.1?}", work.peer),
+					kind => format!("msg_type 0x{kind:02x}, {}, {age:.1?}", work.peer),
+				}
+			})
+			.collect()
+	}
+
+	fn try_track_request(&self) -> std::io::Result<LifecycleGuard> {
+		self.try_track_work().ok_or_else(draining_error)
+	}
+
 	fn finish_work(&self) {
-		self.update_state(|state| {
+		self.inner.state.send_modify(|state| {
 			state.in_flight = state.in_flight.saturating_sub(1);
 		});
 	}
 
 	fn snapshot(&self) -> LifecycleState {
-		*self.lock_state()
-	}
-
-	fn update_state(&self, mutator: impl FnOnce(&mut LifecycleState)) {
-		let mut guard = self.lock_state();
-		mutator(&mut guard);
-		let snapshot = *guard;
-		drop(guard);
-		let _ = self.inner.tx.send_replace(snapshot);
+		*self.inner.state.borrow()
 	}
 }
 
@@ -241,6 +291,19 @@ pub(crate) struct LifecycleGuard {
 impl Drop for LifecycleGuard {
 	fn drop(&mut self) {
 		self.lifecycle.finish_work();
+	}
+}
+
+/// A [`LifecycleGuard`] whose work is named.
+struct OpenWorkGuard {
+	id: u64,
+	work: Arc<OpenWork>,
+	tracked: LifecycleGuard,
+}
+
+impl Drop for OpenWorkGuard {
+	fn drop(&mut self) {
+		self.tracked.lifecycle.lock_open().remove(&self.id);
 	}
 }
 
@@ -594,6 +657,9 @@ pub async fn serve<S: HrftService>(
 	.await
 }
 
+/// Accepts connections until the drain begins or the endpoint closes. The connections and
+/// streams that are in flight then go on, counted by `lifecycle`; waiting for them, and for how
+/// long, is the caller's (ADR 0160).
 pub async fn serve_with_admission<S: HrftService>(
 	endpoint: Endpoint,
 	service: Arc<S>,
@@ -637,7 +703,11 @@ pub async fn serve_with_admission<S: HrftService>(
 				let cluster_domain = cluster_domain.clone();
 				let revocations = revocations.clone();
 				let trust_roots = trust_roots.clone();
-				let _connection_guard = lifecycle.track_work();
+				let peer = format!("connection {}", incoming.remote_address());
+				let Some(_connection_guard) = lifecycle.try_track_open(peer) else {
+					incoming.refuse();
+					break;
+				};
 				tokio::spawn(async move {
 					let _connection_guard = _connection_guard;
 					let _connection_admission = connection_admission;
@@ -664,7 +734,6 @@ pub async fn serve_with_admission<S: HrftService>(
 			}
 		}
 	}
-	lifecycle.wait_for_quiescence().await;
 	Ok(())
 }
 
@@ -735,7 +804,10 @@ pub async fn serve_tcp_tls_with_admission<S: HrftService>(
 				let cluster_domain = cluster_domain.clone();
 				let revocations = revocations.clone();
 				let trust_roots = trust_roots.clone();
-				let _connection_guard = lifecycle.track_work();
+				let peer = format!("connection {peer}");
+				let Some(_connection_guard) = lifecycle.try_track_open(peer) else {
+					break;
+				};
 				tokio::spawn(async move {
 					let _connection_guard = _connection_guard;
 					let _connection_admission = connection_admission;
@@ -759,7 +831,6 @@ pub async fn serve_tcp_tls_with_admission<S: HrftService>(
 			}
 		}
 	}
-	lifecycle.wait_for_quiescence().await;
 	Ok(())
 }
 
@@ -926,7 +997,13 @@ async fn handle_connection<S: HrftService>(
 				let service = service.clone();
 				let pool = pool.clone();
 				let context = context.clone();
-				let _stream_guard = lifecycle.track_work();
+				let peer = match context.remote {
+					Some(node) => format!("{} {}", context.actor.role, node.id),
+					None => context.actor.role.to_string(),
+				};
+				let Some(_stream_guard) = lifecycle.try_track_open(peer) else {
+					return Ok(());
+				};
 				// Keep `_stream_admission` inside the spawned task so the
 				// per-connection stream slot and the global task permit are
 				// released together when the handler returns. Rejected
@@ -935,7 +1012,9 @@ async fn handle_connection<S: HrftService>(
 				tokio::spawn(async move {
 					let _stream_guard = _stream_guard;
 					let _stream_admission = stream_admission;
-					if let Err(error) = handle_stream(stream, service, pool, context.clone()).await {
+					let work = _stream_guard.work.clone();
+					let handled = handle_stream(stream, service, pool, context.clone());
+					if let Err(error) = STREAM_WORK.scope(work, handled).await {
 						tracing::warn!(
 							remote_node_id = ?context.remote.map(|node| node.id),
 							actor_role = %context.actor.role,
@@ -1054,7 +1133,6 @@ mod tests {
 	use async_trait::async_trait;
 	use std::collections::VecDeque;
 	use std::io::{Error, ErrorKind};
-	use std::panic::AssertUnwindSafe;
 	use std::pin::Pin;
 	use std::sync::Arc;
 	use std::sync::Mutex;
@@ -1393,22 +1471,178 @@ mod tests {
 		);
 	}
 
+	/// ADR 0160: requests that end at the same moment, beside the start of the drain. Nothing
+	/// changes afterwards, so a waiter has to see the last state. When the state was published
+	/// after its lock, more than a tenth of these rounds left an older one behind, on 24 CPUs.
+	/// It takes threads that really run at once: on two CPUs the defect did not show.
 	#[test]
-	fn lifecycle_recovers_after_state_mutex_poison() {
+	fn a_waiter_sees_the_last_state_of_requests_that_end_together() {
+		const REQUESTS: usize = 4;
+		const ROUNDS: usize = 20_000;
+		let requests: [Mutex<Option<super::LifecycleGuard>>; REQUESTS] = Default::default();
+		let (round, ended) = (AtomicUsize::new(0), AtomicUsize::new(0));
+		let mut stale = Vec::new();
+		std::thread::scope(|scope| {
+			for request in &requests {
+				let (round, ended) = (&round, &ended);
+				scope.spawn(move || {
+					for mine in 1..=ROUNDS {
+						while round.load(Ordering::SeqCst) < mine {
+							std::thread::yield_now();
+						}
+						let request = request.lock().unwrap().take();
+						drop(request);
+						ended.fetch_add(1, Ordering::SeqCst);
+					}
+				});
+			}
+			for next in 1..=ROUNDS {
+				let lifecycle = ServerLifecycle::new();
+				for request in &requests {
+					*request.lock().unwrap() = lifecycle.try_track_request().ok();
+				}
+				ended.store(0, Ordering::SeqCst);
+				round.store(next, Ordering::SeqCst);
+				lifecycle.begin_drain();
+				while ended.load(Ordering::SeqCst) < REQUESTS {
+					std::thread::yield_now();
+				}
+				let seen = *lifecycle.subscribe().borrow();
+				if !seen.draining || seen.in_flight != 0 {
+					stale.push((next, seen));
+				}
+			}
+		});
+		assert!(
+			stale.is_empty(),
+			"{} of {ROUNDS} rounds, the first: {:?}",
+			stale.len(),
+			stale[0]
+		);
+	}
+
+	/// The same with the order forced: a request ends while the drain is still changing the
+	/// state. Its change has to wait until the one before it can be seen, so it cannot be
+	/// published first and then be covered by the older one.
+	#[test]
+	fn a_change_waits_until_the_one_before_it_is_published() {
 		let lifecycle = ServerLifecycle::new();
-		let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-			let _guard = lifecycle.inner.state.lock().unwrap();
-			panic!("poison lifecycle state");
-		}));
+		let request = lifecycle.try_track_request().unwrap();
+		let (entered, inside) = std::sync::mpsc::channel();
+		let (go, wait) = std::sync::mpsc::channel::<()>();
+		let draining = lifecycle.clone();
+		std::thread::scope(|scope| {
+			scope.spawn(move || {
+				draining.inner.state.send_modify(|state| {
+					state.draining = true;
+					entered.send(()).unwrap();
+					wait.recv().unwrap();
+				});
+			});
+			inside.recv().unwrap();
+			let (begun, ready) = std::sync::mpsc::channel();
+			let ending = scope.spawn(move || {
+				begun.send(()).unwrap();
+				drop(request);
+			});
+			ready.recv().unwrap();
+			std::thread::sleep(std::time::Duration::from_millis(50));
+			let overtook = ending.is_finished();
+			// First, so that a failure below leaves no thread waiting.
+			go.send(()).unwrap();
+			assert!(!overtook, "it overtook the drain");
+		});
+		let seen = *lifecycle.subscribe().borrow();
+		assert!(seen.draining && seen.in_flight == 0, "{seen:?}");
+	}
 
-		let guard = lifecycle
-			.try_track_request()
-			.expect("poisoned lifecycle state should recover");
-		assert_eq!(lifecycle.in_flight(), 1);
-		drop(guard);
-		assert_eq!(lifecycle.in_flight(), 0);
-
+	/// ADR 0160: once the drain has begun the count only falls.
+	#[test]
+	fn nothing_is_admitted_once_the_drain_has_begun() {
+		let lifecycle = ServerLifecycle::new();
+		let request = lifecycle.try_track_request().unwrap();
+		let stream = lifecycle.try_track_open("data_node 1".to_owned()).unwrap();
 		lifecycle.begin_drain();
-		assert!(lifecycle.is_draining());
+		assert!(lifecycle.try_track_request().is_err());
+		assert!(lifecycle.try_track_open("data_node 2".to_owned()).is_none());
+		assert_eq!(lifecycle.in_flight(), 2);
+		let open = lifecycle.open_work();
+		assert_eq!(open.len(), 1, "{open:?}");
+		assert!(
+			open[0].starts_with("no request read, data_node 1, "),
+			"{open:?}"
+		);
+		drop((request, stream));
+		assert_eq!(lifecycle.in_flight(), 0);
+		assert!(lifecycle.open_work().is_empty());
+	}
+
+	/// A connection whose stream arrives together with the drain, a moment after it.
+	struct AcceptsAfterTheDrain {
+		inner: FakeConnection,
+		lifecycle: ServerLifecycle,
+	}
+
+	#[async_trait]
+	impl TransportConnection for AcceptsAfterTheDrain {
+		async fn open_bi(&self) -> std::io::Result<Box<dyn TransportStream>> {
+			self.inner.open_bi().await
+		}
+
+		async fn accept_bi(&self) -> std::io::Result<Box<dyn TransportStream>> {
+			self.lifecycle.begin_drain();
+			self.inner.accept_bi().await
+		}
+
+		fn remote_id(&self) -> Option<NodeId> {
+			self.inner.remote_id()
+		}
+
+		fn actor_identity(&self) -> &ActorIdentity {
+			self.inner.actor_identity()
+		}
+
+		fn transport_type(&self) -> TransportTier {
+			self.inner.transport_type()
+		}
+
+		fn is_closed(&self) -> bool {
+			self.inner.is_closed()
+		}
+	}
+
+	#[tokio::test]
+	async fn a_stream_that_arrives_after_the_drain_is_not_served() {
+		let remote = NodeId {
+			id: 93,
+			_reserved: 0,
+		};
+		let lifecycle = ServerLifecycle::new();
+		let stream = Box::new(FakeStream::new(Arc::default())) as Box<dyn TransportStream>;
+		let connection = Arc::new(AcceptsAfterTheDrain {
+			inner: FakeConnection::new(remote, ActorIdentity::data_node(remote), [stream]),
+			lifecycle: lifecycle.clone(),
+		});
+		let service = Arc::new(BlockingStreamService {
+			started: Arc::new(Notify::new()),
+			release: Arc::new(Notify::new()),
+			calls: AtomicUsize::new(0),
+		});
+		let admission = AdmissionController::new(ServerAdmissionConfig::default());
+		let connection_admission = admission.try_acquire_connection_for_peer(None).unwrap();
+		handle_connection(
+			connection.clone(),
+			service.clone(),
+			BufPool::new(8, 1024),
+			lifecycle.clone(),
+			admission,
+			connection_admission,
+		)
+		.await
+		.unwrap();
+		tokio::task::yield_now().await;
+		assert!(connection.is_closed(), "the control: the stream was taken");
+		assert_eq!(lifecycle.in_flight(), 0);
+		assert_eq!(service.calls.load(Ordering::SeqCst), 0);
 	}
 }

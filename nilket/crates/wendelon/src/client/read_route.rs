@@ -6,11 +6,13 @@
 //! Everything here runs inside the caller's own future: no task is started, so nothing is
 //! left running when the caller gives up.
 
-use super::core::{RetryDirective, WendelonClient, bounded, deadline_passed};
+use super::core::{
+	RetryDirective, WendelonClient, bounded, deadline_passed, is_node_draining, query_failure_error,
+};
 use super::topology::request_status;
 use crate::network::quic_transport::stream_refused_by_peer;
 use crate::network::transport::NodeRole;
-use crate::schema::{Locality, NodeId};
+use crate::schema::{Locality, NodeId, ReadStatus};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::sync::{Arc, Mutex, Weak};
@@ -87,6 +89,8 @@ pub(super) struct ReadCall {
 	asked: Vec<NodeId>,
 	/// Where the next attempt goes, when an answer or a search said so.
 	next: Option<NodeId>,
+	/// ADR 0160: a node of this call ended its attempt because it is stopping.
+	stopping: bool,
 }
 
 fn holds(nodes: &[NodeId], node: NodeId) -> bool {
@@ -108,7 +112,18 @@ impl ReadCall {
 			refresh_silent: Vec::new(),
 			asked: Vec::new(),
 			next: None,
+			stopping: false,
 		}
+	}
+
+	/// What the call answers when a failed exchange is its end. If a node has said before that
+	/// it is stopping, that is the reason, and not the node that could not be reached instead.
+	fn failure(&self, error: Error) -> Error {
+		if !self.stopping || is_node_draining(&error) {
+			return error;
+		}
+		tracing::info!(%error, range = ?self.range, "no replacement for a node that is stopping");
+		query_failure_error(ReadStatus::NODE_DRAINING)
 	}
 
 	pub(super) fn is_silent(&self, node: NodeId) -> bool {
@@ -192,8 +207,9 @@ impl WendelonClient {
 			Err(AttemptError::Final(error)) => Asked::Answered(Err(error)),
 			Err(AttemptError::Transport(error)) => {
 				add(&mut call.silent, target);
+				call.stopping |= is_node_draining(&error);
 				if last {
-					return Asked::Answered(Err(error));
+					return Asked::Answered(Err(call.failure(error)));
 				}
 				call.until_deadline().await;
 				call.next = self.replacement(call).await;
@@ -208,7 +224,7 @@ impl WendelonClient {
 						);
 						Asked::Moved { abandoned: false }
 					}
-					None => Asked::Answered(Err(error)),
+					None => Asked::Answered(Err(call.failure(error))),
 				}
 			}
 		}

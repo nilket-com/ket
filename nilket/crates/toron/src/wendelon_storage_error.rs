@@ -412,6 +412,22 @@ mod adr540_query_status_tests {
 			"wendelon query failed: query_budget_exceeded(11)"
 		);
 
+		// Wendelon ADR 0160: a stopping node is the reason, not a storage that is unavailable.
+		let stopping = storage_error_from_client(wendelon_client::ClientError::QueryFailed {
+			status: wendelon::schema::ReadStatus::NODE_DRAINING,
+		});
+		assert!(matches!(
+			stopping,
+			StorageError::QueryFailed {
+				status: wendelon::schema::ReadStatus::NODE_DRAINING,
+				..
+			}
+		));
+		assert_eq!(
+			toron_core::error::storage_error_class(&stopping),
+			"node_draining"
+		);
+
 		let transport = storage_error_from_client(wendelon_client::ClientError::Io(
 			std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset"),
 		));

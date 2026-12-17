@@ -19,6 +19,7 @@ read_status.017	ok	raw=17 as_str=query_stalled debug=ReadStatus(17)
 read_status.018	ok	raw=18 as_str=query_deadline_exceeded debug=ReadStatus(18)
 read_status.019	ok	raw=19 as_str=query_execution_failed debug=ReadStatus(19)
 read_status.020	ok	raw=20 as_str=table_schema_unservable debug=ReadStatus(20)
+read_status.021	ok	raw=21 as_str=node_draining debug=ReadStatus(21)
 read_status.unnamed_200	ok	raw=200 as_str=unknown debug=ReadStatus(200)
 storage_row.hlc	ok	__row_hlc__
 storage_row.key_id	ok	__row_key_id__

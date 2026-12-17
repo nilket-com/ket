@@ -82,11 +82,16 @@ fn never_twice(pick: impl Fn() -> u16) -> u16 {
 /// share the node's advertised port). Released immediately before daemon spawn.
 pub fn reserve_shared_port() -> u16 {
 	never_twice(|| {
-		let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve UDP loopback port");
-		let port = udp.local_addr().unwrap().port();
-		std::net::TcpListener::bind(("127.0.0.1", port))
-			.unwrap_or_else(|error| panic!("TCP port {port} unavailable beside UDP port: {error}"));
-		port
+		loop {
+			let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve UDP loopback port");
+			let port = udp.local_addr().unwrap().port();
+			match std::net::TcpListener::bind(("127.0.0.1", port)) {
+				Ok(_) => break port,
+				// The kernel chose it for UDP alone; a TCP socket may have that number.
+				Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+				Err(error) => panic!("TCP port {port} unavailable beside UDP port: {error}"),
+			}
+		}
 	})
 }
 

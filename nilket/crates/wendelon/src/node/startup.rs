@@ -429,7 +429,7 @@ impl PartialResources {
 		}
 		stage("transport shutdown");
 		for server in self.transports {
-			if let Err(error) = server.shutdown().await {
+			if let Err(error) = server.close().await {
 				first_error.get_or_insert(error);
 			}
 		}

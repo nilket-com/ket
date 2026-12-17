@@ -779,69 +779,6 @@ fn names_from_batch(batch: &RecordBatch) -> Vec<String> {
 }
 
 #[test]
-fn table_query_cancel_before_register_is_consumed_once() {
-	let registry = Arc::new(ActiveTableQueryRegistry::default());
-	let tenant_id = TenantId::new(7);
-	let request_id = TableQueryRequestId::from_u128(11);
-
-	assert_eq!(
-		registry.cancel(tenant_id, request_id),
-		TableQueryCancelStatus::ACCEPTED
-	);
-	assert!(matches!(
-		registry.register(tenant_id, request_id),
-		ActiveTableQueryRegistration::CancelledBeforeStart
-	));
-	let registration = registry.register(tenant_id, request_id);
-	let ActiveTableQueryRegistration::Active(guard) = registration else {
-		panic!("pending tombstone should be consumed by the first register");
-	};
-	assert!(!guard.token().is_cancelled());
-}
-
-#[test]
-fn table_query_cancel_active_signals_then_terminal_after_guard_drop() {
-	let registry = Arc::new(ActiveTableQueryRegistry::default());
-	let tenant_id = TenantId::new(7);
-	let request_id = TableQueryRequestId::from_u128(12);
-	let registration = registry.register(tenant_id, request_id);
-	let ActiveTableQueryRegistration::Active(guard) = registration else {
-		panic!("fresh request should register active");
-	};
-	let token = guard.token();
-
-	assert_eq!(
-		registry.cancel(tenant_id, request_id),
-		TableQueryCancelStatus::ACCEPTED
-	);
-	assert!(token.is_cancelled());
-	drop(guard);
-	assert_eq!(
-		registry.cancel(tenant_id, request_id),
-		TableQueryCancelStatus::TERMINAL
-	);
-}
-
-#[test]
-fn table_query_cancel_tombstones_prune_to_bounded_cap() {
-	let registry = Arc::new(ActiveTableQueryRegistry::default());
-	for i in 1..=(TABLE_QUERY_CANCEL_TOMBSTONE_CAP + 16) {
-		let id = TableQueryRequestId::from_u128(i as u128);
-		assert_eq!(
-			registry.cancel(TenantId::new(7), id),
-			TableQueryCancelStatus::ACCEPTED
-		);
-	}
-	let state = registry.state.lock().expect("registry mutex");
-	assert!(state.pending.len() <= TABLE_QUERY_CANCEL_TOMBSTONE_CAP);
-	assert!(state.terminal.len() <= TABLE_QUERY_CANCEL_TOMBSTONE_CAP);
-	assert!(
-		state.pending.len().saturating_add(state.terminal.len())
-			<= TABLE_QUERY_CANCEL_TOMBSTONE_CAP
-	);
-}
-
-#[test]
 fn table_query_decode_splits_pbc_and_runtime_filter_trailing_bytes() {
 	let descriptor = typed_table_descriptor();
 	let bytecode = pk_eq_program(7);

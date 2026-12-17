@@ -998,6 +998,44 @@ async fn exchange_with(
 		.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer"))?
 }
 
+/// ADR 0160 (wendelon): a control-only member waits for its open work once, with its own bound,
+/// as a full node does; its servers used to wait for it with none. Its directory is closed all
+/// the same, and the member opens again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_control_only_member_stops_beside_work_that_does_not_end() {
+	use crate::node::replacement_preparation::{Stage, halt_for_test};
+	let (mut cluster, leader, _) = ready().await;
+	let lost = *NODES[1..].iter().find(|id| **id != leader).unwrap();
+	cluster.stop(lost, true).await;
+	let mut cfg = cluster.configs[&lost].clone();
+	cfg.storage_shutdown_timeout = std::time::Duration::from_secs(2);
+	lose_disk(&cfg.data_dir);
+	assert!(matches!(
+		decide(
+			&cluster,
+			DecisionCommand::BeginReplacement {
+				token: TOKEN,
+				slot: lost,
+			}
+		)
+		.await,
+		DecisionResult::ReplacementRecorded { .. }
+	));
+	crate::node::provision_replacement_token(&cfg.data_dir, TOKEN).unwrap();
+	halt_for_test(&cfg.data_dir, Some(Stage::Promote));
+	let start = || ControlOnlyNode::bootstrap_with_provider(cfg.clone(), provider(&cluster, lost));
+	let mut control = start().await.unwrap();
+	let _open = control.hold_open_for_test(cfg.storage_shutdown_timeout);
+	let error = tokio::time::timeout(BOUND, control.shutdown())
+		.await
+		.expect("the stop returned")
+		.unwrap_err();
+	assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+	assert!(error.to_string().contains("quiescence"), "{error}");
+	let again = start().await.expect("the directory was closed");
+	again.shutdown().await.expect("a clean stop");
+}
+
 /// ADR 0105 (wendelon), DC-246: a data request that reaches a
 /// control-only member gets its family's typed refusal, not a dropped stream:
 /// a client's table write and query are told NOT_LEADER with no hint (the

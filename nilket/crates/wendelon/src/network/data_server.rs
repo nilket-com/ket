@@ -212,6 +212,9 @@ pub(crate) mod deletes;
 pub(crate) mod proved_rows;
 pub(crate) mod reader;
 pub(crate) mod repair;
+// The table reads that run here: their cancellation, and their end when the node stops.
+mod active_queries;
+use active_queries::{ActiveTableQueryRegistration, ActiveTableQueryRegistry};
 mod table_query;
 // Wendelon ADR 0129: the tenant admission policy, its cache and its lookups.
 mod tenant_policy;
@@ -965,173 +968,6 @@ const LOCAL_PERSISTENCE_DISTRUST_FILE: &str = "local_persistence_distrust.flag";
 /// migration range per pass keeps the sweeper from competing with
 /// foreground reads/writes or the tier sweeper for disk/network.
 pub const MIGRATION_SWEEP_MAX_PER_PASS: usize = 1;
-const TABLE_QUERY_CANCEL_TOMBSTONE_TTL: Duration = Duration::from_secs(60);
-const TABLE_QUERY_CANCEL_TOMBSTONE_CAP: usize = 1024;
-
-type TableQueryCancellationKey = (TenantId, TableQueryRequestId);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TableQueryTombstoneKind {
-	Pending,
-	Terminal,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct TableQueryTombstoneOrder {
-	key: TableQueryCancellationKey,
-	kind: TableQueryTombstoneKind,
-	expires_at: Instant,
-}
-
-#[derive(Default)]
-struct ActiveTableQueryRegistryState {
-	active: HashMap<TableQueryCancellationKey, Arc<CancellationToken>>,
-	pending: HashMap<TableQueryCancellationKey, Instant>,
-	terminal: HashMap<TableQueryCancellationKey, Instant>,
-	order: VecDeque<TableQueryTombstoneOrder>,
-}
-
-#[derive(Default)]
-struct ActiveTableQueryRegistry {
-	state: StdMutex<ActiveTableQueryRegistryState>,
-}
-
-enum ActiveTableQueryRegistration {
-	Active(ActiveTableQueryGuard),
-	CancelledBeforeStart,
-}
-
-struct ActiveTableQueryGuard {
-	registry: Arc<ActiveTableQueryRegistry>,
-	key: TableQueryCancellationKey,
-	token: Arc<CancellationToken>,
-}
-
-impl ActiveTableQueryGuard {
-	fn token(&self) -> CancellationToken {
-		self.token.as_ref().clone()
-	}
-}
-
-impl Drop for ActiveTableQueryGuard {
-	fn drop(&mut self) {
-		self.registry.finish(self.key, &self.token);
-	}
-}
-
-impl ActiveTableQueryRegistry {
-	fn register(
-		self: &Arc<Self>,
-		tenant_id: TenantId,
-		request_id: TableQueryRequestId,
-	) -> ActiveTableQueryRegistration {
-		let key = (tenant_id, request_id);
-		let now = Instant::now();
-		let mut state = self.state.lock().unwrap_or_else(|poisoned| {
-			tracing::error!("recovering poisoned table-query cancellation registry");
-			poisoned.into_inner()
-		});
-		Self::prune_locked(&mut state, now);
-		state.terminal.remove(&key);
-		if state.pending.remove(&key).is_some() {
-			return ActiveTableQueryRegistration::CancelledBeforeStart;
-		}
-		let token = Arc::new(CancellationToken::new());
-		if let Some(previous) = state.active.insert(key, token.clone()) {
-			previous.cancel();
-		}
-		ActiveTableQueryRegistration::Active(ActiveTableQueryGuard {
-			registry: self.clone(),
-			key,
-			token,
-		})
-	}
-
-	fn cancel(
-		&self,
-		tenant_id: TenantId,
-		request_id: TableQueryRequestId,
-	) -> TableQueryCancelStatus {
-		let key = (tenant_id, request_id);
-		let now = Instant::now();
-		let mut state = self.state.lock().unwrap_or_else(|poisoned| {
-			tracing::error!("recovering poisoned table-query cancellation registry");
-			poisoned.into_inner()
-		});
-		Self::prune_locked(&mut state, now);
-		if let Some(token) = state.active.get(&key) {
-			token.cancel();
-			return TableQueryCancelStatus::ACCEPTED;
-		}
-		if state.terminal.contains_key(&key) {
-			return TableQueryCancelStatus::TERMINAL;
-		}
-		Self::insert_tombstone_locked(&mut state, key, TableQueryTombstoneKind::Pending, now);
-		TableQueryCancelStatus::ACCEPTED
-	}
-
-	fn finish(&self, key: TableQueryCancellationKey, token: &Arc<CancellationToken>) {
-		let now = Instant::now();
-		let mut state = self.state.lock().unwrap_or_else(|poisoned| {
-			tracing::error!("recovering poisoned table-query cancellation registry");
-			poisoned.into_inner()
-		});
-		let remove = state
-			.active
-			.get(&key)
-			.is_some_and(|active| Arc::ptr_eq(active, token));
-		if remove {
-			state.active.remove(&key);
-			Self::insert_tombstone_locked(&mut state, key, TableQueryTombstoneKind::Terminal, now);
-		}
-	}
-
-	fn insert_tombstone_locked(
-		state: &mut ActiveTableQueryRegistryState,
-		key: TableQueryCancellationKey,
-		kind: TableQueryTombstoneKind,
-		now: Instant,
-	) {
-		let expires_at = now + TABLE_QUERY_CANCEL_TOMBSTONE_TTL;
-		match kind {
-			TableQueryTombstoneKind::Pending => {
-				state.pending.insert(key, expires_at);
-			}
-			TableQueryTombstoneKind::Terminal => {
-				state.terminal.insert(key, expires_at);
-			}
-		}
-		state.order.push_back(TableQueryTombstoneOrder {
-			key,
-			kind,
-			expires_at,
-		});
-		Self::prune_locked(state, now);
-	}
-
-	fn prune_locked(state: &mut ActiveTableQueryRegistryState, now: Instant) {
-		while let Some(entry) = state.order.front().copied() {
-			let over_cap = state.pending.len().saturating_add(state.terminal.len())
-				> TABLE_QUERY_CANCEL_TOMBSTONE_CAP;
-			if entry.expires_at > now && !over_cap {
-				break;
-			}
-			let entry = state.order.pop_front().expect("front was present");
-			match entry.kind {
-				TableQueryTombstoneKind::Pending => {
-					if state.pending.get(&entry.key) == Some(&entry.expires_at) {
-						state.pending.remove(&entry.key);
-					}
-				}
-				TableQueryTombstoneKind::Terminal => {
-					if state.terminal.get(&entry.key) == Some(&entry.expires_at) {
-						state.terminal.remove(&entry.key);
-					}
-				}
-			}
-		}
-	}
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaseGateResult {
@@ -6880,10 +6716,11 @@ impl DataRingServer for WendelonDataServer {
 				)? {
 					Ok(admission) => admission,
 					Err(scope) => {
+						let status = self.refused_table_query(ReadStatus::BACKPRESSURED);
 						self.emit_query_denied_audit(
 							&context.actor,
 							&audit_meta,
-							ReadStatus::BACKPRESSURED,
+							status,
 							format!(
 								"post-auth request admission saturated at {}",
 								backpressure_scope_name(scope)
@@ -6892,7 +6729,7 @@ impl DataRingServer for WendelonDataServer {
 						return Ok(Some(self.table_query_error_frame(
 							frame.header.stream_id,
 							&meta,
-							ReadStatus::BACKPRESSURED,
+							status,
 						)));
 					}
 				};
@@ -7206,6 +7043,7 @@ impl DataRingServer for WendelonDataServer {
 				let _admission = match refused {
 					Ok(admission) => admission,
 					Err((status, reason)) => {
+						let status = self.refused_table_query(status);
 						#[cfg(test)]
 						tests::table_query_capture::admission_refused(self, &meta, status, &reason);
 						self.emit_query_denied_audit(&context.actor, &audit_meta, status, reason)?;
@@ -10477,6 +10315,8 @@ fn table_query_planner_path(plan: &QueryExecutionPlan) -> &'static str {
 fn table_query_cancellation_outcome(status: ReadStatus) -> &'static str {
 	if status == ReadStatus::QUERY_CANCELLED {
 		"cancelled"
+	} else if status == ReadStatus::NODE_DRAINING {
+		"drained"
 	} else {
 		"none"
 	}
@@ -10488,6 +10328,7 @@ fn table_query_error_class(status: ReadStatus) -> &'static str {
 		ReadStatus::QUERY_INVALID_PROGRAM => "invalid_program",
 		ReadStatus::QUERY_BUDGET_EXCEEDED => "budget_exceeded",
 		ReadStatus::QUERY_CANCELLED => "cancelled",
+		ReadStatus::NODE_DRAINING => "node_draining",
 		ReadStatus::TABLE_DESCRIPTOR_EVOLVED => "descriptor_evolved",
 		ReadStatus::AUTHORIZATION_FAILED => "authorization_failed",
 		ReadStatus::BACKPRESSURED => "backpressured",

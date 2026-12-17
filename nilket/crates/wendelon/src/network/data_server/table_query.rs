@@ -110,6 +110,33 @@ impl QueryProjectedExecution {
 }
 
 impl WendelonDataServer {
+	/// ADR 0160: the node has begun to drain. Its table reads may go on for now.
+	pub(crate) fn begin_drain(&self) {
+		self.table_query_cancellation.begin_drain();
+	}
+
+	/// ADR 0160: ends the table reads that still run. Each answers NODE_DRAINING.
+	pub(crate) fn end_reads_for_drain(&self) -> usize {
+		self.table_query_cancellation.end_reads()
+	}
+
+	/// ADR 0160: what a table query answers that is refused with `status` before it is registered.
+	pub(super) fn refused_table_query(&self, status: ReadStatus) -> ReadStatus {
+		self.table_query_cancellation.refusal(status)
+	}
+
+	/// Test-only: admission refuses every data request from now on, as a saturated node does.
+	#[cfg(test)]
+	pub(crate) fn saturate_for_test(&self) {
+		self.max_actor_concurrent_requests
+			.store(0, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	#[cfg(test)]
+	pub(crate) fn reads_ended_for_drain_for_test(&self) -> bool {
+		self.table_query_cancellation.stop() == active_queries::ReadsStop::Ended
+	}
+
 	/// Unary compatibility path for QUERY_REQ. The production HRFT
 	/// path goes through [`Self::handle_query_stream`] so large
 	/// result sets can flow as multiple `QUERY_RESP` frames without
@@ -191,9 +218,8 @@ impl WendelonDataServer {
 			.register(meta.tenant_id, meta.request_id)
 		{
 			ActiveTableQueryRegistration::Active(guard) => guard,
-			ActiveTableQueryRegistration::CancelledBeforeStart => {
-				let response =
-					query_error_meta(&audit_meta, ReadStatus::QUERY_CANCELLED, self.local_node);
+			ActiveTableQueryRegistration::CancelledBeforeStart(status) => {
+				let response = query_error_meta(&audit_meta, status, self.local_node);
 				metrics().observe_table_query_cancellation("cancelled_response");
 				self.emit_query_completion_audit(actor, &audit_meta, &response, 0)?;
 				record_linked_table_query_span_response(
@@ -227,7 +253,10 @@ impl WendelonDataServer {
 			.instrument(span)
 			.await
 		{
-			Ok(plan) => plan,
+			Ok(mut plan) => {
+				plan.response.status = active_query.answer(plan.response.status);
+				plan
+			}
 			Err(err) => {
 				if let Some(failure) = self
 					.slab
@@ -270,7 +299,7 @@ impl WendelonDataServer {
 			));
 		}
 		if plan.response.status != ReadStatus::OK || plan.batches.is_empty() {
-			if plan.response.status == ReadStatus::QUERY_CANCELLED {
+			if table_query_cancellation_outcome(plan.response.status) != "none" {
 				metrics().observe_table_query_cancellation("cancelled_response");
 			}
 			self.emit_query_completion_audit(actor, &audit_meta, &plan.response, 0)?;
@@ -304,8 +333,8 @@ impl WendelonDataServer {
 		}
 
 		if cancellation_token.is_cancelled() {
-			let response =
-				query_error_meta(&audit_meta, ReadStatus::QUERY_CANCELLED, self.local_node);
+			let status = active_query.answer(ReadStatus::QUERY_CANCELLED);
+			let response = query_error_meta(&audit_meta, status, self.local_node);
 			metrics().observe_table_query_cancellation("cancelled_response");
 			self.emit_query_completion_audit(actor, &audit_meta, &response, 0)?;
 			record_linked_table_query_span_response(
@@ -342,8 +371,8 @@ impl WendelonDataServer {
 			}
 		};
 		if cancellation_token.is_cancelled() {
-			let response =
-				query_error_meta(&audit_meta, ReadStatus::QUERY_CANCELLED, self.local_node);
+			let status = active_query.answer(ReadStatus::QUERY_CANCELLED);
+			let response = query_error_meta(&audit_meta, status, self.local_node);
 			metrics().observe_table_query_cancellation("cancelled_response");
 			self.emit_query_completion_audit(actor, &audit_meta, &response, 0)?;
 			record_linked_table_query_span_response(
@@ -379,8 +408,8 @@ impl WendelonDataServer {
 			}
 		};
 		if cancellation_token.is_cancelled() {
-			let response =
-				query_error_meta(&audit_meta, ReadStatus::QUERY_CANCELLED, self.local_node);
+			let status = active_query.answer(ReadStatus::QUERY_CANCELLED);
+			let response = query_error_meta(&audit_meta, status, self.local_node);
 			metrics().observe_table_query_cancellation("cancelled_response");
 			self.emit_query_completion_audit(actor, &audit_meta, &response, 0)?;
 			record_linked_table_query_span_response(
@@ -481,9 +510,8 @@ impl WendelonDataServer {
 			.register(meta.tenant_id, meta.request_id)
 		{
 			ActiveTableQueryRegistration::Active(guard) => guard,
-			ActiveTableQueryRegistration::CancelledBeforeStart => {
-				let response =
-					query_error_meta(&audit_meta, ReadStatus::QUERY_CANCELLED, self.local_node);
+			ActiveTableQueryRegistration::CancelledBeforeStart(status) => {
+				let response = query_error_meta(&audit_meta, status, self.local_node);
 				metrics().observe_table_query_cancellation("cancelled_response");
 				self.emit_query_completion_audit(actor, &audit_meta, &response, 0)?;
 				record_linked_table_query_span_response(
@@ -610,7 +638,8 @@ impl WendelonDataServer {
 				} else {
 					ReadStatus::QUERY_EXECUTION_FAILED
 				};
-				let response = query_error_meta(&audit_meta, status, self.local_node);
+				let response =
+					query_error_meta(&audit_meta, active_query.answer(status), self.local_node);
 				#[cfg(test)]
 				super::tests::table_query_capture::observe_request(
 					self.local_node.id,
@@ -695,6 +724,7 @@ impl WendelonDataServer {
 		if response.status == ReadStatus::QUERY_CANCELLED {
 			metrics().observe_table_query_cancellation("cancelled_response");
 		}
+		response.status = active_query.answer(response.status);
 		self.emit_row_group_fetch_sampled_audit(actor, &audit_meta, &plan.row_group_fetch_audit)?;
 		self.emit_encoding_materialize_sampled_audit(
 			actor,

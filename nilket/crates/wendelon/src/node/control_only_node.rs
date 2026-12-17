@@ -242,6 +242,25 @@ impl ControlOnlyNode {
 		}
 	}
 
+	/// Test-only: a local write that keeps the data directory's close from completing.
+	#[cfg(test)]
+	pub(crate) fn write_permit_for_test(&self) -> impl Drop + use<> {
+		self.owner.write_permit().unwrap()
+	}
+
+	/// Test-only: adds work that does not end, and a server beside it; the stop's bound is
+	/// `bound`.
+	#[cfg(test)]
+	pub(crate) fn hold_open_for_test(
+		&mut self,
+		bound: std::time::Duration,
+	) -> crate::network::server::LifecycleGuard {
+		self.shutdown_bound = bound;
+		let server = super::QuicServerHandle::idle_for_test(&self.lifecycle);
+		self.servers.push(NodeTransportServer::Quic(server));
+		self.lifecycle.track_work()
+	}
+
 	/// Whether this member's store is promoted and bound (gate 2 done).
 	pub fn prepared(&self) -> bool {
 		self.preparation.prepared()
@@ -280,35 +299,38 @@ impl ControlOnlyNode {
 	/// on the state recovered from the log store, the source a Full start
 	/// reads; only then is the role rewritten to Full and the owner closed. Any
 	/// failure returns it, with the page unchanged if it came first.
-	pub async fn hand_over(self) -> std::io::Result<()> {
+	/// ADR 0160: one that fails before the checkpoint emitter is ended closes this member as a
+	/// stop does. The emitter never ends by itself, and it would keep the directory held.
+	pub async fn hand_over(mut self) -> std::io::Result<()> {
 		// The recovery storage is never bound to a control node, so its store is
 		// read from its own index (the incarnation ADR 0105 minted there), never
 		// through `owner_ref`, whose unbound answer differs by build (owning run
 		// pd-replace-20261116T114842Z: "store is not bound to a control node").
-		let store = self
-			.preparation
-			.recovery_slab()
-			.ok_or_else(|| Error::other("the activated replacement has no recovery storage"))?
-			.persistent_index()
-			.ok_or_else(|| Error::other("the activated replacement's storage has no index"))?
-			.store_incarnation();
+		let store = match self.preparation.recovery_slab() {
+			None => Err("the activated replacement has no recovery storage"),
+			Some(slab) => slab
+				.persistent_index()
+				.map(|index| index.store_incarnation())
+				.ok_or("the activated replacement's storage has no index"),
+		}
+		.map_err(Error::other);
 		// Codex 01a1e41e R4: a failed preparation task is not a clean stop, and no
 		// Full start follows a producer whose shutdown is unproven.
 		self.preparation.request_stop();
 		let task = self.preparing.lock().unwrap().take();
-		if let Some(task) = task {
-			task.await
-				.map_err(|error| Error::other(format!("the preparation task failed: {error}")))?;
-		}
-		self.preparation.release().await?;
-		self.lifecycle.begin_drain();
-		for server in &self.servers {
-			server.begin_drain();
-		}
-		self.raft.shutdown().await.map_err(Error::other)?;
-		for server in self.servers {
-			server.shutdown().await?;
-		}
+		let prepared = match task {
+			Some(task) => task
+				.await
+				.map_err(|error| Error::other(format!("the preparation task failed: {error}"))),
+			None => Ok(()),
+		};
+		let released = self.preparation.release().await;
+		let stopped = self.stop_serving().await;
+		let store =
+			match store.and_then(|store| prepared.and(released).and(stopped).map(|()| store)) {
+				Ok(store) => store,
+				Err(failure) => return self.close_directory(Err(failure)).await,
+			};
 		// The emitter's cancellation is requested here and is no error; any other
 		// end of that task is.
 		self.checkpoint_emitter.abort();
@@ -351,24 +373,38 @@ impl ControlOnlyNode {
 	}
 
 	/// Stops serving, shuts Raft down and closes the data directory.
-	pub async fn shutdown(self) -> std::io::Result<()> {
+	pub async fn shutdown(mut self) -> std::io::Result<()> {
 		self.stop_preparation().await;
 		// A failed early close leaves the index to the owner's close below.
 		let _ = self.preparation.release().await;
+		let stopped = self.stop_serving().await;
+		self.close_directory(stopped).await
+	}
+
+	/// The drain, Raft's end, the one bounded wait for the work in flight and the servers' end.
+	/// Each step is taken whatever the ones before it answered; the first failure is returned.
+	async fn stop_serving(&mut self) -> std::io::Result<()> {
 		self.lifecycle.begin_drain();
 		for server in &self.servers {
 			server.begin_drain();
 		}
 		let raft = self.raft.shutdown().await.map_err(Error::other);
-		for server in self.servers {
-			server.shutdown().await?;
+		let quiet = super::quiesce_within(&self.lifecycle, self.shutdown_bound, || 0).await;
+		let mut stopped = raft.and(quiet);
+		for server in std::mem::take(&mut self.servers) {
+			stopped = stopped.and(server.close().await);
 		}
+		stopped
+	}
+
+	/// Ends the checkpoint emitter, which holds the log store, and closes the data directory.
+	/// An incomplete close outranks what `stopped` says: it decides what the next start finds.
+	async fn close_directory(self, stopped: std::io::Result<()>) -> std::io::Result<()> {
 		self.checkpoint_emitter.abort();
 		let _ = self.checkpoint_emitter.await;
 		drop(self.provider);
 		drop(self.state_machine);
 		drop(self.preparation);
-		raft?;
-		self.owner.close(self.shutdown_bound).await
+		self.owner.close(self.shutdown_bound).await.and(stopped)
 	}
 }

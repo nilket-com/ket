@@ -77,6 +77,11 @@ pub(crate) fn adr540_query_statuses_cross_the_boundary_typed() {
 		list.contains("Self::TABLE_SCHEMA_UNSERVABLE"),
 		"TABLE_SCHEMA_UNSERVABLE is not in ALL_NAMED"
 	);
+	// Wendelon ADR 0160 D2: so is the reason of a node that stops.
+	assert!(
+		list.contains("Self::NODE_DRAINING"),
+		"NODE_DRAINING is not in ALL_NAMED"
+	);
 	let named_arms = block.matches("=> \"").count();
 	assert_eq!(
 		named_arms,

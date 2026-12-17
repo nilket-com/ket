@@ -638,7 +638,8 @@ pub fn map_read_status_for_compute(status: ReadStatus) -> StorageStatusKind {
 		| ReadStatus::NOT_LEADER
 		| ReadStatus::LEASE_EXPIRED
 		| ReadStatus::E_SAFE_BEHIND
-		| ReadStatus::MIGRATION_INCOMPLETE => StorageStatusKind::RetryableRouteRefresh,
+		| ReadStatus::MIGRATION_INCOMPLETE
+		| ReadStatus::NODE_DRAINING => StorageStatusKind::RetryableRouteRefresh,
 		ReadStatus::BACKPRESSURED => StorageStatusKind::RetryableBackpressure,
 		ReadStatus::TENANT_UNAVAILABLE => StorageStatusKind::TenantUnavailable,
 		ReadStatus::AUTHORIZATION_FAILED => StorageStatusKind::AuthorizationFailed,

@@ -1820,7 +1820,16 @@ impl QuicServerHandle {
 		self.lifecycle.begin_drain();
 	}
 
+	/// Stops accepting, waits for the work in flight however long it takes, and closes the
+	/// endpoint. A node's own stop bounds that wait and uses [`close`](Self::close).
 	pub async fn shutdown(self) -> std::io::Result<()> {
+		self.begin_drain();
+		self.lifecycle.wait_for_quiescence().await;
+		self.close().await
+	}
+
+	/// Stops accepting and closes the endpoint, which cuts the streams that are still open.
+	async fn close(self) -> std::io::Result<()> {
 		self.begin_drain();
 		let result = match self.task.await {
 			Ok(result) => result,
@@ -1829,8 +1838,8 @@ impl QuicServerHandle {
 				format!("QUIC server task failed during shutdown: {err}"),
 			)),
 		};
-		// ADR 0722: the server task has ended (normally, after its own quiescence
-		// wait, or with an error that `result` carries). The endpoint's
+		// ADR 0722: the server task has ended (normally, or with an error that
+		// `result` carries). The endpoint's
 		// connections get a bounded grace to close and drain; an
 		// unreachable peer must not hold this node's close. Running out of grace
 		// changes nothing about `result`: an earlier failure is still returned,
@@ -1852,12 +1861,43 @@ pub struct TcpTlsServerHandle {
 	task: JoinHandle<std::io::Result<()>>,
 }
 
+#[cfg(test)]
+impl QuicServerHandle {
+	/// A server that nobody connects to, beside the work that `lifecycle` counts.
+	fn idle_for_test(lifecycle: &ServerLifecycle) -> Self {
+		let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+		let task = tokio::spawn(crate::network::server::serve_with_admission(
+			endpoint.clone(),
+			Arc::new(crate::network::server::UnroutedService),
+			BufPool::new(8, 1024),
+			lifecycle.clone(),
+			ServerAdmissionConfig::default(),
+			"cluster.local".to_owned(),
+			None,
+			None,
+		));
+		Self {
+			endpoint,
+			lifecycle: lifecycle.clone(),
+			task,
+		}
+	}
+}
+
 impl TcpTlsServerHandle {
 	pub fn begin_drain(&self) {
 		self.lifecycle.begin_drain();
 	}
 
+	/// Stops accepting and waits for the work in flight however long it takes. A node's own
+	/// stop bounds that wait and uses [`close`](Self::close).
 	pub async fn shutdown(self) -> std::io::Result<()> {
+		self.begin_drain();
+		self.lifecycle.wait_for_quiescence().await;
+		self.close().await
+	}
+
+	async fn close(self) -> std::io::Result<()> {
 		self.begin_drain();
 		self.task.await.map_err(|err| {
 			Error::new(
@@ -1866,6 +1906,42 @@ impl TcpTlsServerHandle {
 			)
 		})?
 	}
+}
+
+/// ADR 0160: waits for the work in flight, at most `bound`. After half of it `end_reads` ends
+/// the table reads that still run and says how many. Names what is left when the bound is over.
+async fn quiesce_within(
+	lifecycle: &ServerLifecycle,
+	bound: Duration,
+	end_reads: impl FnOnce() -> usize,
+) -> std::io::Result<()> {
+	let half = bound / 2;
+	if tokio::time::timeout(half, lifecycle.wait_for_quiescence())
+		.await
+		.is_ok()
+	{
+		return Ok(());
+	}
+	let reads = end_reads();
+	if reads > 0 {
+		tracing::info!(
+			reads,
+			"the stop ended the table reads that were still running"
+		);
+	}
+	if tokio::time::timeout(bound - half, lifecycle.wait_for_quiescence())
+		.await
+		.is_ok()
+	{
+		return Ok(());
+	}
+	for open in lifecycle.open_work() {
+		tracing::warn!(open, "still in flight at the end of the shutdown bound");
+	}
+	Err(Error::new(
+		ErrorKind::TimedOut,
+		"in-flight request quiescence did not complete within the shutdown bound",
+	))
 }
 
 enum NodeTransportServer {
@@ -1881,10 +1957,12 @@ impl NodeTransportServer {
 		}
 	}
 
-	async fn shutdown(self) -> std::io::Result<()> {
+	/// ADR 0160: closes the server without another wait for the work in flight. The node has
+	/// waited for it once, with a bound.
+	async fn close(self) -> std::io::Result<()> {
 		match self {
-			Self::Quic(handle) => handle.shutdown().await,
-			Self::TcpTls(handle) => handle.shutdown().await,
+			Self::Quic(handle) => handle.close().await,
+			Self::TcpTls(handle) => handle.close().await,
 		}
 	}
 }
@@ -4052,6 +4130,8 @@ impl WendelonNode {
 	}
 
 	pub fn begin_drain(&self) {
+		// ADR 0160: first, so that no read is still told to ask here again.
+		self.data_server.begin_drain();
 		self.lifecycle.begin_drain();
 		for server in &self.transport_servers {
 			server.begin_drain();
@@ -4088,6 +4168,7 @@ impl WendelonNode {
 			.await
 			.err();
 		close_step!(complete, "lifecycle services");
+		self.data_server.begin_drain();
 		lifecycle.begin_drain();
 		for server in &transport_servers {
 			server.begin_drain();
@@ -4105,22 +4186,20 @@ impl WendelonNode {
 		close_step!(enter, "request quiescence");
 		// Bounded like every other shutdown step: a quiescence that never comes
 		// must not keep the node from reaching its fail-closed storage close.
-		if tokio::time::timeout(
-			self.storage_shutdown_timeout,
-			lifecycle.wait_for_quiescence(),
-		)
+		// ADR 0160: the table reads get half of the bound to finish and the other
+		// half to unwind. Nothing after this step waits for open work again.
+		let data_server = self.data_server.clone();
+		if let Err(error) = quiesce_within(&lifecycle, self.storage_shutdown_timeout, move || {
+			data_server.end_reads_for_drain()
+		})
 		.await
-		.is_err()
 		{
-			first_error.get_or_insert(Error::new(
-				ErrorKind::TimedOut,
-				"in-flight request quiescence did not complete within the shutdown bound",
-			));
+			first_error.get_or_insert(error);
 		}
 		close_step!(complete, "request quiescence");
 		close_step!(enter, "transport servers");
 		for server in transport_servers {
-			if let Err(error) = server.shutdown().await {
+			if let Err(error) = server.close().await {
 				if first_error.is_none() {
 					first_error = Some(error);
 				}
@@ -5756,6 +5835,76 @@ mod tests {
 		node.shutdown().await.unwrap();
 		let reopened = WendelonNode::bootstrap_single_node(cfg).await.unwrap();
 		reopened.shutdown().await.unwrap();
+	}
+
+	/// ADR 0160: a node with a QUIC server waits for its open work once. Before, the server's
+	/// accept task waited for the same work again, with no bound.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_stop_waits_once_for_work_that_does_not_end() {
+		let dir = tempdir("stop-waits-once");
+		let mut cfg = NodeBootstrapConfig::dev(7009, dir.to_path_buf(), "127.0.0.1:0".into());
+		cfg.storage_shutdown_timeout = Duration::from_millis(500);
+		let mut node = WendelonNode::bootstrap_single_node(cfg.clone())
+			.await
+			.unwrap();
+		let server = QuicServerHandle::idle_for_test(&node.lifecycle);
+		let endpoint = server.endpoint.clone();
+		node.transport_servers
+			.push(NodeTransportServer::Quic(server));
+		let _open = node.lifecycle.track_work();
+		let error = tokio::time::timeout(Duration::from_secs(20), node.shutdown())
+			.await
+			.expect("the stop returned")
+			.unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+		assert!(error.to_string().contains("quiescence"), "{error}");
+		assert!(
+			matches!(
+				endpoint.connect_with(
+					valid_quic_client_config(),
+					"127.0.0.1:9".parse().unwrap(),
+					"node-1.cluster.local",
+				),
+				Err(quinn::ConnectError::EndpointStopping)
+			),
+			"the endpoint was closed all the same"
+		);
+		let reopened = WendelonNode::bootstrap_single_node(cfg).await.unwrap();
+		reopened.shutdown().await.unwrap();
+	}
+
+	/// ADR 0160: the reads are ended when half of the bound is over, once, and not at all when
+	/// the work is done before.
+	#[tokio::test(start_paused = true)]
+	async fn the_reads_are_ended_after_half_of_the_bound() {
+		const BOUND: Duration = Duration::from_secs(10);
+		for (ends_after, reads_ended_at, stopped_at) in [
+			(Some(4), None, 4),
+			(Some(7), Some(5), 7),
+			(None, Some(5), 10),
+		] {
+			let lifecycle = ServerLifecycle::new();
+			let open = lifecycle.track_work();
+			lifecycle.begin_drain();
+			let started = tokio::time::Instant::now();
+			let work = tokio::spawn(async move {
+				match ends_after {
+					Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+					None => std::future::pending().await,
+				}
+				drop(open);
+			});
+			let mut ended = None;
+			let quiet = quiesce_within(&lifecycle, BOUND, || {
+				ended = Some(started.elapsed().as_secs());
+				1
+			})
+			.await;
+			assert_eq!(ended, reads_ended_at, "{ends_after:?}");
+			assert_eq!(started.elapsed().as_secs(), stopped_at, "{ends_after:?}");
+			assert_eq!(quiet.is_ok(), ends_after.is_some(), "{ends_after:?}");
+			work.abort();
+		}
 	}
 
 	#[tokio::test]

@@ -600,7 +600,12 @@ async fn a_full_replacement_indexes_its_recovered_rows_under_its_own_receipt() {
 /// role rewrite nor a Full start follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_failed_preparation_task_ends_the_handoff_without_a_rewrite() {
-	let (Replaced { cluster, cfg, .. }, control) = replaced_after_gid_one(false).await;
+	let (
+		Replaced {
+			cluster, lost, cfg, ..
+		},
+		control,
+	) = replaced_after_gid_one(false).await;
 	ACTIVATION_ENABLED
 		.lock()
 		.unwrap()
@@ -615,6 +620,74 @@ async fn a_failed_preparation_task_ends_the_handoff_without_a_rewrite() {
 	assert!(
 		failed.to_string().contains("the preparation task failed"),
 		"{failed}"
+	);
+	assert_eq!(page_role(&cfg), Role::ControlOnly);
+	// ADR 0160: the directory is free all the same.
+	PANIC_AFTER_ACTIVATION.lock().unwrap().remove(&cfg.data_dir);
+	ControlOnlyNode::bootstrap_with_provider(cfg.clone(), provider(&cluster, lost))
+		.await
+		.expect("the directory was closed")
+		.shutdown()
+		.await
+		.expect("a clean stop");
+}
+
+/// ADR 0160: a handoff waits for the open work once, with the member's own bound. If something
+/// is left then, it fails with the role unchanged and the directory closed: the process that
+/// goes on opens the member again, as ControlOnly, and that one hands over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_handoff_beside_work_that_does_not_end_fails_and_can_be_repeated() {
+	let (
+		Replaced {
+			cluster, lost, cfg, ..
+		},
+		mut control,
+	) = replaced_after_gid_one(false).await;
+	ACTIVATION_ENABLED
+		.lock()
+		.unwrap()
+		.insert(cfg.data_dir.clone());
+	until_recorded(&cluster, &control).await;
+	until_activated(&control).await;
+	let _open = control.hold_open_for_test(std::time::Duration::from_secs(2));
+	let failed = tokio::time::timeout(BOUND, control.hand_over())
+		.await
+		.expect("the handoff returned")
+		.unwrap_err();
+	assert_eq!(failed.kind(), ErrorKind::TimedOut, "{failed}");
+	assert!(failed.to_string().contains("quiescence"), "{failed}");
+	assert_eq!(page_role(&cfg), Role::ControlOnly);
+
+	let again = ControlOnlyNode::bootstrap_with_provider(cfg.clone(), provider(&cluster, lost))
+		.await
+		.expect("the directory was closed");
+	until_activated(&again).await;
+	again.hand_over().await.expect("nothing is left this time");
+	assert_eq!(page_role(&cfg), Role::Full);
+}
+
+/// ADR 0160: a write that keeps the directory from closing outranks the open work that failed
+/// the handoff, as it does in a stop: it decides what the next start finds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_incomplete_close_outranks_what_failed_the_handoff() {
+	let (Replaced { cluster, cfg, .. }, mut control) = replaced_after_gid_one(false).await;
+	ACTIVATION_ENABLED
+		.lock()
+		.unwrap()
+		.insert(cfg.data_dir.clone());
+	until_recorded(&cluster, &control).await;
+	until_activated(&control).await;
+	let _open = control.hold_open_for_test(std::time::Duration::from_secs(1));
+	let _permit = control.write_permit_for_test();
+	let failed = tokio::time::timeout(BOUND, control.hand_over())
+		.await
+		.expect("the handoff returned")
+		.unwrap_err();
+	assert!(
+		failed
+			.get_ref()
+			.is_some_and(|inner| inner.is::<crate::storage::ownership::ShutdownIncomplete>()),
+		"expected ShutdownIncomplete, got {failed}"
 	);
 	assert_eq!(page_role(&cfg), Role::ControlOnly);
 }

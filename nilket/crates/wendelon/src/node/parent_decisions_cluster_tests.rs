@@ -7618,6 +7618,8 @@ mod retention_window;
 mod schema_unservable;
 #[path = "parent_decisions_cluster_tests/settlement_tests.rs"]
 mod settlement;
+#[path = "parent_decisions_cluster_tests/stopping_reads.rs"]
+mod stopping_reads;
 #[path = "parent_decisions_cluster_tests/survivor_proofs_tests.rs"]
 mod survivor_proofs;
 #[path = "parent_decisions_cluster_tests/verifier_frames_tests.rs"]

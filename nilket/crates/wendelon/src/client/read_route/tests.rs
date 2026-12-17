@@ -126,6 +126,8 @@ enum Read {
 	Silence,
 	/// The stream ends without an answer.
 	Cut,
+	/// ADR 0160: the node is stopping. Only a table query is told so.
+	Stopping,
 	Refuse,
 	Malformed,
 	/// A table query's first frame, and then the end of the stream without the last one.
@@ -351,6 +353,11 @@ impl HrftService for Node {
 			Read::Redirect(hint) => data_answer(self.id, request, 0, ReadStatus::NOT_LEADER, hint),
 			Read::Silence => std::future::pending().await,
 			Read::Cut => return Err(cut()),
+			Read::Stopping => {
+				assert_eq!(request, Request::Table);
+				let status = ReadStatus::NODE_DRAINING;
+				data_answer(self.id, request, FRAME_FLAG_STREAM_END, status, 0)
+			}
 			Read::Refuse if catalog => {
 				catalog_answer(request, 0, CONTROL_REASON_AUTHORIZATION_FAILED, 0)
 			}
@@ -900,6 +907,78 @@ async fn a_failed_transport_without_a_replacement_is_the_calls_error() {
 			2,
 			"{request:?}: none after the last"
 		);
+	}
+}
+
+/// ADR 0160: a node that is stopping says so instead of a first frame. It is left as after a
+/// failed exchange: at once, with no probe and no cancel, and not asked again.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_is_stopping_is_left_at_once() {
+	let mut setup = Setup::silent_first(Some(2));
+	setup.reads = vec![(1, vec![Read::Stopping])];
+	let fixture = start(setup);
+	fixture.read(Request::Table).await.unwrap();
+	assert_eq!(fixture.elapsed(), 0);
+	assert_eq!(fixture.nodes(Got::Read), [1, 2]);
+	assert_eq!(fixture.nodes(Got::Status), [2]);
+	assert!(fixture.cancels().is_empty());
+	fixture.expect_nothing_more().await;
+}
+
+/// ADR 0160: when every node is stopping, each is asked once and the error names the status.
+#[tokio::test(start_paused = true)]
+async fn a_read_whose_nodes_are_all_stopping_names_the_status() {
+	let fixture = start(Setup {
+		reads: [1, 2, 3].map(|id| (id, vec![Read::Stopping])).into(),
+		..Setup::default()
+	});
+	let error = fixture.read(Request::Table).await.unwrap_err();
+	let status = error
+		.get_ref()
+		.and_then(|source| source.downcast_ref::<crate::client::core::QueryStatusError>())
+		.map(|failed| failed.status);
+	assert_eq!(status, Some(ReadStatus::NODE_DRAINING), "{error}");
+	let mut reads = fixture.nodes(Got::Read);
+	reads.sort();
+	assert_eq!(reads, [1, 2, 3], "each node once");
+}
+
+/// ADR 0160: the reason stays the stopping node when the nodes after it cannot be reached, or
+/// are reached and cut the read. The controls: without a stopping node the error is the failed
+/// exchange's.
+#[tokio::test(start_paused = true)]
+async fn a_stopping_node_is_the_reason_also_when_no_other_can_be_reached() {
+	for (first, others, expected) in [
+		(Read::Stopping, None, Some(ReadStatus::NODE_DRAINING)),
+		(
+			Read::Stopping,
+			Some(Read::Cut),
+			Some(ReadStatus::NODE_DRAINING),
+		),
+		(Read::Cut, None, None),
+		(Read::Cut, Some(Read::Cut), None),
+	] {
+		let mut reads = vec![(1, vec![first])];
+		reads.extend(
+			others
+				.iter()
+				.flat_map(|then| [2, 3].map(|node| (node, vec![*then]))),
+		);
+		let fixture = start(Setup {
+			reads,
+			refused: if others.is_some() { vec![] } else { vec![2, 3] },
+			..Setup::default()
+		});
+		let error = fixture.read(Request::Table).await.unwrap_err();
+		let status = error
+			.get_ref()
+			.and_then(|source| source.downcast_ref::<crate::client::core::QueryStatusError>())
+			.map(|failed| failed.status);
+		assert_eq!(status, expected, "{first:?} {others:?}: {error}");
+		let mut asked = fixture.nodes(Got::Read);
+		asked.sort_unstable();
+		let all: &[u32] = if others.is_some() { &[1, 2, 3] } else { &[1] };
+		assert_eq!(asked, all, "{first:?} {others:?}");
 	}
 }
 

@@ -232,6 +232,7 @@ impl HrftService for MsgRouter {
 		context: RequestContext,
 	) -> std::io::Result<()> {
 		let header = read_frame_header(&mut *stream).await?;
+		crate::network::server::note_stream_msg_type(header.msg_type);
 		enforce_ingress(&context, MsgType(header.msg_type))?;
 		if header.msg_type == MsgType::BULK_WRITE_REQ.0
 			|| header.msg_type == MsgType::STREAM_FIN_REQ.0

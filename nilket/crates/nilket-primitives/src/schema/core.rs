@@ -285,11 +285,15 @@ impl ReadStatus {
 	/// the table serves again once its index rows are gone.
 	pub const TABLE_SCHEMA_UNSERVABLE: Self = Self(20);
 
+	/// Wendelon ADR 0160: this node is stopping and has ended or refused the read. Another
+	/// replica can answer it; this one will not.
+	pub const NODE_DRAINING: Self = Self(21);
+
 	/// The canonical named-status list. ADR 540's totality guard holds the mapping
 	/// honest: a new status constant added without an entry here (and an `as_str`
 	/// name) fails the guard, because a status the server can emit but the boundary
 	/// cannot name is how failures collapse into generic errors.
-	pub const ALL_NAMED: [Self; 21] = [
+	pub const ALL_NAMED: [Self; 22] = [
 		Self::OK,
 		Self::KEY_NOT_FOUND,
 		Self::EPOCH_STALE,
@@ -311,6 +315,7 @@ impl ReadStatus {
 		Self::QUERY_DEADLINE_EXCEEDED,
 		Self::QUERY_EXECUTION_FAILED,
 		Self::TABLE_SCHEMA_UNSERVABLE,
+		Self::NODE_DRAINING,
 	];
 
 	pub const fn as_str(self) -> &'static str {
@@ -336,6 +341,7 @@ impl ReadStatus {
 			Self::QUERY_DEADLINE_EXCEEDED => "query_deadline_exceeded",
 			Self::QUERY_EXECUTION_FAILED => "query_execution_failed",
 			Self::TABLE_SCHEMA_UNSERVABLE => "table_schema_unservable",
+			Self::NODE_DRAINING => "node_draining",
 			_ => "unknown",
 		}
 	}
