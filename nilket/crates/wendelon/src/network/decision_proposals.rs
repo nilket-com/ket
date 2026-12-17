@@ -1046,7 +1046,7 @@ pub(crate) struct ForwardedHold {
 	pub(crate) held: Arc<std::sync::Mutex<Option<ForwardedDecision>>>,
 }
 
-/// ADR 0700: the one clock probe a maintenance loop owns; its presence is the
+/// ADR 0700: the one in-flight CUT the probe task owns; its presence is the
 /// in-flight guard. [`ClockProbe::stop`] cancels and awaits it, and dropping
 /// the owner (its loop aborted) cancels it, so a stopped node holds no probe
 /// and a cancelled probe never leaves the guard set.
@@ -1232,7 +1232,11 @@ impl DecisionProposals {
 	/// leader records. At most one is in flight, owned by `probe`; it never
 	/// blocks the caller, and it runs whatever this node's readiness or the
 	/// clock gate says.
-	pub(crate) async fn clock_probe_step(self: &Arc<Self>, probe: &mut ClockProbe) {
+	pub(crate) async fn clock_probe_step(
+		self: &Arc<Self>,
+		probe: &mut ClockProbe,
+		mut stop: tokio::sync::watch::Receiver<bool>,
+	) {
 		if probe.busy() {
 			return;
 		}
@@ -1253,7 +1257,12 @@ impl DecisionProposals {
 		}
 		let this = self.clone();
 		probe.start(async move {
-			let _ = tokio::time::timeout(CLOCK_PROBE_TIMEOUT, this.cut()).await;
+			// Stop may have arrived after scheduling but before the first poll.
+			tokio::select! {
+				biased;
+				_ = stop.wait_for(|stopping| *stopping) => {},
+				_ = tokio::time::timeout(CLOCK_PROBE_TIMEOUT, this.cut()) => {},
+			}
 		});
 	}
 

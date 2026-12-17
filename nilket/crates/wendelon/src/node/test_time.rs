@@ -9,7 +9,7 @@
 //! deadlines, clock-sample age) stays real. Nothing here shortens a duration, an expiry, a
 //! TTL or a skew bound, or disables a check.
 //!
-//! The pass wakes ask an existing owner (the decision maintenance loop, the lease manager) for
+//! The pass wakes ask an existing owner (the clock probe, decision maintenance, the lease manager) for
 //! one more pass of its own work, consumed by that same owner; they never run the work from a
 //! second caller, so the owner's cursor, probe and in-flight state stay single-owned.
 
@@ -150,7 +150,13 @@ pub(crate) struct PassWake {
 	done: tokio::sync::Notify,
 	/// A one-shot hold the owner reaches right after finishing a pass (`after_pass`), so a
 	/// control can make a stop and a wake ready together before the owner's next `select!`.
-	hold: Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
+	hold: Mutex<Option<PassHold>>,
+}
+
+struct PassHold {
+	ticket: u64,
+	entered: Arc<tokio::sync::Semaphore>,
+	release: Arc<tokio::sync::Semaphore>,
 }
 
 impl PassWake {
@@ -236,18 +242,52 @@ impl PassWake {
 	pub(crate) fn hold_after_next_pass(
 		&self,
 	) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+		let (_, entered, release) = self.arm_hold(false);
+		(entered, release)
+	}
+
+	/// Only the pass answering this request may consume the hold. Otherwise
+	/// a timer pass that began before the request can park the owner too early.
+	pub(crate) fn request_and_hold(
+		&self,
+	) -> (
+		u64,
+		Arc<tokio::sync::Semaphore>,
+		Arc<tokio::sync::Semaphore>,
+	) {
+		self.arm_hold(true)
+	}
+
+	fn arm_hold(
+		&self,
+		request: bool,
+	) -> (
+		u64,
+		Arc<tokio::sync::Semaphore>,
+		Arc<tokio::sync::Semaphore>,
+	) {
+		let mut slot = self.hold.lock().unwrap();
+		let ticket = if request { self.request() } else { 0 };
 		let entered = Arc::new(tokio::sync::Semaphore::new(0));
 		let release = Arc::new(tokio::sync::Semaphore::new(0));
-		*self.hold.lock().unwrap() = Some((entered.clone(), release.clone()));
-		(entered, release)
+		*slot = Some(PassHold {
+			ticket,
+			entered: entered.clone(),
+			release: release.clone(),
+		});
+		(ticket, entered, release)
 	}
 
 	/// The owner, after `finish`: waits at an armed hold, once.
 	pub(crate) async fn after_pass(&self) {
-		let hold = self.hold.lock().unwrap().take();
-		if let Some((entered, release)) = hold {
-			entered.add_permits(1);
-			let _ = release.acquire().await;
+		let hold = self
+			.hold
+			.lock()
+			.unwrap()
+			.take_if(|h| self.answered(h.ticket));
+		if let Some(hold) = hold {
+			hold.entered.add_permits(1);
+			let _ = hold.release.acquire().await;
 		}
 	}
 
@@ -262,6 +302,7 @@ impl PassWake {
 /// One node's wakes, by node id: a restart of the node finds the same ones.
 #[derive(Default)]
 pub(crate) struct NodeWakes {
+	pub(crate) probe: Arc<PassWake>,
 	pub(crate) maintenance: Arc<PassWake>,
 	pub(crate) leases: Arc<PassWake>,
 }

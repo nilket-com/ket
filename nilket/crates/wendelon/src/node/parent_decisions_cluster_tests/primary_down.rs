@@ -773,3 +773,156 @@ async fn a_stale_delete_repairs_a_later_generations_row_before_deleting_it() {
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
 	}
 }
+
+// Hold the real step, including its permit.
+mod certification_progress {
+	use super::*;
+	use crate::network::data_server::write_stall_trace::StallSite;
+	use crate::network::decision_proposals::{
+		CLOCK_ADMISSION_WAIT, CLOCK_PROBE_TIMEOUT, CLOCK_SAMPLE_FRESHNESS, ProposalRefusal,
+	};
+	use std::time::Duration;
+	use tokio::time::{Instant, sleep, timeout};
+
+	#[derive(Default)]
+	struct Holds(Vec<(u32, Arc<tokio::sync::Notify>)>);
+
+	impl Drop for Holds {
+		fn drop(&mut self) {
+			for (_, release) in &self.0 {
+				release.notify_one();
+			}
+		}
+	}
+
+	async fn hold_pair(cluster: &Cluster, except: u32) -> Holds {
+		let mut held = Holds::default();
+		for id in NODES.into_iter().filter(|id| *id != except) {
+			let (reached, release) = cluster
+				.node(id)
+				.data_server
+				.pause_coordinator_for_test(PauseStage::CertificationStep);
+			held.0.push((id, release));
+			timeout(BOUND, reached.notified())
+				.await
+				.expect("certification step reached");
+		}
+		assert_eq!(held.0.len(), 2);
+		held
+	}
+
+	fn same_leader(cluster: &Cluster, leader: u32, term: u64) {
+		let (_, observed, elected) = raft_role(cluster, leader);
+		assert_eq!((elected, observed), (Some(leader), term));
+	}
+
+	async fn finish(cluster: Cluster) {
+		for node in cluster.nodes {
+			timeout(BOUND, node.shutdown())
+				.await
+				.expect("bounded shutdown")
+				.expect("orderly shutdown");
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+	async fn leader_reserves_while_both_followers_are_certifying() {
+		let (cluster, leader, descriptor) = ready_with(Cluster::start_with(|_, cfg| {
+			// Exclude a lease lapse while the last sample ages past freshness.
+			cfg.data_ring_lease_ttl = Duration::from_secs(60);
+			cfg.write_stall_trace = true;
+			None
+		}))
+		.await;
+		let (start, _) = a_lineage_of(&cluster, leader, leader).await;
+		let row = rows_in_lineage(&cluster, leader, &descriptor, start, 1).await[0];
+		let batch = rows(&descriptor, &[row]);
+		let server = &cluster.node(leader).data_server;
+		let p = server.decision_proposals_for_test();
+		let term = raft_role(&cluster, leader).1;
+		assert_committed(
+			&timeout(
+				BOUND,
+				write_through(
+					&cluster,
+					leader,
+					write_meta(&descriptor, 1, uuid_v7()),
+					batch.clone(),
+				),
+			)
+			.await
+			.expect("warm write"),
+			"before holds",
+		);
+		let held = hold_pair(&cluster, leader).await;
+		// No directed CUT here. Give even a probe already in flight time to finish.
+		sleep(CLOCK_SAMPLE_FRESHNESS + CLOCK_PROBE_TIMEOUT + Duration::from_millis(250)).await;
+		same_leader(&cluster, leader, term);
+		assert_eq!(
+			server
+				.primary_for_test(TenantId::ZERO, &descriptor, &batch)
+				.await,
+			Some(leader)
+		);
+		let samples = p.clock_samples_for_test();
+		let gate = p.decision_clock_now().await;
+		let meta = write_meta(&descriptor, 1, uuid_v7());
+		let started = Instant::now();
+		let answer = offer(&cluster, leader, meta, &batch).await;
+		let elapsed = started.elapsed();
+		same_leader(&cluster, leader, term);
+		let fresh = samples
+			.iter()
+			.any(|(id, _, age)| *id != leader && *age <= CLOCK_SAMPLE_FRESHNESS);
+		eprintln!(
+			"leader={leader} term={term} samples={samples:?} gate={gate:?} answer={:?} elapsed={:?}",
+			answer.write.status, elapsed
+		);
+		if answer.write.status != WriteStatus::OK {
+			assert_eq!(answer.write.status, WriteStatus::WRITE_STALLED);
+			assert!(!fresh && !samples.is_empty());
+			assert!(elapsed >= CLOCK_ADMISSION_WAIT);
+			let after = p.clock_samples_for_test();
+			assert_eq!(samples.len(), after.len());
+			for ((peer, stamp, age), (later, stamp_after, age_after)) in samples.iter().zip(&after)
+			{
+				assert_eq!((peer, stamp), (later, stamp_after));
+				assert!(age_after >= age);
+			}
+			assert_eq!(gate, Err(ProposalRefusal::ClockUnhealthy));
+			let trace = server.write_stall_trace().unwrap().snapshot();
+			let stalls: Vec<_> = trace
+				.records
+				.iter()
+				.filter(|r| {
+					r.client_uuid == meta.parent_write_id.client_uuid
+						&& r.sequence_no == meta.parent_write_id.sequence_no
+				})
+				.collect();
+			assert_eq!(stalls.len(), 1, "{trace:?}");
+			assert_eq!(stalls[0].site, StallSite::Reserve);
+			assert_eq!(
+				stalls[0].answer.proposal_refusal,
+				Some(ProposalRefusal::ClockUnhealthy)
+			);
+			eprintln!("held Reserve witness {:?}", stalls[0]);
+		} else {
+			assert!(fresh && gate.is_ok());
+		}
+		drop(held);
+		if answer.write.status != WriteStatus::OK {
+			assert_committed(
+				&timeout(BOUND, write_through(&cluster, leader, meta, batch))
+					.await
+					.expect("released write"),
+				"same identity after release",
+			);
+			eprintln!("same identity committed after release");
+		}
+		finish(cluster).await;
+		assert_committed(
+			&answer,
+			"ADR 0161: leader must reserve during follower certification",
+		);
+	}
+}

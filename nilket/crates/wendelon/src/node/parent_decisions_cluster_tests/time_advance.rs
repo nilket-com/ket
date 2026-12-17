@@ -1537,6 +1537,15 @@ async fn one_step(
 				continue 'leadership;
 			}
 			phase(record, 1);
+			restoration.enter("clock probe passes");
+			passes(
+				time,
+				full,
+				|wakes| &*wakes.probe,
+				"clock probe",
+				restore_deadline,
+			)
+			.await?;
 			restoration.enter("maintenance passes");
 			passes(
 				time,
@@ -1567,6 +1576,15 @@ async fn one_step(
 			loop {
 				latched(time)?;
 				for id in full {
+					if cluster
+						.node(*id)
+						.handles
+						.clock_probe
+						.as_ref()
+						.is_none_or(|task| task.is_finished())
+					{
+						return Err(format!("node {id}'s clock probe owner is not running"));
+					}
 					if cluster
 						.node(*id)
 						.handles

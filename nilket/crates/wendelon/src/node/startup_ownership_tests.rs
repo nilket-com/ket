@@ -2363,3 +2363,62 @@ async fn a13_live_backup_pause_after_wal_read_keeps_a_restorable_control_cut() {
 	restored.shutdown().await.unwrap();
 	assert!(target.join("CLEAN_SHUTDOWN").exists());
 }
+
+// A joining ParentDecisions store has to contact a seed for its identity
+// before it spawns the probe. Form a fresh store and interrupt startup at
+// the last checkpoint before cluster formation, after registration.
+#[tokio::test]
+async fn failed_and_cancelled_startup_release_the_clock_probe() {
+	for mode in [FaultMode::Error, FaultMode::Cancel] {
+		let dir = crate::test_support::TestDir::new("clock-probe-startup");
+		let mut cfg = NodeBootstrapConfig::dev(1, dir.to_path_buf(), "127.0.0.1:0".into())
+			.with_parent_decisions_for_disposable_store();
+		provision_formation_intent(&cfg.data_dir).unwrap();
+		let mut fault = StartupFault::parked_at("before_cluster");
+		fault.mode = mode;
+		cfg.startup_fault = Some(fault.clone());
+		let mut task = tokio::spawn(WendelonNode::bootstrap(cfg));
+		if mode == FaultMode::Cancel {
+			tokio::time::timeout(Duration::from_secs(30), fault.entered())
+				.await
+				.expect("probe registered before cancellation");
+			task.abort();
+		}
+		match tokio::time::timeout(Duration::from_secs(30), &mut task)
+			.await
+			.expect("startup joined")
+		{
+			Ok(Err(error)) if mode == FaultMode::Error => {
+				assert_eq!(error.kind(), ErrorKind::InvalidData);
+				assert!(
+					error.to_string().contains("PD25 fault at before_cluster"),
+					"{error}"
+				);
+			}
+			Err(error) if mode == FaultMode::Cancel => assert!(error.is_cancelled()),
+			Ok(Ok(node)) => {
+				node.shutdown().await.unwrap();
+				panic!("startup escaped fault");
+			}
+			_ => panic!("wrong startup outcome for {mode:?}"),
+		}
+		let snapshot = fault.snapshot.lock().unwrap().take().expect("checkpoint");
+		let cleanup = snapshot
+			.owner
+			.latest_startup_cleanup()
+			.expect("tracked cleanup");
+		assert!(matches!(
+			tokio::time::timeout(Duration::from_secs(30), cleanup.wait())
+				.await
+				.unwrap(),
+			crate::storage::ownership::StartupCleanupStatus::Complete
+		));
+		cleanup.join_finished().await;
+		let (_, probe) = snapshot
+			.tasks
+			.iter()
+			.find(|(name, _)| *name == "clock_probe")
+			.expect("clock probe owned by startup");
+		assert!(probe.is_finished(), "{mode:?} left the clock probe running");
+	}
+}

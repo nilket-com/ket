@@ -3187,7 +3187,23 @@ async fn an_orderly_close_waits_for_a_certification_step_and_records_clean() {
 		id: follower,
 		_reserved: 0,
 	});
+	let probe = node.handles.clock_probe.as_ref().unwrap().abort_handle();
+	let word = node.handles.clock_probe_step.clone().unwrap();
+	word.record_for_test();
 	let closing = tokio::spawn(node.shutdown());
+	// The probe must stop and join its CUT before we release the build.
+	tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		while !probe.is_finished() {
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("probe stop waited for certification");
+	assert_eq!(
+		word.trace_for_test().last(),
+		Some(&crate::network::decision_proposals::MaintenanceStep::ProbeStop)
+	);
+	assert_eq!(word.selected(), None);
 	tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 	assert!(!closing.is_finished(), "the close waits for the step");
 	release.notify_one();
@@ -7885,8 +7901,14 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 	let _ = cluster.leader().await;
 	let id = NODES[2];
 	let wakes = time.wakes(id);
-	let (entered, release) = wakes.maintenance.hold_after_next_pass();
-	let first = wakes.maintenance.request();
+	let (first, entered, release) = wakes.maintenance.request_and_hold();
+	let (probe_first, probe_entered, probe_release) = wakes.probe.request_and_hold();
+	tokio::time::timeout(BOUND, probe_entered.acquire())
+		.await
+		.unwrap()
+		.unwrap()
+		.forget();
+	assert!(wakes.probe.answered(probe_first));
 	tokio::time::timeout(std::time::Duration::from_secs(30), entered.acquire())
 		.await
 		.expect("the owner reached the hold after a pass")
@@ -7911,6 +7933,8 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 	.expect("the stop is visible")
 	.unwrap();
 	let second = wakes.maintenance.request();
+	let probe_second = wakes.probe.request();
+	probe_release.add_permits(1);
 	release.add_permits(1);
 	let task_ended = tokio::time::timeout(std::time::Duration::from_secs(30), async {
 		while !cluster.nodes[at]
@@ -7919,6 +7943,12 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 			.as_ref()
 			.expect("the maintenance owner")
 			.is_finished()
+			|| !cluster.nodes[at]
+				.handles
+				.clock_probe
+				.as_ref()
+				.expect("the probe owner")
+				.is_finished()
 		{
 			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 		}
@@ -7933,6 +7963,8 @@ async fn a_ready_stop_wins_over_a_ready_wake_at_the_maintenance_owner() {
 		"a ready wake ran instead of the stop"
 	);
 	assert_eq!(wakes.maintenance.outstanding(), 1);
+	assert!(!wakes.probe.answered(probe_second));
+	assert_eq!(wakes.probe.outstanding(), 1);
 	for node in cluster.nodes.drain(..) {
 		let id = node.local_node.id;
 		tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown())

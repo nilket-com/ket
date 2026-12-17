@@ -193,16 +193,23 @@ async fn a_clean_close_captures_nothing_and_clears_the_step() {
 		word.selected().is_some(),
 		"premise: the task selected steps"
 	);
-	word.record_for_test();
+	let probe = node
+		.handles
+		.clock_probe_step
+		.clone()
+		.expect("the probe has its own word");
+	assert!(probe.selected().is_some());
+	probe.record_for_test();
 	let captures = node.handles.drain_captures_for_test();
 	tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown())
 		.await
 		.expect("a bounded close")
 		.expect("an orderly close");
 	assert!(captures.lock().unwrap().is_empty(), "no drain timed out");
+	assert_eq!(probe.selected(), None, "probe ended");
 	assert_eq!(word.selected(), None, "cleared when the task ended");
 	assert_eq!(
-		word.trace_for_test().last(),
+		probe.trace_for_test().last(),
 		Some(&MaintenanceStep::ProbeStop),
 		"the stop won at the head, then the probe was joined"
 	);
@@ -249,5 +256,54 @@ async fn a_reused_candidate_held_at_its_staged_readback_captures_the_stage() {
 	assert_eq!(work.snapshot(), held, "the reuse built and staged nothing");
 	for node in cluster.nodes {
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
+	}
+}
+
+/// A test pass holds the probe past the shared deadline. The captured word
+/// belongs to the probe and is cleared even on cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_clock_probe_timeout_names_the_probe_and_joins_its_owner() {
+	let time = crate::node::test_time::TestTime::new();
+	let mut cluster = Cluster::start_with(|_, cfg| {
+		cfg.test_time = Some(time.clone());
+		None
+	})
+	.await;
+	let _ = cluster.leader().await;
+	let id = NODES[2];
+	let wake = time.wakes(id);
+	let (entered, _held) = wake.probe.hold_after_next_pass();
+	wake.probe.request();
+	tokio::time::timeout(BOUND, entered.acquire())
+		.await
+		.unwrap()
+		.unwrap()
+		.forget();
+	let mut node = take_node(&mut cluster, id);
+	let owner = node.handles.clock_probe.as_ref().unwrap().abort_handle();
+	let step = node.handles.clock_probe_step.clone().unwrap();
+	let captures = node.handles.drain_captures_for_test();
+	node.handles
+		.set_lifecycle_drain_bound_for_test(std::time::Duration::from_secs(2));
+	let error = tokio::time::timeout(BOUND, node.shutdown())
+		.await
+		.unwrap()
+		.unwrap_err();
+	assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+	assert!(error.to_string().contains("clock probe"), "{error}");
+	assert!(owner.is_finished());
+	assert_eq!(step.selected(), None);
+	{
+		let captures = captures.lock().unwrap();
+		let [("clock probe", capture)] = captures.as_slice() else {
+			panic!("expected a clock probe timeout only: {captures:?}");
+		};
+		assert_eq!(selected(capture), MaintenanceStep::PassEnd);
+	}
+	for node in cluster.nodes {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
 	}
 }

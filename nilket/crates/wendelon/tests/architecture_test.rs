@@ -13467,6 +13467,50 @@ fn every_rehydrated_change_updates_the_local_file_ledger() {
 	assert!(!section.contains(".await") && !section.contains('?'));
 }
 
+/// ADR 0161. The clock probe has an independent owner and its own stop checks.
+/// The lifecycle permit census already checks the order of signal, drain and
+/// Raft shutdown. Pin the connection from that signal to this particular task.
+#[test]
+fn clock_probe_has_an_independent_stop_biased_owner() {
+	let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+	let node = fs::read_to_string(src.join("node.rs")).unwrap();
+	let owner = source_region(&node, "async fn run_clock_probe(", "\n}\n");
+	let mut rest = owner;
+	for token in [
+		"biased;",
+		"stop.wait_for(",
+		"ticker.tick()",
+		"pass_requested(&wake)",
+		"biased;",
+		"stop.wait_for(",
+		"proposals.clock_probe_step(",
+		"Step::ProbeStop",
+		"probe.stop().await",
+	] {
+		rest = rest
+			.split_once(token)
+			.unwrap_or_else(|| panic!("probe owner missing or out of order: {token}"))
+			.1;
+	}
+	assert_eq!(node.matches(".clock_probe_step(").count(), 1);
+	let register = source_region(
+		&node,
+		"let mut stop = data_server.decision_maintenance_stop();",
+		"scope.handles().set_decision_maintenance(",
+	);
+	assert!(register.contains("set_clock_probe("));
+	assert!(register.contains("tokio::spawn(run_clock_probe("));
+	assert!(register.contains("stop.clone()"));
+	let drain = source_region(&node, "async fn drain_lifecycle_services(", "\n\t}\n");
+	let probe = source_region(drain, "self.clock_probe.take()", "&observe_probe");
+	assert!(probe.contains("(drain_start, deadline)"));
+	let proposals = fs::read_to_string(src.join("network/decision_proposals.rs")).unwrap();
+	let send = source_region(&proposals, "probe.start(async move {", "\n\t\t});");
+	let (_, after_bias) = send.split_once("biased;").unwrap();
+	let (_, after_stop) = after_bias.split_once("stop.wait_for(").unwrap();
+	assert!(after_stop.contains("this.cut()"));
+}
+
 /// ADR 0707: decision maintenance proposes only through its stop-aware
 /// capability, its loop sees a ready stop before a ready tick, and the stop is
 /// never attached to the `DecisionProposals` shared with client RPCs. A

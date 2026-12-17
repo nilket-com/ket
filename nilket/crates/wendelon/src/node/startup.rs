@@ -737,6 +737,9 @@ pub(super) struct NodeHandlesBuilder {
 	pub(super) audit_chain_root_rollup: Option<JoinHandle<()>>,
 	pub(super) default_tenant_seeder: Option<JoinHandle<()>>,
 	pub(super) checkpoint_emitter: Option<JoinHandle<()>>,
+	/// ADR 0161: follower clock sampling, ParentDecisions only.
+	pub(super) clock_probe: Option<JoinHandle<()>>,
+	pub(super) clock_probe_step: Option<crate::network::decision_proposals::MaintenanceStepCell>,
 	/// ADR 0699 S3a: signer binding and the leader's floor, ParentDecisions only.
 	pub(super) decision_maintenance: Option<JoinHandle<()>>,
 	pub(super) decision_maintenance_step:
@@ -868,6 +871,17 @@ impl NodeHandlesBuilder {
 			self.duplicate = true;
 		}
 	}
+	pub(super) fn set_clock_probe(
+		&mut self,
+		value: JoinHandle<()>,
+		step: crate::network::decision_proposals::MaintenanceStepCell,
+	) {
+		self.clock_probe_step = Some(step);
+		if let Some(previous) = self.clock_probe.replace(value) {
+			self.extra.push(("clock probe", previous));
+			self.duplicate = true;
+		}
+	}
 	pub(super) fn set_decision_maintenance(
 		&mut self,
 		value: JoinHandle<()>,
@@ -944,6 +958,9 @@ impl NodeHandlesBuilder {
 			task.abort();
 		}
 		if let Some(task) = &self.checkpoint_emitter {
+			task.abort();
+		}
+		if let Some(task) = &self.clock_probe {
 			task.abort();
 		}
 		if let Some(task) = &self.decision_maintenance {
@@ -1155,6 +1172,8 @@ impl NodeHandlesBuilder {
 				.checkpoint_emitter
 				.take()
 				.expect("validated complete startup handle set"),
+			clock_probe: self.clock_probe.take(),
+			clock_probe_step: self.clock_probe_step.take(),
 			decision_maintenance: self.decision_maintenance.take(),
 			decision_maintenance_step: self.decision_maintenance_step.take(),
 			lifecycle_drain_bound: crate::node::LIFECYCLE_SERVICES_DRAIN,
@@ -1226,6 +1245,9 @@ impl NodeHandlesBuilder {
 		if let Some(task) = self.checkpoint_emitter.take() {
 			tasks.push(("checkpoint emitter", task));
 		}
+		if let Some(task) = self.clock_probe.take() {
+			tasks.push(("clock probe", task));
+		}
 		if let Some(task) = self.decision_maintenance.take() {
 			tasks.push(("decision maintenance", task));
 		}
@@ -1294,6 +1316,9 @@ impl NodeHandlesBuilder {
 		}
 		if let Some(task) = &self.checkpoint_emitter {
 			tasks.push(("checkpoint_emitter", task.abort_handle()));
+		}
+		if let Some(task) = &self.clock_probe {
+			tasks.push(("clock_probe", task.abort_handle()));
 		}
 		if let Some(task) = &self.decision_maintenance {
 			tasks.push(("decision_maintenance", task.abort_handle()));

@@ -1289,8 +1289,8 @@ impl NodeBootstrapConfig {
 /// as leader, the retry floor.
 const DECISION_MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 /// ADR 0699 S5a, ADR 0706: how long an orderly close waits, in all, for the
-/// lifecycle services (the decision maintenance loop and the LSM compaction
-/// service) to finish their current step. One deadline shared by both, drained
+/// lifecycle services (the clock probe, decision maintenance and LSM compaction)
+/// to finish their current step. One deadline shared by all, drained
 /// concurrently. Past it a service is aborted and joined, and an interrupted
 /// lifecycle permit then revokes the clean record, as it must.
 const LIFECYCLE_SERVICES_DRAIN: std::time::Duration = std::time::Duration::from_secs(15);
@@ -1320,6 +1320,9 @@ pub struct NodeHandles {
 	pub audit_chain_root_rollup: JoinHandle<()>,
 	pub default_tenant_seeder: JoinHandle<()>,
 	pub checkpoint_emitter: JoinHandle<()>,
+	/// ADR 0161: the probe shares the maintenance stop signal, never its schedule.
+	clock_probe: Option<JoinHandle<()>>,
+	clock_probe_step: Option<crate::network::decision_proposals::MaintenanceStepCell>,
 	/// ADR 0699 S3a: ParentDecisions only. `None` once an orderly close
 	/// drained it.
 	pub decision_maintenance: Option<JoinHandle<()>>,
@@ -1419,13 +1422,16 @@ impl NodeHandles {
 		self.audit_chain_root_rollup.abort();
 		self.default_tenant_seeder.abort();
 		self.checkpoint_emitter.abort();
+		if let Some(handle) = &self.clock_probe {
+			handle.abort();
+		}
 		if let Some(handle) = &self.decision_maintenance {
 			handle.abort();
 		}
 	}
 
 	/// ADR 0699 S5a, ADR 0706: waits for the lifecycle services, whose stops
-	/// were both signalled, to stop after their current step: concurrently,
+	/// were all signalled, to stop after their current step: concurrently,
 	/// under one shared deadline. Each handle is consumed here, so
 	/// [`NodeHandles::shutdown`] never awaits it again. Past the deadline a
 	/// service is aborted and joined before this returns: an interrupted
@@ -1434,7 +1440,7 @@ impl NodeHandles {
 	///
 	/// DC-292 (Codex 01a206ae): a service that misses the deadline is observed in its timeout
 	/// branch, before its abort is requested, without waiting (`DrainCapture`); each capture is
-	/// published only after both drains are joined, so publishing never delays the other
+	/// published only after all drains are joined, so publishing never delays the other
 	/// service's timeout or abort. `slab` gives the LSM service's capture its certified tier
 	/// observer.
 	async fn drain_lifecycle_services(
@@ -1455,16 +1461,18 @@ impl NodeHandles {
 			};
 			(Some((call, since)), tier, MaintenanceDetail::NotApplicable)
 		};
-		let step_word = self.decision_maintenance_step.clone();
-		let observe_decisions = || {
-			// DC-296: one load of the task's step word, never a wait.
-			let maintenance = match step_word.as_ref().and_then(|word| word.selected()) {
-				Some((step, since)) => MaintenanceDetail::Selected(step, since),
-				None => MaintenanceDetail::NoneSelected,
+		let observe_step =
+			|step_word: &Option<crate::network::decision_proposals::MaintenanceStepCell>| {
+				// DC-296: one load of the task's step word, never a wait.
+				let maintenance = match step_word.as_ref().and_then(|word| word.selected()) {
+					Some((step, since)) => MaintenanceDetail::Selected(step, since),
+					None => MaintenanceDetail::NoneSelected,
+				};
+				(None, TierDetail::NotApplicable, maintenance)
 			};
-			(None, TierDetail::NotApplicable, maintenance)
-		};
-		let ((lsm, lsm_capture), (decisions, decisions_capture)) = tokio::join!(
+		let observe_decisions = || observe_step(&self.decision_maintenance_step);
+		let observe_probe = || observe_step(&self.clock_probe_step);
+		let ((lsm, lsm_capture), (decisions, decisions_capture), (probe, probe_capture)) = tokio::join!(
 			drain_lifecycle_service(
 				self.lsm_compaction.take(),
 				(drain_start, deadline),
@@ -1477,10 +1485,17 @@ impl NodeHandles {
 				"decision maintenance",
 				&observe_decisions,
 			),
+			drain_lifecycle_service(
+				self.clock_probe.take(),
+				(drain_start, deadline),
+				"clock probe",
+				&observe_probe,
+			),
 		);
 		for (service, capture) in [
 			("LSM compaction", lsm_capture),
 			("decision maintenance", decisions_capture),
+			("clock probe", probe_capture),
 		] {
 			if let Some(capture) = capture {
 				crate::metrics::global().set_lifecycle_drain_timeout(service, capture.fields());
@@ -1488,7 +1503,7 @@ impl NodeHandles {
 				self.drain_captures.lock().unwrap().push((service, capture));
 			}
 		}
-		lsm.and(decisions)
+		lsm.and(decisions).and(probe)
 	}
 
 	/// Test-only: this node's close progress, to be taken before the close.
@@ -1579,6 +1594,9 @@ impl NodeHandles {
 		join_all_way!(self.audit_chain_root_rollup, "audit chain root rollup");
 		join_all_way!(self.default_tenant_seeder, "default tenant seeder");
 		join_all_way!(self.checkpoint_emitter, "checkpoint emitter");
+		if let Some(handle) = self.clock_probe {
+			join_all_way!(handle, "clock probe");
+		}
 		if let Some(handle) = self.decision_maintenance {
 			join_all_way!(handle, "decision maintenance");
 		}
@@ -2064,18 +2082,22 @@ pub(crate) type PassWakeHandle = Option<Arc<test_time::PassWake>>;
 pub(crate) type PassWakeHandle = ();
 
 #[cfg(test)]
-fn node_wakes(cfg: &NodeBootstrapConfig) -> (PassWakeHandle, PassWakeHandle) {
+fn node_wakes(cfg: &NodeBootstrapConfig) -> (PassWakeHandle, PassWakeHandle, PassWakeHandle) {
 	match &cfg.test_time {
 		Some(time) => {
 			let wakes = time.wakes(cfg.node_id);
-			(Some(wakes.maintenance.clone()), Some(wakes.leases.clone()))
+			(
+				Some(wakes.probe.clone()),
+				Some(wakes.maintenance.clone()),
+				Some(wakes.leases.clone()),
+			)
 		}
-		None => (None, None),
+		None => (None, None, None),
 	}
 }
 #[cfg(not(test))]
-fn node_wakes(_: &NodeBootstrapConfig) -> (PassWakeHandle, PassWakeHandle) {
-	((), ())
+fn node_wakes(_: &NodeBootstrapConfig) -> (PassWakeHandle, PassWakeHandle, PassWakeHandle) {
+	((), (), ())
 }
 
 /// Resolves when a pass is requested; never, in a production build.
@@ -2120,6 +2142,45 @@ async fn pass_after(wake: &PassWakeHandle) {
 }
 #[cfg(not(test))]
 async fn pass_after(_: &PassWakeHandle) {}
+
+/// ADR 0161. A long certification pass cannot delay the next follower CUT.
+/// The owner joins its one in-flight probe on stop. Forced cancellation also
+/// cancels the CUT through ClockProbe's drop guard.
+async fn run_clock_probe(
+	proposals: Arc<crate::network::decision_proposals::DecisionProposals>,
+	mut stop: tokio::sync::watch::Receiver<bool>,
+	step: crate::network::decision_proposals::MaintenanceStepCell,
+	wake: PassWakeHandle,
+) {
+	use crate::network::decision_proposals::{ClockProbe, MaintenanceStep as Step};
+	let _clear = step.clear_on_exit();
+	let mut probe = ClockProbe::default();
+	let mut ticker = tokio::time::interval(DECISION_MAINTENANCE_INTERVAL);
+	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	loop {
+		step.select(Step::Head);
+		tokio::select! {
+			biased;
+			_ = stop.wait_for(|stopping| *stopping) => break,
+			_ = ticker.tick() => {},
+			_ = pass_requested(&wake) => {},
+		}
+		step.select(Step::ClockProbe);
+		let begun = pass_begin(&wake);
+		// Leader lookup can wait on applied state. Stop also wins there.
+		let signal = stop.clone();
+		tokio::select! {
+			biased;
+			_ = stop.wait_for(|stopping| *stopping) => break,
+			_ = proposals.clock_probe_step(&mut probe, signal) => {},
+		}
+		step.select(Step::PassEnd);
+		pass_finish(&wake, begun);
+		pass_after(&wake).await;
+	}
+	step.select(Step::ProbeStop);
+	probe.stop().await;
+}
 
 // ============================================================
 //  BOOTSTRAP
@@ -3078,7 +3139,7 @@ impl WendelonNode {
 		//    internal server, the drift monitor, and the eviction
 		//    watchdog.
 		let clock: Arc<dyn PhysicalClock> = node_clock(&cfg);
-		let (maintenance_wake, lease_wake) = node_wakes(&cfg);
+		let (probe_wake, maintenance_wake, lease_wake) = node_wakes(&cfg);
 		let hlc = Arc::new(HybridLogicalClockDriver::new(local_node, clock.clone()));
 		let tracker = Arc::new(NodeTracker::new(local_node, clock.clone()));
 		let audit_materialization = Arc::new(AuditMaterializationTracker::new());
@@ -3418,6 +3479,16 @@ impl WendelonNode {
 			}
 			let decision_lease_ttl = cfg.data_ring_lease_ttl;
 			let mut stop = data_server.decision_maintenance_stop();
+			let probe_step = crate::network::decision_proposals::MaintenanceStepCell::default();
+			scope.handles().set_clock_probe(
+				tokio::spawn(run_clock_probe(
+					proposals.clone(),
+					stop.clone(),
+					probe_step.clone(),
+					probe_wake,
+				)),
+				probe_step,
+			);
 			// DC-296 (Codex 01a20716): the task's selected step; the node keeps the read side
 			// for the drain's timeout branch.
 			let step_word = crate::network::decision_proposals::MaintenanceStepCell::default();
@@ -3429,9 +3500,6 @@ impl WendelonNode {
 					let _clear = task_step_word.clear_on_exit();
 					let mut ticker = tokio::time::interval(DECISION_MAINTENANCE_INTERVAL);
 					ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-					// ADR 0700: owned here; stopped with the loop, cancelled if
-					// the loop is aborted.
-					let mut probe = crate::network::decision_proposals::ClockProbe::default();
 					// ADR 0707: this loop's own proposals wait for their answer
 					// only until the node stops; once the stop is set no later
 					// step of the admitted tick submits one, and the tick's
@@ -3455,15 +3523,9 @@ impl WendelonNode {
 							_ = pass_requested(&maintenance_wake) => false,
 						};
 						if stopping {
-							maintenance.select(Step::ProbeStop);
-							probe.stop().await;
 							return;
 						}
-						maintenance.select(Step::ClockProbe);
 						let begun = pass_begin(&maintenance_wake);
-						// ADR 0700: keep this follower's clock sample fresh at
-						// the leader, whatever its readiness or the gate says.
-						proposals.clock_probe_step(&mut probe).await;
 						maintenance.select(Step::Signer);
 						let _ = maintenance.ensure_signer_once(incarnation).await;
 						// Wendelon ADR 0121 D1: bind the window before any write.
@@ -4159,8 +4221,8 @@ impl WendelonNode {
 		// ADR 0699 S5a, ADR 0706: the lifecycle services (decision maintenance
 		// and LSM compaction, whose certified steps hold lifecycle permits) stop
 		// between steps, while Raft, the committer and the transports still
-		// run, so an orderly close never interrupts a permit. Both are signalled
-		// before either is awaited, then drained under one shared deadline.
+		// run, so an orderly close never interrupts a permit. They and the clock probe are signalled
+		// before any is awaited, then drained under one shared deadline.
 		self.data_server.stop_decision_maintenance();
 		handles.lsm_compaction_control.stop();
 		let mut first_error = handles
