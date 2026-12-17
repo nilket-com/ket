@@ -9,6 +9,7 @@
 //! conflicting versions stay protected as everywhere else. Tiered slabs are
 //! never touched here.
 
+use super::certified_lsm::{LookupSteps, evidence_kinds_counted};
 use super::compaction::CounterRewritePlan;
 use super::secondary_index_segments::MaintenanceClaims;
 use super::*;
@@ -103,6 +104,45 @@ impl ContentEvidence {
 	}
 }
 
+/// Per candidate, in order: whether it is reclaimed ([`ReclamationPlan::decide`] has the rule),
+/// and whether it is reclaimed for aged debt (wendelon ADR 0122 D4, attribution).
+///
+/// ADR 0163: the evidence is matched once per version ([`evidence_kinds_counted`]), not once per
+/// candidate against all of it. A step per candidate, and the matching's own.
+pub(super) fn reclaimed_candidates(
+	candidates: &[CleanupCandidate],
+	facts: &CoherentFacts,
+	evidence: &[ContentEvidence],
+	steps: &mut LookupSteps,
+) -> (Vec<bool>, Vec<bool>) {
+	let matched = evidence_kinds_counted(facts, evidence, steps);
+	candidates
+		.iter()
+		.map(|candidate| {
+			steps.step();
+			let Ok(at) = facts.candidates().binary_search(&candidate.version) else {
+				return (false, false);
+			};
+			let fact = facts.get(at);
+			let Some((key, debt)) = &fact.debt else {
+				return (false, false);
+			};
+			if fact.ambiguous
+				|| candidate
+					.frame_table
+					.is_some_and(|table| table != key.table)
+			{
+				return (false, false);
+			}
+			let protected_by_base = fact.base.as_ref().is_some_and(|base| base.hlc == key.hlc);
+			let (row, tombstone) = matched[at];
+			let matched = if candidate.tombstone { tombstone } else { row };
+			let reclaimed = !fact.owned && !protected_by_base && matched;
+			(reclaimed, reclaimed && debt.aged)
+		})
+		.unzip()
+}
+
 /// Which records of one claimed slab are reclaimed. Only
 /// [`ReclamationPlan::decide`] constructs it, from the job's own candidates,
 /// facts read for exactly those versions in one index transaction, and
@@ -134,49 +174,12 @@ impl ReclamationPlan {
 				"the facts were not read for this job's versions",
 			));
 		}
-		let reclaim = job
-			.candidates
-			.iter()
-			.map(|candidate| {
-				let Ok(at) = facts.candidates().binary_search(&candidate.version) else {
-					return false;
-				};
-				let fact = facts.get(at);
-				let Some((key, debt)) = &fact.debt else {
-					return false;
-				};
-				let key = *key;
-				if fact.ambiguous
-					|| candidate
-						.frame_table
-						.is_some_and(|table| table != key.table)
-				{
-					return false;
-				}
-				let protected_by_base = fact.base.as_ref().is_some_and(|base| base.hlc == key.hlc);
-				let matched = evidence.iter().any(|evidence| {
-					evidence.key == key
-						&& evidence.debt == *debt
-						&& evidence.tombstone == candidate.tombstone
-				});
-				!fact.owned && !protected_by_base && matched
-			})
-			.collect::<Vec<bool>>();
-		// Wendelon ADR 0122 D4: which reclaimed records carry aged debt (attribution).
-		let aged = job
-			.candidates
-			.iter()
-			.zip(&reclaim)
-			.map(|(candidate, reclaimed)| {
-				*reclaimed
-					&& facts
-						.candidates()
-						.binary_search(&candidate.version)
-						.ok()
-						.and_then(|at| facts.get(at).debt.as_ref().map(|(_, debt)| debt.aged))
-						.unwrap_or(false)
-			})
-			.collect();
+		let (reclaim, aged) = reclaimed_candidates(
+			&job.candidates,
+			facts,
+			evidence,
+			&mut LookupSteps::default(),
+		);
 		Ok(Self {
 			slab_id: job.slab_id,
 			active_gid: facts.active_gid(),

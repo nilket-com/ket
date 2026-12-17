@@ -472,24 +472,29 @@ pub(super) fn evidence_kinds(
 	evidence_kinds_counted(facts, evidence, &mut LookupSteps::default())
 }
 
-/// Lookup steps of [`evidence_kinds`]: key comparisons while ordering and searching, and
-/// evidence entries examined. Counted only in test builds (Codex 01a20632): in production the
-/// counter has no field and counting is a no-op.
+/// Lookup steps. Of [`evidence_kinds`]: key comparisons while ordering and searching, and
+/// evidence entries examined; the other rewrite checks say what they count. Counted only in test
+/// builds (Codex 01a20632): in production the counter has no field and counting is a no-op.
 #[derive(Default)]
-struct LookupSteps(#[cfg(test)] u64);
+pub(super) struct LookupSteps(#[cfg(test)] u64);
 
 impl LookupSteps {
 	#[inline(always)]
-	fn step(&mut self) {
+	pub(super) fn step(&mut self) {
 		#[cfg(test)]
 		{
 			self.0 += 1;
 		}
 	}
+
+	#[cfg(test)]
+	pub(super) fn taken(&self) -> u64 {
+		self.0
+	}
 }
 
 /// The one implementation of [`evidence_kinds`], counting its steps into `steps`.
-fn evidence_kinds_counted(
+pub(super) fn evidence_kinds_counted(
 	facts: &CoherentFacts,
 	evidence: &[ContentEvidence],
 	steps: &mut LookupSteps,

@@ -1,3 +1,4 @@
+use super::certified_lsm::LookupSteps;
 use super::local_file_ledger::ReleaseOrigin;
 use super::retention_reclaim::{SealedSlabScan, TombstoneSlabScanOutcome};
 use super::secondary_index_segments::MaintenanceClaims;
@@ -67,6 +68,44 @@ pub(super) struct RelocatedRecord {
 	pub(super) routing_locality: Locality,
 	pub(super) old_location: RecordLocation,
 	pub(super) new_location: RecordLocation,
+}
+
+/// Whether a rewrite's relocations can be the survivors its records declare: as many as the
+/// records it keeps, and none from the location of a record it reclaims.
+///
+/// ADR 0163: one walk over the records and one lookup per relocation. Comparing every relocation
+/// with every record took 80 s for a slab of 200,000 rows, on one thread that no abort ends,
+/// under the publication gate.
+pub(super) fn relocations_match_survivors(
+	records: &[CompactionRecord],
+	relocations: &[RelocatedRecord],
+) -> bool {
+	relocations_match_survivors_counted(records, relocations, &mut LookupSteps::default())
+}
+
+/// The one implementation of [`relocations_match_survivors`]: a step per record visited and per
+/// relocation looked up.
+pub(super) fn relocations_match_survivors_counted(
+	records: &[CompactionRecord],
+	relocations: &[RelocatedRecord],
+	steps: &mut LookupSteps,
+) -> bool {
+	let mut kept = 0_usize;
+	let mut reclaimed = HashSet::new();
+	for record in records {
+		steps.step();
+		if record.reclaim {
+			reclaimed.insert(record.old_location);
+		} else {
+			kept += 1;
+		}
+	}
+	relocations.len() == kept
+		&& (reclaimed.is_empty()
+			|| relocations.iter().all(|relocation| {
+				steps.step();
+				!reclaimed.contains(&relocation.old_location)
+			}))
 }
 
 type CounterVersionIdentity = (TenantId, Identity, u64, u32, u32, u32);
@@ -1645,13 +1684,7 @@ impl SlabManager {
 		#[cfg(test)]
 		self.pause_maintenance_in_intent_scope_for_test().await;
 		self.bump_slab_publication_revision(old_slab_id)?;
-		let survivor_count = records.iter().filter(|record| !record.reclaim).count();
-		if relocations.len() != survivor_count
-			|| relocations.iter().any(|relocation| {
-				records
-					.iter()
-					.any(|record| record.reclaim && record.old_location == relocation.old_location)
-			}) {
+		if !relocations_match_survivors(records, relocations) {
 			return Err(Error::new(
 				ErrorKind::InvalidData,
 				"maintenance rewrite relocation set does not equal the declared survivor set",

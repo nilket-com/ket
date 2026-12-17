@@ -21796,7 +21796,18 @@ fn cleanup_config(
 	}
 }
 
+/// The key of the `n`th further row of [`cleanup_fixture_with_rows`].
+fn unlisted_row(n: u64) -> Identity {
+	id((1 << 40) + n)
+}
+
 async fn cleanup_fixture(tag: &str) -> (CleanupFixture, Arc<SlabManager>) {
+	cleanup_fixture_with_rows(tag, 0).await
+}
+
+/// [`cleanup_fixture`] with `unlisted` more rows in the slab, in frames of 1,024, that no debt
+/// names: every one of them survives the cleanup.
+async fn cleanup_fixture_with_rows(tag: &str, unlisted: u64) -> (CleanupFixture, Arc<SlabManager>) {
 	use crate::storage::index::certified_base::{
 		Activation, BaseEntry, StagedCandidate, chunk_sums,
 	};
@@ -21804,9 +21815,12 @@ async fn cleanup_fixture(tag: &str) -> (CleanupFixture, Arc<SlabManager>) {
 	let dir = fresh_dir(tag);
 	let io = spawn_io_thread(64).unwrap();
 	let crypto = test_crypto();
-	let mgr = SlabManager::initialize_new_store(cleanup_config(&dir, &io, &crypto))
-		.await
-		.unwrap();
+	let mut config = cleanup_config(&dir, &io, &crypto);
+	if unlisted > 0 {
+		// One slab holds them all.
+		config.max_slab_bytes = 1 << 30;
+	}
+	let mgr = SlabManager::initialize_new_store(config).await.unwrap();
 	mgr.contain_version_reclamation();
 	let index = mgr.persistent_index().expect("a persistent index");
 	// obsolete, winner (same key), owned, unlisted, mismatched
@@ -21854,6 +21868,18 @@ async fn cleanup_fixture(tag: &str) -> (CleanupFixture, Arc<SlabManager>) {
 			CLEANUP_TABLE,
 			&[(key, Locality::new(at), hlc(at), value, false)],
 		);
+		let entries = storage_multirow_index_entries_from_frame(&frame)
+			.unwrap()
+			.expect("entries");
+		mgr.append_durable_multirow_with_locality(tenant(), &frame, &entries)
+			.await
+			.unwrap();
+	}
+	for first in (0..unlisted).step_by(1024) {
+		let rows: Vec<_> = (first..unlisted.min(first + 1024))
+			.map(|n| (unlisted_row(n), Locality::new(n), hlc(12), n, false))
+			.collect();
+		let frame = encode_test_append_only_storage_frame(CLEANUP_TABLE, &rows);
 		let entries = storage_multirow_index_entries_from_frame(&frame)
 			.unwrap()
 			.expect("entries");
@@ -73818,6 +73844,9 @@ fn indexed_evidence_membership_equals_the_existential_rule() {
 
 #[path = "verifier_frames/tests.rs"]
 mod verifier_frames_tests;
+
+#[path = "survivor_check/tests.rs"]
+mod survivor_check_tests;
 
 /// The consuming match over a large rewrite's member counts (21,868 distinct input members, 4,375
 /// of them kept) allocates per member the outputs name, not per input member: this thread's
