@@ -202,6 +202,97 @@ fn record_copies(
 	Ok(copies)
 }
 
+fn read_intent(
+	tx: &redb::ReadTransaction,
+	rsv: u64,
+	ordinal: u16,
+) -> std::io::Result<Option<ParentIntent>> {
+	let intents = match tx.open_table(PARENT_INTENTS_TABLE) {
+		Ok(table) => table,
+		Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+		Err(error) => return Err(redb_to_io(error)),
+	};
+	intents
+		.get(intent_key(rsv, ordinal).as_slice())
+		.map_err(redb_to_io)?
+		.map(|value| decode_intent(value.value()))
+		.transpose()
+}
+
+/// ADR 0164. Only a missing or incomplete intent is a repair candidate.
+pub(crate) enum ManifestProof {
+	Missing,
+	Disagrees,
+	NotOwned,
+	Ready(Vec<OwnedVersion>),
+}
+
+// ADR 0164. One isolated database per test. No lock or timeout on a production read.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ProofProbe {
+	reads: std::sync::atomic::AtomicUsize,
+	pause: std::sync::Mutex<Option<IntentPause>>,
+}
+
+#[cfg(test)]
+struct IntentPause {
+	reached: tokio::sync::oneshot::Sender<()>,
+	release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl ProofProbe {
+	fn read(&self) {
+		self.reads
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+	fn decoded(&self) {
+		let pause = self.pause.lock().unwrap().take();
+		if let Some(pause) = pause {
+			// Only on the blocking worker. Dropping the sender also releases it.
+			let _ = pause.reached.send(());
+			let result = pause
+				.release
+				.recv_timeout(std::time::Duration::from_secs(15));
+			assert_ne!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+		}
+	}
+}
+
+#[cfg(test)]
+impl PersistentLocalIndex {
+	pub(crate) fn proof_counts(&self) -> (usize, usize) {
+		use std::sync::atomic::Ordering::Relaxed;
+		(
+			self.db.dispatches.load(Relaxed),
+			self.proof_probe.reads.load(Relaxed),
+		)
+	}
+	pub(crate) fn pause_intent_read(
+		&self,
+	) -> (
+		tokio::sync::oneshot::Receiver<()>,
+		std::sync::mpsc::Sender<()>,
+	) {
+		let (signal, reached) = tokio::sync::oneshot::channel();
+		let (release, wait) = std::sync::mpsc::channel();
+		let pause = IntentPause {
+			reached: signal,
+			release: wait,
+		};
+		assert!(
+			self.proof_probe
+				.pause
+				.lock()
+				.unwrap()
+				.replace(pause)
+				.is_none()
+		);
+		(reached, release)
+	}
+}
+
 impl PersistentLocalIndex {
 	/// Records the intent and its owner entries in one transaction, or returns
 	/// the existing intent's state if an identical one is already recorded.
@@ -311,25 +402,66 @@ impl PersistentLocalIndex {
 			.await
 	}
 
+	/// Check the recorded child before its owners, all at the same snapshot.
+	/// Activation can retire both tables' entries while this proof is in flight.
+	pub(crate) async fn prove_parent_manifest(
+		&self,
+		rsv: u64,
+		ordinal: u16,
+		agrees: impl FnOnce(&ParentIntent) -> bool + Send + 'static,
+	) -> std::io::Result<ManifestProof> {
+		#[cfg(test)]
+		let probe = self.proof_probe.clone();
+		self.db
+			.run(move |db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				#[cfg(test)]
+				probe.read();
+				let Some(intent) = read_intent(&tx, rsv, ordinal)? else {
+					return Ok(ManifestProof::Missing);
+				};
+				if intent.state != ParentIntentState::Complete {
+					return Ok(ManifestProof::Missing);
+				}
+				#[cfg(test)]
+				probe.decoded();
+				if !agrees(&intent) {
+					return Ok(ManifestProof::Disagrees);
+				}
+				let owners = match tx.open_table(PARENT_ROW_OWNERS_TABLE) {
+					Ok(table) => table,
+					Err(redb::TableError::TableDoesNotExist(_)) => {
+						return Ok(ManifestProof::NotOwned);
+					}
+					Err(error) => return Err(redb_to_io(error)),
+				};
+				let expected = owner_value(rsv, ordinal);
+				for version in &intent.manifest {
+					let key = owner_key(intent.tenant, version);
+					let owner = owners.get(key.as_slice()).map_err(redb_to_io)?;
+					if owner.is_none_or(|value| value.value() != expected.as_slice()) {
+						return Ok(ManifestProof::NotOwned);
+					}
+				}
+				Ok(ManifestProof::Ready(intent.manifest))
+			})
+			.await
+	}
+
 	/// The intent at `(rsv, ordinal)`, if any.
 	pub(crate) async fn parent_intent(
 		&self,
 		rsv: u64,
 		ordinal: u16,
 	) -> std::io::Result<Option<ParentIntent>> {
+		#[cfg(test)]
+		let probe = self.proof_probe.clone();
 		self.db
 			.run(move |db| {
 				let tx = db.begin_read().map_err(redb_to_io)?;
-				let intents = match tx.open_table(PARENT_INTENTS_TABLE) {
-					Ok(table) => table,
-					Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-					Err(error) => return Err(redb_to_io(error)),
-				};
-				intents
-					.get(intent_key(rsv, ordinal).as_slice())
-					.map_err(redb_to_io)?
-					.map(|value| decode_intent(value.value()))
-					.transpose()
+				#[cfg(test)]
+				probe.read();
+				read_intent(&tx, rsv, ordinal)
 			})
 			.await
 	}
@@ -451,9 +583,13 @@ impl PersistentLocalIndex {
 		tenant: TenantId,
 		version: OwnedVersion,
 	) -> std::io::Result<Option<(u64, u16)>> {
+		#[cfg(test)]
+		let probe = self.proof_probe.clone();
 		self.db
 			.run(move |db| {
 				let tx = db.begin_read().map_err(redb_to_io)?;
+				#[cfg(test)]
+				probe.read();
 				let owners = match tx.open_table(PARENT_ROW_OWNERS_TABLE) {
 					Ok(table) => table,
 					Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),

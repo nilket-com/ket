@@ -14,6 +14,8 @@ use redb::Database;
 use crate::storage::ownership::{DataDirectoryOwner, StorageWorker, closed_error};
 
 pub(crate) struct OwnedRedb {
+	#[cfg(test)]
+	pub(crate) dispatches: std::sync::atomic::AtomicUsize,
 	db: Arc<Mutex<Option<Arc<Database>>>>,
 	owner: OnceLock<DataDirectoryOwner>,
 	/// The closer registered with the owner, kept so this store can be closed
@@ -47,6 +49,8 @@ impl OwnedRedb {
 	pub(crate) fn new(db: Database, label: &'static str) -> Self {
 		Self {
 			db: Arc::new(Mutex::new(Some(Arc::new(db)))),
+			#[cfg(test)]
+			dispatches: Default::default(),
 			owner: OnceLock::new(),
 			closer: OnceLock::new(),
 			label,
@@ -122,6 +126,9 @@ impl OwnedRedb {
 		F: FnOnce(&Database) -> std::io::Result<T> + Send + 'static,
 	{
 		let (db, permit) = self.access()?;
+		#[cfg(test)]
+		self.dispatches
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let observation = crate::storage::finality_observation::current_work();
 		tokio::task::spawn_blocking(move || {
 			let _observation = observation;

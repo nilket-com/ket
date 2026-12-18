@@ -18623,6 +18623,9 @@ async fn adr629_p2b_raw_and_table_followers_keep_the_actual_pending_commit_after
 #[path = "tests/table_query_capture/tests.rs"]
 pub(crate) mod table_query_capture;
 
+#[path = "tests/owner_snapshot/tests.rs"]
+mod owner_snapshot;
+
 #[path = "tests/tenant_cache/tests.rs"]
 mod tenant_cache;
 

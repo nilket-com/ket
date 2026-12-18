@@ -859,6 +859,8 @@ impl std::fmt::Debug for RetainedCharge {
 }
 
 pub(crate) struct PersistentLocalIndex {
+	#[cfg(test)]
+	proof_probe: std::sync::Arc<parent_intents::ProofProbe>,
 	db: crate::storage::owned_redb::OwnedRedb,
 	write_lock: Mutex<()>,
 	/// Sequences a live workflow holds (`op_state::OpOwnership`).
@@ -1588,6 +1590,8 @@ impl PersistentLocalIndex {
 			open_nonce: rand::random::<u64>(),
 			#[cfg(test)]
 			op_after_commit_hold: std::sync::Mutex::new(None),
+			#[cfg(test)]
+			proof_probe: Default::default(),
 			#[cfg(test)]
 			op_txn_cut: std::sync::Mutex::new(None),
 			#[cfg(test)]

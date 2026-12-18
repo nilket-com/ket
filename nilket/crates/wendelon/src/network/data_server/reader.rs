@@ -27,7 +27,7 @@ use super::*;
 use crate::consensus::decision_mode::DecisionMode;
 use crate::consensus::decisions::{ParentNamespace, ParentStatus, Signer};
 use crate::network::decision_proposals::CutResponse;
-use crate::storage::index::parent_intents::{OwnedVersion, ParentIntentState};
+use crate::storage::index::parent_intents::{ManifestProof, OwnedVersion};
 use crate::storage::manager::QueryTails;
 // Codex 01a23abe: the TABLE_QUERY capture lives in test source; this is its crate path.
 #[cfg(test)]
@@ -989,48 +989,34 @@ pub(super) async fn local_child_in(
 	tenant: TenantId,
 	child: &AcceptedChild,
 ) -> Result<LocalChild, ReadRefusal> {
-	let storage = |error: std::io::Error| ReadRefusal::Transient(error.to_string());
-	let Some(intent) = index
-		.parent_intent(child.rsv, child.ordinal)
+	let recorded = child.clone();
+	let proof = index
+		.prove_parent_manifest(child.rsv, child.ordinal, move |intent| {
+			let manifest = &intent.manifest;
+			intent.tenant == tenant
+				&& intent.claim_digest == recorded.claim_digest
+				&& intent.content == recorded.content
+				&& manifest.len() == recorded.rows as usize
+				&& manifest.windows(2).all(|pair| pair[0] < pair[1])
+				&& super::child_writes::manifest_content(manifest) == recorded.content
+				&& manifest
+					.iter()
+					.all(|version| version.table == table && version.hlc == recorded.commit_hlc)
+		})
 		.await
-		.map_err(storage)?
-	else {
-		return Ok(LocalChild::Missing);
-	};
-	if intent.state != ParentIntentState::Complete {
-		return Ok(LocalChild::Missing);
-	}
-	let manifest = &intent.manifest;
-	let canonical = manifest.windows(2).all(|pair| pair[0] < pair[1]);
-	if intent.tenant != tenant
-		|| intent.claim_digest != child.claim_digest
-		|| intent.content != child.content
-		|| manifest.len() != child.rows as usize
-		|| !canonical
-		|| super::child_writes::manifest_content(manifest) != child.content
-		|| manifest
-			.iter()
-			.any(|version| version.table != table || version.hlc != child.commit_hlc)
-	{
-		return Err(ReadRefusal::Final(format!(
+		.map_err(|error| ReadRefusal::Transient(error.to_string()))?;
+	match proof {
+		ManifestProof::Missing => Ok(LocalChild::Missing),
+		ManifestProof::Disagrees => Err(ReadRefusal::Final(format!(
 			"the complete intent of ({}, {}) disagrees with its recorded child",
 			child.rsv, child.ordinal
-		)));
+		))),
+		ManifestProof::NotOwned => Err(ReadRefusal::Final(format!(
+			"a version of ({}, {}) is not owned by it",
+			child.rsv, child.ordinal
+		))),
+		ManifestProof::Ready(manifest) => Ok(LocalChild::Ready(manifest)),
 	}
-	for version in manifest {
-		if index
-			.version_owner(tenant, *version)
-			.await
-			.map_err(storage)?
-			!= Some((child.rsv, child.ordinal))
-		{
-			return Err(ReadRefusal::Final(format!(
-				"a version of ({}, {}) is not owned by it",
-				child.rsv, child.ordinal
-			)));
-		}
-	}
-	Ok(LocalChild::Ready(intent.manifest))
 }
 
 impl WendelonDataServer {

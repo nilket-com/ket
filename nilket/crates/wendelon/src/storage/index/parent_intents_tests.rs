@@ -298,3 +298,46 @@ async fn a_store_that_never_wrote_an_intent_has_no_intent_tables() {
 		"{names:?}"
 	);
 }
+
+// ADR 0164. Deliberately inconsistent records in an isolated test store only.
+impl PersistentLocalIndex {
+	pub(crate) fn replace_intent_for_test(&self, intent: &ParentIntent) {
+		let db = self.hold_database_for_test();
+		let tx = db.begin_write().unwrap();
+		tx.open_table(PARENT_INTENTS_TABLE)
+			.unwrap()
+			.insert(
+				intent_key(intent.rsv, intent.ordinal).as_slice(),
+				encode_intent(intent).unwrap().as_slice(),
+			)
+			.unwrap();
+		tx.commit().unwrap();
+	}
+
+	pub(crate) fn raw_owner_for_test(
+		&self,
+		tenant: TenantId,
+		version: &OwnedVersion,
+		value: Option<&[u8]>,
+	) {
+		let db = self.hold_database_for_test();
+		let tx = db.begin_write().unwrap();
+		{
+			let mut owners = tx.open_table(PARENT_ROW_OWNERS_TABLE).unwrap();
+			let key = owner_key(tenant, version);
+			if let Some(bytes) = value {
+				owners.insert(key.as_slice(), bytes).unwrap();
+			} else {
+				assert!(owners.remove(key.as_slice()).unwrap().is_some());
+			}
+		}
+		tx.commit().unwrap();
+	}
+
+	pub(crate) fn remove_owners_table_for_test(&self) {
+		let db = self.hold_database_for_test();
+		let tx = db.begin_write().unwrap();
+		assert!(tx.delete_table(PARENT_ROW_OWNERS_TABLE).unwrap());
+		tx.commit().unwrap();
+	}
+}
