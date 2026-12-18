@@ -1493,69 +1493,167 @@ pub(crate) async fn verify_owned_rows_waiting(
 	generations: &SchemaGenerations,
 	wait: RetirementWait,
 ) -> Result<(), ChildRefusal> {
-	let unverified = |detail: String| ChildRefusal::Unverified(detail);
-	// Wendelon ADR 0128: decoded frames kept for this call only, while the node's allowance
-	// holds them; released when the call returns on any path. Every copy is still resolved,
-	// pinned, verified and digested; a frame that cannot be kept is read as before.
+	let entries = intent.manifest.len().min(VERIFIER_RUN_ENTRIES);
+	#[cfg(test)]
+	let entries = verify_pause::run_entries(slab, entries);
+	verify_in_runs(slab, index, intent, generations, wait, entries).await
+}
+
+const VERIFIER_RUN_ENTRIES: usize = 65_536;
+type VerifierEntry = (RecordLocation, usize);
+
+fn read_refusal(error: std::io::Error) -> ChildRefusal {
+	ChildRefusal::Unverified(error.to_string())
+}
+
+fn check_copies(
+	generations: &SchemaGenerations,
+	version: &OwnedVersion,
+	rows: &[RecordBatch],
+) -> Result<(), ChildRefusal> {
+	if generations
+		.resolve_copies(rows, version.row_digest)
+		.is_none()
+	{
+		return Err(ChildRefusal::Unverified(
+			"a stored copy differs from the manifest".into(),
+		));
+	}
+	Ok(())
+}
+
+/// None means a typed tombstone, fully verified here. Ordinary versions return
+/// their admitted copies. Only the physical reads may move out of manifest order.
+async fn admit_version(
+	slab: &SlabManager,
+	index: &crate::storage::index::PersistentLocalIndex,
+	intent: &crate::storage::index::parent_intents::ParentIntent,
+	generations: &SchemaGenerations,
+	wait: RetirementWait,
+	version: &OwnedVersion,
+) -> Result<Option<Vec<RecordLocation>>, ChildRefusal> {
+	let tombstone = generations.is_tombstone(version);
+	let owner = index
+		.version_owner(intent.tenant, *version)
+		.await
+		.map_err(|error| ChildRefusal::Unverified(error.to_string()))?;
+	let owned = owner == Some((intent.rsv, intent.ordinal));
+	let key = Identity::new(version.key_identity);
+	if tombstone {
+		let locations = slab
+			.version_locations(intent.tenant, key, version.hlc)
+			.map_err(read_refusal)?;
+		if !owned || locations.is_empty() || !locations.iter().all(|location| location.is_tombstone)
+		{
+			return Err(ChildRefusal::Unverified(
+				"a tombstone is not stored as owned".into(),
+			));
+		}
+		return Ok(None);
+	}
+	if !owned {
+		return Err(ChildRefusal::Unverified(
+			"a manifest version is not owned by this child".into(),
+		));
+	}
+	let locations = slab
+		.verifier_locations(intent.tenant, key, version.hlc, wait)
+		.await
+		.map_err(read_refusal)?;
+	if locations.is_empty() {
+		return Err(ChildRefusal::Unverified(
+			"a manifest version is not stored".into(),
+		));
+	}
+	Ok(Some(locations))
+}
+
+/// ADR 0166. A location is a listing, never proof. Resolve and pin it at
+/// read time, and drop its row before the next read. After a failure only
+/// earlier manifest positions can change the reported outcome.
+async fn flush_run(
+	slab: &SlabManager,
+	manifest: &[OwnedVersion],
+	generations: &SchemaGenerations,
+	frames: &mut crate::storage::manager::FrameReuse,
+	run: &mut Vec<VerifierEntry>,
+) -> Result<(), ChildRefusal> {
+	run.sort_unstable_by_key(|(location, position)| {
+		(
+			location.slab_id,
+			location.offset,
+			location.length,
+			location.record_row_index.get(),
+			*position,
+		)
+	});
+	let mut earliest = None;
+	for &(location, position) in run.iter() {
+		if matches!(earliest, Some((failed, _)) if failed <= position) {
+			continue;
+		}
+		let result = slab
+			.stored_row_reusing_frame(location, frames)
+			.await
+			.map_err(read_refusal)
+			.and_then(|row| check_copies(generations, &manifest[position], &[row]));
+		if let Err(error) = result {
+			earliest = Some((position, error));
+		}
+	}
+	run.clear();
+	match earliest {
+		Some((_, error)) => Err(error),
+		None => Ok(()),
+	}
+}
+
+async fn verify_in_runs(
+	slab: &SlabManager,
+	index: &crate::storage::index::PersistentLocalIndex,
+	intent: &crate::storage::index::parent_intents::ParentIntent,
+	generations: &SchemaGenerations,
+	wait: RetirementWait,
+	entries: usize,
+) -> Result<(), ChildRefusal> {
 	let mut frames = slab.verifier_frames();
-	for (position, version) in intent.manifest.iter().enumerate() {
-		// Test only: a pause before this version is examined, for a store and position armed.
+	let mut run = Vec::<VerifierEntry>::new();
+	// If the scratch reservation fails, read each version immediately
+	// through the same charged set, just as for a multi-copy version.
+	let ordered = entries > 0 && run.try_reserve_exact(entries).is_ok();
+	frames.stats.scratch_bytes = (run.capacity() * size_of::<VerifierEntry>()) as u64;
+	let manifest = &intent.manifest;
+	for (position, version) in manifest.iter().enumerate() {
 		#[cfg(test)]
 		verify_pause::at(slab, position).await;
-		#[cfg(not(test))]
-		let _ = position;
-		// ADR 0699 S4b: a typed tombstone is proved by its stored tombstone
-		// locations and owner, never by the absence of a row.
-		if generations.is_tombstone(version) {
-			let owner = index
-				.version_owner(intent.tenant, *version)
-				.await
-				.map_err(|error| unverified(error.to_string()))?;
-			let locations = slab
-				.version_locations(
-					intent.tenant,
-					Identity::new(version.key_identity),
-					version.hlc,
-				)
-				.map_err(|error| unverified(error.to_string()))?;
-			if owner != Some((intent.rsv, intent.ordinal))
-				|| locations.is_empty()
-				|| !locations.iter().all(|location| location.is_tombstone)
-			{
-				return Err(unverified("a tombstone is not stored as owned".into()));
+		let locations = match admit_version(slab, index, intent, generations, wait, version).await {
+			Ok(None) => continue,
+			Ok(Some(locations)) => locations,
+			Err(error) => {
+				flush_run(slab, manifest, generations, &mut frames, &mut run).await?;
+				return Err(error);
+			}
+		};
+		if ordered && locations.len() == 1 {
+			run.push((locations[0], position));
+			if run.len() == entries {
+				flush_run(slab, manifest, generations, &mut frames, &mut run).await?;
 			}
 			continue;
 		}
-		let owner = index
-			.version_owner(intent.tenant, *version)
-			.await
-			.map_err(|error| unverified(error.to_string()))?;
-		if owner != Some((intent.rsv, intent.ordinal)) {
-			return Err(unverified(
-				"a manifest version is not owned by this child".into(),
-			));
+		flush_run(slab, manifest, generations, &mut frames, &mut run).await?;
+		// Every listed copy must be readable before checking any digest.
+		let mut rows = Vec::with_capacity(locations.len());
+		for location in locations {
+			rows.push(
+				slab.stored_row_reusing_frame(location, &mut frames)
+					.await
+					.map_err(read_refusal)?,
+			);
 		}
-		let rows = slab
-			.stored_rows_at_version_keeping_frames(
-				intent.tenant,
-				Identity::new(version.key_identity),
-				version.hlc,
-				wait,
-				&mut frames,
-			)
-			.await
-			.map_err(|error| unverified(error.to_string()))?;
-		if rows.is_empty() {
-			return Err(unverified("a manifest version is not stored".into()));
-		}
-		if generations
-			.resolve_copies(&rows, version.row_digest)
-			.is_none()
-		{
-			return Err(unverified("a stored copy differs from the manifest".into()));
-		}
+		check_copies(generations, version, &rows)?;
 	}
-	Ok(())
+	flush_run(slab, manifest, generations, &mut frames, &mut run).await
 }
 
 /// Test only: a pause inside `verify_owned_rows_waiting`, before the manifest version at an armed
@@ -1565,7 +1663,7 @@ pub(crate) mod verify_pause {
 	use std::sync::{Arc, Mutex};
 	use tokio::sync::Notify;
 
-	type Armed = (usize, usize, Arc<Notify>, Arc<Notify>);
+	type Armed = (usize, usize, Arc<Notify>, Arc<Notify>, bool);
 	static ARMED: Mutex<Vec<Armed>> = Mutex::new(Vec::new());
 
 	/// Arms one pause for `store` before the version at `position`: (reached, release).
@@ -1573,12 +1671,39 @@ pub(crate) mod verify_pause {
 		store: &crate::storage::manager::SlabManager,
 		position: usize,
 	) -> (Arc<Notify>, Arc<Notify>) {
+		arm_pause(store, position, false)
+	}
+
+	/// The charge controls need the preceding run flushed before pass 1 pauses.
+	pub(super) fn arm_after_flush(
+		store: &crate::storage::manager::SlabManager,
+		position: usize,
+	) -> (Arc<Notify>, Arc<Notify>) {
+		assert!(position > 0);
+		arm_pause(store, position, true)
+	}
+
+	pub(super) fn run_entries(store: &crate::storage::manager::SlabManager, limit: usize) -> usize {
+		ARMED
+			.lock()
+			.unwrap()
+			.iter()
+			.find(|(key, _, _, _, flush)| *key == store as *const _ as usize && *flush)
+			.map_or(limit, |(_, position, _, _, _)| limit.min(*position))
+	}
+
+	fn arm_pause(
+		store: &crate::storage::manager::SlabManager,
+		position: usize,
+		flush: bool,
+	) -> (Arc<Notify>, Arc<Notify>) {
 		let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
 		ARMED.lock().unwrap().push((
 			store as *const _ as usize,
 			position,
 			reached.clone(),
 			release.clone(),
+			flush,
 		));
 		(reached, release)
 	}
@@ -1588,10 +1713,10 @@ pub(crate) mod verify_pause {
 		let armed = {
 			let mut all = ARMED.lock().unwrap();
 			all.iter()
-				.position(|(at, armed, _, _)| *at == key && *armed == position)
+				.position(|(at, armed, _, _, _)| *at == key && *armed == position)
 				.map(|index| all.remove(index))
 		};
-		if let Some((_, _, reached, release)) = armed {
+		if let Some((_, _, reached, release, _)) = armed {
 			reached.notify_one();
 			release.notified().await;
 		}

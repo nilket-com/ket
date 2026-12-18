@@ -19,7 +19,7 @@ const ROWS: i64 = 48;
 
 /// A holder's child of 48 rows, persisted and acknowledged: the store, the reservation, the
 /// plan and its Complete intent.
-async fn stored_child() -> (
+pub(super) async fn stored_child() -> (
 	crate::test_support::TestDir,
 	Arc<SlabManager>,
 	Arc<Reserved>,
@@ -207,7 +207,7 @@ async fn a_version_stored_with_other_bytes_refuses_the_child_as_a_differing_copy
 }
 
 /// A retirement fence raised between two versions of one call (after half the manifest was
-/// verified): the next version's own admission refuses, with no wait.
+/// admitted in pass 1): the next version's own admission refuses, with no wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fence_raised_between_versions_refuses_at_the_next_versions_admission() {
 	let (_dir, slab, r, _planned, intent) = stored_child().await;
@@ -325,7 +325,7 @@ async fn a_seal_between_versions_leaves_the_call_verifying() {
 }
 
 /// The single location of the manifest version at `position`.
-fn location_of(
+pub(super) fn location_of(
 	slab: &SlabManager,
 	intent: &crate::storage::index::parent_intents::ParentIntent,
 	position: usize,

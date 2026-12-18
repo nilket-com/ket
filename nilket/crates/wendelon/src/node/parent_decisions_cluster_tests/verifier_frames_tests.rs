@@ -121,7 +121,13 @@ pub(super) fn lineitem_rows(
 fn calls(node: &WendelonNode) -> Vec<(u64, u64)> {
 	crate::storage::manager::verifier_calls::take(node.slab.verifier_frame_allowance())
 		.into_iter()
-		.map(|stats| (stats.reads, stats.reused))
+		.map(|stats| {
+			eprintln!(
+				"ADR0166 verifier call reads={} reused={} not_kept={}",
+				stats.reads, stats.reused, stats.not_kept
+			);
+			(stats.reads, stats.reused)
+		})
 		.filter(|(reads, reused)| reads + reused > 0)
 		.collect()
 }

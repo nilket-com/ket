@@ -34,7 +34,7 @@ fn fields(generation: u64) -> Vec<Field> {
 	fields
 }
 
-fn generation(generation: u64) -> TableSchemaDescriptor {
+pub(super) fn generation(generation: u64) -> TableSchemaDescriptor {
 	TableSchemaDescriptor::new_with_layout(
 		table(),
 		generation,
@@ -72,7 +72,7 @@ fn text(value: Option<&str>) -> ArrayRef {
 }
 
 /// A row written at `at`: its columns exactly, `note` NULL and `country` "CA" when present.
-fn written(at: u64, id: i64) -> RecordBatch {
+pub(super) fn written(at: u64, id: i64) -> RecordBatch {
 	let mut columns: Vec<(Field, ArrayRef)> = vec![
 		(fields(at)[0].clone(), Arc::new(Int64Array::from(vec![id]))),
 		(fields(at)[1].clone(), text(Some("value"))),

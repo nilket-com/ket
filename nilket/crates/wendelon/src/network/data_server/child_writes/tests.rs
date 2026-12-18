@@ -3153,3 +3153,9 @@ mod admission_split;
 
 #[path = "generation_resolution/tests.rs"]
 mod generation_resolution;
+
+#[path = "verification_order/tests.rs"]
+mod verification_order;
+
+#[path = "verifier_runs/tests.rs"]
+mod verifier_runs;

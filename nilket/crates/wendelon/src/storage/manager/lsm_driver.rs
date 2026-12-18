@@ -5260,6 +5260,12 @@ impl FrameAllowance {
 	}
 
 	#[cfg(test)]
+	pub(crate) fn reset_idle_peak_for_test(&self) {
+		assert_eq!(self.used(), 0);
+		self.peak.store(0, std::sync::atomic::Ordering::Release);
+	}
+
+	#[cfg(test)]
 	pub(crate) fn set_limit_for_test(&self, limit: u64) {
 		self.limit
 			.store(limit, std::sync::atomic::Ordering::Release);
@@ -5275,7 +5281,8 @@ impl FrameAllowance {
 /// frame's. NOT counted (temporary, released before the step returns): the read's own buffers
 /// beyond the frame, and the index parse's internal decode. `scratch_bytes` is the grouping
 /// scratch of [`SlabManager::stored_copies_reusing_frames`] (one location, version and copy per
-/// copy, and the per-version result spine), at capacity.
+/// copy, and the per-version result spine), or the ADR 0166 run (one location and manifest
+/// index per entry), at capacity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FrameReuseStats {
 	pub(crate) reads: u64,

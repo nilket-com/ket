@@ -811,31 +811,20 @@ impl SlabManager {
 		self.rows_at_locations(locations, None).await
 	}
 
-	/// Wendelon ADR 0128: `stored_rows_at_version` (no wait) or
-	/// `stored_rows_at_version_for_holder` (a holder's wait) for a verification call that keeps
-	/// decoded frames in `frames`. The version's admission and location list are exactly those
-	/// entry points'; each listed copy, in the listed order, is then read through
-	/// [`SlabManager::stored_row_reusing_frame`]: resolved, pinned and verified against its own
-	/// target, with only a repeated read and decode of a frame still held skipped.
-	pub(crate) async fn stored_rows_at_version_keeping_frames(
+	/// ADR 0166. Admit and list once, in manifest order. Unlike version_locations,
+	/// the verifier does not add a tier read scope check to list admission.
+	pub(crate) async fn verifier_locations(
 		&self,
 		tenant_id: TenantId,
 		key_identity: Identity,
 		hlc: HybridTimestamp,
 		wait: super::tier_authority::RetirementWait,
-		frames: &mut super::lsm_driver::FrameReuse,
-	) -> std::io::Result<Vec<RecordBatch>> {
-		let locations = if wait == super::tier_authority::RetirementWait::NONE {
-			self.same_hlc_locations(tenant_id, key_identity, hlc)?
-		} else {
-			self.holder_location_admission_waiting(wait).await?;
-			self.same_hlc_locations_admitted(tenant_id, key_identity, hlc)
-		};
-		let mut rows = Vec::with_capacity(locations.len());
-		for location in locations {
-			rows.push(self.stored_row_reusing_frame(location, frames).await?);
+	) -> std::io::Result<Vec<RecordLocation>> {
+		if wait == super::tier_authority::RetirementWait::NONE {
+			return self.same_hlc_locations(tenant_id, key_identity, hlc);
 		}
-		Ok(rows)
+		self.holder_location_admission_waiting(wait).await?;
+		Ok(self.same_hlc_locations_admitted(tenant_id, key_identity, hlc))
 	}
 
 	/// Wendelon ADR 0128: a verification call's frame set, charged to this node's allowance.

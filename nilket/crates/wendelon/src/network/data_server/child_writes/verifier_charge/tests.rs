@@ -36,7 +36,7 @@ async fn a_refusal_between_versions_returns_the_calls_charge() {
 	assert_eq!(allowance.used(), 0, "nothing charged between calls");
 	let index = slab.persistent_index().unwrap();
 	let intent = index.parent_intent(r.rsv, 0).await.unwrap().unwrap();
-	let (reached, release) = verify_pause::arm(&slab, (ROWS / 2) as usize);
+	let (reached, release) = verify_pause::arm_after_flush(&slab, (ROWS / 2) as usize);
 	let task = {
 		let (slab, descriptor) = (slab.clone(), r.descriptor.clone());
 		tokio::spawn(async move {
@@ -77,7 +77,7 @@ async fn a_cancelled_callers_running_work_returns_its_charge_when_it_ends() {
 	let (_dir, slab) = manager().await;
 	let planned = plan(&r, r.holder, r.holder.node, ChildRole::Holder).unwrap();
 	let allowance = slab.verifier_frame_allowance().clone();
-	let (reached, release) = verify_pause::arm(&slab, (ROWS / 2) as usize);
+	let (reached, release) = verify_pause::arm_after_flush(&slab, (ROWS / 2) as usize);
 	let caller = tokio::spawn(persist_child(
 		slab.clone(),
 		machine(&r.state).await,
