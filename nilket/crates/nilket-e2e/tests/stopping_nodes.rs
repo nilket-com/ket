@@ -17,9 +17,11 @@ mod parent_decisions_e2e {
 	pub mod process;
 }
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Display;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arrow::array::{Array, Int64Array};
@@ -39,6 +41,307 @@ const BATCHES: usize = 50;
 const ROWS_PER_BATCH: usize = 1_000;
 /// Each writes through a Toron of its own: one here runs one statement at a time.
 const WRITERS: usize = 4;
+
+/// DC-335: distinct errors kept per reader, and in the census of all readers.
+const READER_ERROR_KEYS: usize = 8;
+const CENSUS_ERROR_KEYS: usize = 16;
+/// Where a reader of the stop-reads test is: the phase it is in when it is stopped.
+const BETWEEN: u8 = 0;
+const QUERYING: u8 = 1;
+const DRAINING: u8 = 2;
+
+/// DC-335: errors by their first 80 characters, digits masked; past `limit` keys only counted.
+#[derive(Default)]
+struct ErrorKeys {
+	counts: BTreeMap<String, u64>,
+	overflow: u64,
+}
+
+impl ErrorKeys {
+	fn add(&mut self, key: String, count: u64, limit: usize) {
+		if let Some(seen) = self.counts.get_mut(&key) {
+			*seen += count;
+		} else if self.counts.len() < limit {
+			self.counts.insert(key, count);
+		} else {
+			self.overflow += count;
+		}
+	}
+}
+
+fn error_key(stage: &str, error: &dyn Display) -> String {
+	let text: String = error
+		.to_string()
+		.chars()
+		.take(80)
+		.map(|c| match c {
+			'0'..='9' => '#',
+			c if c.is_control() => ' ',
+			c => c,
+		})
+		.collect();
+	format!("{stage}: {text}")
+}
+
+fn ms_since(start: Instant) -> u64 {
+	u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// DC-335: what one reader of the stop-reads test did. Only that reader writes it, and it is read
+/// once every reader has been stopped, so the totals of all of them reconcile.
+struct ReaderTally {
+	started: AtomicBool,
+	phase: AtomicU8,
+	attempts: AtomicU64,
+	query_errors: AtomicU64,
+	drain_errors: AtomicU64,
+	completions: AtomicU64,
+	/// Completions that did not hold every row of the table.
+	short_completions: AtomicU64,
+	first_completion_ms: AtomicU64,
+	last_completion_ms: AtomicU64,
+	errors: Mutex<ErrorKeys>,
+}
+
+impl ReaderTally {
+	fn new() -> Self {
+		Self {
+			started: AtomicBool::new(false),
+			phase: AtomicU8::new(BETWEEN),
+			attempts: AtomicU64::new(0),
+			query_errors: AtomicU64::new(0),
+			drain_errors: AtomicU64::new(0),
+			completions: AtomicU64::new(0),
+			short_completions: AtomicU64::new(0),
+			first_completion_ms: AtomicU64::new(u64::MAX),
+			last_completion_ms: AtomicU64::new(0),
+			errors: Mutex::new(ErrorKeys::default()),
+		}
+	}
+
+	fn attempt(&self) {
+		self.attempts.fetch_add(1, SeqCst);
+		self.phase.store(QUERYING, SeqCst);
+	}
+
+	fn failed(&self, counter: &AtomicU64, key: String) {
+		self.phase.store(BETWEEN, SeqCst);
+		counter.fetch_add(1, SeqCst);
+		self.errors.lock().unwrap().add(key, 1, READER_ERROR_KEYS);
+	}
+
+	fn completed(&self, window: Instant, rows: usize) {
+		self.phase.store(BETWEEN, SeqCst);
+		self.completions.fetch_add(1, SeqCst);
+		if rows != BATCHES * ROWS_PER_BATCH {
+			self.short_completions.fetch_add(1, SeqCst);
+		}
+		let at = ms_since(window);
+		self.first_completion_ms.fetch_min(at, SeqCst);
+		self.last_completion_ms.fetch_max(at, SeqCst);
+	}
+}
+
+/// DC-335: one line for the readers of the stop-reads test, after every one of them was stopped.
+/// `panicked` are the readers whose task panicked; `returned` counts tasks that ended on their own.
+fn reader_census(
+	tallies: &[Arc<ReaderTally>],
+	panicked: &[usize],
+	returned: usize,
+	complete: usize,
+	host_before: serde_json::Value,
+	host_after: serde_json::Value,
+) -> serde_json::Value {
+	let total = |field: fn(&ReaderTally) -> &AtomicU64| -> u64 {
+		tallies.iter().map(|tally| field(tally).load(SeqCst)).sum()
+	};
+	let attempts = total(|tally| &tally.attempts);
+	let completions = total(|tally| &tally.completions);
+	let query_errors = total(|tally| &tally.query_errors);
+	let drain_errors = total(|tally| &tally.drain_errors);
+	let (mut in_query, mut in_drain) = (0u64, 0u64);
+	let mut errors = ErrorKeys::default();
+	for (reader, tally) in tallies.iter().enumerate() {
+		if !panicked.contains(&reader) {
+			match tally.phase.load(SeqCst) {
+				QUERYING => in_query += 1,
+				DRAINING => in_drain += 1,
+				_ => {}
+			}
+		}
+		let kept = tally.errors.lock().unwrap();
+		for (key, count) in &kept.counts {
+			errors.add(key.clone(), *count, CENSUS_ERROR_KEYS);
+		}
+		errors.overflow += kept.overflow;
+	}
+	let panicked_attempts = panicked.len() as u64;
+	let first = tallies
+		.iter()
+		.map(|tally| tally.first_completion_ms.load(SeqCst))
+		.min()
+		.filter(|first| *first != u64::MAX);
+	let last = tallies
+		.iter()
+		.map(|tally| tally.last_completion_ms.load(SeqCst))
+		.max()
+		.filter(|_| first.is_some());
+	serde_json::json!({
+		"readers": tallies.len(),
+		"never_started": tallies.iter().filter(|tally| !tally.started.load(SeqCst)).count(),
+		"panicked": panicked.len(),
+		"returned": returned,
+		"attempts": attempts,
+		"completions": completions,
+		"short_completions": total(|tally| &tally.short_completions),
+		"query_errors": query_errors,
+		"drain_errors": drain_errors,
+		"in_query_at_stop": in_query,
+		"in_drain_at_stop": in_drain,
+		"reconciles": attempts
+			== completions + query_errors + drain_errors + in_query + in_drain + panicked_attempts
+			&& completions == complete as u64,
+		"first_completion_ms": first,
+		"last_completion_ms": last,
+		"errors": errors.counts,
+		"errors_overflow": errors.overflow,
+		"host_before": host_before,
+		"host_after": host_after,
+	})
+}
+
+/// One `read` of a small /proc file, so that a line cannot be torn between two reads.
+fn proc_text(path: &str) -> Option<String> {
+	let mut buffer = [0u8; 8192];
+	let read = std::fs::File::open(path).ok()?.read(&mut buffer).ok()?;
+	Some(
+		String::from_utf8_lossy(&buffer[..read])
+			.trim_end()
+			.replace('\n', " | "),
+	)
+}
+
+fn tmp_available_bytes() -> Option<u64> {
+	let path = std::ffi::CString::new("/tmp").ok()?;
+	let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+	// SAFETY: `path` is a valid C string, and statvfs fills `stats` before it is read.
+	if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+		return None;
+	}
+	// SAFETY: statvfs returned 0, so it wrote `stats`.
+	let stats = unsafe { stats.assume_init() };
+	Some(stats.f_bavail.saturating_mul(stats.f_frsize))
+}
+
+/// DC-335: the host just outside the read window of the stop-reads test.
+fn host_snapshot() -> serde_json::Value {
+	let mem_available_kb = proc_text("/proc/meminfo").and_then(|text| {
+		text.split(" | ")
+			.find_map(|line| line.strip_prefix("MemAvailable:"))
+			.and_then(|rest| {
+				rest.trim()
+					.trim_end_matches("kB")
+					.trim()
+					.parse::<u64>()
+					.ok()
+			})
+	});
+	serde_json::json!({
+		"loadavg": proc_text("/proc/loadavg"),
+		"psi_cpu": proc_text("/proc/pressure/cpu"),
+		"psi_io": proc_text("/proc/pressure/io"),
+		"psi_memory": proc_text("/proc/pressure/memory"),
+		"mem_available_kb": mem_available_kb,
+		"tmp_available_bytes": tmp_available_bytes(),
+	})
+}
+
+/// DC-335: the census of the readers reconciles every attempt, keeps no more error keys than
+/// its bounds, and masks the digits of an error.
+#[test]
+fn the_reader_census_reconciles_and_bounds_its_error_keys() {
+	let tallies: Vec<Arc<ReaderTally>> = (0..3).map(|_| Arc::new(ReaderTally::new())).collect();
+	let window = Instant::now();
+	let (whole, part, erring) = (&tallies[0], &tallies[1], &tallies[2]);
+	for (tally, rows) in [(whole, BATCHES * ROWS_PER_BATCH), (part, 1)] {
+		tally.started.store(true, SeqCst);
+		tally.attempt();
+		tally.phase.store(DRAINING, SeqCst);
+		tally.completed(window, rows);
+		tally.attempt();
+	}
+	part.phase.store(DRAINING, SeqCst);
+	erring.started.store(true, SeqCst);
+	for key in 0..20u8 {
+		erring.attempt();
+		let key = format!("query: kind {}", char::from(b'a' + key));
+		erring.failed(&erring.query_errors, key);
+	}
+	erring.attempt();
+	erring.phase.store(DRAINING, SeqCst);
+	erring.failed(
+		&erring.drain_errors,
+		error_key("drain", &"lost 12 of 345\n"),
+	);
+	erring.attempt();
+	let census = reader_census(
+		&tallies,
+		&[],
+		0,
+		2,
+		serde_json::Value::Null,
+		serde_json::Value::Null,
+	);
+	assert_eq!(census["attempts"], 26);
+	assert_eq!(census["completions"], 2);
+	assert_eq!(census["short_completions"], 1);
+	assert_eq!(census["query_errors"], 20);
+	assert_eq!(census["drain_errors"], 1);
+	assert_eq!(census["in_query_at_stop"], 2);
+	assert_eq!(census["in_drain_at_stop"], 1);
+	assert_eq!(census["never_started"], 0);
+	assert_eq!(census["reconciles"], true);
+	assert_eq!(
+		census["errors"].as_object().unwrap().len(),
+		READER_ERROR_KEYS
+	);
+	assert_eq!(census["errors_overflow"], 13);
+	assert_eq!(
+		error_key("drain", &"lost 12 of 345\n"),
+		"drain: lost ## of ### "
+	);
+	let panicked = reader_census(
+		&tallies,
+		&[1],
+		0,
+		2,
+		serde_json::Value::Null,
+		serde_json::Value::Null,
+	);
+	assert_eq!(panicked["in_drain_at_stop"], 0);
+	assert_eq!(panicked["reconciles"], true);
+	let unstarted = [Arc::new(ReaderTally::new())];
+	let none = reader_census(
+		&unstarted,
+		&[],
+		0,
+		0,
+		serde_json::Value::Null,
+		serde_json::Value::Null,
+	);
+	assert_eq!(none["never_started"], 1);
+	assert_eq!(none["first_completion_ms"], serde_json::Value::Null);
+	assert_eq!(none["reconciles"], true);
+	let miscounted = reader_census(
+		&tallies,
+		&[],
+		0,
+		3,
+		serde_json::Value::Null,
+		serde_json::Value::Null,
+	);
+	assert_eq!(miscounted["reconciles"], false);
+}
 
 /// One INSERT of one row.
 struct Attempt {
@@ -179,11 +482,19 @@ async fn a_node_stops_clean_after_reads_whose_client_has_gone() {
 		.find(|descriptor| descriptor.table_name == "wide")
 		.expect("the table's descriptor");
 	let complete = Arc::new(AtomicUsize::new(0));
+	let tallies: Vec<Arc<ReaderTally>> =
+		(0..READERS).map(|_| Arc::new(ReaderTally::new())).collect();
+	let host_before = host_snapshot();
+	let window = Instant::now();
 	let mut reads = tokio::task::JoinSet::new();
-	for _ in 0..READERS {
+	let mut reader_of = HashMap::new();
+	for (reader, tally) in tallies.iter().enumerate() {
 		let (client, descriptor, complete) = (client.clone(), descriptor.clone(), complete.clone());
-		reads.spawn(async move {
+		let tally = tally.clone();
+		let task = reads.spawn(async move {
+			tally.started.store(true, SeqCst);
 			loop {
+				tally.attempt();
 				let answer = client
 					.table_query_stream_with_runtime_filter_and_attempt_hook(
 						tenant,
@@ -194,18 +505,48 @@ async fn a_node_stops_clean_after_reads_whose_client_has_gone() {
 						|_| Ok(Box::new(()) as _),
 					)
 					.await;
-				if let Ok(mut stream) = answer
-					&& stream.drain_all().await.is_ok()
-				{
-					complete.fetch_add(1, SeqCst);
+				let mut stream = match answer {
+					Ok(stream) => stream,
+					Err(error) => {
+						tally.failed(&tally.query_errors, error_key("query", &error));
+						continue;
+					}
+				};
+				tally.phase.store(DRAINING, SeqCst);
+				match stream.drain_all().await {
+					Ok(batches) => {
+						complete.fetch_add(1, SeqCst);
+						tally.completed(window, batches.iter().map(|batch| batch.num_rows()).sum());
+					}
+					Err(error) => tally.failed(&tally.drain_errors, error_key("drain", &error)),
 				}
 			}
 		});
+		reader_of.insert(task.id(), reader);
 	}
 	tokio::time::sleep(READING).await;
 	reads.abort_all();
-	while reads.join_next().await.is_some() {}
+	let (mut panicked, mut returned) = (Vec::new(), 0);
+	while let Some(joined) = reads.join_next().await {
+		match joined.err() {
+			Some(error) if error.is_panic() => panicked.push(reader_of[&error.id()]),
+			Some(_) => {}
+			None => returned += 1,
+		}
+	}
+	let host_after = host_snapshot();
 	println!("STOP after {} complete reads", complete.load(SeqCst));
+	println!(
+		"STOP_READS {}",
+		reader_census(
+			&tallies,
+			&panicked,
+			returned,
+			complete.load(SeqCst),
+			host_before,
+			host_after
+		)
+	);
 	assert!(
 		complete.load(SeqCst) > 0,
 		"the nodes were reading; is this a release build?"
