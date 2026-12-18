@@ -8,8 +8,9 @@ use arrow::array::LargeBinaryBuilder;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Error, ErrorKind};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,11 +60,135 @@ fn fresh_dir(tag: &str) -> test_dir::TestDir {
 	test_dir::TestDir::new(&format!("wendelon-quic-transport-{tag}"))
 }
 
+// Bootstrap needs the advertised address in advance and binds QUIC and TCP itself.
+// Give this process its own Linux loopback IP and stay out of the kernel's automatic
+// port pool. A foreign explicit bind after selection still fails bootstrap as usual.
+#[cfg(target_os = "linux")]
+fn node_candidates() -> impl Iterator<Item = SocketAddr> {
+	let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+	let low: u16 = range.split_whitespace().next().unwrap().parse().unwrap();
+	let [_, hi, mid, lo] = std::process::id().to_be_bytes();
+	(1024..low)
+		.rev()
+		.map(move |port| SocketAddr::from(([127, 128 | hi, mid, lo], port)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn node_candidates() -> impl Iterator<Item = SocketAddr> {
+	std::iter::repeat(SocketAddr::from(([127, 0, 0, 1], 0)))
+}
+
 fn reserve_socket_addr() -> String {
-	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-	let addr = listener.local_addr().unwrap();
-	drop(listener);
-	addr.to_string()
+	static ISSUED: Mutex<BTreeSet<SocketAddr>> = Mutex::new(BTreeSet::new());
+	choose_node_addr(node_candidates().take(64), &ISSUED).to_string()
+}
+
+// A concurrent openssl spawn may hold a just-closed probe socket until exec.
+// Inspect the kernel tables instead, including wildcard and dual-stack binds.
+// Conservatively skip ports in use even on unrelated local addresses.
+#[cfg(target_os = "linux")]
+fn choose_node_addr(
+	candidates: impl IntoIterator<Item = SocketAddr>,
+	issued: &Mutex<BTreeSet<SocketAddr>>,
+) -> SocketAddr {
+	let mut busy = BTreeSet::new();
+	for table in [
+		"/proc/net/tcp",
+		"/proc/net/udp",
+		"/proc/net/tcp6",
+		"/proc/net/udp6",
+	] {
+		let text = match std::fs::read_to_string(table) {
+			Ok(text) => text,
+			Err(err) if table.ends_with('6') && err.kind() == ErrorKind::NotFound => continue,
+			Err(err) => panic!("cannot read {table}: {err}"),
+		};
+		let mut lines = text.lines();
+		assert_eq!(
+			lines.next().and_then(|h| h.split_whitespace().nth(1)),
+			Some("local_address")
+		);
+		for row in lines {
+			let (ip, port) = row
+				.split_whitespace()
+				.nth(1)
+				.and_then(|local| local.split_once(':'))
+				.unwrap_or_else(|| panic!("missing local address in {table}"));
+			assert_eq!(ip.len(), if table.ends_with('6') { 32 } else { 8 });
+			assert_eq!(port.len(), 4);
+			assert!(
+				ip.bytes()
+					.chain(port.bytes())
+					.all(|b| b.is_ascii_hexdigit())
+			);
+			busy.insert(u16::from_str_radix(port, 16).expect("hexadecimal local port"));
+		}
+	}
+	let mut issued = issued.lock().unwrap();
+	candidates
+		.into_iter()
+		.find(|addr| !busy.contains(&addr.port()) && issued.insert(*addr))
+		.expect("no distinct loopback address available for both QUIC and TCP")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn choose_node_addr(
+	candidates: impl IntoIterator<Item = SocketAddr>,
+	issued: &Mutex<BTreeSet<SocketAddr>>,
+) -> SocketAddr {
+	for candidate in candidates {
+		// Never probe a sibling's address between its check and bootstrap.
+		// Retire each fixed candidate even if another process already owns it.
+		let fixed = candidate.port() != 0;
+		if fixed && !issued.lock().unwrap().insert(candidate) {
+			continue;
+		}
+		let tcp = match std::net::TcpListener::bind(candidate) {
+			Ok(listener) => listener,
+			Err(err) if err.kind() == ErrorKind::AddrInUse => continue,
+			Err(err) => panic!("TCP bind at {candidate}: {err}"),
+		};
+		let addr = tcp.local_addr().unwrap();
+		let _udp = match UdpSocket::bind(addr) {
+			Ok(socket) => socket,
+			Err(err) if err.kind() == ErrorKind::AddrInUse => continue,
+			Err(err) => panic!("UDP bind at {addr}: {err}"),
+		};
+		// With port zero we only learn the address from the bound socket.
+		if fixed || issued.lock().unwrap().insert(addr) {
+			return addr;
+		}
+	}
+	panic!("no distinct loopback address available for both QUIC and TCP")
+}
+
+// The controls get their own candidates after the 64 node slots. Do not
+// preflight and then demand an immediate successful rebind of a test socket.
+#[test]
+fn node_picker_skips_a_tcp_candidate_occupied_on_udp() {
+	let mut pool = node_candidates().skip(64).take(16);
+	let udp = loop {
+		let addr = pool.next().expect("a spare address for the UDP control");
+		match UdpSocket::bind(addr) {
+			Ok(socket) => break socket,
+			Err(err) if err.kind() == ErrorKind::AddrInUse => continue,
+			Err(err) => panic!("UDP bind at {addr}: {err}"),
+		}
+	};
+	let first = udp.local_addr().unwrap();
+	let picked = choose_node_addr(std::iter::once(first).chain(pool), &Mutex::default());
+	assert_ne!(picked, first, "a TCP-free port may already serve QUIC");
+}
+
+#[test]
+fn node_picker_never_reissues_a_released_address() {
+	let issued = Mutex::default();
+	let mut pool = node_candidates().skip(80).take(16);
+	let first = choose_node_addr(&mut pool, &issued);
+	let second = choose_node_addr(std::iter::once(first).chain(pool), &issued);
+	assert_ne!(first, second, "two nodes can pick before either binds");
+	let used = issued.lock().unwrap();
+	assert!(used.contains(&first) && used.contains(&second));
 }
 
 fn node(id: u32) -> NodeId {
