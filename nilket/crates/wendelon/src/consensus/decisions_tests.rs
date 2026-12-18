@@ -9476,3 +9476,34 @@ fn validate_rejects_impossible_watermarks() {
 		.stamp_ms = 0;
 	carried.validate().unwrap();
 }
+
+/// DC-334(b). Both grants name the same live holder and generation. Even
+/// when the leader's batch stamp is past expiry, continuity depends only
+/// on the holder's request stamp relative to the preceding lease.
+fn dc334_apply_after_expiry(start: u64) -> (u64, u64) {
+	let mut state = base(3);
+	let (holder, range) = universe()[0];
+	let first = lease(holder, range, T0, T0 + 3000);
+	assert_eq!(grant(&mut state, first), WendelonResponse::Success);
+	let old = decisions(&state).lineages[&range.0].generation;
+	let next = lease(holder, range, start, start + 3000);
+	let batch = lease_batch_at(&state, T0 + 3100, vec![next]);
+	assert_eq!(
+		granted(apply_next(&mut state, batch)),
+		WendelonResponse::Success
+	);
+	assert_eq!(state.leases[&range.0].lease_start, next.lease_start);
+	(old, decisions(&state).lineages[&range.0].generation)
+}
+
+#[test]
+fn dc334_equal_expiry_regrants() {
+	let (before, after) = dc334_apply_after_expiry(T0 + 3000);
+	assert!(after > before);
+}
+
+#[test]
+fn dc334_late_apply_of_a_timely_request_renews() {
+	let (before, after) = dc334_apply_after_expiry(T0 + 2999);
+	assert_eq!(after, before);
+}

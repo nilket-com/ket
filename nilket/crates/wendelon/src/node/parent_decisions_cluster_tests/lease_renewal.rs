@@ -507,3 +507,231 @@ async fn a_grant_that_applied_with_its_answer_withheld_is_not_cached_and_the_nex
 	);
 	drop(release);
 }
+
+/// DC-334(b). Only the follower's receipt of the first answer is held. Both
+/// passes use the real scheduler, control leader, signed grants and lease cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn dc334_slow_follower_reply_preserves_a_reserved_write() {
+	use crate::consensus::decisions::RefusalCause;
+	use crate::consensus::monitor::PhysicalClock;
+	use crate::network::data_server::{child_writes::PauseStage, run_lease_refresh_schedule};
+	use crate::network::transport::MembershipEpoch;
+	use crate::node::test_time::TestTime;
+	use std::time::Duration;
+	use tokio::sync::{Notify, watch};
+	use tokio::time::{Instant, timeout};
+
+	let time = TestTime::new();
+	let (cluster, leader, d) = ready_with(Cluster::start_with(|_, cfg| {
+		cfg.test_time = Some(time.clone());
+		None
+	}))
+	.await;
+	for node in &cluster.nodes {
+		node.data_server
+			.decision_peer_for_test()
+			.pause_takeover
+			.store(true, Release);
+	}
+	let (id, holder) = row_off_the_leader(&cluster, leader, &d, 123).await;
+	let node = cluster.node(holder);
+	let server = &node.data_server;
+	// Only this schedule can start new passes for this follower.
+	node.handles.lease_manager.abort();
+	timeout(BOUND, async {
+		while !node.handles.lease_manager.is_finished() {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("background renewal stopped");
+	let targets = server.decision_lease_targets_for_test().await;
+	assert!(!targets.is_empty() && targets.len() <= crate::schema::MAX_LEASES_PER_BATCH);
+	let ttl = 3000;
+	let clock = time.clock.as_ref();
+	// Establish a fresh grant before reserving. The controlled passes below
+	// must continue this exact generation.
+	assert_eq!(
+		server.refresh_leases_once(&node.ring, clock, ttl).await,
+		targets.len()
+	);
+	let meta = write_meta(&d, 1, uuid_v7());
+	let key = key_of(&d, &meta);
+	let (reached, resume) = server.pause_coordinator_for_test(PauseStage::AfterReserve);
+	let writer = spawn_write(&cluster, holder, meta, rows(&d, &[id]));
+	timeout(BOUND, reached.notified())
+		.await
+		.expect("writer reserved");
+	let pending = record_of(&cluster, key).await.unwrap();
+	assert_eq!(pending.status, ParentStatus::Reserved);
+	assert_eq!(pending.claim.children.len(), 1);
+	let child = &pending.claim.children[0];
+	let range = child.lineage.range_start;
+	let generation = child.lineage.generation;
+	assert_eq!(child.holder.node, holder);
+
+	let arrived = Arc::new(Notify::new());
+	let release = Arc::new(Notify::new());
+	let gate = &server.decision_peer_for_test().hold_lease_answer;
+	*gate.lock().unwrap() = Some((arrived.clone(), release.clone()));
+	let delay = async {
+		arrived.notified().await;
+		gate.lock().unwrap().take();
+		tokio::time::sleep(Duration::from_millis(2100)).await;
+		release.notify_one();
+	};
+	let (tx, mut rx) = watch::channel(Arc::new(MembershipEpoch::empty()));
+	let mut tx = Some(tx);
+	let mut pass = 0;
+	let observations = std::sync::Mutex::new(Vec::new());
+	let applied = &cluster.node(leader).state_machine;
+	let wake = Default::default();
+	let schedule = run_lease_refresh_schedule(&mut rx, Duration::from_secs(1), &wake, || {
+		pass += 1;
+		if pass == 2 {
+			drop(tx.take());
+		}
+		let observations = &observations;
+		let n = targets.len();
+		async move {
+			let start = Instant::now();
+			let before = clock.now_ms();
+			let granted = server.refresh_leases_once(&node.ring, clock, ttl).await;
+			let elapsed = start.elapsed();
+			assert_eq!(granted, n, "whole batch answered inside its budget");
+			let cached = server
+				.cached_leases_for_test()
+				.into_iter()
+				.find(|l| l.range_start == range)
+				.unwrap();
+			let (lease, lineage) = applied
+				.read_state(move |s| {
+					(
+						s.leases[&range],
+						s.decisions.as_ref().unwrap().lineages()[&range],
+					)
+				})
+				.await;
+			assert_eq!(cached.lease_start, lease.lease_start);
+			assert_eq!(cached.lease_expiry, lease.lease_expiry);
+			assert_eq!(lease.issuer.id, leader);
+			assert_eq!(lease.holder.id, holder);
+			assert_eq!(lineage.holder.id, holder);
+			assert_eq!(lineage.incarnation, child.holder.incarnation);
+			assert_eq!(lineage.epoch, lease.epoch);
+			let stamp = lease.lease_start.physical_ms;
+			assert_eq!(lease.lease_expiry.physical_ms, stamp + 3000);
+			let pre_ms = stamp.checked_sub(before).expect("fresh request stamp");
+			assert!(pre_ms < 100, "pre-issue wait {pre_ms}ms");
+			observations
+				.lock()
+				.unwrap()
+				.push((lease, lineage.generation, elapsed, pre_ms));
+		}
+	});
+	timeout(BOUND, async {
+		tokio::join!(schedule, delay);
+	})
+	.await
+	.expect("two renewals");
+	let observations = observations.into_inner().unwrap();
+	assert_eq!(observations.len(), 2);
+	let (prior, first_generation, slow, w) = observations[0];
+	let (next, next_generation, fast, w2) = observations[1];
+	assert_eq!(prior.epoch, next.epoch);
+	assert_eq!(first_generation, generation);
+	assert!((Duration::from_millis(2100)..Duration::from_secs(3)).contains(&slow));
+	assert_eq!(cluster.leader().await, leader);
+	assert!(time.abort.latched().is_empty());
+
+	// Observe the real decision before asserting continuity, including on RED.
+	resume.notify_one();
+	let response = timeout(BOUND, writer)
+		.await
+		.expect("writer answered")
+		.unwrap();
+	assert!(
+		clock.now_ms() < next.lease_expiry.physical_ms,
+		"fixture precondition: writer must answer before the second grant expires"
+	);
+	let final_record = record_of(&cluster, key).await.unwrap();
+	assert_eq!(final_record.rsv, pending.rsv);
+	assert_eq!(final_record.claim, pending.claim);
+	let continued = next.lease_start < prior.lease_expiry;
+	let gap = next.lease_start.physical_ms - prior.lease_start.physical_ms;
+	eprintln!(
+		"DC334_FOLLOWER leader={leader} holder={holder} range={range} rsv={} epoch={} slow={slow:?} fast={fast:?} w_ms={w} w2_ms={w2} gap_ms={gap} expiry={:?} next={:?} gen={generation}->{next_generation} status={:?} decision={:?}",
+		pending.rsv,
+		prior.epoch,
+		prior.lease_expiry,
+		next.lease_start,
+		response.write.status,
+		final_record.status
+	);
+	if !continued {
+		assert!(next_generation > generation);
+		assert!(matches!(
+			final_record.status,
+			ParentStatus::Refused {
+				cause: RefusalCause::LineageClosed,
+				..
+			}
+		));
+		assert_eq!(response.write.status, WriteStatus::WRITE_REFUSED);
+		assert_eq!(
+			response.write.mutation_commit_knowledge(),
+			MutationCommitKnowledge::KNOWN_NOT_COMMITTED
+		);
+	}
+	assert!(
+		continued,
+		"reply delay plus an extra tick closed the reserved lineage"
+	);
+	assert_eq!(next_generation, generation);
+	assert_committed(&response, "same reservation after renewal");
+	assert!(matches!(final_record.status, ParentStatus::Accepted { .. }));
+}
+
+/// Hold the follower's target read inside the pass. Neither a timestamp
+/// sampled when scheduling nor one taken at pass entry is fit for issue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn dc334_target_wait_precedes_the_request_stamp() {
+	use crate::consensus::monitor::{PhysicalClock, SystemClock};
+	let (cluster, leader, _) = ready().await;
+	let holder = NODES.iter().copied().find(|&id| id != leader).unwrap();
+	let node = cluster.node(holder);
+	node.handles.lease_manager.abort();
+	tokio::time::timeout(BOUND, async {
+		while !node.handles.lease_manager.is_finished() {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("background renewal stopped");
+	let server = &node.data_server;
+	let targets = server.decision_lease_targets_for_test().await;
+	assert!(!targets.is_empty() && targets.len() <= crate::schema::MAX_LEASES_PER_BATCH);
+	let clock = Recording(Default::default());
+	let guard = node.state_machine.hold_state_for_test().await;
+	let before = SystemClock.now_ms();
+	let release = async move {
+		tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+		let released = SystemClock.now_ms();
+		drop(guard);
+		released
+	};
+	let (granted, released) = tokio::join!(biased;
+		server.refresh_leases_once(&node.ring, &clock, 3000), release
+	);
+	assert_eq!(granted, targets.len());
+	let stamp = clock.0.lock().unwrap()[0];
+	assert!(released >= before + 1500 && stamp >= released);
+	let cached = server.cached_leases_for_test();
+	for (range, _, _) in targets {
+		assert!(
+			cached
+				.iter()
+				.any(|l| l.range_start == range && l.lease_start.physical_ms == stamp)
+		);
+	}
+}

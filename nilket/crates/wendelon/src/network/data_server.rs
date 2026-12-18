@@ -3216,15 +3216,11 @@ impl WendelonDataServer {
 			.await
 	}
 
-	/// Spawn the lease manager background task. Fires on every
-	/// `epoch_rx.changed()` event and on a steady `tick` cadence so
-	/// a node that missed a watch wake-up (e.g. because its Raft
-	/// client_write errored mid-transfer) still renews before
-	/// `ttl_ms` elapses.
-	///
-	/// The task terminates when `epoch_rx` is closed (every sender
-	/// dropped). Callers hold the returned [`JoinHandle`] on the
-	/// `NodeHandles` struct so dropping the node aborts the loop.
+	/// Seed once and refresh on epoch changes or one tick from each pass's start.
+	/// A slow pass can still exhaust the lease. Once overdue, refresh again
+	/// without another tick of waiting (Wendelon ADR 0165).
+	/// The task exits when the epoch watch closes with no unseen update.
+	/// Node shutdown also aborts and joins it through `NodeHandles`.
 	pub fn spawn_lease_manager(
 		self: Arc<Self>,
 		ring: Arc<RingRouter>,
@@ -6135,12 +6131,13 @@ pub(crate) async fn run_lease_refresh_schedule<F, Fut>(
 	// immediately-ready first tick, duplicating this authoritative
 	// Raft renewal at startup (ADR 080).
 	let begun = crate::node::pass_begin(wake);
+	let started = tokio::time::Instant::now();
 	#[cfg(test)]
 	crate::node::test_time::lease_passes::observed(wake, begun, refresh()).await;
 	#[cfg(not(test))]
 	refresh().await;
 	crate::node::pass_finish(wake, begun);
-	let deadline = tokio::time::sleep(tick);
+	let deadline = tokio::time::sleep_until(started + tick);
 	tokio::pin!(deadline);
 	loop {
 		tokio::select! {
@@ -6154,15 +6151,15 @@ pub(crate) async fn run_lease_refresh_schedule<F, Fut>(
 			_ = crate::node::pass_requested(wake) => {}
 		}
 		let begun = crate::node::pass_begin(wake);
+		let started = tokio::time::Instant::now();
 		#[cfg(test)]
 		crate::node::test_time::lease_passes::observed(wake, begun, refresh()).await;
 		#[cfg(not(test))]
 		refresh().await;
 		crate::node::pass_finish(wake, begun);
-		// A refresh caused by an epoch change supersedes the prior
-		// timer deadline; a delayed runtime likewise schedules from
-		// completion instead of bursting missed renewals.
-		deadline.as_mut().reset(tokio::time::Instant::now() + tick);
+		// An epoch or wake replaces the timer too. An overdue deadline
+		// competes in the biased select above, with no catch-up loop.
+		deadline.as_mut().reset(started + tick);
 	}
 }
 

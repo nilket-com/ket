@@ -2064,9 +2064,9 @@ pub(crate) struct DecisionPeer {
 	/// that cannot act.
 	#[cfg(test)]
 	pub(crate) pause_takeover: Arc<std::sync::atomic::AtomicBool>,
-	/// Test-only (ADR 0734): when set, this store's own lease batch, once it HAS been
-	/// committed and applied, signals the first notifier and then waits on the second before
-	/// it returns its answer: a grant that applied with its answer withheld.
+	/// Test-only: hold an own batch answer after local apply (ADR 0734), or on a
+	/// follower after reading the reply frame before validation (DC-334). Signal
+	/// the first notifier on arrival and wait for the second before continuing.
 	#[cfg(test)]
 	pub(crate) hold_lease_answer:
 		Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,

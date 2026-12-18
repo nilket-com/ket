@@ -3887,6 +3887,40 @@ fn adr080_has_seed_plus_immediate_interval(source: &str) -> bool {
 	compact.contains("refresh().await;") && compact.contains("tokio::time::interval(tick)")
 }
 
+/// Check both passes independently, including the order of the start sample
+/// relative to the test and production refresh calls.
+fn adr080_start_anchored(source: &str) -> bool {
+	let compact: String = source
+		.lines()
+		.map(strip_line_comment)
+		.flat_map(str::chars)
+		.filter(|c| !c.is_whitespace())
+		.collect();
+	let Some((seed, repeat)) = compact.split_once("loop{") else {
+		return false;
+	};
+	let anchored = |part: &str, deadline: &str| {
+		let Some((before, after)) = part.split_once("letstarted=tokio::time::Instant::now();")
+		else {
+			return false;
+		};
+		let Some((refresh, _)) = after.split_once(deadline) else {
+			return false;
+		};
+		!before.contains("refresh()")
+			&& refresh.contains("observed(wake,begun,refresh()).await;")
+			&& refresh.contains("refresh().await;")
+			&& part.matches("letstarted=").count() == 1
+	};
+	!adr080_has_seed_plus_immediate_interval(source)
+		&& anchored(seed, "letdeadline=tokio::time::sleep_until(started+tick);")
+		&& repeat.contains("tokio::select!{biased;changed=epoch_rx.changed()")
+		&& repeat.matches(".reset(").count() == 1
+		&& repeat
+			.split_once("pass_requested(wake)")
+			.is_some_and(|(_, pass)| anchored(pass, "deadline.as_mut().reset(started+tick);"))
+}
+
 fn adr080_total_applied_increment_count(source: &str) -> usize {
 	source
 		.matches("metrics().raft_entries_applied_total.inc()")
@@ -3960,12 +3994,20 @@ fn adr080_local_lease_posture_is_guarded_at_each_ownership_boundary() {
 		})
 		.expect("lease refresh schedule source");
 	assert!(
-		!adr080_has_seed_plus_immediate_interval(schedule)
-			&& schedule.contains("tokio::time::sleep(tick)")
-			&& schedule.contains("biased;")
-			&& schedule.contains("reset(tokio::time::Instant::now() + tick)"),
-		"ADR 080 requires one immediate seed followed by newest-deadline, non-bursting renewal scheduling"
+		adr080_start_anchored(schedule),
+		"ADR 080 and Wendelon ADR 0165 require one seed and start-anchored deadlines for both seed and loop"
 	);
+	for (correct, stale) in [
+		("sleep_until(started + tick)", "sleep(tick)"),
+		(
+			"reset(started + tick)",
+			"reset(tokio::time::Instant::now() + tick)",
+		),
+	] {
+		let broken = schedule.replacen(correct, stale, 1);
+		assert_ne!(broken, schedule, "ADR 0165 fixture missed {correct}");
+		assert!(!adr080_start_anchored(&broken), "ADR 0165 accepted {stale}");
+	}
 
 	let duplicate_metric_control =
 		"metrics().raft_entries_applied_total.inc(); metrics().raft_entries_applied_total.inc();";

@@ -24480,3 +24480,190 @@ impl WendelonDataServer {
 			.store(actor_max, std::sync::atomic::Ordering::Relaxed);
 	}
 }
+
+/// DC-334(b). A slow successful seed consumes the tick while it is in flight.
+#[tokio::test(start_paused = true)]
+async fn dc334_slow_seed_does_not_pay_another_tick() {
+	let (tx, mut rx) = watch::channel(Arc::new(MembershipEpoch::empty()));
+	let mut tx = Some(tx);
+	let mut starts = Vec::new();
+	lease_refresh_schedule_without_wake(&mut rx, Duration::from_secs(1), || {
+		starts.push(tokio::time::Instant::now());
+		let seed = starts.len() == 1;
+		if !seed {
+			drop(tx.take());
+		}
+		async move {
+			if seed {
+				tokio::time::advance(Duration::from_millis(2100)).await;
+			}
+		}
+	})
+	.await;
+	assert_eq!(starts.len(), 2);
+	let spacing = starts[1] - starts[0];
+	eprintln!("DC334_SEED tick_ms=1000 delay_ms=2100 spacing={spacing:?}");
+	assert_eq!(
+		spacing,
+		Duration::from_millis(2100),
+		"an overdue renewal must start immediately"
+	);
+}
+
+/// An instant seed isolates the loop's reset from the seed's first deadline.
+/// End the script by closing the watch during the last pass.
+async fn dc334_timer_starts(script: &[u64]) -> Vec<u128> {
+	use tokio::time::{Instant, advance};
+	let (tx, mut rx) = watch::channel(Arc::new(MembershipEpoch::empty()));
+	let mut tx = Some(tx);
+	let mut starts = Vec::new();
+	let origin = Instant::now();
+	let in_flight = std::cell::Cell::new(false);
+	lease_refresh_schedule_without_wake(&mut rx, Duration::from_secs(1), || {
+		assert!(!in_flight.replace(true), "overlapping refresh");
+		let duration = script[starts.len()];
+		starts.push(origin.elapsed().as_millis());
+		if starts.len() == script.len() {
+			drop(tx.take());
+		}
+		let active = &in_flight;
+		async move {
+			if duration == 3000 {
+				let pass = lease_pass::RenewalPass::begin(3000);
+				assert!(pass.bounded(std::future::pending::<()>()).await.is_none());
+				assert!(pass.expired());
+			} else {
+				advance(Duration::from_millis(duration)).await;
+			}
+			active.set(false);
+		}
+	})
+	.await;
+	assert!(!in_flight.get());
+	starts
+}
+
+#[tokio::test(start_paused = true)]
+async fn dc334_slow_loop_then_fast_reanchors_without_catchup() {
+	let starts = dc334_timer_starts(&[0, 2100, 0, 0]).await;
+	assert_eq!(starts, [0, 1000, 3100, 4100], "slow loop paid another tick");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dc334_repeated_pass_budgets_never_overlap_or_burst() {
+	let starts = dc334_timer_starts(&[0, 2100, 2100, 3000, 3000, 0, 0]).await;
+	assert_eq!(
+		starts,
+		[0, 1000, 3100, 5200, 8200, 11200, 12200],
+		"overdue loop starts"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dc334_closed_watch_beats_overdue_timer() {
+	assert_eq!(dc334_timer_starts(&[0, 2100]).await, [0, 1000]);
+}
+
+/// Send an epoch partway through the seed. Even if the watch then closes, the
+/// unseen epoch gets its pass before the scheduler observes closure.
+async fn dc334_epoch_starts(close_with_epoch: bool) -> Vec<u128> {
+	let (tx, mut rx) = watch::channel(Arc::new(MembershipEpoch::empty()));
+	let mut tx = Some(tx);
+	let mut starts = Vec::new();
+	let origin = tokio::time::Instant::now();
+	lease_refresh_schedule_without_wake(&mut rx, Duration::from_secs(1), || {
+		starts.push(origin.elapsed().as_millis());
+		let pass = starts.len();
+		assert!(pass <= 3);
+		let sender = if pass == 1 { tx.clone() } else { None };
+		if (close_with_epoch && pass == 1) || pass == 3 {
+			drop(tx.take());
+		}
+		async move {
+			if let Some(sender) = sender {
+				tokio::time::advance(Duration::from_millis(100)).await;
+				let mut next = MembershipEpoch::empty();
+				next.epoch += 1;
+				sender.send(Arc::new(next)).unwrap();
+				drop(sender);
+				let remaining = if close_with_epoch { 2000 } else { 200 };
+				tokio::time::advance(Duration::from_millis(remaining)).await;
+			} else if pass == 2 {
+				tokio::time::advance(Duration::from_millis(250)).await;
+			}
+		}
+	})
+	.await;
+	starts
+}
+
+#[tokio::test(start_paused = true)]
+async fn dc334_unseen_epoch_before_close_gets_one_pass() {
+	assert_eq!(dc334_epoch_starts(true).await, [0, 2100]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dc334_epoch_pass_owns_its_next_deadline() {
+	assert_eq!(
+		dc334_epoch_starts(false).await,
+		[0, 300, 1300],
+		"epoch pass paid another tick"
+	);
+}
+
+/// Run real Today per-range passes through the same schedule. Hold the
+/// seed after its grant until its ordinary deadline has passed.
+#[tokio::test]
+async fn dc334_today_refresh_restarts_after_an_overdue_seed() {
+	let dir = bootstrap_tempdir("dc334-today");
+	let node = WendelonNode::bootstrap_single_node(NodeBootstrapConfig::dev(
+		14,
+		dir.to_path_buf(),
+		"127.0.0.1:0".into(),
+	))
+	.await
+	.unwrap();
+	assert!(!node.data_server.parent_decisions());
+	node.handles.lease_manager.abort();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		while !node.handles.lease_manager.is_finished()
+			|| node.raft.current_leader().await != Some(node.local_node.id)
+		{
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("single leader ready");
+	let (tx, mut rx) = watch::channel(Arc::new(MembershipEpoch::empty()));
+	let mut tx = Some(tx);
+	let mut starts = Vec::new();
+	let end = std::cell::Cell::new(None);
+	let tick = Duration::from_secs(1);
+	lease_refresh_schedule_without_wake(&mut rx, tick, || {
+		starts.push(tokio::time::Instant::now());
+		let seed = starts.len() == 1;
+		if !seed {
+			drop(tx.take());
+		}
+		let node = &node;
+		let end = &end;
+		async move {
+			assert!(
+				node.data_server
+					.refresh_leases_once(&node.ring, &*node.clock, 3000)
+					.await > 0
+			);
+			if seed {
+				tokio::time::sleep(Duration::from_millis(1100)).await;
+				end.set(Some(tokio::time::Instant::now()));
+			}
+		}
+	})
+	.await;
+	shutdown_lease_node(node).await;
+	assert_eq!(starts.len(), 2);
+	assert!(
+		starts[1] - end.get().unwrap() < tick,
+		"Today paid another tick"
+	);
+}

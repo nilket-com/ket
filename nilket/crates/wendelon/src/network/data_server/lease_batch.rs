@@ -420,6 +420,16 @@ impl WendelonDataServer {
 				),
 			));
 		}
+		// DC-334(b). The follower has the leader's reply, still inside the
+		// ordinary pass budget. Delay delivery before validation and caching.
+		#[cfg(test)]
+		{
+			let gate = self.decisions.hold_lease_answer.lock().unwrap().clone();
+			if let Some((arrived, release)) = gate {
+				arrived.notify_one();
+				release.notified().await;
+			}
+		}
 		self.accept_leases_response(&frame.meta, leader, chunk, epoch)
 	}
 
