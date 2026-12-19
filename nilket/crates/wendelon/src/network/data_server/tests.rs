@@ -19249,6 +19249,12 @@ pub(crate) async fn wait_for_startup_gc_obligations(
 	// Only the wider wait depends on the open witness. With no admitted
 	// removal, the seed-only step judges the current obstruction.
 	let mixed = unsupported.filter(|_| !admitted.is_empty());
+	let mut tracker = op_fence::RemovalTracker::new(
+		own,
+		open.next,
+		&open.at_open,
+		open.seed_linked_ops.iter().map(|seed| seed.op),
+	);
 	let mut first_failure = None;
 	let mut last_rows = None;
 	loop {
@@ -19291,19 +19297,25 @@ pub(crate) async fn wait_for_startup_gc_obligations(
 				Ok(Err(error)) => Err(error.to_string()),
 				_ => Err("receipt rows not read by the deadline".into()),
 			};
-			let outcome = op_fence::removal_step(
-				&admitted,
-				&rows,
+			let checked = rows.and_then(|loaded| {
+				let flags: Vec<_> = loaded
+					.iter()
+					.map(|(op, needed)| (op.key(), *needed))
+					.collect();
+				last_rows = Some(flags.clone());
+				tracker.observe(&admitted, &loaded)?;
+				Ok(flags)
+			});
+			let tracked = tracker.keys(&admitted);
+			op_fence::removal_step(
+				&tracked,
+				&checked,
 				bit,
 				&named,
 				&scopes,
 				&durable_named,
 				readiness.as_deref(),
-			);
-			if let Ok(loaded) = rows {
-				last_rows = Some(loaded);
-			}
-			outcome
+			)
 		};
 		let why = match verdict {
 			StartupObligation::Done => {
@@ -19333,7 +19345,8 @@ pub(crate) async fn wait_for_startup_gc_obligations(
 		if !admitted.is_empty() {
 			let first = first_failure.unwrap_or_else(|| message.clone());
 			message = format!(
-				"{first}\n{why}; admitted {admitted:?}; last loaded receipt rows {last_rows:?}"
+				"{first}\n{why}; admitted {admitted:?}; last loaded receipt rows {last_rows:?}; tracked {:?}",
+				tracker.keys(&admitted)
 			);
 		}
 		if readiness.as_deref() == Some("UnresolvedOpIntent") || !admitted.is_empty() {

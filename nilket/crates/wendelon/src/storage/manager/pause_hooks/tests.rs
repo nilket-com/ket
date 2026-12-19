@@ -84,11 +84,11 @@ impl SlabManager {
 	}
 	pub(crate) async fn startup_receipt_rows_for_test(
 		&self,
-	) -> std::io::Result<Vec<(OpKey, bool)>> {
+	) -> std::io::Result<Vec<(LoadedOp, bool)>> {
 		let loaded = self.require_op_index()?.load_op_intents().await?;
 		Ok(loaded
 			.iter()
-			.map(|op| (op.key(), op_needs_receipt(op)))
+			.map(|op| (op.clone(), op_needs_receipt(op)))
 			.collect())
 	}
 

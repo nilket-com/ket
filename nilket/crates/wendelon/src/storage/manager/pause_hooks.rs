@@ -969,6 +969,8 @@ pub(crate) struct StartupSeedLinkedOp {
 /// intents, recorded once at open and never changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StartupOpFenceWitness {
+	pub(crate) next: Option<u64>,
+	pub(crate) at_open: Vec<crate::storage::index::LoadedOp>,
 	/// Whether open set the fence.
 	pub(crate) fenced: bool,
 	/// Every loaded op that needed a receipt: the fence's contributors.
@@ -1201,6 +1203,7 @@ impl SlabManager {
 	/// Passive: a later call changes nothing.
 	pub(super) fn record_startup_op_fence_for_test(
 		&self,
+		next: Option<u64>,
 		fenced: bool,
 		contributors: Vec<StartupOpState>,
 		loaded: &[crate::storage::index::LoadedOp],
@@ -1225,6 +1228,8 @@ impl SlabManager {
 			.continuity_test_holds
 			.startup_op_fence
 			.set(StartupOpFenceWitness {
+				next,
+				at_open: loaded.to_vec(),
 				fenced,
 				contributors,
 				seed_linked_ops,

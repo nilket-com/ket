@@ -57591,7 +57591,12 @@ impl TierCommitter for RemovalFaults {
 				return Err(Error::other("injected: the removal never reached the ring"));
 			}
 			if self.lost {
-				self.inner.submit_op(ticket).await.unwrap();
+				let receipt = self.inner.submit_op(ticket).await?;
+				eprintln!(
+					"DC336 lost-answer receipt={receipt:?} key={:?} digest={:?}",
+					ticket.key(),
+					ticket.digest()
+				);
 				return Err(Error::other("injected: the removal's answer was lost"));
 			}
 		}
@@ -57621,6 +57626,58 @@ enum GcStop {
 	Purged,
 	/// P4 reached by the live driver, with the handoff cut before commit.
 	PurgedBeforeHandoff,
+}
+
+fn dc336_raw_views(
+	cluster: &ControlCluster,
+) -> Vec<(u32, openraft::ServerState, u64, Option<u32>)> {
+	cluster
+		.nodes
+		.iter()
+		.map(|node| {
+			let m = node.metrics().borrow().clone();
+			(m.id, m.state, m.current_term, m.current_leader)
+		})
+		.collect()
+}
+
+fn dc336_gc_role_view(
+	cluster: &ControlCluster,
+	leader: u32,
+	label: &str,
+) -> Vec<(u32, openraft::ServerState, u64, Option<u32>)> {
+	use openraft::ServerState::{Follower, Leader};
+	let views = dc336_raw_views(cluster);
+	assert_eq!(views.len(), 3, "{label}: {views:?}");
+	let term = views[0].2;
+	for (id, state, seen_term, seen_leader) in &views {
+		assert_eq!(
+			(*seen_term, *seen_leader),
+			(term, Some(leader)),
+			"{label}: {views:?}"
+		);
+		assert_eq!(
+			*state,
+			if *id == leader { Leader } else { Follower },
+			"{label}: {views:?}"
+		);
+	}
+	views
+}
+
+async fn dc336_establish_gc_owner(cluster: &ControlCluster) {
+	use openraft::ServerState::{Follower, Leader};
+	let views = dc336_raw_views(cluster);
+	let ready = views.len() == 3
+		&& views.iter().all(|(id, state, term, seen)| {
+			*seen == Some(1)
+				&& *term == views[0].2
+				&& *state == if *id == 1 { Leader } else { Follower }
+		});
+	if !ready {
+		cluster.elect(1).await;
+	}
+	dc336_gc_role_view(cluster, 1, "owner established");
 }
 
 struct ReopenedGc {
@@ -57693,6 +57750,12 @@ impl ReopenedGc {
 		let driver = self.driver(self.plain.clone());
 		let mut last = Ok(());
 		for _ in 0..12 {
+			let leader = self.cluster.nodes[0]
+				.metrics()
+				.borrow()
+				.current_leader
+				.expect("leader before pass");
+			let before = dc336_gc_role_view(&self.cluster, leader, "finish before");
 			last = driver.drive_once().await;
 			let _ = self
 				.mgr
@@ -57701,6 +57764,8 @@ impl ReopenedGc {
 					self.plain.as_ref(),
 				)
 				.await;
+			let after = dc336_raw_views(&self.cluster);
+			assert_eq!(before, after, "finish role changed {before:?} -> {after:?}");
 			// A cancelled mark ends its own rows, and a later sweep starts the run over.
 			if self.rows().await.is_empty() && !self.original().exists() {
 				break;
@@ -57711,6 +57776,7 @@ impl ReopenedGc {
 
 	/// Drive with the plain committer until nothing is left, or report what is.
 	async fn finish(&self, label: impl std::fmt::Debug) {
+		dc336_establish_gc_owner(&self.cluster).await;
 		let last = self.original_finish_passes().await;
 		self.assert_finished((label, last)).await;
 	}
@@ -57733,11 +57799,15 @@ impl ReopenedGc {
             while owner_passes < 12 {
                 let original_rows = self.rows().await;
                 let before = role();
+                let expected = before.2.expect("leader for entry-gone pass");
+                let all_before = dc336_gc_role_view(&self.cluster, expected, "entry-gone before");
                 let drive = driver.drive_once().await;
                 let reason = self.mgr.tier_authority_readiness_reason();
                 let sweep = self.mgr
                     .sweep_lsm_delete_pending_once_via_control_ring(&new_gc(&self.mgr), self.plain.as_ref()).await;
                 let after = role();
+                let all_after = dc336_raw_views(&self.cluster);
+                assert_eq!(all_before, all_after, "entry-gone role changed {all_before:?} -> {all_after:?}");
                 let remaining = self.rows().await;
                 passes.push(format!(
                     "{before:?} -> {after:?}, drive={drive:?}, sweep={sweep:?}, readiness={reason:?}, remaining={remaining:?}"
@@ -57883,6 +57953,14 @@ async fn reopen_gc_at(stop: GcStop) -> ReopenedGc {
 }
 
 async fn reopen_gc_at_with_key(stop: GcStop) -> (ReopenedGc, crate::consensus::slab_ops::OpKey) {
+	reopen_gc_at_with_key_forced_submit(stop, false).await
+}
+
+// RED control only: hold the owner's Complete just before submission and elect node 3.
+async fn reopen_gc_at_with_key_forced_submit(
+	stop: GcStop,
+	force_forward: bool,
+) -> (ReopenedGc, crate::consensus::slab_ops::OpKey) {
 	use crate::consensus::slab_ops::SlabCommand;
 	use crate::storage::index::OpProgress;
 	let dir = fresh_dir("s5-gc-phase");
@@ -57961,6 +58039,16 @@ async fn reopen_gc_at_with_key(stop: GcStop) -> (ReopenedGc, crate::consensus::s
 			}
 			_ => false,
 		};
+		if force_forward {
+			assert_eq!(stop, GcStop::PurgeAuthorizedEntryPresent);
+			assert!(!parked);
+			*mgr.continuity_test_holds
+				.cleanup_validated_hold
+				.lock()
+				.unwrap() = Some((5, held.clone(), release.clone()));
+		}
+		dc336_establish_gc_owner(&cluster).await;
+		let submit_before = dc336_gc_role_view(&cluster, 1, "submit before");
 		let sweep = {
 			let (mgr, faults) = (mgr.clone(), faults.clone());
 			tokio::spawn(async move {
@@ -57988,9 +58076,70 @@ async fn reopen_gc_at_with_key(stop: GcStop) -> (ReopenedGc, crate::consensus::s
 			}
 			release.add_permits(8);
 		}
+		if force_forward {
+			tokio::time::timeout(Duration::from_secs(60), held.acquire())
+				.await
+				.expect("the Complete reaches its hold")
+				.unwrap()
+				.forget();
+			let loaded = index.load_op_intents().await.unwrap();
+			assert_eq!(loaded.len(), 1);
+			assert_eq!(loaded[0].key(), key);
+			assert!(matches!(
+				loaded[0].progress(),
+				Some(OpProgress::RunDropped(Some(_)))
+			));
+			cluster.elect(3).await;
+			assert_eq!(cluster.nodes[0].metrics().borrow().current_leader, Some(3));
+			release.add_permits(1);
+		}
 		let finished = tokio::time::timeout(Duration::from_secs(60), sweep)
 			.await
 			.expect("the sweep ends");
+		if past_complete {
+			use crate::consensus::slab_ops::RecordedOutcome;
+			let loaded = index.load_op_intents().await.unwrap();
+			let [row] = loaded.as_slice() else {
+				panic!("DC336 setup: expected one removal {loaded:?}")
+			};
+			assert_eq!(row.key(), key);
+			let leader = cluster.nodes[0]
+				.metrics()
+				.borrow()
+				.current_leader
+				.expect("ring leader");
+			let read_before = dc336_gc_role_view(&cluster, leader, "decision before");
+			let i = leader as usize - 1;
+			cluster.nodes[i].ensure_linearizable().await.unwrap();
+			let ring = cluster.state_machines[i].state_snapshot().await;
+			let table = ring.op_tables.get(&key.owner);
+			let entry = table.and_then(|table| table.outcomes.get(&key.op_seq));
+			let prefix = table.map(|table| table.acked_through);
+			let applied = table.is_some_and(|table| table.acked_through < key.op_seq)
+				&& entry.is_some_and(|entry| {
+					entry.digest == row.digest()
+						&& matches!(&entry.outcome, RecordedOutcome::Applied { .. })
+				});
+			let lost_error = matches!(&finished, Ok(Err(error))
+				if error.to_string() == "injected: the removal's answer was lost");
+			if !applied || !lost_error {
+				panic!(
+					"DC336 setup: Complete not Applied key={key:?} digest={:?} progress={:?} prefix={prefix:?} entry={entry:?} joined={finished:?} roles={read_before:?}",
+					row.digest(),
+					row.progress()
+				);
+			}
+			let read_after = dc336_raw_views(&cluster);
+			assert_eq!(
+				read_before, read_after,
+				"decision role changed {read_before:?} -> {read_after:?}"
+			);
+		}
+		let submit_after = dc336_raw_views(&cluster);
+		assert_eq!(
+			submit_before, submit_after,
+			"submit role changed {submit_before:?} -> {submit_after:?}"
+		);
 		if stop == GcStop::PurgedBeforeHandoff {
 			let error = finished
 				.unwrap()
@@ -58032,7 +58181,9 @@ async fn reopen_gc_at_with_key(stop: GcStop) -> (ReopenedGc, crate::consensus::s
 	}
 	let _ = owner.close(Duration::from_secs(5)).await;
 	let reopened = reopen_on_ring(dir, cluster, slab_id, plain).await;
-	assert_gc_stopped_at(&reopened, stop).await;
+	if !force_forward {
+		assert_gc_stopped_at(&reopened, stop).await;
+	}
 	(reopened, key)
 }
 
@@ -58176,6 +58327,106 @@ async fn an_entry_gone_follower_resumes_the_removal_when_elected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_gc_resumes_from_p4_after_a_reopen() {
 	assert_gc_finishes_from(GcStop::Purged).await;
+}
+
+// Keep the frozen RED/GREEN control body byte-identical while suppressing a test-only Clippy suggestion.
+#[allow(clippy::unnecessary_get_then_check)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc336_forwarded_complete_cannot_create_purge_authorization() {
+	let joined = tokio::spawn(reopen_gc_at_with_key_forced_submit(
+		GcStop::PurgeAuthorizedEntryPresent,
+		true,
+	))
+	.await;
+	match joined {
+		Ok((gc, key)) => {
+			let rows = gc.rows().await;
+			assert_eq!(rows.len(), 1);
+			assert_eq!(rows[0].key(), key);
+			gc.cluster.nodes[2].ensure_linearizable().await.unwrap();
+			let ring = gc.cluster.state_machines[2].state_snapshot().await;
+			let table = &ring.op_tables[&key.owner];
+			assert!(table.acked_through < key.op_seq);
+			assert!(
+				table.outcomes.get(&key.op_seq).is_none(),
+				"unexpected ring decision"
+			);
+			assert!(
+				matches!(
+					rows[0].progress(),
+					Some(crate::storage::index::OpProgress::RunDropped(Some(_)))
+				),
+				"forwarded Complete fabricated progress: {rows:?}"
+			);
+			gc.close().await;
+			panic!("forwarded Complete was accepted by fixture setup");
+		}
+		Err(joined) => {
+			let message = joined.to_string();
+			assert!(
+				message.contains("DC336 setup: Complete not Applied")
+					&& message.contains("progress=Some(RunDropped(")
+					&& message.contains("entry=None"),
+				"unexplained setup failure: {message}"
+			);
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc336_applied_removal_finishes_after_owner_leadership_returns() {
+	let gc = reopen_gc_at(GcStop::PurgeAuthorizedEntryPresent).await;
+	let before = gc.rows().await;
+	assert_eq!(before.len(), 1);
+	let row = &before[0];
+	assert!(matches!(
+		row.progress(),
+		Some(crate::storage::index::OpProgress::PurgeAuthorized(_))
+	));
+	gc.cluster.nodes[0].ensure_linearizable().await.unwrap();
+	let ring = gc.cluster.state_machines[0].state_snapshot().await;
+	let key = row.key();
+	let table = ring.op_tables.get(&key.owner).expect("owner table");
+	assert!(table.acked_through < key.op_seq);
+	let entry = table.outcomes.get(&key.op_seq).expect("applied Complete");
+	assert_eq!(entry.digest, row.digest());
+	assert!(matches!(
+		&entry.outcome,
+		crate::consensus::slab_ops::RecordedOutcome::Applied { .. }
+	));
+	gc.cluster.elect(3).await;
+	let roles = || {
+		gc.cluster
+			.nodes
+			.iter()
+			.map(|node| {
+				let m = node.metrics().borrow().clone();
+				(m.id, m.state, m.current_term, m.current_leader)
+			})
+			.collect::<Vec<_>>()
+	};
+	let bracket_start = roles();
+	assert_eq!(bracket_start.len(), 3);
+	assert_eq!(bracket_start[0].1, openraft::ServerState::Follower);
+	assert_eq!(bracket_start[2].1, openraft::ServerState::Leader);
+	assert!(
+		bracket_start
+			.iter()
+			.all(|m| m.2 == bracket_start[0].2 && m.3 == Some(3))
+	);
+	gc.driver(gc.plain.clone()).drive_once().await.unwrap();
+	let bracket_end = roles();
+	assert_eq!(
+		bracket_start, bracket_end,
+		"follower bracket {bracket_start:?} -> {bracket_end:?}"
+	);
+	assert_eq!(gc.rows().await, before);
+	assert_eq!(
+		gc.mgr.tier_authority_readiness_reason().as_deref(),
+		Some("AwaitingLeadership")
+	);
+	gc.finish("DC336 owner leadership").await;
+	gc.close().await;
 }
 
 /// §6.1's "original only": the row recorded the quarantine and the link never happened.
@@ -82342,4 +82593,173 @@ async fn dc283_without_an_open_receipt_obligation_the_seed_only_rule_still_decid
 	assert!(task.await.unwrap().is_empty());
 	assert_eq!(waiting.available_permits(), 0);
 	drop(tier);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_new_local_removal_after_open() {
+	dc283_replacement(false, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_reserved_local_removal_advances_after_open() {
+	dc283_replacement(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dc283_replacement_does_not_extend_the_deadline() {
+	dc283_replacement(false, true).await;
+}
+
+async fn dc283_replacement(early: bool, expire: bool) {
+	use crate::consensus::slab_ops::SlabCommand;
+	use crate::storage::index::OpProgress;
+	let dir = fresh_dir("dc283-replacement");
+	let owner = DataDirectoryOwner::acquire_existing(&dir).unwrap();
+	let mgr =
+		SlabManager::initialize_new_store_with_owner(gc_owned_test_config(&dir), owner.clone())
+			.await
+			.unwrap();
+	mgr.bind_control_node(FIXTURE_NODE).unwrap();
+	let (first, _) = seed_small_retired_gc_slab(&mgr).await;
+	let (second, _) = seed_small_retired_gc_slab(&mgr).await;
+	assert_ne!(first, second);
+	let cluster = control_cluster_observing(&[(1, &mgr)]).await;
+	register_owner(&cluster.nodes[0], &mgr).await;
+	seed_ring_keysets(&cluster.state_machines, &[&mgr]).await;
+	let plain = Arc::new(op_committer(&cluster, 1));
+	let lost = RemovalFaults {
+		inner: plain.clone(),
+		unsent: false,
+		lost: true,
+	};
+	let pin = mgr.slab_pins.acquire(&[second]).unwrap();
+	let _ = mgr
+		.sweep_lsm_delete_pending_once_via_control_ring(&new_gc(&mgr), &lost)
+		.await;
+	drop(pin);
+	let index = mgr.require_op_index().unwrap();
+	let rows = index.load_op_intents().await.unwrap();
+	assert_eq!(rows.len(), 1, "{rows:?}");
+	let original = rows[0].key();
+	assert!(matches!(rows[0], LoadedOp::Submittable(_)));
+	assert!(matches!(
+		rows[0].progress(),
+		Some(OpProgress::RunDropped(Some(_)))
+	));
+	let SlabCommand::GcRemove(remove) = rows[0].command() else {
+		panic!()
+	};
+	assert_eq!(remove.slab, original.owner.slab(first));
+	std::fs::write(dir.join("gc-job"), remove.job_id.get().to_string()).unwrap();
+	if early {
+		mgr.continuity_test_holds
+			.gc_remove_held
+			.store(true, Ordering::Release);
+		mgr.sweep_lsm_delete_pending_once_via_control_ring(&new_gc(&mgr), plain.as_ref())
+			.await
+			.unwrap();
+	}
+	let before = index.load_op_intents().await.unwrap();
+	assert_eq!(before.len(), 1 + usize::from(early));
+	let _ = owner.close(Duration::from_secs(5)).await;
+	let gc = reopen_on_ring(dir, cluster, first, plain).await;
+	assert_eq!(gc.rows().await, before);
+	let open = gc.mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(open.fenced && open.seed_linked_ops.is_empty());
+	assert_eq!(open.contributors.len(), 1);
+	assert_eq!(open.contributors[0].key, original);
+	let index = gc.mgr.require_op_index().unwrap();
+	let prior = before.iter().find(|r| r.key() != original);
+	let hold = prior.map(|r| {
+		assert!(matches!(r, LoadedOp::Reserved(_)) && r.progress().is_none());
+		index.try_acquire_ops(vec![r.key().op_seq]).unwrap()
+	});
+	gc.mgr
+		.recover_abandoned_removals(gc.plain.as_ref())
+		.await
+		.unwrap();
+	let remaining = gc.rows().await;
+	assert_eq!(remaining, prior.into_iter().cloned().collect::<Vec<_>>());
+	assert!(gc.mgr.raw_op_fence());
+	drop(hold);
+	gc.mgr.wait_tier_authority_ready().await.unwrap();
+	let sweep = gc
+		.mgr
+		.sweep_lsm_delete_pending_once_via_control_ring(&new_gc(&gc.mgr), &lost)
+		.await;
+	let rows = gc.rows().await;
+	assert_eq!(rows.len(), 1, "{sweep:?} {rows:?}");
+	let row = &rows[0];
+	let replacement = row.key();
+	assert_ne!(replacement, original);
+	let next = open.next.unwrap();
+	// A stale witness cannot admit a successor, even with a valid counter.
+	use super::op_hooks::matching_open_boundary;
+	assert_eq!(
+		matching_open_boundary(&before, Ok((before.clone(), Some(next)))),
+		Some(next)
+	);
+	assert_eq!(
+		matching_open_boundary(&before, Ok((remaining.clone(), Some(next)))),
+		None
+	);
+	assert_eq!(
+		matching_open_boundary(&before, Err(Error::other("no snapshot"))),
+		None
+	);
+	if early {
+		assert!(replacement.op_seq < next);
+	} else {
+		// The new mark takes next and reserves its removal immediately after it.
+		assert_eq!(replacement.op_seq, next + 1);
+	}
+	if let Some(old) = prior {
+		assert_eq!(old.key(), replacement);
+	}
+	assert!(
+		matches!(row, LoadedOp::Submittable(_)),
+		"{rows:?} {sweep:?}"
+	);
+	assert!(matches!(
+		row.progress(),
+		Some(OpProgress::RunDropped(Some(_)))
+	));
+	assert!(
+		matches!(row.command(), SlabCommand::GcRemove(r) if r.slab == original.owner.slab(second))
+	);
+	assert!(gc.mgr.raw_op_fence());
+	eprintln!("early={early} absent={original:?} present={replacement:?} bit=true");
+	let hold = index.try_acquire_ops(vec![replacement.op_seq]).unwrap();
+	if expire {
+		let (task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(2));
+		let text = tokio::time::timeout(Duration::from_secs(6), dc283_helper_failure(task))
+			.await
+			.expect("original bound");
+		assert!(
+			waiting.available_permits() > 0 && text.contains("deadline"),
+			"{text}"
+		);
+		assert!(
+			text.contains(&format!("tracked [{original:?}, {replacement:?}]")),
+			"{text}"
+		);
+		drop(hold);
+		gc.close().await;
+		return;
+	}
+	let (mut task, waiting) = dc283_helper_task(gc.mgr.clone(), Duration::from_secs(30));
+	tokio::select! {
+		joined = &mut task => {
+			let error = joined.expect_err("must wait");
+			let text = error.into_panic().downcast::<String>().unwrap();
+			drop(hold);
+			gc.close().await;
+			panic!("before Wait for {replacement:?}: {text}");
+		}
+		permit = waiting.acquire() => permit.unwrap().forget(),
+	}
+	drop(hold);
+	gc.finish("replacement").await;
+	task.await.unwrap();
+	assert!(gc.rows().await.is_empty() && !gc.mgr.raw_op_fence());
+	gc.close().await;
 }

@@ -96,6 +96,17 @@ pub(super) fn op_needs_receipt(op: &LoadedOp) -> bool {
 	))
 }
 
+#[cfg(test)]
+pub(super) fn matching_open_boundary(
+	loaded: &[LoadedOp],
+	snapshot: std::io::Result<(Vec<LoadedOp>, Option<u64>)>,
+) -> Option<u64> {
+	match snapshot {
+		Ok((rows, next)) if rows == loaded => next,
+		_ => None,
+	}
+}
+
 impl SlabManager {
 	pub(crate) fn require_op_index(&self) -> std::io::Result<&PersistentLocalIndex> {
 		self.persistent_index.as_deref().ok_or_else(|| {
@@ -113,9 +124,14 @@ impl SlabManager {
 		if let Some(index) = self.persistent_index.as_deref() {
 			let loaded = index.load_op_intents().await?;
 			let unresolved = loaded.iter().any(op_needs_receipt);
+			// ADR 0167: the second snapshot supplies evidence only. If it
+			// disagrees with the production load, admit no new removal.
+			#[cfg(test)]
+			let next = matching_open_boundary(&loaded, index.load_open_ops_for_test().await);
 			// DC-283: what this decision read, recorded once; passive.
 			#[cfg(test)]
 			self.record_startup_op_fence_for_test(
+				next,
 				unresolved,
 				loaded
 					.iter()

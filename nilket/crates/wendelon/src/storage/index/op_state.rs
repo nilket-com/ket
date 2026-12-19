@@ -2286,6 +2286,32 @@ impl PersistentLocalIndex {
 			.await
 	}
 
+	// ADR 0167: the allocation boundary and the exact rows used for the fence
+	// must describe one snapshot. Missing counter evidence grants no exception.
+	#[cfg(test)]
+	pub(crate) async fn load_open_ops_for_test(
+		&self,
+	) -> std::io::Result<(Vec<LoadedOp>, Option<u64>)> {
+		self.db
+			.run(|db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				let intents = tx.open_table(OP_INTENTS_TABLE).map_err(redb_to_io)?;
+				let mut loaded = Vec::new();
+				for row in intents.iter().map_err(redb_to_io)? {
+					let (op_seq, bytes) = row.map_err(redb_to_io)?;
+					let op_seq = op_seq.value();
+					loaded.push(loaded_op(op_seq, decode_intent(op_seq, bytes.value())?));
+				}
+				let next = tx
+					.open_table(META_TABLE)
+					.ok()
+					.and_then(|meta| read_counters(&meta).ok())
+					.map(|(next, _)| next);
+				Ok((loaded, next))
+			})
+			.await
+	}
+
 	/// Whether operation `op_seq`'s intent requires a certificate; `None` when it
 	/// has no intent.
 	#[cfg_attr(not(test), allow(dead_code))]

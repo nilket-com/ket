@@ -666,3 +666,379 @@ fn the_reopen_fixture_admits_a_reserved_run_drop_only_as_the_sole_contributor() 
 		(vec![], Some(key(own, 372)))
 	);
 }
+
+// ADR 0167. Keep the immutable admission separate from successors. A store may
+// finish the original operation before we see the first sample of its fence.
+use crate::consensus::slab_ops::SlabCommand;
+use crate::storage::index::{GcFileIdentity, LoadedOp, OpProgress};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone)]
+struct Evidence {
+	key: OpKey,
+	command: SlabCommand,
+	digest: [u8; 32],
+	reserved: bool,
+	progress: Option<OpProgress>,
+}
+
+impl Evidence {
+	fn of(op: &LoadedOp) -> Self {
+		Self {
+			key: op.key(),
+			command: op.command().clone(),
+			digest: op.digest(),
+			reserved: matches!(op, LoadedOp::Reserved(_)),
+			progress: op.progress().cloned(),
+		}
+	}
+
+	fn same_command(&self, old: &Self) -> bool {
+		self.key == old.key && self.command == old.command && self.digest == old.digest
+	}
+
+	fn stage(&self) -> Option<(Stage, &GcFileIdentity)> {
+		use OpProgress::*;
+		match (self.reserved, self.progress.as_ref()?) {
+			(true, RunDropped(Some(f))) => Some((Stage::ReservedDrop, f)),
+			(false, RunDropped(Some(f))) => Some((Stage::Dropped, f)),
+			(false, PurgeAuthorized(f)) => Some((Stage::Authorized, f)),
+			(false, Purged(f)) => Some((Stage::Purged, f)),
+			_ => None,
+		}
+	}
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+	ReservedDrop,
+	Dropped,
+	Authorized,
+	Purged,
+}
+
+pub(super) struct RemovalTracker {
+	own: OwnerRef,
+	next: Option<u64>,
+	open: BTreeMap<OpKey, Evidence>,
+	links: BTreeSet<OpKey>,
+	seen: BTreeMap<OpKey, Evidence>,
+}
+
+impl RemovalTracker {
+	pub(super) fn new(
+		own: OwnerRef,
+		next: Option<u64>,
+		rows: &[LoadedOp],
+		links: impl Iterator<Item = OpKey>,
+	) -> Self {
+		let next = next.filter(|n| *n > 0 && rows.iter().all(|op| op.key().op_seq < *n));
+		Self {
+			own,
+			next,
+			open: rows.iter().map(|op| (op.key(), Evidence::of(op))).collect(),
+			links: links.collect(),
+			seen: BTreeMap::new(),
+		}
+	}
+
+	pub(super) fn keys(&self, admitted: &[OpKey]) -> Vec<OpKey> {
+		admitted
+			.iter()
+			.copied()
+			.chain(self.seen.keys().copied())
+			.collect()
+	}
+
+	fn eligible(&self, row: &Evidence) -> bool {
+		let Some(next) = self.next else { return false };
+		let SlabCommand::GcRemove(remove) = &row.command else {
+			return false;
+		};
+		let key = row.key;
+		if key.op_seq == 0
+			|| key.owner != self.own
+			|| remove.slab.owner() != self.own
+			|| self.links.contains(&key)
+		{
+			return false;
+		}
+		let Some((stage, file)) = row.stage() else {
+			return false;
+		};
+		if let Some(old) = self.seen.get(&key) {
+			return row.same_command(old)
+				&& old
+					.stage()
+					.is_some_and(|(prior, f)| stage >= prior && file == f);
+		}
+		if key.op_seq >= next {
+			return !self.open.contains_key(&key);
+		}
+		self.open.get(&key).is_some_and(|old| {
+			old.reserved
+				&& row.same_command(old)
+				&& match &old.progress {
+					None => true,
+					Some(OpProgress::QuarantineRecorded(f)) => file == f,
+					_ => false,
+				}
+		})
+	}
+
+	fn check(&mut self, row: Evidence) -> Result<(), String> {
+		if !self.eligible(&row) {
+			return Err(format!("new receipt obligation {:?}", row.key));
+		}
+		self.seen.insert(row.key, row);
+		Ok(())
+	}
+
+	pub(super) fn observe(
+		&mut self,
+		admitted: &[OpKey],
+		rows: &[(LoadedOp, bool)],
+	) -> Result<(), String> {
+		self.scan(
+			admitted,
+			rows.iter().map(|(op, needed)| (Evidence::of(op), *needed)),
+		)
+	}
+
+	fn scan(
+		&mut self,
+		admitted: &[OpKey],
+		rows: impl Iterator<Item = (Evidence, bool)>,
+	) -> Result<(), String> {
+		for (row, needed) in rows {
+			if !admitted.contains(&row.key) && (needed || self.seen.contains_key(&row.key)) {
+				self.check(row)?;
+			}
+		}
+		Ok(())
+	}
+}
+
+fn replacement_evidence(seq: u64) -> Evidence {
+	use crate::consensus::slab_ops::{GcRemove, RunIdentity};
+	use crate::schema::{ByteCount, CompactionLevelIndex, HybridTimestamp, RowCount, SlabId};
+	let owner = OwnerRef::for_test(38, 1);
+	let time = HybridTimestamp {
+		physical_ms: 1,
+		logical: 0,
+		node_id: 38,
+	};
+	Evidence {
+		key: OpKey { owner, op_seq: seq },
+		command: SlabCommand::GcRemove(GcRemove {
+			job_id: CompactionJobId::new(seq),
+			slab: owner.slab(SlabId::new(seq)),
+			expected_run: RunIdentity {
+				compaction_level: CompactionLevelIndex::L0,
+				size_bytes: ByteCount::new(1),
+				row_count: RowCount::new(1),
+				min_row_hlc: time,
+				max_row_hlc: time,
+			},
+		}),
+		reserved: false,
+		digest: [1; 32],
+		progress: Some(OpProgress::RunDropped(Some(GcFileIdentity {
+			length: 1,
+			digest: [2; 32],
+			revision: 1,
+			dev: 1,
+			ino: 1,
+		}))),
+	}
+}
+
+#[test]
+fn dc283_earlier_reservation_requires_continuity_and_monotone_progress() {
+	use OpProgress::*;
+	let row = replacement_evidence(37);
+	let file = row.stage().unwrap().1.clone();
+	let mut other = file.clone();
+	other.ino += 1;
+	let initial = Evidence {
+		reserved: true,
+		progress: Some(QuarantineRecorded(file.clone())),
+		..row.clone()
+	};
+	let mut tracker = RemovalTracker::new(row.key.owner, Some(38), &[], std::iter::empty());
+	assert!(!tracker.eligible(&row));
+	tracker.open.insert(row.key, initial.clone());
+	assert!(tracker.eligible(&row));
+	let changed_file = Evidence {
+		progress: Some(RunDropped(Some(other))),
+		..row.clone()
+	};
+	let changed_digest = Evidence {
+		digest: [3; 32],
+		..row.clone()
+	};
+	let changed_command = Evidence {
+		command: replacement_evidence(40).command,
+		..row.clone()
+	};
+	let mutations = [changed_file, changed_digest, changed_command];
+	for bad in &mutations {
+		assert!(!tracker.eligible(bad));
+	}
+	tracker.links.insert(row.key);
+	assert!(!tracker.eligible(&row));
+	tracker.links.clear();
+	tracker.next = Some(37);
+	assert!(!tracker.eligible(&row));
+	tracker.next = Some(38);
+	for invalid in [
+		row.clone(),
+		Evidence {
+			reserved: true,
+			..row.clone()
+		},
+		Evidence {
+			reserved: false,
+			..initial.clone()
+		},
+	] {
+		tracker.open.insert(row.key, invalid);
+		assert!(!tracker.eligible(&row));
+	}
+	tracker.open.insert(row.key, initial);
+	let reserved = Evidence {
+		reserved: true,
+		..row.clone()
+	};
+	tracker.check(reserved.clone()).unwrap();
+	tracker.check(row.clone()).unwrap();
+	assert!(!tracker.eligible(&reserved));
+	for bad in &mutations {
+		assert!(!tracker.eligible(bad));
+	}
+	for progress in [PurgeAuthorized(file.clone()), Purged(file)] {
+		let later = Evidence {
+			progress: Some(progress),
+			..row.clone()
+		};
+		assert!(!tracker.eligible(&Evidence {
+			reserved: true,
+			..later.clone()
+		}));
+		tracker.check(later).unwrap();
+		assert!(!tracker.eligible(&row));
+	}
+	assert!(
+		tracker
+			.scan(&[], std::iter::once((row.clone(), false)))
+			.is_err()
+	);
+}
+
+#[test]
+fn dc283_check_every_stranger_even_beside_an_eligible_removal() {
+	use crate::consensus::slab_ops::{RetireOp, TierGeneration, TierOp};
+	use crate::schema::{SlabId, SupersessionMetadata, TombstoneMetadata};
+	let ok = replacement_evidence(38);
+	let own = ok.key.owner;
+	let original = replacement_evidence(36).key;
+	let fresh = |next| RemovalTracker::new(own, next, &[], std::iter::empty());
+	assert!(!fresh(None).eligible(&ok));
+	let mut t = fresh(Some(38));
+	t.links.insert(ok.key);
+	assert!(!t.eligible(&ok));
+	let row = replacement_evidence(39);
+	let mut bad = vec![
+		replacement_evidence(37),
+		Evidence {
+			progress: Some(OpProgress::RunDropped(None)),
+			..row.clone()
+		},
+	];
+	for other in [OwnerRef::for_test(39, 1), OwnerRef::for_test(38, 2)] {
+		bad.push(Evidence {
+			key: OpKey {
+				owner: other,
+				..row.key
+			},
+			..row.clone()
+		});
+		let mut changed = row.clone();
+		let SlabCommand::GcRemove(remove) = &mut changed.command else {
+			unreachable!()
+		};
+		remove.slab = other.slab(SlabId::new(39));
+		bad.push(changed);
+	}
+	let tier = crate::consensus::TieredSlab {
+		slab: own.slab(SlabId::new(39)),
+		l2_uri: "memory://tier/test".into(),
+		payload_hash: [0; 32],
+		is_encrypted: false,
+		tenant_id: None,
+		tenant_kek_id: None,
+		stats_format_version: None,
+		stats_block_len: None,
+		stats_block_hash128: None,
+		tombstone_metadata: TombstoneMetadata::None,
+		supersession_metadata: SupersessionMetadata::None,
+		certified: None,
+	};
+	for command in [
+		SlabCommand::Retire(RetireOp {
+			slab: tier.slab,
+			expected: TierGeneration::from(&tier),
+			certified: None,
+		}),
+		SlabCommand::Tier(TierOp {
+			tier,
+			replaces: None,
+		}),
+	] {
+		bad.push(Evidence {
+			command,
+			progress: None,
+			..row.clone()
+		});
+	}
+	for stranger in bad {
+		let mut tracker = fresh(Some(38));
+		let expected = format!("new receipt obligation {:?}", stranger.key);
+		assert_eq!(
+			tracker.scan(
+				&[original],
+				[(ok.clone(), true), (stranger, true)].into_iter()
+			),
+			Err(expected)
+		);
+		assert!(tracker.seen.contains_key(&ok.key));
+	}
+	let mut tracker = fresh(Some(38));
+	tracker
+		.scan(
+			&[original],
+			[(ok.clone(), true), (row.clone(), true)].into_iter(),
+		)
+		.unwrap();
+	tracker
+		.scan(&[original], std::iter::once((row.clone(), false)))
+		.unwrap();
+	let keys = tracker.keys(&[original]);
+	assert_eq!(keys, [original, ok.key, row.key]);
+	assert_eq!(
+		removal_step(
+			&keys,
+			&Ok(vec![(row.key, false)]),
+			false,
+			&[],
+			&[],
+			&[],
+			None
+		),
+		StartupObligation::Wait
+	);
+	assert_eq!(
+		removal_step(&keys, &Ok(vec![]), false, &[], &[], &[], None),
+		StartupObligation::Done
+	);
+}
