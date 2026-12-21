@@ -1613,6 +1613,24 @@ impl DecisionState {
 	pub fn generations(&self) -> &Generations {
 		&self.generations
 	}
+	/// Test-only: replace the applied pending target while a local proof is held.
+	#[cfg(test)]
+	pub(crate) fn supersede_pending_target_for_test(&mut self) -> Option<[u8; 32]> {
+		let pending = self.generations.pending.as_mut()?;
+		pending.target.gid = pending.target.gid.checked_add(1)?;
+		pending.target.t = u64::MAX;
+		pending.digest = generations::target_digest(&pending.target);
+		Some(pending.digest)
+	}
+	/// DC-340 RED: seed a committed certificate for a real store-activation
+	/// ordering test without booting a Raft cluster.
+	#[cfg(test)]
+	pub(crate) fn set_current_generation_for_test(
+		&mut self,
+		certificate: generations::Certificate,
+	) {
+		self.generations.current = Some(certificate);
+	}
 	pub fn sealed(&self) -> Option<&SealedMembership> {
 		self.sealed.as_ref()
 	}

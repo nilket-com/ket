@@ -17,7 +17,7 @@
 //! whole, to the ordinary proof at its turn. All of a window's memory is reserved once, under
 //! [`PROOF_SCRATCH_BYTES`], and reused by the next window.
 
-use super::{BuildRefusal, CandidateBuild};
+use super::{BuildRefusal, CandidateProofMode};
 #[cfg(test)]
 use crate::network::data_server::child_writes::PauseStage;
 use crate::network::data_server::child_writes::SchemaGenerations;
@@ -188,13 +188,13 @@ impl ProofWindow {
 	/// else (a refusal, a missing or differing copy, a copy that is not a local store's, too many
 	/// copies or stores) saves nothing and is left to the logical loop. The stop is observed
 	/// before every listing and every proof.
-	pub(super) async fn prove_early(
+	pub(super) async fn prove_early<M: CandidateProofMode>(
 		&mut self,
 		slab: &SlabManager,
 		winners: &Winners,
 		from: Bound<Slot>,
 		descriptors: &BTreeMap<(TenantId, TableObjectId), SchemaGenerations>,
-		build: &CandidateBuild<'_>,
+		build: &M,
 	) -> Result<(), BuildRefusal> {
 		self.slots.clear();
 		self.hints.clear();
@@ -244,7 +244,7 @@ impl ProofWindow {
 			// Test-only: a pause between two early proofs.
 			#[cfg(test)]
 			if at > 0
-				&& let Some(peer) = build.peer
+				&& let Some(peer) = build.peer()
 			{
 				peer.pause_at(PauseStage::CertificationBetweenEarlyProofs)
 					.await;

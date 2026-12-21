@@ -8,4 +8,14 @@ impl WendelonDataServer {
 		}
 		self.under_permit(self.certified_cleanup_work()).await
 	}
+
+	/// DC-340: this store's paged base reclaim progress; none without an index.
+	pub(crate) async fn base_reclaim_progress_for_test(
+		&self,
+	) -> crate::storage::index::certified_base::BaseReclaimProgress {
+		match self.slab.persistent_index() {
+			Some(index) => index.base_reclaim_progress_for_test().await,
+			None => Default::default(),
+		}
+	}
 }

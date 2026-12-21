@@ -210,6 +210,7 @@ async fn omitted_as_aged(
 	let mut hlcs = BTreeSet::new();
 	for node in NODES {
 		let index = cluster.node(node).slab.persistent_index().unwrap();
+		until_base_reclaimed(&index).await;
 		assert!(
 			!index
 				.base_entries(false)
@@ -1013,6 +1014,7 @@ async fn one_aged_row(
 	assert!(certified_cut(&cluster).await.floor_ms > r_hlc.physical_ms);
 	for node in NODES {
 		let index = cluster.node(node).slab.persistent_index().unwrap();
+		until_base_reclaimed(&index).await;
 		let in_base = index
 			.base_entries(false)
 			.await
@@ -1283,6 +1285,7 @@ async fn aged_l2() -> AgedL2 {
 		.await;
 	}
 	let index = slab.persistent_index().unwrap();
+	until_base_reclaimed(&index).await;
 	let d_debt = index
 		.debt_page(None, usize::MAX)
 		.await
@@ -2210,14 +2213,9 @@ async fn an_idle_step_records_why_it_stopped() {
 	);
 	assert!(kept.active_gid > 0, "{kept:?}");
 	assert!(fx.retired().await && fx.rewritten().await.is_some());
-	let debt_visible = !fx
-		.slab()
-		.persistent_index()
-		.unwrap()
-		.debt_page(None, 1)
-		.await
-		.unwrap()
-		.is_empty();
+	let index = fx.slab().persistent_index().unwrap();
+	until_base_reclaimed(&index).await;
+	let debt_visible = !index.debt_page(None, 1).await.unwrap().is_empty();
 	let stops = [
 		TierStepOutcome::NoDebt,
 		TierStepOutcome::NoEligibleSlab,
@@ -2600,6 +2598,7 @@ async fn a_last_tombstone_waits_for_a_covering_ordinary_generation() {
 	// the tombstone, omitted by age (aged).
 	for node in NODES {
 		let index = cluster.node(node).slab.persistent_index().unwrap();
+		until_base_reclaimed(&index).await;
 		let mut owed: Vec<_> = index
 			.debt_page(None, usize::MAX)
 			.await
@@ -2712,6 +2711,7 @@ async fn a_certified_lsm_job_counts_its_aged_elisions_only() {
 	until_covered(&cluster, rsv).await;
 	let a_hlc = omitted_as_aged(&cluster, append.table_object_id, identity_of(&a, 0), "a").await;
 	let index = slab.persistent_index().unwrap();
+	until_base_reclaimed(&index).await;
 	let x_debt = index
 		.debt_page(None, usize::MAX)
 		.await
@@ -2883,6 +2883,7 @@ async fn one_generation_excludes_a_dropped_table_and_omits_an_aged_row() {
 			!base.iter().any(|entry| entry.table == dropped),
 			"the dropped table left the base at {node}"
 		);
+		until_base_reclaimed(&index).await;
 		let owed: Vec<_> = index
 			.debt_page(None, usize::MAX)
 			.await
@@ -4564,6 +4565,56 @@ async fn aged_cleanup_owner(background: bool) {
 	if let Some(release) = parked {
 		release.add_permits(1);
 	}
+	shut_down(cluster, &time).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_result_proof_guard_defers_eligible_cleanup_until_release() {
+	use std::sync::atomic::Ordering;
+	let time = TestTime::new();
+	let (cluster, _, row, hlc, _) = one_aged_row(&time, true).await;
+	let leader = cluster.leader().await;
+	let id = *NODES.iter().find(|&&node| node != leader).unwrap();
+	let node = cluster.node(id);
+	let server = &node.data_server;
+	let index = node.slab.persistent_index().unwrap();
+	node.slab.force_seal_active_for_test().await;
+	let copies = || {
+		node.slab
+			.version_locations(TenantId::ZERO, row, hlc)
+			.unwrap()
+	};
+	assert_eq!(copies().len(), 1, "DC341_CLEANUP_ELIGIBLE_COPY");
+	assert_eq!(index.debt_page(None, usize::MAX).await.unwrap().len(), 1);
+	let (_, entered, release) = time.wakes(id).data.request_and_hold();
+	tokio::time::timeout(BOUND, entered.acquire())
+		.await
+		.expect("DC341_CLEANUP_OWNER_HELD")
+		.unwrap()
+		.forget();
+	server
+		.decision_peer_for_test()
+		.pause_cleanup
+		.store(false, Ordering::Release);
+	let proof = index.hold_result_proofs().await;
+	assert_eq!(
+		server.certified_cleanup_step().await.unwrap(),
+		0,
+		"DC341_ELIGIBLE_CLEANUP_WAITS_FOR_RESULT"
+	);
+	assert_eq!(copies().len(), 1, "DC341_CLEANUP_COPY_PRESERVED");
+	drop(proof);
+	let deadline = tokio::time::Instant::now() + BOUND;
+	let mut reclaimed = 0;
+	while !copies().is_empty() {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"DC341_CLEANUP_AFTER_RESULT_BOUND"
+		);
+		reclaimed += server.certified_cleanup_step().await.unwrap();
+	}
+	assert_eq!(reclaimed, 1, "DC341_CLEANUP_AFTER_RESULT_POSITIVE");
+	release.add_permits(1);
 	shut_down(cluster, &time).await;
 }
 

@@ -4,20 +4,160 @@
 //! entry per key, the key's certified winning version (a winning tombstone
 //! included). `base_staged_v1` is the candidate for exactly one pending
 //! target, durable before the store reports it. Activation, after the
-//! generation commits, is one transaction: the staged candidate, checked
-//! against the committed certificate, becomes active, and the intents and
-//! owner entries of the erased parents are retired with it. An unowned
-//! version is never a member; only an entry here is.
+//! generation commits, checks the staged candidate against the certificate
+//! in a read snapshot and flips the table roots in one short transaction.
+//! Intents and owner entries of erased parents are logically cut at the flip
+//! and physically retired in bounded later transactions. An unowned version
+//! is never a member; only an entry here is.
 //!
 //! Fencing: a candidate is staged only on the active predecessor it was built
 //! from, and never replaces a candidate for a later target. A candidate stays
-//! until a later target supersedes it or it is activated.
+//! until a later target supersedes it or it is activated. Activation first
+//! verifies the staged inventory in a read snapshot, then atomically flips
+//! roots and records a cut and pending reclaim marker. Old-base debt and
+//! cut-scoped intents are retired in bounded transactions after the flip.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::*;
 use crate::consensus::decisions::generations::{ChunkSum, chunk_sums_of};
+#[cfg(test)]
+use redb::ReadableTableMetadata;
 use serde::{Deserialize, Serialize};
+
+mod paged_install;
+mod paged_reclaim;
+pub(crate) use paged_reclaim::RECLAIM_BURST_PAGES;
+pub(super) use paged_reclaim::RECLAIM_INTENT_VERSIONS;
+mod paged_stage;
+
+/// Proof that staged and aged table mutations are excluded from a concurrent
+/// verification and root flip. Only this module can construct the token.
+struct StagedSlotGuard {
+	_guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Raised after staged verification and before the closed intent-stripe read.
+/// Its drop releases the admission barrier on every exit, including cancellation.
+pub(crate) struct CutBarrier {
+	state: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+	gid: u64,
+	t: u64,
+}
+
+impl CutBarrier {
+	pub(crate) fn gid(&self) -> u64 {
+		self.gid
+	}
+	pub(crate) fn t(&self) -> u64 {
+		self.t
+	}
+}
+
+impl Drop for CutBarrier {
+	fn drop(&mut self) {
+		let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+		if *state == Some((self.gid, self.t)) {
+			*state = None;
+		}
+	}
+}
+
+/// Only an index holding a raised cut barrier can create this stripe set.
+/// A producer fence consumes it; callers cannot supply an arbitrary mask.
+pub(crate) struct ClosedIntentStripes {
+	gid: u64,
+	t: u64,
+	state: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+	mask: Vec<bool>,
+}
+
+/// Opaque index identity carried from the closed read into the producer fence.
+pub(crate) struct CutBarrierIdentity(std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>);
+
+impl CutBarrierIdentity {
+	pub(crate) fn matches(
+		&self,
+		state: &std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+	) -> bool {
+		std::sync::Arc::ptr_eq(&self.0, state)
+	}
+}
+
+impl ClosedIntentStripes {
+	pub(crate) fn gid(&self) -> u64 {
+		self.gid
+	}
+	pub(crate) fn t(&self) -> u64 {
+		self.t
+	}
+	pub(crate) fn identity(&self) -> CutBarrierIdentity {
+		CutBarrierIdentity(self.state.clone())
+	}
+	pub(crate) fn mask(&self) -> &[bool] {
+		&self.mask
+	}
+}
+
+impl PersistentLocalIndex {
+	/// D9: begin protecting the accepted-child manifests and owners before
+	/// the worker's first proof read. The guard is released at the typed
+	/// manifest-to-survivor transition, not at the end of the build.
+	pub(crate) async fn hold_intent_proofs(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+		self.intent_proof_lease.clone().read_owned().await
+	}
+
+	/// D9: protect proof inputs from cleanup and refused/debt sweeps until the
+	/// serial owner consumes or discards the worker result.
+	pub(crate) async fn hold_result_proofs(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+		self.result_proof_guard.clone().read_owned().await
+	}
+
+	/// A proof-retiring step skips this pass while a worker or retained result
+	/// exists. Holding this write guard through the step also orders a newly
+	/// starting worker behind an already running sweep.
+	pub(crate) fn try_retire_proofs(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+		self.result_proof_guard.clone().try_write_owned().ok()
+	}
+
+	async fn lock_staged_slot(&self) -> std::sync::Arc<StagedSlotGuard> {
+		std::sync::Arc::new(StagedSlotGuard {
+			_guard: self.staged_slot_guard.clone().lock_owned().await,
+		})
+	}
+}
+
+fn guarded_stage_table<'txn>(
+	tx: &'txn redb::WriteTransaction,
+	_slot: &StagedSlotGuard,
+	definition: TableDefinition<'static, &'static [u8], &'static [u8]>,
+) -> std::io::Result<redb::Table<'txn, &'static [u8], &'static [u8]>> {
+	tx.open_table(definition).map_err(redb_to_io)
+}
+
+fn read_staged_table(
+	tx: &redb::ReadTransaction,
+	definition: TableDefinition<'static, &'static [u8], &'static [u8]>,
+) -> std::io::Result<redb::ReadOnlyTable<&'static [u8], &'static [u8]>> {
+	tx.open_table(definition).map_err(redb_to_io)
+}
+
+fn guarded_stage_rename(
+	tx: &redb::WriteTransaction,
+	_slot: &StagedSlotGuard,
+	from: TableDefinition<'static, &'static [u8], &'static [u8]>,
+	to: TableDefinition<'static, &'static [u8], &'static [u8]>,
+) -> std::io::Result<()> {
+	tx.rename_table(from, to).map_err(redb_to_io)
+}
+
+fn guarded_stage_delete(
+	tx: &redb::WriteTransaction,
+	_slot: &StagedSlotGuard,
+	definition: TableDefinition<'static, &'static [u8], &'static [u8]>,
+) -> std::io::Result<bool> {
+	tx.delete_table(definition).map_err(redb_to_io)
+}
 
 /// Test-only (DC-301): read faults injected into `activate_base`'s scans of the staged table,
 /// standing in for a storage error on one row. Each is keyed by the database it applies to
@@ -79,8 +219,7 @@ pub(crate) mod staged_scan_faults {
 
 pub(super) const BASE_ACTIVE_TABLE: TableDefinition<&[u8], &[u8]> =
 	TableDefinition::new("base_active_v1");
-pub(super) const BASE_STAGED_TABLE: TableDefinition<&[u8], &[u8]> =
-	TableDefinition::new("base_staged_v1");
+const BASE_STAGED_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("base_staged_v1");
 pub(super) const BASE_META_TABLE: TableDefinition<&str, &[u8]> =
 	TableDefinition::new("base_meta_v1");
 /// ADR 0106 (wendelon): a replacement's recovered base pages, staged before
@@ -95,8 +234,160 @@ pub(super) const CLEANUP_DEBT_TABLE: TableDefinition<&[u8], &[u8]> =
 /// Wendelon ADR 0122 D3: the winners a staged candidate omitted by age, keyed by
 /// their debt key, each its full base entry (key, HLC, digest and kind). Staged and
 /// cleared with the candidate's own rows; never replicated.
-pub(super) const BASE_AGED_STAGED_TABLE: TableDefinition<&[u8], &[u8]> =
+const BASE_AGED_STAGED_TABLE: TableDefinition<&[u8], &[u8]> =
 	TableDefinition::new("base_aged_staged_v1");
+
+// ADR 0168: active and verified staged roots retain their public table names;
+// the explicit format marker distinguishes their new paged lifecycle from v1.
+pub(super) const BASE_FORMAT_KEY: &str = "base_format";
+const BASE_FORMAT_V2: &[u8] = b"2";
+const STAGE_PROGRESS_TABLE: TableDefinition<&str, u64> =
+	TableDefinition::new("base_stage_progress_v2");
+const STAGE_PROVISIONAL_TABLE: TableDefinition<&[u8], &[u8]> =
+	TableDefinition::new("base_stage_provisional_v2");
+const RECLAIM_PROGRESS_TABLE: TableDefinition<&str, u64> =
+	TableDefinition::new("base_reclaim_progress_v2");
+const PARKED_BASE_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("base_parked_v2");
+
+pub(super) fn ensure_base_format(
+	tx: &redb::WriteTransaction,
+	initialize_new: bool,
+) -> std::io::Result<()> {
+	let mut meta = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
+	let format = meta
+		.get(BASE_FORMAT_KEY)
+		.map_err(redb_to_io)?
+		.map(|value| value.value().to_vec());
+	match format.as_deref() {
+		Some(value) if value == BASE_FORMAT_V2 => Ok(()),
+		Some(_) => Err(Error::new(
+			ErrorKind::InvalidData,
+			"unsupported base index format",
+		)),
+		None if initialize_new => {
+			meta.insert(BASE_FORMAT_KEY, BASE_FORMAT_V2)
+				.map_err(redb_to_io)?;
+			Ok(())
+		}
+		None => Err(Error::new(ErrorKind::InvalidData, "old base index format")),
+	}
+}
+
+/// DC-340 RED: stop a blocking database worker at a known point. The test
+/// releases it even when its writer-progress assertion fails.
+#[cfg(test)]
+pub(crate) struct BasePagePause {
+	pub(crate) reached: std::sync::mpsc::Sender<()>,
+	pub(crate) release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl BasePagePause {
+	fn pause(&self) {
+		let _ = self.reached.send(());
+		let _ = self.release.recv();
+	}
+}
+
+/// A source-visible observation of one completed index write transaction.
+/// GREEN records every page, flip and reclaim transaction through guarded
+/// helpers; a missing transaction is a source-review failure.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WriteTxRecord {
+	pub(crate) phase: &'static str,
+	pub(crate) publication: bool,
+	pub(crate) rows: usize,
+	pub(crate) bytes: usize,
+	pub(crate) freed_value_bytes: usize,
+	pub(crate) nonempty_whole_table_ops: usize,
+	pub(crate) immediate: bool,
+}
+
+#[cfg(test)]
+impl WriteTxRecord {
+	fn new(phase: &'static str, immediate: bool) -> Self {
+		Self {
+			phase,
+			immediate,
+			..Self::default()
+		}
+	}
+
+	fn insert(&mut self, key: &[u8], value: &[u8]) {
+		self.rows += 1;
+		self.bytes += key.len() + value.len();
+	}
+
+	fn remove(&mut self, key: &[u8], value: &[u8]) {
+		// redb 4.1.0 frees a single large-value leaf by its PageNumber; a
+		// removal writes the key/path, not the freed value bytes. Keep the
+		// freed size separately visible in the diagnostic census.
+		self.rows += 1;
+		self.bytes += key.len();
+		self.freed_value_bytes += value.len();
+	}
+
+	fn whole_table_clear(
+		&mut self,
+		table: &redb::Table<'_, &'static [u8], &'static [u8]>,
+	) -> std::io::Result<()> {
+		let removed = table.len().map_err(redb_to_io)? as usize;
+		self.rows = self.rows.saturating_add(removed);
+		self.nonempty_whole_table_ops += usize::from(removed > 0);
+		Ok(())
+	}
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct WriteTxBudget {
+	/// DC-341: record only on the index armed by the cluster control.
+	pub(crate) stage_attempts: std::sync::OnceLock<std::sync::Mutex<Vec<StageAttempt>>>,
+	pub(crate) records: std::sync::Mutex<Vec<WriteTxRecord>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StageAttempt {
+	pub(crate) gid: u64,
+	pub(crate) target: [u8; 32],
+	pub(crate) result: Result<(), StageRefusal>,
+}
+
+#[cfg(test)]
+impl WriteTxBudget {
+	fn record(&self, record: WriteTxRecord) {
+		self.records.lock().unwrap().push(record);
+	}
+
+	pub(crate) fn snapshot(&self) -> Vec<WriteTxRecord> {
+		self.records.lock().unwrap().clone()
+	}
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PagePhase {
+	Stage,
+	Reclaim,
+}
+
+#[cfg(test)]
+pub(crate) fn page_committed(
+	crash_after_page: &std::sync::Arc<std::sync::Mutex<Option<(PagePhase, u32)>>>,
+	phase: PagePhase,
+	page: u32,
+	cursor_rows: u64,
+) {
+	if crash_after_page.lock().unwrap().is_some() && (page == 32 || page == 35) {
+		eprintln!("DC340_PAGE{page}={cursor_rows}");
+	}
+	if *crash_after_page.lock().unwrap() == Some((phase, page)) {
+		// This is a child test process. Skip redb's Drop and its durable close.
+		unsafe { libc::_exit(86) }
+	}
+}
 
 /// Wendelon ADR 0122 D3: the count and canonical digest of a candidate's aged
 /// omissions, staged with its metadata and re-proved before restaging, signing and
@@ -125,55 +416,8 @@ pub fn aged_evidence(aged: &[BaseEntry]) -> AgedEvidence {
 	}
 }
 
-/// Empties one of the base's row tables in `tx` and returns it open and empty (DC-301).
-///
-/// The table's tree is dropped as a whole and the table opened again in the same writer
-/// transaction, so the emptying commits or aborts with everything else `tx` does and the table
-/// still exists afterwards. An all-false `retain` reaches the same state, but redb 4.1 deletes
-/// row by row there and keeps every page it copies until the last row is gone: in a one-voter
-/// fixture, emptying 11,481 rows held about 100 MiB of pages and grew the file by 200 MiB.
-///
-/// `delete_table` goes by name, so the table is opened under its typed definition first: one
-/// stored under another type refuses here and is left as it is.
-fn emptied<'tx>(
-	tx: &'tx redb::WriteTransaction,
-	definition: TableDefinition<'static, &'static [u8], &'static [u8]>,
-) -> std::io::Result<redb::Table<'tx, &'static [u8], &'static [u8]>> {
-	drop(tx.open_table(definition).map_err(redb_to_io)?);
-	tx.delete_table(definition).map_err(redb_to_io)?;
-	tx.open_table(definition).map_err(redb_to_io)
-}
-
-/// Wendelon ADR 0122 D3: replaces the staged aged rows with `aged`, in `tx`,
-/// after checking that they reproduce `expected` (`None`: no aged component, so
-/// none). A mismatch or a repeated key refuses and writes nothing.
-fn write_aged(
-	tx: &redb::WriteTransaction,
-	aged: &[BaseEntry],
-	expected: Option<AgedEvidence>,
-) -> std::io::Result<Result<(), StageRefusal>> {
-	let matches = match expected {
-		None => aged.is_empty(),
-		Some(expected) => aged_evidence(aged) == expected,
-	};
-	if !matches {
-		return Ok(Err(StageRefusal::Conflicting));
-	}
-	let mut table = tx.open_table(BASE_AGED_STAGED_TABLE).map_err(redb_to_io)?;
-	table.retain(|_, _| false).map_err(redb_to_io)?;
-	for entry in aged {
-		if table
-			.insert(aged_key(entry).as_slice(), encode(entry)?.as_slice())
-			.map_err(redb_to_io)?
-			.is_some()
-		{
-			return Ok(Err(StageRefusal::DuplicateKey));
-		}
-	}
-	Ok(Ok(()))
-}
-
 /// Wendelon ADR 0122 D3: the staged aged rows, as stored.
+#[cfg(test)]
 fn read_aged(tx: &redb::WriteTransaction) -> std::io::Result<Vec<BaseEntry>> {
 	let table = tx.open_table(BASE_AGED_STAGED_TABLE).map_err(redb_to_io)?;
 	let mut aged = Vec::new();
@@ -477,6 +721,8 @@ pub struct BaseMeta {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageRefusal {
+	/// The maintenance owner stopped before the candidate was published.
+	Stopped,
 	/// The active base is not the predecessor the candidate was built from.
 	PredecessorMoved,
 	/// A candidate for a later target is staged: this worker is stale.
@@ -485,6 +731,9 @@ pub enum StageRefusal {
 	Conflicting,
 	/// Two entries for one key.
 	DuplicateKey,
+	/// An installed old base is still being reclaimed; a second parked root
+	/// cannot be admitted until its bounded worker finishes.
+	PendingReclaim,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -494,10 +743,6 @@ pub enum ActivateRefusal {
 	/// The staged rows do not hash to the certificate's chunks (damaged or
 	/// changed staged evidence): behind boundary, nothing installed.
 	StagedRowsMismatch,
-	/// DC-272: an intent this activation would retire belongs to a producer
-	/// stripe its fence does not hold (one begun after the fence's read).
-	/// Nothing changed; retryable.
-	ProducerUnfenced,
 	/// Wendelon ADR 0122 D3: the staged aged rows do not reproduce the staged
 	/// candidate's aged evidence (count and canonical digest). Nothing installed,
 	/// labelled or cleared: the old base, debt and staging stay.
@@ -577,6 +822,20 @@ fn read_cut(
 			format!("the installed base (generation {active_gid}) has the installed cut {cut:?}"),
 		)),
 	}
+}
+
+/// The installed cut is the logical retirement boundary even while physical
+/// intent and owner pages are still pending reclamation.
+pub(super) fn logical_cut_in(tx: &redb::ReadTransaction) -> std::io::Result<Option<u64>> {
+	let table = match tx.open_table(BASE_META_TABLE) {
+		Ok(table) => table,
+		Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+		Err(error) => return Err(redb_to_io(error)),
+	};
+	Ok(match read_cut(&table, read_meta(&table)?.active_gid)? {
+		CutState::Current(cut) => Some(cut.t),
+		CutState::Genesis | CutState::Unconfirmed => None,
+	})
 }
 
 /// DC-269: the admission read, in the transaction that would begin an intent:
@@ -834,54 +1093,31 @@ impl PersistentLocalIndex {
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
 	) -> std::io::Result<Result<(), StageRefusal>> {
-		let _guard = self.write_lock.lock().await;
-		self.db
-			.run(move |db| {
-				let tx = db.begin_write().map_err(redb_to_io)?;
-				let mut meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
-				let mut meta = read_meta(&meta_table)?;
-				if meta.active_gid != candidate.predecessor_gid {
-					return Ok(Err(StageRefusal::PredecessorMoved));
-				}
-				match &meta.staged {
-					Some(staged) if staged.gid > candidate.gid => {
-						return Ok(Err(StageRefusal::Superseded));
-					}
-					Some(staged) if staged.gid == candidate.gid => {
-						return Ok(if *staged == candidate {
-							Ok(())
-						} else {
-							Err(StageRefusal::Conflicting)
-						});
-					}
-					_ => {}
-				}
-				let mut staged = tx.open_table(BASE_STAGED_TABLE).map_err(redb_to_io)?;
-				staged.retain(|_, _| false).map_err(redb_to_io)?;
-				for entry in &entries {
-					if staged
-						.insert(entry.key().as_slice(), encode(entry)?.as_slice())
-						.map_err(redb_to_io)?
-						.is_some()
-					{
-						return Ok(Err(StageRefusal::DuplicateKey));
-					}
-				}
-				drop(staged);
-				// Wendelon ADR 0122 D3: the aged evidence, replaced with the rows (an
-				// empty set included), in this transaction.
-				if let Err(refusal) = write_aged(&tx, &aged, candidate.aged)? {
-					return Ok(Err(refusal));
-				}
-				meta.staged = Some(candidate);
-				meta_table
-					.insert(BASE_META_KEY, encode(&meta)?.as_slice())
-					.map_err(redb_to_io)?;
-				drop(meta_table);
-				tx.commit().map_err(redb_to_io)?;
-				Ok(Ok(()))
-			})
+		self.stage_base_with_stop(candidate, entries, aged, None)
 			.await
+	}
+
+	pub(crate) async fn stage_base_with_stop(
+		&self,
+		candidate: StagedCandidate,
+		entries: Vec<BaseEntry>,
+		aged: Vec<BaseEntry>,
+		stop: Option<&tokio::sync::watch::Receiver<bool>>,
+	) -> std::io::Result<Result<(), StageRefusal>> {
+		#[cfg(test)]
+		let (gid, target) = (candidate.gid, candidate.target_digest);
+		let outcome = self
+			.stage_candidate_pages(candidate, entries, aged, false, stop)
+			.await;
+		#[cfg(test)]
+		if let (Some(trace), Ok(result)) = (self.write_tx_budget.stage_attempts.get(), &outcome) {
+			trace.lock().unwrap().push(StageAttempt {
+				gid,
+				target,
+				result: result.clone(),
+			});
+		}
+		outcome
 	}
 
 	/// ADR 0106 (wendelon): stages one verified page of a recovered base for
@@ -1297,356 +1533,94 @@ impl PersistentLocalIndex {
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
 	) -> std::io::Result<Result<(), StageRefusal>> {
-		let _guard = self.write_lock.lock().await;
-		self.db
-			.run(move |db| {
-				if chunk_sums(&entries) != candidate.chunks {
-					return Ok(Err(StageRefusal::Conflicting));
-				}
-				let tx = db.begin_write().map_err(redb_to_io)?;
-				let meta = {
-					let meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
-					read_meta(&meta_table)?
-				};
-				if meta.staged.as_ref() != Some(&candidate) {
-					return Ok(Err(StageRefusal::Conflicting));
-				}
-				{
-					let mut staged = tx.open_table(BASE_STAGED_TABLE).map_err(redb_to_io)?;
-					staged.retain(|_, _| false).map_err(redb_to_io)?;
-					for entry in &entries {
-						if staged
-							.insert(entry.key().as_slice(), encode(entry)?.as_slice())
-							.map_err(redb_to_io)?
-							.is_some()
-						{
-							return Ok(Err(StageRefusal::DuplicateKey));
-						}
-					}
-				}
-				// Wendelon ADR 0122 D3: the rebuilt aged evidence, which must reproduce
-				// the staged evidence, restored with the rows.
-				if let Err(refusal) = write_aged(&tx, &aged, candidate.aged)? {
-					return Ok(Err(refusal));
-				}
-				tx.commit().map_err(redb_to_io)?;
-				Ok(Ok(()))
-			})
+		self.stage_candidate_pages(candidate, entries, aged, true, None)
+			.await
+	}
+
+	pub(crate) async fn restage_base_with_stop(
+		&self,
+		candidate: StagedCandidate,
+		entries: Vec<BaseEntry>,
+		aged: Vec<BaseEntry>,
+		stop: Option<&tokio::sync::watch::Receiver<bool>>,
+	) -> std::io::Result<Result<(), StageRefusal>> {
+		self.stage_candidate_pages(candidate, entries, aged, true, stop)
 			.await
 	}
 
 	/// Whether the staged rows hash to the staged candidate's chunks.
 	pub(crate) async fn staged_rows_match(&self) -> std::io::Result<bool> {
-		let meta = self.base_meta().await?;
-		let Some(staged) = meta.staged else {
-			return Ok(false);
-		};
-		Ok(chunk_sums(&self.base_entries(true).await?) == staged.chunks)
+		self.db
+			.run(|db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				let meta = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
+				let Some(staged) = read_meta(&meta)?.staged else {
+					return Ok(false);
+				};
+				let table = tx.open_table(BASE_STAGED_TABLE).map_err(redb_to_io)?;
+				let mut chunks = crate::consensus::decisions::generations::ChunkAccumulator::new();
+				for row in table.iter().map_err(redb_to_io)? {
+					let (_, value) = row.map_err(redb_to_io)?;
+					let entry = decode_entry(value.value())?;
+					chunks.add(entry.chunk(), &entry.preimage());
+				}
+				if chunks.finish() != staged.chunks {
+					return Ok(false);
+				}
+				let aged = tx.open_table(BASE_AGED_STAGED_TABLE).map_err(redb_to_io)?;
+				let mut hash = blake3::Hasher::new_derive_key("wendelon aged evidence v1");
+				let mut count = 0u64;
+				for row in aged.iter().map_err(redb_to_io)? {
+					let (key, value) = row.map_err(redb_to_io)?;
+					let entry = decode_entry(value.value())?;
+					hash.update(key.value());
+					hash.update(&entry.row_digest);
+					hash.update(&[u8::from(entry.tombstone)]);
+					count += 1;
+				}
+				Ok(match staged.aged {
+					None => count == 0,
+					Some(expected) => {
+						AgedEvidence {
+							count,
+							digest: *hash.finalize().as_bytes(),
+						} == expected
+					}
+				})
+			})
+			.await
 	}
 
-	/// Activates the staged candidate of a committed generation, in one
-	/// transaction: the candidate must match the certificate exactly and sit
-	/// on the active predecessor; it replaces the active base; the intents and
-	/// owner entries of every parent reserved at or before `t` are retired.
-	/// Idempotent once the generation is active.
-	///
-	/// DC-272: `fence` holds the producer stripes of the intents this activation
-	/// retires. It moves into the operation that commits or aborts, so those
-	/// stripes stay held until the transaction ends, even if this call's caller
-	/// is cancelled. If any recorded intent at or below `t` belongs to a stripe
-	/// the fence does not hold, nothing changes (`ProducerUnfenced`).
+	/// Verify the staged inventory in a read snapshot before touching the
+	/// shared index writer, then install its root with the staged-slot guard.
+	#[cfg(test)]
 	pub(crate) async fn activate_base(
 		&self,
 		activation: Activation,
 		fence: crate::network::data_server::child_writes::ProducerFence,
 	) -> std::io::Result<Result<(), ActivateRefusal>> {
-		let _guard = self.write_lock.lock().await;
-		self.db
-			.run(move |db| {
-				let fence = fence;
-				let tx = db.begin_write().map_err(redb_to_io)?;
-				// Every intent this activation could retire has its producer
-				// fenced, or nothing changes. Checked in this transaction.
-				{
-					let intents = tx
-						.open_table(super::parent_intents::PARENT_INTENTS_TABLE)
-						.map_err(redb_to_io)?;
-					for row in intents.iter().map_err(redb_to_io)? {
-						let (key, _) = row.map_err(redb_to_io)?;
-						let rsv =
-							u64::from_be_bytes(key.value()[..8].try_into().expect("intent key"));
-						if rsv > activation.t {
-							break;
-						}
-						if !fence.covers(rsv) {
-							return Ok(Err(ActivateRefusal::ProducerUnfenced));
-						}
-					}
-				}
-				let mut meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
-				let mut meta = read_meta(&meta_table)?;
-				if meta.active_gid == activation.gid {
-					// DC-269: the repeat is done only for the certificate's own base
-					// and cut: other chunks, or another cut, fail closed and write
-					// nothing; an unconfirmed cut is written from the certificate.
-					if meta.active_chunks != activation.chunks {
-						return Err(Error::new(
-							ErrorKind::InvalidData,
-							format!(
-								"generation {} is installed with chunks other than its certificate's",
-								activation.gid
-							),
-						));
-					}
-					if settle_cut(&mut meta_table, meta.active_gid, activation.t)?
-						== CutConfirmation::Upgraded
-					{
-						drop(meta_table);
-						tx.commit().map_err(redb_to_io)?;
-					}
-					return Ok(Ok(()));
-				}
-				let matches = meta.staged.as_ref().is_some_and(|staged| {
-					staged.gid == activation.gid
-						&& staged.target_digest == activation.target_digest
-						&& staged.predecessor_gid == activation.predecessor_gid
-						&& staged.chunks == activation.chunks
-				}) && meta.active_gid == activation.predecessor_gid;
-				if !matches {
-					return Ok(Err(ActivateRefusal::NoMatchingCandidate));
-				}
-				// The rows installed are exactly the certified inventory: they
-				// must hash to the certificate's chunks, not only the metadata.
-				// DC-301: decoded as the staged table is read, with no owned copy
-				// of its rows. The first undecodable row is reported after every
-				// row has been read, so a storage error on any row still wins.
-				let entries = {
-					let staged = tx.open_table(BASE_STAGED_TABLE).map_err(redb_to_io)?;
-					let mut entries = Vec::new();
-					let mut undecodable = None;
-					#[cfg(test)]
-					let (fault, mut at) = (
-						staged_scan_faults::take(db, staged_scan_faults::Scan::Check),
-						0,
-					);
-					for row in staged.iter().map_err(redb_to_io)? {
-						let row = row.map_err(redb_to_io);
-						#[cfg(test)]
-						let row = staged_scan_faults::inject(
-							row,
-							fault,
-							staged_scan_faults::Scan::Check,
-							&mut at,
-						);
-						let (_, value) = row?;
-						if undecodable.is_none() {
-							match decode_entry(value.value()) {
-								Ok(entry) => entries.push(entry),
-								Err(error) => undecodable = Some(error),
-							}
-						}
-					}
-					if let Some(error) = undecodable {
-						return Err(error);
-					}
-					entries
-				};
-				if chunk_sums(&entries) != activation.chunks {
-					return Ok(Err(ActivateRefusal::StagedRowsMismatch));
-				}
-				// Wendelon ADR 0122 D3: the actual staged aged rows must reproduce the
-				// staged evidence before any debt is labelled or evidence cleared; else
-				// nothing changes (the old base, debt and staging stay).
-				let aged_rows = read_aged(&tx)?;
-				let aged_ok = match meta.staged.as_ref().and_then(|staged| staged.aged) {
-					None => aged_rows.is_empty(),
-					Some(expected) => aged_evidence(&aged_rows) == expected,
-				};
-				if !aged_ok {
-					return Ok(Err(ActivateRefusal::AgedEvidenceMismatch));
-				}
-				let aged_index: std::collections::HashMap<[u8; 72], ([u8; 32], bool)> = aged_rows
-					.iter()
-					.map(|entry| (aged_key(entry), (entry.row_digest, entry.tombstone)))
-					.collect();
-				// ADR 0699 S5b: the previous base, whose displaced entries
-				// become debt.
-				let displaced: Vec<BaseEntry> = {
-					let active = tx.open_table(BASE_ACTIVE_TABLE).map_err(redb_to_io)?;
-					let mut previous = Vec::new();
-					for row in active.iter().map_err(redb_to_io)? {
-						let (_, value) = row.map_err(redb_to_io)?;
-						previous.push(decode_entry(value.value())?);
-					}
-					previous
-				};
-				// DC-301: the staged keys and values, borrowed from the same
-				// transaction's staged table, as `publish_recovered` copies its
-				// recovery rows; the staged table is emptied only after the copy.
-				{
-					let mut active = emptied(&tx, BASE_ACTIVE_TABLE)?;
-					let staged = tx.open_table(BASE_STAGED_TABLE).map_err(redb_to_io)?;
-					#[cfg(test)]
-					let (fault, mut at) = (
-						staged_scan_faults::take(db, staged_scan_faults::Scan::Copy),
-						0,
-					);
-					for row in staged.iter().map_err(redb_to_io)? {
-						let row = row.map_err(redb_to_io);
-						#[cfg(test)]
-						let row = staged_scan_faults::inject(
-							row,
-							fault,
-							staged_scan_faults::Scan::Copy,
-							&mut at,
-						);
-						let (key, value) = row?;
-						active
-							.insert(key.value(), value.value())
-							.map_err(redb_to_io)?;
-					}
-				}
-				emptied(&tx, BASE_STAGED_TABLE)?;
-				// Wendelon ADR 0122 D3: the aged evidence goes with the staging; the
-				// index above was read from it first.
-				emptied(&tx, BASE_AGED_STAGED_TABLE)?;
-				// ADR 0699 S5b: the new base's HLC and kind by key, for the debt the
-				// activation records below; nothing else of an entry is compared.
-				let new_base: std::collections::HashMap<[u8; 56], (HybridTimestamp, bool)> =
-					entries
-						.iter()
-						.map(|entry| (entry.key(), (entry.hlc, entry.tombstone)))
-						.collect();
-				let mut debt = tx.open_table(CLEANUP_DEBT_TABLE).map_err(redb_to_io)?;
-				let mut record_debt =
-					|key: VersionKey, record: DebtRecord| -> std::io::Result<()> {
-						debt.insert(key.debt_bytes().as_slice(), encode(&record)?.as_slice())
-							.map_err(redb_to_io)?;
-						Ok(())
-					};
-				// Each displaced previous base entry is obsolete.
-				for entry in &displaced {
-					let replaced = new_base.get(&entry.key()).is_none_or(|&(hlc, tombstone)| {
-						hlc != entry.hlc || tombstone != entry.tombstone
-					});
-					if replaced {
-						let key = VersionKey {
-							tenant: entry.tenant,
-							table: entry.table,
-							key_identity: entry.key_identity,
-							hlc: entry.hlc,
-						};
-						// Wendelon ADR 0122 D3: aged iff the verified evidence holds this
-						// exact version: key, digest and kind.
-						let aged = aged_index.get(&key.debt_bytes())
-							== Some(&(entry.row_digest, entry.tombstone));
-						record_debt(
-							key,
-							DebtRecord {
-								gid: activation.gid,
-								row_digest: entry.row_digest,
-								source: DebtSource::DisplacedBase {
-									tombstone: entry.tombstone,
-								},
-								aged,
-							},
-						)?;
-					}
-				}
-				// The erased parents' intents and owners retire with activation.
-				{
-					let mut intents = tx
-						.open_table(super::parent_intents::PARENT_INTENTS_TABLE)
-						.map_err(redb_to_io)?;
-					let mut retired = Vec::new();
-					for row in intents.iter().map_err(redb_to_io)? {
-						let (key, value) = row.map_err(redb_to_io)?;
-						let rsv =
-							u64::from_be_bytes(key.value()[..8].try_into().expect("intent key"));
-						if rsv <= activation.t {
-							retired.push((key.value().to_vec(), value.value().to_vec()));
-						}
-					}
-					let mut owners = tx
-						.open_table(super::parent_intents::PARENT_ROW_OWNERS_TABLE)
-						.map_err(redb_to_io)?;
-					for (key, value) in &retired {
-						let intent = super::parent_intents::decode_intent_for_base(value)?;
-						let mine =
-							super::parent_intents::owner_value_for_base(intent.rsv, intent.ordinal);
-						for version in &intent.manifest {
-							let owner =
-								super::parent_intents::owner_key_for_base(intent.tenant, version);
-							// ADR 0699 S5b: a version is listed as debt only when
-							// this intent still owns it and it is not its key's new
-							// base entry (an equal HLC protects either kind).
-							let owned_here = owners
-								.get(owner.as_slice())
-								.map_err(redb_to_io)?
-								.is_some_and(|value| value.value() == mine.as_slice());
-							let winner = new_base
-								.get(&base_key(
-									intent.tenant,
-									version.table,
-									&version.key_identity,
-								))
-								.is_some_and(|&(hlc, _)| hlc == version.hlc);
-							if owned_here && !winner {
-								let key = VersionKey {
-									tenant: intent.tenant,
-									table: version.table,
-									key_identity: version.key_identity,
-									hlc: version.hlc,
-								};
-								// Wendelon ADR 0122 D3: aged iff the verified evidence
-								// holds this exact version. An intent version's kind
-								// follows from its digest (a typed tombstone has its own
-								// digest), so key and digest equality is full equality; a
-								// refused intent whose content differs at the same key is
-								// not credited. The source and its stripe are kept.
-								let aged = aged_index
-									.get(&key.debt_bytes())
-									.is_some_and(|(digest, _)| *digest == version.row_digest);
-								record_debt(
-									key,
-									DebtRecord {
-										gid: activation.gid,
-										row_digest: version.row_digest,
-										source: DebtSource::RetiredIntent {
-											rsv: intent.rsv,
-											ordinal: intent.ordinal,
-										},
-										aged,
-									},
-								)?;
-							}
-							// Only this intent's own owner entry retires with it;
-							// another producer's ownership stays.
-							if owned_here {
-								owners.remove(owner.as_slice()).map_err(redb_to_io)?;
-							}
-						}
-						intents.remove(key.as_slice()).map_err(redb_to_io)?;
-					}
-				}
-				drop(debt);
-				meta.active_gid = activation.gid;
-				meta.active_chunks = activation.chunks;
-				meta.staged = None;
-				meta_table
-					.insert(BASE_META_KEY, encode(&meta)?.as_slice())
-					.map_err(redb_to_io)?;
-				write_cut(
-					&mut meta_table,
-					InstalledCut {
-						gid: activation.gid,
-						t: activation.t,
-					},
-				)?;
-				drop(meta_table);
-				tx.commit().map_err(redb_to_io)?;
-				Ok(Ok(()))
-			})
+		let meta = self.base_meta().await?;
+		if meta.active_gid == activation.gid {
+			if meta.active_chunks != activation.chunks {
+				return Err(Error::new(
+					ErrorKind::InvalidData,
+					"installed generation has different chunks",
+				));
+			}
+			self.confirm_installed_cut(activation.gid, activation.chunks, activation.t)
+				.await?;
+			return Ok(Ok(()));
+		}
+		let verified = match self.preverify_activation(&activation).await? {
+			Ok(verified) => verified,
+			Err(refusal) => return Ok(Err(refusal)),
+		};
+		let barrier = self.raise_cut_barrier(&verified, &activation).await?;
+		// The direct index fixture has an uncontended test fence. Keep its
+		// post-barrier validation in the same position as certification's
+		// closed-stripe snapshot.
+		let _closed = self.closed_intent_stripes(&barrier, 256).await?;
+		self.activate_verified(activation, barrier, fence, verified)
 			.await
 	}
 }
@@ -1664,6 +1638,7 @@ impl PersistentLocalIndex {
 		self.db
 			.run(move |db| {
 				let tx = db.begin_read().map_err(redb_to_io)?;
+				let installed_cut = logical_cut_in(&tx)?;
 				let active_gid = match tx.open_table(BASE_META_TABLE) {
 					Ok(table) => read_meta(&table)?.active_gid,
 					Err(redb::TableError::TableDoesNotExist(_)) => 0,
@@ -1713,7 +1688,13 @@ impl PersistentLocalIndex {
 								Some(table) => table
 									.get(key.owner_bytes().as_slice())
 									.map_err(redb_to_io)?
-									.is_some(),
+									.is_some_and(|value| {
+										let bytes = value.value();
+										let rsv = u64::from_be_bytes(
+											bytes[..8].try_into().expect("owner value"),
+										);
+										installed_cut.is_none_or(|cut| rsv > cut)
+									}),
 								None => false,
 							};
 							(base, owned)
@@ -1810,12 +1791,27 @@ impl PersistentLocalIndex {
 						.map(|value| decode_entry(value.value()))
 						.transpose()?
 						.is_some_and(|entry| entry.hlc == key.hlc);
-					let owned = tx
+					let cut = match admission_cut_in(&tx)? {
+						CutState::Current(cut) => Some(cut.t),
+						CutState::Genesis | CutState::Unconfirmed => None,
+					};
+					let owners = tx
 						.open_table(super::parent_intents::PARENT_ROW_OWNERS_TABLE)
-						.map_err(redb_to_io)?
+						.map_err(redb_to_io)?;
+					let owner = owners
 						.get(key.owner_bytes().as_slice())
-						.map_err(redb_to_io)?
-						.is_some();
+						.map_err(redb_to_io)?;
+					let owned = match owner {
+						Some(value) => {
+							let bytes = value.value();
+							let rsv = bytes.get(..8).ok_or_else(|| {
+								Error::new(ErrorKind::InvalidData, "short parent owner")
+							})?;
+							let rsv = u64::from_be_bytes(rsv.try_into().unwrap());
+							cut.is_none_or(|cut| rsv > cut)
+						}
+						None => false,
+					};
 					let copies = super::parent_intents::record_copies_for_base(
 						&tx.open_table(RECORDS_TABLE).map_err(redb_to_io)?,
 						key.tenant,
@@ -1859,9 +1855,45 @@ fn optional_table<K: redb::Key + 'static, V: redb::Value + 'static>(
 
 #[cfg(test)]
 impl PersistentLocalIndex {
+	/// DC-341: a debt with no base, owner or record copy is a positive
+	/// retirement control for the overlapping proof's result guard.
+	pub(crate) async fn seed_retirable_debt_for_test(
+		&self,
+		key: VersionKey,
+		record: DebtRecord,
+	) -> std::io::Result<()> {
+		let _guard = self.write_lock.lock().await;
+		self.db
+			.run(move |db| {
+				let tx = db.begin_write().map_err(redb_to_io)?;
+				{
+					let mut debt = tx.open_table(CLEANUP_DEBT_TABLE).map_err(redb_to_io)?;
+					let encoded = postcard::to_stdvec(&record).map_err(Error::other)?;
+					debt.insert(key.debt_bytes().as_slice(), encoded.as_slice())
+						.map_err(redb_to_io)?;
+				}
+				tx.commit().map_err(redb_to_io)
+			})
+			.await
+	}
+
+	/// Count an actual wait on the mutation exclusion lock. GREEN changes this
+	/// lock to the staged-slot guard while preserving the same observation.
+	async fn staged_mutation_guard_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
+		match self.staged_slot_guard.clone().try_lock_owned() {
+			Ok(guard) => guard,
+			Err(_) => {
+				self.staged_mutation_waiters_for_test
+					.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				self.staged_slot_guard.clone().lock_owned().await
+			}
+		}
+	}
+
 	/// Test-only: remove one staged row and leave the metadata, as damage to
 	/// the staged evidence would.
 	pub(crate) async fn drop_staged_row_for_test(&self) -> std::io::Result<()> {
+		let _guard = self.staged_mutation_guard_for_test().await;
 		self.db
 			.run(|db| {
 				let tx = db.begin_write().map_err(redb_to_io)?;
@@ -1923,6 +1955,7 @@ impl PersistentLocalIndex {
 	/// Test-only (wendelon ADR 0122 D3): changes one staged aged row's digest,
 	/// offline, leaving the staged candidate's metadata as it is.
 	pub(crate) async fn tamper_aged_staged_for_test(&self) -> std::io::Result<()> {
+		let _guard = self.staged_mutation_guard_for_test().await;
 		self.db
 			.run(|db| {
 				let tx = db.begin_write().map_err(redb_to_io)?;
@@ -1952,6 +1985,7 @@ impl PersistentLocalIndex {
 		&self,
 		oldest_visible: Option<crate::schema::HybridTimestamp>,
 	) -> std::io::Result<()> {
+		let _guard = self.staged_mutation_guard_for_test().await;
 		self.db
 			.run(move |db| {
 				let tx = db.begin_write().map_err(redb_to_io)?;
@@ -1978,11 +2012,33 @@ impl PersistentLocalIndex {
 		&self,
 		damage: impl FnOnce(&mut Vec<u8>) + Send + 'static,
 	) -> std::io::Result<()> {
+		let _guard = self.staged_mutation_guard_for_test().await;
 		self.db
 			.run(move |db| {
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				{
-					let mut staged = tx.open_table(BASE_STAGED_TABLE).map_err(redb_to_io)?;
+					let names: Vec<_> = tx
+						.list_tables()
+						.map_err(redb_to_io)?
+						.map(|name| name.name().to_owned())
+						.collect();
+					let definition = if names.iter().any(|name| name == BASE_STAGED_TABLE.name())
+						&& !tx
+							.open_table(BASE_STAGED_TABLE)
+							.map_err(redb_to_io)?
+							.is_empty()
+							.map_err(redb_to_io)?
+					{
+						BASE_STAGED_TABLE
+					} else if names
+						.iter()
+						.any(|name| name == STAGE_PROVISIONAL_TABLE.name())
+					{
+						STAGE_PROVISIONAL_TABLE
+					} else {
+						return Err(Error::other("no staged row"));
+					};
+					let mut staged = tx.open_table(definition).map_err(redb_to_io)?;
 					let (key, mut value) = {
 						let mut rows = staged.iter().map_err(redb_to_io)?;
 						let (key, value) = rows
@@ -2040,6 +2096,141 @@ impl PersistentLocalIndex {
 			})
 			.await
 	}
+
+	/// DC-341: read the marker, committed cursor and parked row count in one snapshot.
+	pub(crate) async fn parked_cursor_for_test(
+		&self,
+	) -> std::io::Result<Option<(u64, u64, u64, u64)>> {
+		self.db
+			.run(|db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				let progress = tx.open_table(RECLAIM_PROGRESS_TABLE).map_err(redb_to_io)?;
+				let Some(gid) = progress.get("pending_gid").map_err(redb_to_io)? else {
+					return Ok(None);
+				};
+				let get = |key: &'static str| {
+					progress
+						.get(key)
+						.map_err(redb_to_io)?
+						.map(|v| v.value())
+						.ok_or_else(|| Error::new(ErrorKind::InvalidData, key))
+				};
+				let parked = tx.open_table(PARKED_BASE_TABLE).map_err(redb_to_io)?;
+				Ok(Some((
+					gid.value(),
+					get("page_number")?,
+					get("cursor_rows")?,
+					parked.len().map_err(redb_to_io)?,
+				)))
+			})
+			.await
+	}
+
+	/// Test-only (DC-340): smaller reclaim limits for this open.
+	pub(crate) fn set_base_reclaim_limits_for_test(&self, limits: BaseReclaimLimits) {
+		*self.base_reclaim_limits_for_test.lock().unwrap() = Some(limits);
+	}
+
+	/// Test-only (DC-340): the same durable pending cursor observed by the
+	/// cooperative worker, plus committed page records from this process.
+	pub(crate) async fn base_reclaim_progress_for_test(&self) -> BaseReclaimProgress {
+		let limits = *self.base_reclaim_limits_for_test.lock().unwrap();
+		let rows_per_page = limits.map_or(1_000, |limits| limits.rows_per_page.max(1).min(1_000));
+		let pending_pages = self
+			.db
+			.run(move |db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				let progress = tx.open_table(RECLAIM_PROGRESS_TABLE).map_err(redb_to_io)?;
+				if progress.get("pending_gid").map_err(redb_to_io)?.is_none() {
+					return Ok(0);
+				}
+				let phase = progress
+					.get("phase")
+					.map_err(redb_to_io)?
+					.map(|v| v.value())
+					.unwrap_or(0);
+				let cut = progress
+					.get("cut")
+					.map_err(redb_to_io)?
+					.map(|v| v.value())
+					.unwrap_or(0);
+				let intent_offset = progress
+					.get("intent_offset")
+					.map_err(redb_to_io)?
+					.map(|v| v.value())
+					.unwrap_or(0) as usize;
+				let mut pages = 1u64; // final removal of the pending marker
+				let parked = tx.open_table(PARKED_BASE_TABLE).map_err(redb_to_io)?;
+				if phase == 0 {
+					pages += parked
+						.len()
+						.map_err(redb_to_io)?
+						.div_ceil(rows_per_page as u64);
+				}
+				if phase <= 1 {
+					if let Ok(intents) = tx.open_table(super::parent_intents::PARENT_INTENTS_TABLE)
+					{
+						let mut first = true;
+						for row in intents.iter().map_err(redb_to_io)? {
+							let (key, value) = row.map_err(redb_to_io)?;
+							let rsv = u64::from_be_bytes(key.value()[..8].try_into().unwrap());
+							if rsv > cut {
+								break;
+							}
+							let intent =
+								super::parent_intents::decode_intent_for_base(value.value())?;
+							let remaining = intent.manifest.len().saturating_sub(if first {
+								intent_offset
+							} else {
+								0
+							});
+							pages += remaining.div_ceil(512) as u64;
+							first = false;
+						}
+					}
+				}
+				if phase <= 2 {
+					let aged = tx.open_table(BASE_AGED_STAGED_TABLE).map_err(redb_to_io)?;
+					pages += aged.len().map_err(redb_to_io)?.div_ceil(1_000);
+				}
+				Ok(pages)
+			})
+			.await
+			.unwrap_or(0);
+		BaseReclaimProgress {
+			committed_pages: self
+				.write_tx_budget
+				.snapshot()
+				.into_iter()
+				.filter(|record| record.phase == "reclaim")
+				.count() as u64,
+			pending_pages,
+			limits,
+		}
+	}
+}
+
+/// Test-only (DC-340): a smaller page and burst for the paged reclaim of a parked base, so a
+/// cluster control sees several passes from a few rows. The real page and burst constants
+/// are proved by their own controls.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BaseReclaimLimits {
+	pub(crate) rows_per_page: usize,
+	pub(crate) pages_per_burst: usize,
+}
+
+/// Test-only (DC-340): paged reclaim progress of a parked base, read by the data maintenance
+/// owner at the start and the end of each pass.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BaseReclaimProgress {
+	/// Reclaim pages committed since this open.
+	pub(crate) committed_pages: u64,
+	/// Reclaim pages still pending.
+	pub(crate) pending_pages: u64,
+	/// The limits in force, if a test set them.
+	pub(crate) limits: Option<BaseReclaimLimits>,
 }
 
 #[cfg(test)]
@@ -2051,6 +2242,7 @@ mod tests {
 	use super::*;
 	use crate::consensus::decisions::generations::GENERATION_CHUNKS;
 	use crate::storage::index::parent_intents::{OwnedVersion, ParentIntent, ParentIntentState};
+	use redb::ReadableTableMetadata;
 
 	const TENANT: TenantId = TenantId(7);
 
@@ -2087,6 +2279,1715 @@ mod tests {
 			.await
 			.unwrap();
 		(dir, index)
+	}
+
+	#[tokio::test]
+	async fn dc340_base_format_refuses_old_and_unknown_stores() {
+		for (tag, format) in [
+			("missing-format", None),
+			("unknown-format", Some(b"99".as_slice())),
+		] {
+			let (dir, index) = open(tag).await;
+			drop(index);
+			let path = dir.join("index.redb");
+			let db = redb::Database::open(&path).unwrap();
+			let tx = db.begin_write().unwrap();
+			{
+				let mut meta = tx.open_table(BASE_META_TABLE).unwrap();
+				match format {
+					Some(format) => {
+						meta.insert(BASE_FORMAT_KEY, format).unwrap();
+					}
+					None => {
+						meta.remove(BASE_FORMAT_KEY).unwrap();
+					}
+				}
+			}
+			tx.commit().unwrap();
+			drop(db);
+			let error = match PersistentLocalIndex::open(path).await {
+				Ok(_) => panic!("{tag} opened despite unsupported format"),
+				Err(error) => error,
+			};
+			assert_eq!(
+				error.kind(),
+				ErrorKind::InvalidData,
+				"{tag} must refuse before serving data",
+			);
+		}
+	}
+
+	// The RED source fixes the observable cursor and root names. GREEN must
+	// write these from the same page transaction as the rows they describe.
+	const STAGE_PROGRESS_TABLE: TableDefinition<&str, u64> =
+		TableDefinition::new("base_stage_progress_v2");
+	const STAGE_PROVISIONAL_TABLE: TableDefinition<&[u8], &[u8]> =
+		TableDefinition::new("base_stage_provisional_v2");
+	const RECLAIM_PROGRESS_TABLE: TableDefinition<&str, u64> =
+		TableDefinition::new("base_reclaim_progress_v2");
+	const PARKED_BASE_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("base_parked_v2");
+
+	#[tokio::test]
+	async fn dc340_absent_reclaim_progress_is_idle_but_wrong_type_is_an_error() {
+		let (_dir, index) = open("reclaim-progress-shape").await;
+		index
+			.db
+			.run(|db| {
+				let tx = db.begin_write().map_err(redb_to_io)?;
+				if tx
+					.list_tables()
+					.map_err(redb_to_io)?
+					.any(|table| table.name() == RECLAIM_PROGRESS_TABLE.name())
+				{
+					tx.delete_table(RECLAIM_PROGRESS_TABLE)
+						.map_err(redb_to_io)?;
+				}
+				tx.commit().map_err(redb_to_io)
+			})
+			.await
+			.unwrap();
+		let idle = index.reclaim_base_burst(1).await.unwrap();
+		assert_eq!(idle.pages, 0);
+		assert_eq!(idle.remaining_pages, 0);
+		assert!(!idle.requeued);
+		index
+			.db
+			.run(|db| {
+				let tx = db.begin_write().map_err(redb_to_io)?;
+				tx.open_table(TableDefinition::<&str, &[u8]>::new(
+					"base_reclaim_progress_v2",
+				))
+				.map_err(redb_to_io)?;
+				tx.commit().map_err(redb_to_io)
+			})
+			.await
+			.unwrap();
+		assert!(index.reclaim_base_burst(1).await.is_err());
+	}
+
+	async fn dc340_stage_prefix(index: &PersistentLocalIndex) -> std::io::Result<(u64, u64)> {
+		index
+			.db
+			.run(|db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				let progress = tx.open_table(STAGE_PROGRESS_TABLE).map_err(redb_to_io)?;
+				let cursor = progress
+					.get("cursor_rows")
+					.map_err(redb_to_io)?
+					.ok_or_else(|| Error::other("missing stage cursor"))?
+					.value();
+				let rows = tx
+					.open_table(STAGE_PROVISIONAL_TABLE)
+					.map_err(redb_to_io)?
+					.len()
+					.map_err(redb_to_io)?;
+				Ok((cursor, rows))
+			})
+			.await
+	}
+
+	async fn dc340_reclaim_prefix(
+		index: &PersistentLocalIndex,
+	) -> std::io::Result<(u64, u64, u64)> {
+		index
+			.db
+			.run(|db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				let progress = tx.open_table(RECLAIM_PROGRESS_TABLE).map_err(redb_to_io)?;
+				let cursor = progress
+					.get("cursor_rows")
+					.map_err(redb_to_io)?
+					.ok_or_else(|| Error::other("missing reclaim cursor"))?
+					.value();
+				let pending_gid = progress
+					.get("pending_gid")
+					.map_err(redb_to_io)?
+					.ok_or_else(|| Error::other("missing pending generation"))?
+					.value();
+				let parked = tx
+					.open_table(PARKED_BASE_TABLE)
+					.map_err(redb_to_io)?
+					.len()
+					.map_err(redb_to_io)?;
+				Ok((cursor, parked, pending_gid))
+			})
+			.await
+	}
+
+	async fn dc340_crash_child(
+		test_name: &str,
+		path: &std::path::Path,
+		phase: &str,
+	) -> std::process::Output {
+		let name = format!("{}::{test_name}", module_path!());
+		let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+		command
+			.args([
+				name.trim_start_matches("wendelon::"),
+				"--exact",
+				"--nocapture",
+			])
+			.env("WENDELON_BASE_CRASH_CHILD", phase)
+			.env("WENDELON_BASE_CRASH_INDEX", path);
+		crate::test_support::run_test_child(&mut command, std::time::Duration::from_secs(120))
+			.await
+			.unwrap()
+	}
+
+	fn dc340_page_marker(output: &std::process::Output, page: u32) -> u64 {
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		let prefix = format!("DC340_PAGE{page}=");
+		let values: Vec<_> = stderr
+			.lines()
+			.filter_map(|line| line.strip_prefix(&prefix))
+			.collect();
+		assert_eq!(values.len(), 1, "DC340_PAGE_MARKER: {prefix} in {stderr}");
+		values[0].parse().expect("DC340_PAGE_MARKER: cursor is u64")
+	}
+
+	// Drive the same bounded page step as the cooperative worker until its
+	// durable pending cursor says there is no parked base left to reclaim.
+	async fn dc340_resume_pending_reclaim(index: &PersistentLocalIndex) -> std::io::Result<()> {
+		for _ in 0..1_000_000 {
+			let report = dc340_drive_pending_reclaim(index, 32).await?;
+			if report.pages > 32 {
+				return Err(Error::other("DC340_RECLAIM_BURST_OVER_BUDGET"));
+			}
+			if report.remaining_pages == 0 {
+				if report.requeued {
+					return Err(Error::other("DC340_RECLAIM_REQUEUE_AFTER_DONE"));
+				}
+				return Ok(());
+			}
+			if report.pages == 0 || !report.requeued {
+				return Err(Error::other("DC340_RECLAIM_NO_PROGRESS"));
+			}
+		}
+		Err(Error::other("DC340_RECLAIM_TOO_MANY_BURSTS"))
+	}
+
+	#[derive(Debug, PartialEq, Eq)]
+	struct ReclaimBurstReport {
+		pages: usize,
+		remaining_pages: usize,
+		requeued: bool,
+	}
+
+	// The fixture drives the same bounded worker step as the node.
+	async fn dc340_drive_pending_reclaim(
+		index: &PersistentLocalIndex,
+		max_pages: usize,
+	) -> std::io::Result<ReclaimBurstReport> {
+		let burst = index.reclaim_base_burst(max_pages).await?;
+		Ok(ReclaimBurstReport {
+			pages: burst.pages,
+			remaining_pages: burst.remaining_pages,
+			requeued: burst.requeued,
+		})
+	}
+
+	fn dc340_hold() -> (
+		BasePagePause,
+		std::sync::mpsc::Receiver<()>,
+		std::sync::mpsc::Sender<()>,
+	) {
+		let (reached, arrived) = std::sync::mpsc::channel();
+		let (release, resume) = std::sync::mpsc::channel();
+		(
+			BasePagePause {
+				reached,
+				release: resume,
+			},
+			arrived,
+			release,
+		)
+	}
+
+	async fn dc340_arrived(arrived: std::sync::mpsc::Receiver<()>) {
+		tokio::task::spawn_blocking(move || {
+			arrived.recv_timeout(std::time::Duration::from_secs(10))
+		})
+		.await
+		.unwrap()
+		.expect("DC-340 premise: worker reached pause");
+	}
+
+	async fn dc340_writer_progress(index: std::sync::Arc<PersistentLocalIndex>) {
+		begin(&index, 101, vec![owned(43, 11, 2)]).await;
+		index
+			.set_parent_intent_state(
+				100,
+				0,
+				&[ParentIntentState::Intent],
+				ParentIntentState::Complete,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+	}
+
+	/// DC-340 RED 1: the stage worker currently owns both the index lock and
+	/// redb's only write transaction while it scans the whole candidate.
+	#[tokio::test]
+	async fn dc340_stage_writer_finishes_while_stage_is_paused() {
+		let (_dir, index) = open("dc340-stage-writer").await;
+		let index = std::sync::Arc::new(index);
+		begin(&index, 100, vec![owned(42, 10, 1)]).await;
+		let entries = dc340_entries(2_500);
+		let staged = candidate(1, 0, &entries);
+		let (hold, arrived, release) = dc340_hold();
+		*index.stage_page_pause.lock().unwrap() = Some(hold);
+		let stage_index = index.clone();
+		let stage = tokio::spawn(async move {
+			stage_index
+				.stage_base(staged, entries, Vec::new())
+				.await
+				.unwrap()
+				.unwrap();
+		});
+		dc340_arrived(arrived).await;
+		let mut writer = tokio::spawn(dc340_writer_progress(index));
+		let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), &mut writer).await;
+		let completed_while_paused = outcome.is_ok();
+		let task_finished_before_release = writer.is_finished();
+		let _ = release.send(());
+		stage.await.unwrap();
+		match outcome {
+			Ok(done) => done.unwrap(),
+			Err(_) => writer.await.unwrap(),
+		}
+		assert!(
+			completed_while_paused && task_finished_before_release,
+			"DC340_STAGE_WRITER_PROGRESS: writer must finish before the stage pause is released"
+		);
+	}
+
+	/// DC-340 RED 2: verification currently runs inside activate_base's index
+	/// lock and write transaction. The cluster control separately checks the
+	/// actual producer stripe registry and fence order.
+	#[tokio::test]
+	async fn dc340_writer_finishes_while_staged_verification_is_paused() {
+		let (_dir, index) = open("dc340-verify-writer").await;
+		let index = std::sync::Arc::new(index);
+		begin(&index, 100, vec![owned(42, 10, 1)]).await;
+		let entries = vec![entry(1, 5, 0), entry(2, 6, 7)];
+		let staged = candidate(1, 0, &entries);
+		index
+			.stage_base(staged.clone(), entries, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let (hold, arrived, release) = dc340_hold();
+		*index.base_verify_pause.lock().unwrap() = Some(hold);
+		let activate_index = index.clone();
+		let activation =
+			tokio::spawn(async move {
+				activate_index
+				.activate_base(
+					Activation {
+						gid: 1,
+						target_digest: staged.target_digest,
+						predecessor_gid: 0,
+						chunks: staged.chunks,
+						t: 0,
+					},
+					crate::network::data_server::child_writes::ProducerFence::uncontended_for_test().await,
+				)
+				.await
+				.unwrap()
+				.unwrap();
+			});
+		dc340_arrived(arrived).await;
+		let mut writer = tokio::spawn(dc340_writer_progress(index));
+		let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), &mut writer).await;
+		let completed_while_paused = outcome.is_ok();
+		let task_finished_before_release = writer.is_finished();
+		let _ = release.send(());
+		activation.await.unwrap();
+		match outcome {
+			Ok(done) => done.unwrap(),
+			Err(_) => writer.await.unwrap(),
+		}
+		assert!(
+			completed_while_paused && task_finished_before_release,
+			"DC340_VERIFY_WRITER_PROGRESS: writer must finish before verification pause is released"
+		);
+	}
+
+	/// DC-340 RED 3: the final install must be a short root flip. This pause
+	/// currently falls before the full staged-to-active copy, while the sole
+	/// redb write transaction and index lock are already held.
+	#[tokio::test]
+	async fn dc340_writer_finishes_while_install_is_paused() {
+		let (_dir, index) = open("dc340-install-writer").await;
+		let index = std::sync::Arc::new(index);
+		begin(&index, 100, vec![owned(42, 10, 1)]).await;
+		let entries = vec![entry(1, 5, 0), entry(2, 6, 7)];
+		let staged = candidate(1, 0, &entries);
+		index
+			.stage_base(staged.clone(), entries, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let (hold, arrived, release) = dc340_hold();
+		*index.base_install_pause.lock().unwrap() = Some(hold);
+		let activate_index = index.clone();
+		let activation =
+			tokio::spawn(async move {
+				activate_index
+				.activate_base(
+					Activation {
+						gid: 1,
+						target_digest: staged.target_digest,
+						predecessor_gid: 0,
+						chunks: staged.chunks,
+						t: 0,
+					},
+					crate::network::data_server::child_writes::ProducerFence::uncontended_for_test().await,
+				)
+				.await
+				.unwrap()
+				.unwrap();
+			});
+		dc340_arrived(arrived).await;
+		let mut writer = tokio::spawn(dc340_writer_progress(index));
+		let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), &mut writer).await;
+		let completed_while_paused = outcome.is_ok();
+		let task_finished_before_release = writer.is_finished();
+		let _ = release.send(());
+		activation.await.unwrap();
+		match outcome {
+			Ok(done) => done.unwrap(),
+			Err(_) => writer.await.unwrap(),
+		}
+		assert!(
+			completed_while_paused && task_finished_before_release,
+			"DC340_INSTALL_WRITER_PROGRESS: writer must finish before install pause is released"
+		);
+	}
+
+	fn dc340_entries(n: usize) -> Vec<BaseEntry> {
+		(0..n)
+			.map(|i| {
+				let mut row = entry(1, 5, 0);
+				row.key_identity[..8].copy_from_slice(&(i as u64).to_be_bytes());
+				row.row_digest[..8].copy_from_slice(&(i as u64).to_be_bytes());
+				row
+			})
+			.collect()
+	}
+
+	fn dc340_ordered_rows(rows: &[BaseEntry]) -> Vec<BaseEntry> {
+		let mut ordered = rows.to_vec();
+		ordered.sort_unstable_by_key(BaseEntry::key);
+		ordered
+	}
+
+	/// DC-340 RED 3b: count the actual rows and encoded bytes written in one
+	/// index-DB transaction, at two base sizes. Wall time is checked only in
+	/// the release diagnostic.
+	async fn dc340_budget_fixture(
+		n: usize,
+	) -> (crate::test_support::TestDir, PersistentLocalIndex) {
+		let (dir, index) = open(&format!("dc340-page-budget-{n}")).await;
+		activate(&index, 1, 0, 0, dc340_entries(n)).await;
+		let mut next = dc340_entries(n);
+		for (i, entry) in next.iter_mut().take(n / 2).enumerate() {
+			let replacement = ((n + i) as u64).to_be_bytes();
+			entry.key_identity[..8].copy_from_slice(&replacement);
+			entry.row_digest[..8].copy_from_slice(&replacement);
+		}
+		let staged = candidate(2, 1, &next);
+		index
+			.stage_base(staged.clone(), next.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		// A populated stage is replaced, so clearing the old rows must also be paged.
+		index
+			.restage_base(staged.clone(), next, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		index
+			.activate_base(
+				Activation {
+					gid: 2,
+					target_digest: staged.target_digest,
+					predecessor_gid: 1,
+					chunks: staged.chunks,
+					t: 0,
+				},
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		if dc340_reclaim_prefix(&index).await.is_ok() {
+			dc340_resume_pending_reclaim(&index).await.unwrap();
+		}
+		(dir, index)
+	}
+
+	#[tokio::test]
+	async fn dc340_stage_uses_bounded_write_transactions() {
+		let mut observed = Vec::new();
+		for n in [1_000, 50_000] {
+			let (_dir, index) = dc340_budget_fixture(n).await;
+			let records: Vec<_> = index
+				.write_tx_budget
+				.snapshot()
+				.into_iter()
+				.filter(|r| r.phase == "stage" || r.phase == "restage")
+				.collect();
+			let staged_rows: usize = records
+				.iter()
+				.filter(|r| r.phase == "stage")
+				.map(|r| r.rows)
+				.sum();
+			let restaged_rows: usize = records
+				.iter()
+				.filter(|r| r.phase == "restage")
+				.map(|r| r.rows)
+				.sum();
+			assert!(
+				staged_rows >= 2 * n && restaged_rows >= n,
+				"DC340_STAGE_COUNTER_ARMED: {n}-row fixture counted stage={staged_rows} restage={restaged_rows}"
+			);
+			assert!(
+				records.iter().any(|r| r.bytes > 0),
+				"DC340_STAGE_COUNTER_ARMED: stage encoded bytes were not counted"
+			);
+			observed.extend(records);
+		}
+		assert!(
+			!observed.is_empty(),
+			"DC340_STAGE_COUNTER_ARMED: no stage write transaction observed"
+		);
+		assert!(
+			observed.iter().any(|r| r.rows > 0 && r.bytes > 0),
+			"DC340_STAGE_COUNTER_ARMED: stage rows and bytes were not counted"
+		);
+		let worst = observed.iter().max_by_key(|r| (r.rows, r.bytes)).unwrap();
+		assert!(
+			observed
+				.iter()
+				.all(|r| r.rows <= 2_048 && r.bytes <= 512 * 1024),
+			"DC340_STAGE_PAGE_BUDGET: one tx wrote {} rows / {} encoded bytes",
+			worst.rows,
+			worst.bytes
+		);
+	}
+
+	#[tokio::test]
+	async fn dc340_install_uses_bounded_write_transactions() {
+		let mut observed = Vec::new();
+		let mut copied = 0;
+		for n in [1_000, 50_000] {
+			let (_dir, index) = dc340_budget_fixture(n).await;
+			let records: Vec<_> = index
+				.write_tx_budget
+				.snapshot()
+				.into_iter()
+				.filter(|r| r.phase == "activate")
+				.collect();
+			assert!(
+				records.iter().any(|r| r.rows > 0 && r.bytes > 0),
+				"DC340_INSTALL_COUNTER_ARMED: {n}-row install was not counted"
+			);
+			observed.extend(records);
+			copied = copied.max(
+				index
+					.base_install_max_tx_rows
+					.load(std::sync::atomic::Ordering::Relaxed),
+			);
+		}
+		assert!(
+			!observed.is_empty(),
+			"DC340_INSTALL_COUNTER_ARMED: no install write transaction observed"
+		);
+		assert!(
+			observed.iter().any(|r| r.rows > 0 && r.bytes > 0),
+			"DC340_INSTALL_COUNTER_ARMED: install rows and bytes were not counted"
+		);
+		let worst = observed.iter().max_by_key(|r| (r.rows, r.bytes)).unwrap();
+		assert!(
+			observed
+				.iter()
+				.all(|r| r.rows <= 2_048 && r.bytes <= 512 * 1024),
+			"DC340_INSTALL_PAGE_BUDGET: one tx changed {} rows / {} encoded bytes",
+			worst.rows,
+			worst.bytes
+		);
+		assert_eq!(
+			copied, 0,
+			"DC340_FLIP_COPIED_ROWS: root flip copied {copied} base rows"
+		);
+	}
+
+	#[tokio::test]
+	async fn dc340_verification_uses_bounded_decode_buffer() {
+		let mut peak = 0;
+		for n in [1_000, 50_000] {
+			let (_dir, index) = dc340_budget_fixture(n).await;
+			peak = peak.max(
+				index
+					.base_verify_peak_buffer_rows
+					.load(std::sync::atomic::Ordering::Relaxed),
+			);
+		}
+		assert!(
+			peak <= 2_048,
+			"DC340_VERIFY_BUFFER_BUDGET: retained {peak} decoded base rows"
+		);
+	}
+
+	#[tokio::test]
+	async fn dc340_no_nonempty_whole_table_operation_in_write_transactions() {
+		let mut observed = Vec::new();
+		for n in [1_000, 50_000] {
+			let (_dir, index) = dc340_budget_fixture(n).await;
+			observed.extend(index.write_tx_budget.snapshot());
+		}
+		let count: usize = observed.iter().map(|r| r.nonempty_whole_table_ops).sum();
+		assert_eq!(
+			count, 0,
+			"DC340_NONEMPTY_WHOLE_TABLE_OP: {count} nonempty retain/delete operations in write transactions"
+		);
+	}
+
+	#[tokio::test]
+	async fn dc340_stage_checkpoints_after_at_most_four_pages() {
+		let (_dir, index) = open("dc340-stage-checkpoint").await;
+		let entries = dc340_entries(100_000);
+		let staged = candidate(1, 0, &entries);
+		index
+			.stage_base(staged.clone(), entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let records: Vec<_> = index
+			.write_tx_budget
+			.snapshot()
+			.into_iter()
+			.filter(|r| r.phase == "stage")
+			.collect();
+		assert!(
+			records.len() >= 49,
+			"DC340_STAGE_PAGE_COUNT: expected at least 49 write pages for 100000 rows, got {}",
+			records.len()
+		);
+		let mut none_run = 0;
+		let mut max_none_run = 0;
+		let mut span_bytes = 0;
+		let mut max_span_bytes = 0;
+		for record in records {
+			span_bytes += record.bytes;
+			if record.immediate {
+				max_span_bytes = max_span_bytes.max(span_bytes);
+				span_bytes = 0;
+				none_run = 0;
+			} else {
+				none_run += 1;
+				max_none_run = max_none_run.max(none_run);
+			}
+		}
+		assert!(
+			max_none_run <= 3,
+			"DC340_CHECKPOINT_SPACING: {max_none_run} None commits without an Immediate checkpoint"
+		);
+		assert!(
+			max_span_bytes.max(span_bytes) <= 2 * 1024 * 1024,
+			"DC340_CHECKPOINT_BYTES: {} encoded bytes in one checkpoint span",
+			max_span_bytes.max(span_bytes)
+		);
+	}
+
+	#[tokio::test]
+	async fn dc340_restage_clear_checkpoints_after_at_most_four_pages() {
+		let (_dir, index) = open("dc340-restage-clear-checkpoint").await;
+		let entries = dc340_entries(100_000);
+		let staged = candidate(1, 0, &entries);
+		index
+			.stage_base(staged.clone(), entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let previous_records = index.write_tx_budget.snapshot().len();
+		index
+			.restage_base(staged, entries, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let clear_records: Vec<_> = index
+			.write_tx_budget
+			.snapshot()
+			.into_iter()
+			.skip(previous_records)
+			.filter(|r| r.phase == "restage" && r.freed_value_bytes > 0)
+			.collect();
+		assert!(
+			clear_records.len() >= 49,
+			"DC340_CLEAR_PAGE_COUNT: expected at least 49 clear pages, got {}",
+			clear_records.len()
+		);
+		let mut none_run = 0;
+		let mut max_none_run = 0;
+		let mut span_bytes = 0;
+		let mut max_span_bytes = 0;
+		for record in clear_records {
+			span_bytes += record.bytes + record.freed_value_bytes;
+			if record.immediate {
+				max_span_bytes = max_span_bytes.max(span_bytes);
+				span_bytes = 0;
+				none_run = 0;
+			} else {
+				none_run += 1;
+				max_none_run = max_none_run.max(none_run);
+			}
+		}
+		assert!(
+			max_none_run <= 3,
+			"DC340_CLEAR_CHECKPOINT_SPACING: {max_none_run} None clear commits without an Immediate checkpoint"
+		);
+		assert!(
+			max_span_bytes.max(span_bytes) <= 2 * 1024 * 1024,
+			"DC340_CLEAR_CHECKPOINT_BYTES: {} encoded bytes in one checkpoint span",
+			max_span_bytes.max(span_bytes)
+		);
+	}
+
+	#[tokio::test]
+	async fn dc340_restage_write_checkpoints_after_at_most_four_pages() {
+		let (_dir, index) = open("dc340-restage-write-checkpoint").await;
+		let entries = dc340_entries(100_000);
+		let staged = candidate(1, 0, &entries);
+		index
+			.stage_base(staged.clone(), entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let previous_records = index.write_tx_budget.snapshot().len();
+		index
+			.restage_base(staged, entries, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let records: Vec<_> = index
+			.write_tx_budget
+			.snapshot()
+			.into_iter()
+			.skip(previous_records)
+			.filter(|r| r.phase == "restage" && r.freed_value_bytes == 0 && r.rows > 100)
+			.collect();
+		assert!(
+			records.len() >= 49,
+			"DC340_RESTAGE_PAGE_COUNT: expected at least 49 write pages, got {}",
+			records.len()
+		);
+		let mut none_run = 0;
+		let mut max_none_run = 0;
+		let mut span_bytes = 0;
+		let mut max_span_bytes = 0;
+		for record in records {
+			span_bytes += record.bytes;
+			if record.immediate {
+				max_span_bytes = max_span_bytes.max(span_bytes);
+				span_bytes = 0;
+				none_run = 0;
+			} else {
+				none_run += 1;
+				max_none_run = max_none_run.max(none_run);
+			}
+		}
+		assert!(
+			max_none_run <= 3,
+			"DC340_RESTAGE_CHECKPOINT_SPACING: {max_none_run} None commits without an Immediate checkpoint"
+		);
+		assert!(
+			max_span_bytes.max(span_bytes) <= 2 * 1024 * 1024,
+			"DC340_RESTAGE_CHECKPOINT_BYTES: {} encoded bytes in one checkpoint span",
+			max_span_bytes.max(span_bytes)
+		);
+	}
+
+	/// DC-340 RED 4: a process stops after one durable stage page, before its
+	/// candidate is reportable. The index file is really closed and reopened.
+	/// Main has one atomic stage transaction, so it cannot reach this boundary.
+	#[tokio::test]
+	async fn dc340_reopen_between_stage_pages_keeps_candidate_unpublished() {
+		use std::sync::atomic::Ordering::SeqCst;
+		let (dir, index) = open("dc340-reopen-stage-page").await;
+		let path = dir.join("index.redb");
+		let entries = dc340_entries(3_000);
+		let staged = candidate(1, 0, &entries);
+		index.stop_stage_after_page_for_test.store(true, SeqCst);
+		let result = index
+			.stage_base(staged.clone(), entries.clone(), Vec::new())
+			.await;
+		assert!(
+			result
+				.as_ref()
+				.err()
+				.is_some_and(|e| e.kind() == ErrorKind::Interrupted),
+			"DC340_STAGE_PAGE_REOPEN: stop after a committed page before candidate publication"
+		);
+		index
+			.damage_staged_row_for_test(|value| *value = vec![0xff, 0x00])
+			.await
+			.unwrap();
+		drop(index);
+		let reopened = PersistentLocalIndex::open(path).await.unwrap();
+		assert_eq!(reopened.base_meta().await.unwrap().active_gid, 0);
+		assert!(reopened.base_meta().await.unwrap().staged.is_none());
+		assert!(reopened.base_entries(false).await.unwrap().is_empty());
+		reopened
+			.stage_base(staged.clone(), entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(reopened.staged_rows_match().await.unwrap());
+		let activation = Activation {
+			gid: 1,
+			target_digest: staged.target_digest,
+			predecessor_gid: 0,
+			chunks: staged.chunks.clone(),
+			t: 8,
+		};
+		reopened.drop_staged_row_for_test().await.unwrap();
+		let before = reopened.activation_tables_for_test().await.unwrap();
+		assert_eq!(
+			reopened
+				.activate_base(
+					activation.clone(),
+					crate::network::data_server::child_writes::ProducerFence::uncontended_for_test(
+					)
+					.await,
+				)
+				.await
+				.unwrap(),
+			Err(ActivateRefusal::StagedRowsMismatch)
+		);
+		assert_eq!(reopened.activation_tables_for_test().await.unwrap(), before);
+		reopened
+			.restage_base(staged.clone(), entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		reopened
+			.activate_base(
+				activation.clone(),
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		let (_reference_dir, reference) = open("dc340-uninterrupted-stage-reference").await;
+		reference
+			.stage_base(staged, entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		reference
+			.activate_base(
+				activation,
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			reopened.base_meta().await.unwrap(),
+			reference.base_meta().await.unwrap()
+		);
+		assert_eq!(reopened.base_entries(false).await.unwrap(), entries);
+		assert_eq!(
+			reopened.base_entries(false).await.unwrap(),
+			reference.base_entries(false).await.unwrap()
+		);
+		assert_eq!(
+			reopened.installed_cut().await.unwrap(),
+			reference.installed_cut().await.unwrap()
+		);
+	}
+
+	/// DC-339: a maintenance stop after a durable stage page leaves an
+	/// unpublished prefix that a real reopen can discard and stage exactly.
+	#[tokio::test]
+	async fn dc339_stopped_stage_reopens_and_restarts_exactly() {
+		let (dir, index) = open("dc339-stopped-stage-reopen").await;
+		let index = std::sync::Arc::new(index);
+		let path = dir.join("index.redb");
+		let entries = dc340_entries(3_000);
+		let staged = candidate(1, 0, &entries);
+		let (hold, arrived, release) = dc340_hold();
+		*index.stage_page_pause.lock().unwrap() = Some(hold);
+		let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+		let stage_index = index.clone();
+		let stage_candidate = staged.clone();
+		let stage_entries = entries.clone();
+		let stage = tokio::spawn(async move {
+			stage_index
+				.stage_base_with_stop(stage_candidate, stage_entries, Vec::new(), Some(&stop_rx))
+				.await
+		});
+		dc340_arrived(arrived).await;
+		let (cursor, rows) = dc340_stage_prefix(&index).await.unwrap();
+		if cursor == 0 || cursor >= entries.len() as u64 || rows != cursor {
+			let _ = release.send(());
+			panic!("DC339 stopped-stage prefix premise: {cursor} {rows}");
+		}
+		stop_tx.send(true).unwrap();
+		release.send(()).unwrap();
+		assert_eq!(
+			stage.await.unwrap().unwrap(),
+			Err(StageRefusal::Stopped),
+			"DC339 stage observes stop before a second page"
+		);
+		assert!(index.base_meta().await.unwrap().staged.is_none());
+		drop(index);
+		let reopened = PersistentLocalIndex::open(path).await.unwrap();
+		assert!(reopened.base_meta().await.unwrap().staged.is_none());
+		assert!(reopened.base_entries(false).await.unwrap().is_empty());
+		reopened
+			.stage_base(staged.clone(), entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(reopened.base_entries(true).await.unwrap(), entries);
+		let activation = Activation {
+			gid: 1,
+			target_digest: staged.target_digest,
+			predecessor_gid: 0,
+			chunks: staged.chunks.clone(),
+			t: 8,
+		};
+		reopened
+			.activate_base(
+				activation.clone(),
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		let (_reference_dir, reference) = open("dc339-stopped-stage-reference").await;
+		reference
+			.stage_base(staged, entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		reference
+			.activate_base(
+				activation,
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			reopened.base_meta().await.unwrap(),
+			reference.base_meta().await.unwrap()
+		);
+		assert_eq!(reopened.base_entries(false).await.unwrap(), entries);
+		assert_eq!(
+			reopened.installed_cut().await.unwrap(),
+			reference.installed_cut().await.unwrap()
+		);
+		assert_eq!(
+			reopened.activation_tables_for_test().await.unwrap(),
+			reference.activation_tables_for_test().await.unwrap()
+		);
+	}
+
+	/// DC-340 RED 5: install commits the active root and cut first; the old
+	/// base and cut-scoped debt remain durable pending work across a real reopen.
+	#[tokio::test]
+	async fn dc340_reopen_between_flip_and_reclaim_keeps_new_base_visible() {
+		use std::sync::atomic::Ordering::SeqCst;
+		let (dir, index) = open("dc340-reopen-flip").await;
+		let path = dir.join("index.redb");
+		let entries = vec![entry(1, 5, 0), entry(2, 6, 7)];
+		let staged = candidate(1, 0, &entries);
+		begin(&index, 3, vec![owned(43, 7, 2)]).await;
+		index
+			.stage_base(staged.clone(), entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		index.stop_install_after_flip_for_test.store(true, SeqCst);
+		let result = index
+			.activate_base(
+				Activation {
+					gid: 1,
+					target_digest: staged.target_digest,
+					predecessor_gid: 0,
+					chunks: staged.chunks.clone(),
+					t: 8,
+				},
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await;
+		assert!(
+			result
+				.as_ref()
+				.err()
+				.is_some_and(|e| e.kind() == ErrorKind::Interrupted),
+			"DC340_FLIP_REOPEN: stop after committed root flip before paged reclaim"
+		);
+		drop(index);
+		let reopened = PersistentLocalIndex::open(path).await.unwrap();
+		let meta = reopened.base_meta().await.unwrap();
+		assert_eq!(meta.active_gid, 1);
+		assert_eq!(meta.active_chunks, staged.chunks);
+		assert_eq!(reopened.base_entries(false).await.unwrap(), entries);
+		assert!(reopened.base_meta().await.unwrap().staged.is_none());
+		assert_eq!(
+			reopened.installed_cut().await.unwrap(),
+			CutState::Current(InstalledCut { gid: 1, t: 8 })
+		);
+		assert!(reopened.parent_intent(3, 0).await.unwrap().is_none());
+		assert_eq!(
+			reopened
+				.version_owner(TENANT, owned(43, 7, 2))
+				.await
+				.unwrap(),
+			None
+		);
+		assert!(
+			reopened
+				.validated_intent_stripes_through(8, 256)
+				.await
+				.unwrap()
+				.iter()
+				.all(|v| !v)
+		);
+	}
+
+	/// The first reclaim page is committed with its cursor, then the process
+	/// closes. The old root has three pages, so one page cannot empty it.
+	#[tokio::test]
+	async fn dc340_populated_flip_reclaim_reopen_matches_uninterrupted() {
+		use std::sync::atomic::Ordering::SeqCst;
+		let (dir, index) = open("dc340-populated-flip-reclaim").await;
+		let path = dir.join("index.redb");
+		activate(&index, 1, 0, 1, dc340_entries(5_000)).await;
+		begin(&index, 3, vec![owned(43, 7, 2)]).await;
+		let mut next = dc340_entries(5_000);
+		for (i, row) in next.iter_mut().take(2_500).enumerate() {
+			let key = (5_000 + i as u64).to_be_bytes();
+			row.key_identity[..8].copy_from_slice(&key);
+			row.row_digest[..8].copy_from_slice(&key);
+		}
+		let staged = candidate(2, 1, &next);
+		index
+			.stage_base(staged.clone(), next.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let activation = Activation {
+			gid: 2,
+			target_digest: staged.target_digest,
+			predecessor_gid: 1,
+			chunks: staged.chunks.clone(),
+			t: 8,
+		};
+		index.stop_reclaim_after_page.store(1, SeqCst);
+		let result = index
+			.activate_base(
+				activation.clone(),
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await;
+		assert!(
+			result
+				.as_ref()
+				.err()
+				.is_some_and(|e| e.kind() == ErrorKind::Interrupted),
+			"DC340_RECLAIM_PAGE_REOPEN: first reclaim page must be a resumable boundary"
+		);
+		drop(index);
+		let reopened = PersistentLocalIndex::open(path).await.unwrap();
+		assert_eq!(reopened.base_meta().await.unwrap().active_gid, 2);
+		assert_eq!(
+			reopened.base_entries(false).await.unwrap(),
+			dc340_ordered_rows(&next),
+			"DC340_FLIP_VISIBLE_ROWS"
+		);
+		assert_eq!(
+			reopened.installed_cut().await.unwrap(),
+			CutState::Current(InstalledCut { gid: 2, t: 8 })
+		);
+		let prefix = dc340_reclaim_prefix(&reopened).await.unwrap();
+		assert!(
+			prefix.0 > 0
+				&& prefix.0 <= 2_048
+				&& prefix.1 > 0
+				&& prefix.0 + prefix.1 == 5_000
+				&& prefix.2 == 1,
+			"DC340_RECLAIM_ONE_PAGE_CURSOR: {prefix:?}"
+		);
+		assert!(
+			reopened.parent_intent(3, 0).await.unwrap().is_none(),
+			"DC340_CUT_OVERLAY_INTENT"
+		);
+		assert!(
+			reopened
+				.version_owner(TENANT, owned(43, 7, 2))
+				.await
+				.unwrap()
+				.is_none(),
+			"DC340_CUT_OVERLAY_OWNER"
+		);
+		assert!(
+			reopened
+				.validated_intent_stripes_through(8, 256)
+				.await
+				.unwrap()
+				.iter()
+				.all(|v| !v),
+			"DC340_CUT_OVERLAY_STRIPES"
+		);
+		// Abort the next reclaim page before its transaction commits. The
+		// committed cursor and active root must survive the error and retry.
+		reopened.fail_reclaim_before_page.store(2, SeqCst);
+		assert!(
+			dc340_drive_pending_reclaim(&reopened, 1).await.is_err(),
+			"DC340_RECLAIM_INJECTED_PAGE_ERROR"
+		);
+		assert_eq!(
+			dc340_reclaim_prefix(&reopened).await.unwrap(),
+			prefix,
+			"DC340_RECLAIM_ERROR_CURSOR"
+		);
+		assert_eq!(
+			reopened.base_entries(false).await.unwrap(),
+			dc340_ordered_rows(&next),
+			"DC340_RECLAIM_ERROR_ACTIVE_ROWS"
+		);
+		dc340_resume_pending_reclaim(&reopened).await.unwrap();
+		let (_ref_dir, reference) = open("dc340-populated-flip-reference").await;
+		activate(&reference, 1, 0, 1, dc340_entries(5_000)).await;
+		begin(&reference, 3, vec![owned(43, 7, 2)]).await;
+		reference
+			.stage_base(staged, next, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		reference
+			.activate_base(
+				activation,
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		dc340_resume_pending_reclaim(&reference).await.unwrap();
+		assert_eq!(
+			reopened.activation_tables_for_test().await.unwrap(),
+			reference.activation_tables_for_test().await.unwrap(),
+			"DC340_RECLAIM_REOPEN_ALL_TABLES"
+		);
+	}
+
+	#[tokio::test]
+	async fn dc340_large_intent_removal_counts_freed_bytes_and_yields_to_writers() {
+		const VERSIONS: usize = 60_000;
+		let (_dir, index) = open("dc340-large-intent-removal").await;
+		let index = std::sync::Arc::new(index);
+		let manifest: Vec<OwnedVersion> = (0..VERSIONS)
+			.map(|i| {
+				let mut version = owned(0, 10, 7);
+				version.key_identity[..8].copy_from_slice(&(i as u64).to_be_bytes());
+				version
+			})
+			.collect();
+		let encoded = encode(&ParentIntent {
+			tenant: TENANT,
+			rsv: 40,
+			ordinal: 0,
+			claim_digest: [40; 32],
+			range_start: 0,
+			range_end: u64::MAX,
+			content: [9; 32],
+			manifest: manifest.clone(),
+			state: ParentIntentState::Intent,
+		})
+		.unwrap();
+		assert!(
+			encoded.len() >= 4 * 1024 * 1024,
+			"large-row premise: {} bytes",
+			encoded.len()
+		);
+		begin(&index, 40, manifest).await;
+		let staged = candidate(1, 0, &[]);
+		index
+			.stage_base(staged.clone(), Vec::new(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let (hold, arrived, release) = dc340_hold();
+		*index.reclaim_page_hold.lock().unwrap() = Some(hold);
+		let activation_index = index.clone();
+		let activation = tokio::spawn(async move {
+			activation_index
+				.activate_base(
+					Activation {
+						gid: 1,
+						target_digest: staged.target_digest,
+						predecessor_gid: 0,
+						chunks: staged.chunks,
+						t: 40,
+					},
+					crate::network::data_server::child_writes::ProducerFence::uncontended_for_test(
+					)
+					.await,
+				)
+				.await
+		});
+		dc340_arrived(arrived).await;
+		let writer_index = index.clone();
+		let mut writer =
+			tokio::spawn(
+				async move { begin(&writer_index, 100_000, vec![owned(254, 20, 1)]).await },
+			);
+		let wrote_while_paused =
+			tokio::time::timeout(std::time::Duration::from_secs(10), &mut writer).await;
+		let _ = release.send(());
+		wrote_while_paused
+			.expect("parent writer finishes between reclaim pages")
+			.unwrap();
+		activation.await.unwrap().unwrap().unwrap();
+		dc340_resume_pending_reclaim(&index).await.unwrap();
+		let records = index.write_tx_budget.snapshot();
+		let reclaim: Vec<_> = records
+			.iter()
+			.filter(|record| record.phase == "reclaim")
+			.collect();
+		let large: Vec<_> = reclaim
+			.iter()
+			.filter(|record| record.freed_value_bytes >= 4 * 1024 * 1024)
+			.collect();
+		assert_eq!(
+			large.len(),
+			1,
+			"exactly one large intent row is removed: {large:?}"
+		);
+		assert!(
+			reclaim.iter().all(|record| record.rows <= 2_048
+				&& record.bytes <= 512 * 1024
+				&& record.nonempty_whole_table_ops == 0),
+			"every reclaim transaction stays within the write budget: {reclaim:?}"
+		);
+		assert!(
+			large[0].freed_value_bytes >= encoded.len(),
+			"the full freed value is reported"
+		);
+		eprintln!(
+			"DC340_LARGE_INTENT: encoded={} freed={} write_rows={} write_bytes={} reclaim_transactions={}",
+			encoded.len(),
+			large[0].freed_value_bytes,
+			large[0].rows,
+			large[0].bytes,
+			reclaim.len()
+		);
+	}
+
+	#[tokio::test]
+	async fn dc340_reclaim_bursts_without_waiting_for_maintenance_tick() {
+		use std::sync::atomic::Ordering::SeqCst;
+		let (_dir, index) = open("dc340-cooperative-reclaim-burst").await;
+		activate(&index, 1, 0, 0, dc340_entries(80_000)).await;
+		let mut next = dc340_entries(80_000);
+		for (i, row) in next.iter_mut().take(40_000).enumerate() {
+			let key = (80_000 + i as u64).to_be_bytes();
+			row.key_identity[..8].copy_from_slice(&key);
+			row.row_digest[..8].copy_from_slice(&key);
+		}
+		let staged = candidate(2, 1, &next);
+		index
+			.stage_base(staged.clone(), next.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		index.stop_install_after_flip_for_test.store(true, SeqCst);
+		let result = index
+			.activate_base(
+				Activation {
+					gid: 2,
+					target_digest: staged.target_digest,
+					predecessor_gid: 1,
+					chunks: staged.chunks,
+					t: 8,
+				},
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await;
+		assert!(
+			result
+				.as_ref()
+				.err()
+				.is_some_and(|e| e.kind() == ErrorKind::Interrupted),
+			"DC340_BURST_PENDING_PREMISE: stop after flip with 80000 parked rows"
+		);
+		assert_eq!(dc340_reclaim_prefix(&index).await.unwrap(), (0, 80_000, 1));
+		begin(&index, 100, vec![owned(42, 10, 1)]).await;
+		let (hold, arrived, release) = dc340_hold();
+		*index.reclaim_page_hold.lock().unwrap() = Some(hold);
+		let index = std::sync::Arc::new(index);
+		let before = index.write_tx_budget.snapshot().len();
+		let work_index = index.clone();
+		let first = tokio::spawn(async move { dc340_drive_pending_reclaim(&work_index, 32).await });
+		dc340_arrived(arrived).await;
+		let mut writer = tokio::spawn(dc340_writer_progress(index.clone()));
+		let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), &mut writer).await;
+		let finished_before_release = writer.is_finished();
+		let _ = release.send(());
+		match outcome {
+			Ok(done) => done.unwrap(),
+			Err(_) => writer.await.unwrap(),
+		};
+		assert!(
+			finished_before_release,
+			"DC340_RECLAIM_WRITER_PROGRESS: parent writer must finish between page transactions"
+		);
+		let first = first.await.unwrap().unwrap();
+		assert!(
+			first.pages == 32 && first.remaining_pages > 0 && first.requeued,
+			"DC340_RECLAIM_BURST_32: one driver call must process 32 pages and requeue: {first:?}"
+		);
+		let prefix = dc340_reclaim_prefix(&index).await.unwrap();
+		assert!(
+			prefix.0 > 0 && prefix.1 > 0 && prefix.0 + prefix.1 == 80_000 && prefix.2 == 1,
+			"DC340_RECLAIM_BURST_CURSOR: {prefix:?}"
+		);
+		let records: Vec<_> = index
+			.write_tx_budget
+			.snapshot()
+			.into_iter()
+			.skip(before)
+			.filter(|r| r.phase == "reclaim")
+			.collect();
+		assert_eq!(records.len(), 32, "DC340_RECLAIM_PAGE_CENSUS");
+		assert!(
+			records.iter().all(|r| r.rows <= 2_048
+				&& r.bytes <= 512 * 1024
+				&& r.nonempty_whole_table_ops == 0),
+			"DC340_RECLAIM_PAGE_BUDGET"
+		);
+		let mut total_pages = first.pages;
+		let mut complete = false;
+		for _ in 0..4 {
+			let burst = dc340_drive_pending_reclaim(&index, 32).await.unwrap();
+			assert!(
+				(1..=32).contains(&burst.pages),
+				"DC340_RECLAIM_FINAL_BURST: {burst:?}"
+			);
+			total_pages += burst.pages;
+			if burst.remaining_pages == 0 {
+				assert!(!burst.requeued, "DC340_RECLAIM_REQUEUE_AFTER_DONE");
+				complete = true;
+				break;
+			}
+			assert!(burst.requeued, "DC340_RECLAIM_MISSING_REQUEUE");
+		}
+		assert!(complete && total_pages > 32, "DC340_RECLAIM_FINAL_BURST");
+		assert_eq!(index.base_meta().await.unwrap().active_gid, 2);
+		assert_eq!(
+			index.base_entries(false).await.unwrap(),
+			dc340_ordered_rows(&next)
+		);
+	}
+
+	/// A child exits with _exit after page 35. This bypasses redb Drop, which
+	/// otherwise makes a graceful close an implicit durability checkpoint.
+	#[tokio::test]
+	async fn dc340_crash_after_stage_page_35_recovers_checkpoint_32() {
+		if std::env::var_os("WENDELON_BASE_CRASH_CHILD").as_deref()
+			== Some(std::ffi::OsStr::new("stage"))
+		{
+			let path =
+				std::path::PathBuf::from(std::env::var_os("WENDELON_BASE_CRASH_INDEX").unwrap());
+			let index = PersistentLocalIndex::open(path).await.unwrap();
+			index
+				.crash_after_page
+				.lock()
+				.unwrap()
+				.replace((PagePhase::Stage, 35));
+			let entries = dc340_entries(80_000);
+			let staged = candidate(1, 0, &entries);
+			let _ = index.stage_base(staged, entries, Vec::new()).await;
+			unsafe { libc::_exit(87) }
+		}
+		let (dir, index) = open("dc340-stage-crash-page35").await;
+		let path = dir.join("index.redb");
+		drop(index);
+		let output = dc340_crash_child(
+			"dc340_crash_after_stage_page_35_recovers_checkpoint_32",
+			&path,
+			"stage",
+		)
+		.await;
+		assert_eq!(
+			output.status.code(),
+			Some(86),
+			"DC340_STAGE_CRASH_BOUNDARY: child did not commit page 35; stderr={}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		let page32 = dc340_page_marker(&output, 32);
+		let page35 = dc340_page_marker(&output, 35);
+		assert!(
+			0 < page32 && page32 < page35 && page35 < 80_000,
+			"DC340_STAGE_CRASH_PAGE_ORDER: {page32} {page35}"
+		);
+		let reopened = PersistentLocalIndex::open(path).await.unwrap();
+		assert_eq!(
+			dc340_stage_prefix(&reopened).await.unwrap(),
+			(page32, page32),
+			"DC340_STAGE_DURABLE_PREFIX"
+		);
+		assert_eq!(reopened.base_meta().await.unwrap().active_gid, 0);
+		assert!(
+			reopened.base_meta().await.unwrap().staged.is_none(),
+			"DC340_STAGE_EARLY_PUBLICATION"
+		);
+		let entries = dc340_entries(80_000);
+		let staged = candidate(1, 0, &entries);
+		reopened
+			.stage_base(staged.clone(), entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let activation = Activation {
+			gid: 1,
+			target_digest: staged.target_digest,
+			predecessor_gid: 0,
+			chunks: staged.chunks.clone(),
+			t: 8,
+		};
+		reopened
+			.activate_base(
+				activation.clone(),
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		let (_reference_dir, reference) = open("dc340-stage-crash-reference").await;
+		reference
+			.stage_base(staged, entries, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		reference
+			.activate_base(
+				activation,
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			reopened.activation_tables_for_test().await.unwrap(),
+			reference.activation_tables_for_test().await.unwrap(),
+			"DC340_STAGE_CRASH_RESUME_TABLES"
+		);
+	}
+
+	#[tokio::test]
+	async fn dc340_crash_after_reclaim_page_35_recovers_checkpoint_32() {
+		if std::env::var_os("WENDELON_BASE_CRASH_CHILD").as_deref()
+			== Some(std::ffi::OsStr::new("reclaim"))
+		{
+			let path =
+				std::path::PathBuf::from(std::env::var_os("WENDELON_BASE_CRASH_INDEX").unwrap());
+			let index = PersistentLocalIndex::open(path).await.unwrap();
+			index
+				.crash_after_page
+				.lock()
+				.unwrap()
+				.replace((PagePhase::Reclaim, 35));
+			let mut next = dc340_entries(80_000);
+			for (i, row) in next.iter_mut().take(40_000).enumerate() {
+				let key = (80_000 + i as u64).to_be_bytes();
+				row.key_identity[..8].copy_from_slice(&key);
+				row.row_digest[..8].copy_from_slice(&key);
+			}
+			let second = candidate(2, 1, &next);
+			let _ = index
+				.activate_base(
+					Activation {
+						gid: 2,
+						target_digest: second.target_digest,
+						predecessor_gid: 1,
+						chunks: second.chunks,
+						t: 8,
+					},
+					crate::network::data_server::child_writes::ProducerFence::uncontended_for_test(
+					)
+					.await,
+				)
+				.await;
+			let _ = dc340_resume_pending_reclaim(&index).await;
+			unsafe { libc::_exit(87) }
+		}
+		let (dir, index) = open("dc340-reclaim-crash-page35").await;
+		let path = dir.join("index.redb");
+		let old = dc340_entries(80_000);
+		let first = candidate(1, 0, &old);
+		index
+			.stage_base(first.clone(), old, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		index
+			.activate_base(
+				Activation {
+					gid: 1,
+					target_digest: first.target_digest,
+					predecessor_gid: 0,
+					chunks: first.chunks,
+					t: 1,
+				},
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		let mut next = dc340_entries(80_000);
+		for (i, row) in next.iter_mut().take(40_000).enumerate() {
+			let key = (80_000 + i as u64).to_be_bytes();
+			row.key_identity[..8].copy_from_slice(&key);
+			row.row_digest[..8].copy_from_slice(&key);
+		}
+		let second = candidate(2, 1, &next);
+		index
+			.stage_base(second.clone(), next.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		drop(index);
+		let output = dc340_crash_child(
+			"dc340_crash_after_reclaim_page_35_recovers_checkpoint_32",
+			&path,
+			"reclaim",
+		)
+		.await;
+		assert_eq!(
+			output.status.code(),
+			Some(86),
+			"DC340_RECLAIM_CRASH_BOUNDARY: child did not commit page 35; stderr={}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		let page32 = dc340_page_marker(&output, 32);
+		let page35 = dc340_page_marker(&output, 35);
+		assert!(
+			0 < page32 && page32 < page35 && page35 < 80_000,
+			"DC340_RECLAIM_CRASH_PAGE_ORDER: {page32} {page35}"
+		);
+		let reopened = PersistentLocalIndex::open(path).await.unwrap();
+		assert_eq!(
+			reopened.base_meta().await.unwrap().active_gid,
+			2,
+			"DC340_RECLAIM_ACTIVE_ROOT"
+		);
+		assert_eq!(
+			reopened.base_entries(false).await.unwrap(),
+			dc340_ordered_rows(&next),
+			"DC340_RECLAIM_ACTIVE_ROWS"
+		);
+		assert_eq!(
+			dc340_reclaim_prefix(&reopened).await.unwrap(),
+			(page32, 80_000 - page32, 1),
+			"DC340_RECLAIM_DURABLE_PREFIX"
+		);
+		dc340_resume_pending_reclaim(&reopened).await.unwrap();
+		let (_reference_dir, reference) = open("dc340-reclaim-crash-reference").await;
+		let old = dc340_entries(80_000);
+		let first = candidate(1, 0, &old);
+		reference
+			.stage_base(first.clone(), old, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		reference
+			.activate_base(
+				Activation {
+					gid: 1,
+					target_digest: first.target_digest,
+					predecessor_gid: 0,
+					chunks: first.chunks,
+					t: 1,
+				},
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		reference
+			.stage_base(second.clone(), next, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		reference
+			.activate_base(
+				Activation {
+					gid: 2,
+					target_digest: second.target_digest,
+					predecessor_gid: 1,
+					chunks: second.chunks,
+					t: 8,
+				},
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		dc340_resume_pending_reclaim(&reference).await.unwrap();
+		assert_eq!(
+			reopened.activation_tables_for_test().await.unwrap(),
+			reference.activation_tables_for_test().await.unwrap(),
+			"DC340_RECLAIM_CRASH_RESUME_TABLES"
+		);
+	}
+
+	/// DC-340 integrity control: a direct test-helper mutation that begins
+	/// after verification starts cannot alter the inventory installed by this
+	/// activation. The old pre-read tamper clauses remain in the test below.
+	async fn dc340_delayed_staged_mutation(changed_value: bool) {
+		let tag = if changed_value {
+			"dc340-delayed-staged-change"
+		} else {
+			"dc340-delayed-staged-drop"
+		};
+		let (_dir, index) = open(tag).await;
+		let index = std::sync::Arc::new(index);
+		let entries = vec![entry(1, 5, 0), entry(2, 6, 7)];
+		let staged = candidate(1, 0, &entries);
+		let expected_chunks = staged.chunks.clone();
+		index
+			.stage_base(staged.clone(), entries, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let (hold, arrived, release) = dc340_hold();
+		*index.base_verify_pause.lock().unwrap() = Some(hold);
+		let activate_index = index.clone();
+		let activation =
+			tokio::spawn(async move {
+				activate_index
+				.activate_base(
+					Activation {
+						gid: 1,
+						target_digest: staged.target_digest,
+						predecessor_gid: 0,
+						chunks: staged.chunks,
+						t: 0,
+					},
+					crate::network::data_server::child_writes::ProducerFence::uncontended_for_test().await,
+				)
+				.await
+				.unwrap()
+				.unwrap();
+			});
+		dc340_arrived(arrived).await;
+		let damage_index = index.clone();
+		let damage = tokio::spawn(async move {
+			if changed_value {
+				damage_index
+					.damage_staged_row_for_test(|value| {
+						let mut row = decode_entry(value).unwrap();
+						row.row_digest[0] ^= 1;
+						*value = encode(&row).unwrap();
+					})
+					.await
+			} else {
+				damage_index.drop_staged_row_for_test().await
+			}
+		});
+		let waited_on_guard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+			while index
+				.staged_mutation_waiters_for_test
+				.load(std::sync::atomic::Ordering::SeqCst)
+				== 0
+			{
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.is_ok();
+		let committed_before_flip = damage.is_finished();
+		let _ = release.send(());
+		let activation_result = activation.await;
+		let damage_result = damage.await.unwrap();
+		assert!(
+			waited_on_guard && !committed_before_flip,
+			"DC340_STAGED_GUARD: helper must wait on the held staged-mutation lock until the flip"
+		);
+		activation_result.unwrap();
+		assert!(damage_result.is_err(), "post-flip staged slot is empty");
+		let active = index.base_entries(false).await.unwrap();
+		assert_eq!(chunk_sums(&active), expected_chunks);
+	}
+
+	#[tokio::test]
+	async fn dc340_delayed_staged_drop_cannot_change_installed_rows() {
+		dc340_delayed_staged_mutation(false).await;
+	}
+
+	#[tokio::test]
+	async fn dc340_delayed_staged_value_change_cannot_change_installed_rows() {
+		dc340_delayed_staged_mutation(true).await;
+	}
+
+	#[tokio::test]
+	async fn dc340_changed_staged_value_before_verification_changes_no_activation_table() {
+		let (_dir, index) = open("dc340-changed-staged-value").await;
+		let entries = vec![entry(1, 5, 0), entry(2, 6, 7)];
+		let staged = candidate(1, 0, &entries);
+		index
+			.stage_base(staged.clone(), entries, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		index
+			.damage_staged_row_for_test(|value| {
+				let mut row = decode_entry(value).unwrap();
+				row.row_digest[0] ^= 1;
+				*value = encode(&row).unwrap();
+			})
+			.await
+			.unwrap();
+		let before = index.activation_tables_for_test().await.unwrap();
+		let refused = index
+			.activate_base(
+				Activation {
+					gid: 1,
+					target_digest: staged.target_digest,
+					predecessor_gid: 0,
+					chunks: staged.chunks,
+					t: 8,
+				},
+				crate::network::data_server::child_writes::ProducerFence::uncontended_for_test()
+					.await,
+			)
+			.await
+			.unwrap();
+		assert_eq!(refused, Err(ActivateRefusal::StagedRowsMismatch));
+		assert_eq!(index.activation_tables_for_test().await.unwrap(), before);
 	}
 
 	/// CODEX-4: staged rows changed under unchanged metadata are never
@@ -2227,6 +4128,34 @@ mod tests {
 			.await
 			.unwrap()
 			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn a_large_cut_intent_retires_across_multiple_pages() {
+		let (_dir, index) = open("large-cut-intent").await;
+		let manifest: Vec<_> = (0..1_200u64)
+			.map(|i| {
+				let mut version = cut_version(0);
+				version.key_identity[..8].copy_from_slice(&i.to_be_bytes());
+				version.hlc.physical_ms = i + 100;
+				version.row_digest[..8].copy_from_slice(&i.to_be_bytes());
+				version
+			})
+			.collect();
+		begin(&index, 5, manifest.clone()).await;
+		activate(&index, 1, 0, 5, Vec::new()).await;
+		assert!(!index.pending_base_work().await.unwrap());
+		assert_eq!(index.raw_parent_intent_count_for_test().await.unwrap(), 0);
+		for &position in &[0, 511, 512, 1_199] {
+			assert_eq!(
+				index
+					.version_owner(TENANT, manifest[position])
+					.await
+					.unwrap(),
+				None
+			);
+		}
+		assert_eq!(index.debt_page(None, 2_000).await.unwrap().len(), 1_200);
 	}
 
 	/// ADR 0699 S5b: activation records, in its own transaction, positive debt
@@ -2597,7 +4526,15 @@ mod tests {
 			aged,
 			"the evidence stays"
 		);
-		assert!(index.staged_rows_match().await.unwrap());
+		assert_eq!(
+			chunk_sums(&index.base_entries(true).await.unwrap()),
+			staged.chunks,
+			"the staged rows still match their certificate chunks"
+		);
+		assert!(
+			!index.staged_rows_match().await.unwrap(),
+			"tampered aged evidence still differs from the staged certificate"
+		);
 	}
 
 	/// Wendelon ADR 0122 D3: staging a newer gid replaces a superseded one's aged evidence
@@ -3254,14 +5191,14 @@ mod tests {
 		);
 	}
 
-	/// DC-272: an intent begun after the fence's read, on a stripe the fence does
-	/// not hold, refuses the activation with nothing changed (base, staging,
-	/// intents, owners); a fresh read and fence then activate and retire both.
+	/// DC-272/DC-340: the closed fence waits for an existing intent producer,
+	/// while the barrier refuses a new intent below the cut and permits one above.
 	#[tokio::test]
-	async fn an_intent_begun_after_the_fence_read_refuses_activation_until_refenced() {
+	async fn a_closed_fence_waits_for_recorded_intent_only() {
 		use crate::network::data_server::child_writes::ParentLocks;
 		let (_dir, index) = open("producer-fence").await;
-		let locks = ParentLocks::new();
+		let index = std::sync::Arc::new(index);
+		let locks = std::sync::Arc::new(ParentLocks::new());
 		let stripes = locks.stripe_count();
 		assert_ne!(3 % stripes, 4 % stripes, "premise: distinct stripes");
 		begin(&index, 3, vec![cut_version(30)]).await;
@@ -3278,51 +5215,233 @@ mod tests {
 			chunks: staged.chunks.clone(),
 			t: 10,
 		};
-		let wanted = index.intent_stripes_through(10, stripes).await.unwrap();
+		let wanted = index
+			.validated_intent_stripes_through(10, stripes)
+			.await
+			.unwrap();
 		assert_eq!(wanted.iter().filter(|stripe| **stripe).count(), 1);
-		// Begun after the read, at or below t, on another stripe.
-		begin(&index, 4, vec![cut_version(40)]).await;
-		let fence = locks.fence(&wanted).await;
-		assert_eq!(
-			index
-				.activate_base(activation.clone(), fence)
-				.await
-				.unwrap(),
-			Err(ActivateRefusal::ProducerUnfenced)
+		let producer = locks.lock_for_test(3).await;
+		let waits_before = locks.fence_waits.load(std::sync::atomic::Ordering::SeqCst);
+		let activation_task = {
+			let index = index.clone();
+			let locks = locks.clone();
+			tokio::spawn(async move {
+				let verified = index.preverify_activation(&activation).await?.unwrap();
+				let barrier = index.raise_cut_barrier(&verified, &activation).await?;
+				let closed = index.closed_intent_stripes(&barrier, stripes).await?;
+				let fence = locks.fence_closed(closed).await;
+				index
+					.activate_verified(activation, barrier, fence, verified)
+					.await
+			})
+		};
+		tokio::time::timeout(std::time::Duration::from_secs(10), async {
+			while locks.fence_waits.load(std::sync::atomic::Ordering::SeqCst) == waits_before {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("DC340_CLOSED_FENCE_WAIT: activation reaches the recorded producer stripe");
+		assert!(
+			!activation_task.is_finished(),
+			"DC340_CLOSED_FENCE_WAIT: the closed mask waits for the recorded intent"
 		);
 		let meta = index.base_meta().await.unwrap();
 		assert_eq!(
 			(meta.active_gid, meta.staged.as_ref()),
 			(0, Some(&staged)),
-			"unchanged"
+			"activation waits without changing the base"
 		);
-		for (rsv, key) in [(3, 30), (4, 40)] {
-			assert!(
-				index.parent_intent(rsv, 0).await.unwrap().is_some(),
-				"intent {rsv} kept"
-			);
-			assert_eq!(
-				index.version_owner(TENANT, cut_version(key)).await.unwrap(),
-				Some((rsv, 0))
-			);
-		}
+		assert!(index.parent_intent(3, 0).await.unwrap().is_some());
 		assert_eq!(index.installed_cut().await.unwrap(), CutState::Genesis);
-		// A fresh read and fence cover both.
-		let wanted = index.intent_stripes_through(10, stripes).await.unwrap();
-		assert_eq!(wanted.iter().filter(|stripe| **stripe).count(), 2);
-		let fence = locks.fence(&wanted).await;
-		index
-			.activate_base(activation, fence)
+		for unrelated in [1, 4] {
+			let guard = tokio::time::timeout(
+				std::time::Duration::from_millis(250),
+				locks.lock_for_test(unrelated),
+			)
 			.await
+			.expect("DC340_UNRELATED_STRIPE_PROGRESS: the closed fence leaves other stripes free");
+			drop(guard);
+		}
+		let unrelated = tokio::time::timeout(
+			std::time::Duration::from_millis(250),
+			locks.lock_for_test(258),
+		)
+		.await
+		.expect("DC340_UNRELATED_STRIPE_PROGRESS: an above-cut producer can take stripe 2");
+		begin(&index, 258, vec![cut_version(42)]).await;
+		drop(unrelated);
+		let refused = index
+			.begin_parent_intent(ParentIntent {
+				tenant: TENANT,
+				rsv: 4,
+				ordinal: 0,
+				claim_digest: [4; 32],
+				range_start: 0,
+				range_end: u64::MAX,
+				content: [9; 32],
+				manifest: vec![cut_version(40)],
+				state: ParentIntentState::Intent,
+			})
+			.await
+			.unwrap();
+		assert_eq!(
+			refused,
+			Err(crate::storage::index::parent_intents::IntentRefusal::ErasedByInstalledCut),
+			"DC340_BARRIER_ADMISSION: a new below-cut intent is refused before the flip"
+		);
+		begin(&index, 11, vec![cut_version(110)]).await;
+		assert!(index.parent_intent(11, 0).await.unwrap().is_some());
+		drop(producer);
+		tokio::time::timeout(std::time::Duration::from_secs(10), activation_task)
+			.await
+			.expect("the closed fence finishes after producer release")
+			.unwrap()
 			.unwrap()
 			.unwrap();
 		assert_eq!(index.base_meta().await.unwrap().active_gid, 1);
-		for rsv in [3, 4] {
+		for (rsv, key) in [(3, 30)] {
 			assert!(
 				index.parent_intent(rsv, 0).await.unwrap().is_none(),
 				"intent {rsv} retired"
 			);
+			assert_eq!(
+				index.version_owner(TENANT, cut_version(key)).await.unwrap(),
+				None
+			);
 		}
+		assert!(index.parent_intent(4, 0).await.unwrap().is_none());
+		assert!(index.parent_intent(11, 0).await.unwrap().is_some());
+		assert!(index.parent_intent(258, 0).await.unwrap().is_some());
+		assert_eq!(
+			index.installed_cut().await.unwrap(),
+			CutState::Current(InstalledCut { gid: 1, t: 10 })
+		);
+	}
+
+	#[tokio::test]
+	async fn a_cut_barrier_clears_after_refusal_error_and_cancelled_fence_wait() {
+		use crate::network::data_server::child_writes::{ParentLocks, ProducerFence};
+		let (_dir, index) = open("cut-barrier-error").await;
+		let staged = candidate(1, 0, &[]);
+		index
+			.stage_base(staged.clone(), Vec::new(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let activation = Activation {
+			gid: 1,
+			target_digest: staged.target_digest,
+			predecessor_gid: 0,
+			chunks: staged.chunks.clone(),
+			t: 10,
+		};
+		let verified = index
+			.preverify_activation(&activation)
+			.await
+			.unwrap()
+			.unwrap();
+		let barrier = index
+			.raise_cut_barrier(&verified, &activation)
+			.await
+			.unwrap();
+		let mut wrong = activation.clone();
+		wrong.target_digest = [2; 32];
+		assert_eq!(
+			index
+				.activate_verified(
+					wrong,
+					barrier,
+					ProducerFence::uncontended_for_test().await,
+					verified
+				)
+				.await
+				.unwrap(),
+			Err(ActivateRefusal::NoMatchingCandidate),
+			"premise: the changed target refuses in the flip transaction"
+		);
+		assert_eq!(
+			*index.activation_cut_barrier.lock().unwrap(),
+			None,
+			"DC340_BARRIER_DROP: refusal releases the cut barrier"
+		);
+		let verified = index
+			.preverify_activation(&activation)
+			.await
+			.unwrap()
+			.unwrap();
+		let barrier = index
+			.raise_cut_barrier(&verified, &activation)
+			.await
+			.unwrap();
+		let mut wrong = activation.clone();
+		wrong.gid = 2;
+		assert!(
+			index
+				.activate_verified(
+					wrong,
+					barrier,
+					ProducerFence::uncontended_for_test().await,
+					verified
+				)
+				.await
+				.is_err(),
+			"premise: a mismatched cut errors before the flip"
+		);
+		assert_eq!(*index.activation_cut_barrier.lock().unwrap(), None);
+		begin(&index, 4, vec![cut_version(40)]).await;
+		assert_eq!(index.base_meta().await.unwrap().active_gid, 0);
+
+		let (_dir2, index2) = open("cut-barrier-cancel").await;
+		let index2 = std::sync::Arc::new(index2);
+		let locks = std::sync::Arc::new(ParentLocks::new());
+		begin(&index2, 3, vec![cut_version(30)]).await;
+		index2
+			.stage_base(staged, Vec::new(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let producer = locks.lock_for_test(3).await;
+		let task = {
+			let index = index2.clone();
+			let locks = locks.clone();
+			tokio::spawn(async move {
+				let verified = index
+					.preverify_activation(&activation)
+					.await
+					.unwrap()
+					.unwrap();
+				let barrier = index
+					.raise_cut_barrier(&verified, &activation)
+					.await
+					.unwrap();
+				let closed = index
+					.closed_intent_stripes(&barrier, locks.stripe_count())
+					.await
+					.unwrap();
+				let _fence = locks.fence_closed(closed).await;
+			})
+		};
+		tokio::time::timeout(std::time::Duration::from_secs(10), async {
+			while locks.fence_waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("the closed fence is waiting for the recorded producer");
+		assert_eq!(
+			*index2.activation_cut_barrier.lock().unwrap(),
+			Some((1, 10))
+		);
+		task.abort();
+		assert!(task.await.unwrap_err().is_cancelled());
+		assert_eq!(
+			*index2.activation_cut_barrier.lock().unwrap(),
+			None,
+			"DC340_BARRIER_DROP: cancellation releases the cut barrier"
+		);
+		begin(&index2, 4, vec![cut_version(41)]).await;
+		drop(producer);
 	}
 
 	// DC-301: an activation empties its active, staged and aged tables by table (`emptied`).
@@ -3502,7 +5621,7 @@ mod tests {
 
 	/// An activation that fails after it has emptied its tables changes nothing, also across a
 	/// reopen, and succeeds once its cause is gone. The failure is a retired intent whose stored
-	/// value no longer decodes: the activation reads it only after the three tables are emptied.
+	/// value no longer decodes: post-barrier validation rejects it before the root flip.
 	#[tokio::test]
 	async fn an_activation_that_fails_after_emptying_its_tables_changes_nothing_and_can_be_retried()
 	{

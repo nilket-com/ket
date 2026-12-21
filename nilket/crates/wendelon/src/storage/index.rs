@@ -863,10 +863,58 @@ pub(crate) struct PersistentLocalIndex {
 	proof_probe: std::sync::Arc<parent_intents::ProofProbe>,
 	db: crate::storage::owned_redb::OwnedRedb,
 	write_lock: Mutex<()>,
+	/// Serializes cooperative reclaim bursts, including their phase transitions.
+	reclaim_lock: Mutex<()>,
+	/// D9: accepted-child manifests and owners cannot be retired while a
+	/// read-only successor captures their proofs. Parked-base pages remain free
+	/// to advance independently.
+	intent_proof_lease: std::sync::Arc<tokio::sync::RwLock<()>>,
+	/// D9: cleanup, refused sweeps and debt retirement cannot discard a proof
+	/// while a read-only successor is building or awaits owner consumption.
+	result_proof_guard: std::sync::Arc<tokio::sync::RwLock<()>>,
+	/// Serializes mutations of the staged and aged slots from pre-read through
+	/// the committed root flip without blocking ordinary parent-intent writers.
+	staged_slot_guard: std::sync::Arc<Mutex<()>>,
+	/// A committed certificate's cut while its staged root is being installed.
+	/// The write lock orders raising it against intent creation.
+	activation_cut_barrier: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+	#[cfg(test)]
+	pub(crate) stage_page_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
+	#[cfg(test)]
+	pub(crate) stage_publish_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
+	#[cfg(test)]
+	pub(crate) base_verify_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
+	#[cfg(test)]
+	pub(crate) base_install_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
+	#[cfg(test)]
+	pub(crate) base_install_max_tx_rows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+	#[cfg(test)]
+	pub(crate) base_verify_peak_buffer_rows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+	#[cfg(test)]
+	pub(crate) stop_stage_after_page_for_test: std::sync::atomic::AtomicBool,
+	#[cfg(test)]
+	pub(crate) stop_install_after_flip_for_test: std::sync::atomic::AtomicBool,
+	#[cfg(test)]
+	pub(crate) staged_mutation_waiters_for_test: std::sync::atomic::AtomicUsize,
+	#[cfg(test)]
+	pub(crate) write_tx_budget: std::sync::Arc<certified_base::WriteTxBudget>,
+	#[cfg(test)]
+	pub(crate) crash_after_page:
+		std::sync::Arc<std::sync::Mutex<Option<(certified_base::PagePhase, u32)>>>,
+	#[cfg(test)]
+	pub(crate) stop_reclaim_after_page: std::sync::atomic::AtomicU32,
+	/// One-shot fault before committing this cumulative reclaim page.
+	#[cfg(test)]
+	pub(crate) fail_reclaim_before_page: std::sync::atomic::AtomicU32,
+	#[cfg(test)]
+	pub(crate) reclaim_page_hold: std::sync::Mutex<Option<certified_base::BasePagePause>>,
 	/// Sequences a live workflow holds (`op_state::OpOwnership`).
 	live_ops: std::sync::Arc<dashmap::DashSet<u64>>,
 	/// Distinguishes this open of the store from any other, for `LsmInputAuthority`.
 	open_nonce: u64,
+	/// Test-only (DC-340): smaller limits for the paged reclaim of a parked base.
+	#[cfg(test)]
+	base_reclaim_limits_for_test: std::sync::Mutex<Option<certified_base::BaseReclaimLimits>>,
 	#[cfg(test)]
 	#[allow(clippy::type_complexity)]
 	op_after_commit_hold:
@@ -937,6 +985,28 @@ pub(crate) struct PersistentLocalIndex {
 			std::sync::Arc<std::sync::Barrier>,
 		)>,
 	>,
+}
+
+#[cfg(test)]
+impl PersistentLocalIndex {
+	/// Raw census for the deferred-cut test: read the table before applying
+	/// the logical installed-cut overlay used by production callers.
+	pub(crate) async fn raw_parent_intent_count_for_test(&self) -> std::io::Result<usize> {
+		self.db
+			.run(|db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				let table = tx
+					.open_table(parent_intents::PARENT_INTENTS_TABLE)
+					.map_err(redb_to_io)?;
+				let mut count = 0;
+				for row in table.iter().map_err(redb_to_io)? {
+					let _ = row.map_err(redb_to_io)?;
+					count += 1;
+				}
+				Ok(count)
+			})
+			.await
+	}
 }
 
 struct CleanupGapContribution {
@@ -1355,6 +1425,7 @@ impl PersistentLocalIndex {
 				// ADR 0699 S3b: parent intents are created on first use; once
 				// initialized, a missing table refuses the open.
 				parent_intents::check_parent_intent_authority(&write_txn)?;
+				certified_base::ensure_base_format(&write_txn, initialize_new)?;
 				// Create only on first upgrade. A missing previously initialized table
 				// is lost authority, not evidence that no submission is outstanding.
 				{
@@ -1586,10 +1657,45 @@ impl PersistentLocalIndex {
 		Ok(Self {
 			db,
 			write_lock: Mutex::new(()),
+			reclaim_lock: Mutex::new(()),
+			intent_proof_lease: std::sync::Arc::new(tokio::sync::RwLock::new(())),
+			result_proof_guard: std::sync::Arc::new(tokio::sync::RwLock::new(())),
+			staged_slot_guard: std::sync::Arc::new(Mutex::new(())),
+			activation_cut_barrier: std::sync::Arc::new(std::sync::Mutex::new(None)),
 			live_ops: std::sync::Arc::new(dashmap::DashSet::new()),
 			open_nonce: rand::random::<u64>(),
 			#[cfg(test)]
+			base_reclaim_limits_for_test: std::sync::Mutex::new(None),
+			#[cfg(test)]
 			op_after_commit_hold: std::sync::Mutex::new(None),
+			#[cfg(test)]
+			stage_page_pause: Default::default(),
+			#[cfg(test)]
+			stage_publish_pause: Default::default(),
+			#[cfg(test)]
+			base_verify_pause: Default::default(),
+			#[cfg(test)]
+			base_install_pause: Default::default(),
+			#[cfg(test)]
+			base_install_max_tx_rows: Default::default(),
+			#[cfg(test)]
+			base_verify_peak_buffer_rows: Default::default(),
+			#[cfg(test)]
+			stop_stage_after_page_for_test: Default::default(),
+			#[cfg(test)]
+			stop_install_after_flip_for_test: Default::default(),
+			#[cfg(test)]
+			staged_mutation_waiters_for_test: Default::default(),
+			#[cfg(test)]
+			write_tx_budget: Default::default(),
+			#[cfg(test)]
+			crash_after_page: Default::default(),
+			#[cfg(test)]
+			stop_reclaim_after_page: Default::default(),
+			#[cfg(test)]
+			fail_reclaim_before_page: Default::default(),
+			#[cfg(test)]
+			reclaim_page_hold: Default::default(),
 			#[cfg(test)]
 			proof_probe: Default::default(),
 			#[cfg(test)]

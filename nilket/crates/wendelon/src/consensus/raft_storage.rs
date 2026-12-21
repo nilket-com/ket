@@ -5070,6 +5070,18 @@ impl WendelonStateMachine {
 		self.inner.write().await.state = state;
 	}
 
+	/// Change one store's applied target between read-only proof and owner consumption.
+	#[cfg(test)]
+	pub(crate) async fn supersede_pending_target_for_test(&self) -> Option<[u8; 32]> {
+		self.inner
+			.write()
+			.await
+			.state
+			.decisions
+			.as_mut()?
+			.supersede_pending_target_for_test()
+	}
+
 	/// Test-only (wendelon ADR 0116): applies a drop settlement's removals to this
 	/// machine's current state in place, under one write guard, bypassing ADR
 	/// 0116's ParentDecisions refusal at dispatch. It stands in for the

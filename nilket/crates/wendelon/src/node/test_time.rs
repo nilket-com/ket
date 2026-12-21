@@ -144,8 +144,11 @@ impl AbortHandle for ClusterAbortLatch {
 pub(crate) struct PassWake {
 	lease_passes: std::sync::OnceLock<Mutex<lease_passes::History>>,
 	cleanup: std::sync::OnceLock<Mutex<Vec<(u64, Result<usize, String>)>>>,
+	reclaim: std::sync::OnceLock<Mutex<Vec<ReclaimPass>>>,
 	requested: AtomicU64,
 	completed: AtomicU64,
+	/// A fixture may require the proof notification to be the only timed wake.
+	suppress_ticker: std::sync::atomic::AtomicBool,
 	wake: tokio::sync::Notify,
 	done: tokio::sync::Notify,
 	/// A one-shot hold the owner reaches right after finishing a pass (`after_pass`), so a
@@ -159,7 +162,59 @@ struct PassHold {
 	release: Arc<tokio::sync::Semaphore>,
 }
 
+/// DC-340: what started a data maintenance pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassTrigger {
+	/// The maintenance ticker.
+	Tick,
+	/// A test's `request`.
+	TestRequest,
+	/// The owner's own requeue while paged work is pending.
+	Requeue,
+	/// A read-only proof released its manifest lease or exited.
+	ProofWake,
+}
+
+/// DC-340: one data maintenance pass's paged base reclaim.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReclaimPass {
+	pub(crate) begun: u64,
+	pub(crate) trigger: PassTrigger,
+	pub(crate) before: crate::storage::index::certified_base::BaseReclaimProgress,
+	pub(crate) after: crate::storage::index::certified_base::BaseReclaimProgress,
+}
+
+impl ReclaimPass {
+	/// Reclaim pages this pass committed.
+	pub(crate) fn pages(&self) -> u64 {
+		self.after
+			.committed_pages
+			.saturating_sub(self.before.committed_pages)
+	}
+}
+
 impl PassWake {
+	pub(crate) fn suppress_ticker_for_test(&self, suppress: bool) {
+		self.suppress_ticker.store(suppress, Ordering::Release);
+	}
+
+	pub(crate) fn ticker_suppressed_for_test(&self) -> bool {
+		self.suppress_ticker.load(Ordering::Acquire)
+	}
+	/// DC-340: record data passes' paged base reclaim only on the owner armed by this fixture.
+	pub(crate) fn watch_reclaim(&self) -> &Mutex<Vec<ReclaimPass>> {
+		self.reclaim.get_or_init(Mutex::default)
+	}
+
+	pub(crate) fn record_reclaim(&self, pass: ReclaimPass) {
+		if let Some(passes) = self.reclaim.get() {
+			let mut passes = passes.lock().unwrap();
+			if passes.len() <= 1024 {
+				passes.push(pass);
+			}
+		}
+	}
+
 	/// Record completed calls only on the maintenance owner armed by this fixture.
 	pub(crate) fn watch_cleanup(&self) -> &Mutex<Vec<(u64, Result<usize, String>)>> {
 		self.cleanup.get_or_init(Mutex::default)

@@ -2149,6 +2149,17 @@ pub(crate) async fn pass_requested(_: &PassWakeHandle) {
 	std::future::pending().await
 }
 
+#[cfg(test)]
+fn pass_ticker_enabled(wake: &PassWakeHandle) -> bool {
+	!wake
+		.as_ref()
+		.is_some_and(|wake| wake.ticker_suppressed_for_test())
+}
+#[cfg(not(test))]
+fn pass_ticker_enabled(_: &PassWakeHandle) -> bool {
+	true
+}
+
 /// What a pass answers, read when it begins.
 #[cfg(test)]
 pub(crate) fn pass_begin(wake: &PassWakeHandle) -> u64 {
@@ -2288,22 +2299,80 @@ impl DecisionTask {
 		let mut ticker = tokio::time::interval(DECISION_MAINTENANCE_INTERVAL);
 		ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		let maintenance = MaintenanceProposals::new(&proposals, stop.clone(), step);
+		let mut reclaim_error = false;
+		let mut reclaim_paused = false;
+		let mut overlap: Option<crate::network::data_server::certification::OverlapWorker> = None;
 		loop {
 			maintenance.select(Step::Head);
-			tokio::select! {
-				biased;
-				_ = stop.wait_for(|stopping| *stopping) => return,
-				_ = ticker.tick() => {},
-				_ = pass_requested(&wake) => {},
+			#[cfg(test)]
+			let mut trigger = test_time::PassTrigger::Tick;
+			if reclaim_error
+				|| reclaim_paused
+				|| !data_server.base_reclaim_pending().await.unwrap_or(false)
+			{
+				tokio::select! {
+					biased;
+					_ = async { stop.wait_for(|stopping| *stopping).await.map(|_| ()) } => {
+						if let Some(worker) = overlap.take() { worker.stop_and_join().await; }
+						return;
+					},
+					_ = ticker.tick(), if pass_ticker_enabled(&wake) => {},
+					_ = async {
+						match overlap.as_ref() {
+							Some(worker) => worker.wake.notified().await,
+							None => std::future::pending().await,
+						}
+					}, if reclaim_paused => {
+						#[cfg(test)]
+						{ trigger = test_time::PassTrigger::ProofWake; }
+					},
+					_ = pass_requested(&wake) => {
+						#[cfg(test)]
+						{ trigger = test_time::PassTrigger::TestRequest; }
+					},
+				}
+			} else {
+				if *stop.borrow() {
+					if let Some(worker) = overlap.take() {
+						worker.stop_and_join().await;
+					}
+					return;
+				}
+				#[cfg(test)]
+				{
+					trigger = test_time::PassTrigger::Requeue;
+				}
 			}
 			let begun = pass_begin(&wake);
+			// DC-340: a fixture's record of this pass's paged base reclaim.
+			#[cfg(test)]
+			let reclaim_before = match &wake {
+				Some(_) => Some(data_server.base_reclaim_progress_for_test().await),
+				None => None,
+			};
+			// Finish an earlier flip's next burst before certification can stage
+			// another generation. Activation itself starts the first burst later
+			// in this pass, so a pass never runs two bursts.
+			reclaim_error = match data_server.base_reclaim_burst().await {
+				Ok(blocked) => {
+					reclaim_paused = blocked;
+					false
+				}
+				Err(error) => {
+					reclaim_paused = false;
+					tracing::warn!(%error, "base reclaim burst failed; pending work remains durable");
+					true
+				}
+			};
 			maintenance.select(Step::RefusedIntents);
 			let _ = data_server.sweep_refused_intents().await;
 			maintenance.select(Step::ValidateBase);
 			let _ = data_server.validate_certified_base().await;
 			// The step selects its own later phases through `maintenance`.
 			maintenance.select(Step::CertifyActivate);
-			let _ = data_server.certification_step(&maintenance).await;
+			let _ = data_server
+				.certification_step(&maintenance, &mut overlap)
+				.await;
 			// ADR 0699 S5b: one bounded cleanup step and one debt
 			// sweep page, once the base is validated.
 			maintenance.select(Step::Cleanup);
@@ -2317,6 +2386,15 @@ impl DecisionTask {
 			maintenance.select(Step::DebtSweep);
 			let _ = data_server.debt_sweep_step().await;
 			maintenance.select(Step::PassEnd);
+			#[cfg(test)]
+			if let (Some(wake), Some(before)) = (&wake, reclaim_before) {
+				wake.record_reclaim(test_time::ReclaimPass {
+					begun,
+					trigger,
+					before,
+					after: data_server.base_reclaim_progress_for_test().await,
+				});
+			}
 			pass_finish(&wake, begun);
 			pass_after(&wake).await;
 		}

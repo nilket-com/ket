@@ -173,7 +173,7 @@ use crate::consensus::decisions::tests as fixture;
 use crate::consensus::decisions::{
 	ChildClaim, Claim, DecisionResult, LineageRef, ParentKey, ParentNamespace, ParentStatus, Signer,
 };
-use crate::storage::index::parent_intents::{IntentRefusal, ParentIntentState};
+use crate::storage::index::parent_intents::{IntentRefusal, ParentIntent, ParentIntentState};
 
 const TENANT: TenantId = TenantId(7);
 
@@ -555,6 +555,438 @@ async fn machine(state: &SmState) -> WendelonStateMachine {
 		.seed_complete_snapshot_state_for_test(state.clone())
 		.await;
 	machine
+}
+
+fn dc340_intent(rsv: u64, key: i64) -> ParentIntent {
+	ParentIntent {
+		tenant: TENANT,
+		rsv,
+		ordinal: 0,
+		claim_digest: [rsv as u8; 32],
+		range_start: 0,
+		range_end: u64::MAX,
+		content: [key as u8; 32],
+		manifest: manifest_of(&descriptor(pk(), 1), &[(key, "dc340")]).unwrap(),
+		state: ParentIntentState::Intent,
+	}
+}
+
+/// DC-340 RED 2b: a real StoreCertification takes its real ParentLocks fence
+/// before the staged-row scan. The same-stripe writer proves fence ordering;
+/// the other stripe proves the index write lock and redb writer ordering.
+#[tokio::test]
+async fn dc340_store_activation_does_not_fence_producers_during_verification() {
+	use crate::consensus::decisions::generations::Certificate;
+	use crate::storage::index::certified_base::{
+		BaseEntry, BasePagePause, StagedCandidate, chunk_sums,
+	};
+
+	let (dir, slab) = manager().await;
+	let index = slab.persistent_index().unwrap();
+	let old_rsv = 1;
+	index
+		.begin_parent_intent(dc340_intent(old_rsv, 1))
+		.await
+		.unwrap()
+		.unwrap();
+	let entry = BaseEntry {
+		tenant: TENANT,
+		table: descriptor(pk(), 1).table_object_id,
+		key_identity: [9; 32],
+		hlc: HLC,
+		row_digest: [4; 32],
+		tombstone: false,
+		position: 0,
+	};
+	let chunks = chunk_sums(std::slice::from_ref(&entry));
+	let target_digest = [7; 32];
+	index
+		.stage_base(
+			StagedCandidate {
+				gid: 1,
+				target_digest,
+				predecessor_gid: 0,
+				chunks: chunks.clone(),
+				oldest_visible: None,
+				aged: None,
+			},
+			vec![entry],
+			Vec::new(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+	let mut state = fixture::base(3);
+	state
+		.decisions
+		.as_mut()
+		.unwrap()
+		.set_current_generation_for_test(Certificate {
+			gid: 1,
+			target_digest,
+			t: old_rsv,
+			predecessor_gid: 0,
+			chunks: chunks.clone(),
+			committed_at: 2,
+			retention: Default::default(),
+			oldest_visible: None,
+		});
+	let machine = machine(&state).await;
+	let locks = Arc::new(ParentLocks::new());
+	let (reached, arrived) = std::sync::mpsc::channel();
+	let (release, resume) = std::sync::mpsc::channel();
+	*index.base_verify_pause.lock().unwrap() = Some(BasePagePause {
+		reached,
+		release: resume,
+	});
+	let activation_slab = slab.clone();
+	let activation_locks = locks.clone();
+	let activation = tokio::spawn(async move {
+		let progress = super::super::certification::CertificationProgress::default();
+		super::super::certification::StoreCertification {
+			slab: &activation_slab,
+			state_machine: &machine,
+			progress: &progress,
+			build: None,
+			locks: &activation_locks,
+			hold_activation: false,
+		}
+		.activate_committed()
+		.await
+		.unwrap();
+	});
+	tokio::task::spawn_blocking(move || arrived.recv_timeout(std::time::Duration::from_secs(10)))
+		.await
+		.unwrap()
+		.expect("DC-340 premise: real activation reached staged verification");
+	let (covered_done_tx, mut covered_done_rx) = tokio::sync::oneshot::channel();
+	let (other_done_tx, mut other_done_rx) = tokio::sync::oneshot::channel();
+	let covered_slab = slab.clone();
+	let covered_locks = locks.clone();
+	let covered = tokio::spawn(async move {
+		let _stripe = covered_locks.lock_for_test(old_rsv + 256).await;
+		covered_slab
+			.persistent_index()
+			.unwrap()
+			.begin_parent_intent(dc340_intent(old_rsv + 256, 42))
+			.await
+			.unwrap()
+			.unwrap();
+		let _ = covered_done_tx.send(());
+	});
+	let other_slab = slab.clone();
+	let other_locks = locks.clone();
+	let other = tokio::spawn(async move {
+		let _stripe = other_locks.lock_for_test(old_rsv + 1).await;
+		other_slab
+			.persistent_index()
+			.unwrap()
+			.begin_parent_intent(dc340_intent(old_rsv + 1, 43))
+			.await
+			.unwrap()
+			.unwrap();
+		let _ = other_done_tx.send(());
+	});
+	let (covered_outcome, other_outcome) = tokio::join!(
+		tokio::time::timeout(std::time::Duration::from_secs(10), &mut covered_done_rx),
+		tokio::time::timeout(std::time::Duration::from_secs(10), &mut other_done_rx),
+	);
+	let covered_while_paused = matches!(covered_outcome, Ok(Ok(())));
+	let other_while_paused = matches!(other_outcome, Ok(Ok(())));
+	let covered_finished_before_release = covered.is_finished();
+	let other_finished_before_release = other.is_finished();
+	let _ = release.send(());
+	activation.await.unwrap();
+	covered.await.unwrap();
+	other.await.unwrap();
+	assert!(
+		covered_while_paused && covered_finished_before_release,
+		"DC340_REAL_COVERED_FENCE_PROGRESS: covered producer must finish before staged verification resumes; other_while_paused={other_while_paused}"
+	);
+	assert!(
+		other_while_paused && other_finished_before_release,
+		"DC340_REAL_OTHER_WRITER_PROGRESS: other-stripe producer must finish before staged verification resumes"
+	);
+	assert_eq!(
+		slab.persistent_index()
+			.unwrap()
+			.base_meta()
+			.await
+			.unwrap()
+			.active_gid,
+		1
+	);
+	assert_eq!(
+		slab.persistent_index()
+			.unwrap()
+			.base_meta()
+			.await
+			.unwrap()
+			.active_chunks,
+		chunks
+	);
+	drop(dir);
+}
+
+/// A known Refused parent has a local Intent, so both sides of the guard gate
+/// have observable work to do.
+#[tokio::test]
+async fn dc341_result_guard_defers_a_refusable_intent_until_release() {
+	let r = reserved(&[(1, "a")], 1);
+	let mut state = r.state.clone();
+	fixture::decide(&mut state, fixture::abort_command(&r.claim, r.rsv));
+	let (_dir, slab) = manager().await;
+	let index = slab.persistent_index().unwrap();
+	index
+		.begin_parent_intent(dc340_intent(r.rsv, 1))
+		.await
+		.unwrap()
+		.unwrap();
+	let machine = machine(&state).await;
+	let locks = ParentLocks::new();
+	assert_eq!(
+		index.parent_intent(r.rsv, 0).await.unwrap().unwrap().state,
+		ParentIntentState::Intent,
+		"DC341_REFUSABLE_INTENT_PREMISE"
+	);
+	let proof = index.hold_result_proofs().await;
+	assert_eq!(
+		refuse_recorded_intents_after_result_guard(&slab, &machine, &locks)
+			.await
+			.unwrap(),
+		0,
+		"DC341_REFUSED_SWEEP_WAITS_FOR_RESULT"
+	);
+	assert_eq!(
+		index.parent_intent(r.rsv, 0).await.unwrap().unwrap().state,
+		ParentIntentState::Intent,
+		"DC341_REFUSABLE_INTENT_UNCHANGED"
+	);
+	drop(proof);
+	assert_eq!(
+		refuse_recorded_intents_after_result_guard(&slab, &machine, &locks)
+			.await
+			.unwrap(),
+		1,
+		"DC341_REFUSED_SWEEP_AFTER_RESULT"
+	);
+	assert_eq!(
+		index.parent_intent(r.rsv, 0).await.unwrap().unwrap().state,
+		ParentIntentState::Refused
+	);
+}
+
+/// A cut-scoped intent remains physically parked after the root flip. The
+/// normal refusal sweep must see the logical cut rather than reclassifying
+/// that raw row before the retirement worker reaches it.
+#[tokio::test]
+async fn dc340_refused_sweep_obeys_pending_cut_overlay() {
+	use crate::consensus::decisions::{DecisionResult, generations::Certificate};
+	use crate::storage::index::certified_base::{
+		Activation, BaseEntry, StagedCandidate, chunk_sums,
+	};
+	let r = reserved(&[(1, "a")], 1);
+	let mut state = r.state.clone();
+	let mut live_claim = r.claim.clone();
+	live_claim.key.sequence_no += 1;
+	live_claim.request_digest[0] ^= 1;
+	let DecisionResult::Reserved {
+		reservation: live_rsv,
+	} = fixture::reserve(&mut state, &live_claim, fixture::T0 + 1)
+	else {
+		panic!("live reservation");
+	};
+	let cut = r.rsv;
+	assert!(r.rsv < live_rsv);
+	fixture::decide(&mut state, fixture::abort_command(&r.claim, r.rsv));
+	fixture::decide(&mut state, fixture::abort_command(&live_claim, live_rsv));
+	let locks = Arc::new(ParentLocks::new());
+	let (_premise_dir, premise_slab) = manager().await;
+	let premise_index = premise_slab.persistent_index().unwrap();
+	premise_index
+		.begin_parent_intent(dc340_intent(r.rsv, 1))
+		.await
+		.unwrap()
+		.unwrap();
+	premise_index
+		.begin_parent_intent(dc340_intent(live_rsv, 2))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(
+		refuse_recorded_intents(&premise_slab, &machine(&state).await, &locks)
+			.await
+			.unwrap(),
+		2,
+		"DC340_SWEEP_PREMISE: both refused intents sweep without a cut"
+	);
+	let (dir, slab, crypto) = manager_with_crypto().await;
+	let index = slab.persistent_index().unwrap();
+	let make_rows = || -> Vec<BaseEntry> {
+		(0..5_000)
+			.map(|i| {
+				let mut row = BaseEntry {
+					tenant: TENANT,
+					table: descriptor(pk(), 1).table_object_id,
+					key_identity: [0; 32],
+					hlc: HLC,
+					row_digest: [0; 32],
+					tombstone: false,
+					position: 0,
+				};
+				row.key_identity[..8].copy_from_slice(&(i as u64).to_be_bytes());
+				row.row_digest[..8].copy_from_slice(&(i as u64).to_be_bytes());
+				row
+			})
+			.collect()
+	};
+	let old = make_rows();
+	let first = StagedCandidate {
+		gid: 1,
+		target_digest: [1; 32],
+		predecessor_gid: 0,
+		chunks: chunk_sums(&old),
+		oldest_visible: None,
+		aged: None,
+	};
+	index
+		.stage_base(first.clone(), old, Vec::new())
+		.await
+		.unwrap()
+		.unwrap();
+	index
+		.activate_base(
+			Activation {
+				gid: 1,
+				target_digest: first.target_digest,
+				predecessor_gid: 0,
+				chunks: first.chunks,
+				t: 0,
+			},
+			ProducerFence::uncontended_for_test().await,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+	let retired_intent = dc340_intent(r.rsv, 1);
+	let retired_owner = retired_intent.manifest[0];
+	index
+		.begin_parent_intent(retired_intent)
+		.await
+		.unwrap()
+		.unwrap();
+	index
+		.begin_parent_intent(dc340_intent(live_rsv, 2))
+		.await
+		.unwrap()
+		.unwrap();
+	let mut next = make_rows();
+	for (i, row) in next.iter_mut().take(2_500).enumerate() {
+		let key = (5_000 + i as u64).to_be_bytes();
+		row.key_identity[..8].copy_from_slice(&key);
+		row.row_digest[..8].copy_from_slice(&key);
+	}
+	let second = StagedCandidate {
+		gid: 2,
+		target_digest: [2; 32],
+		predecessor_gid: 1,
+		chunks: chunk_sums(&next),
+		oldest_visible: None,
+		aged: None,
+	};
+	index
+		.stage_base(second.clone(), next, Vec::new())
+		.await
+		.unwrap()
+		.unwrap();
+	state
+		.decisions
+		.as_mut()
+		.unwrap()
+		.set_current_generation_for_test(Certificate {
+			gid: 2,
+			target_digest: second.target_digest,
+			t: cut,
+			predecessor_gid: 1,
+			chunks: second.chunks,
+			committed_at: 2,
+			retention: Default::default(),
+			oldest_visible: None,
+		});
+	let store_machine = machine(&state).await;
+	index
+		.stop_install_after_flip_for_test
+		.store(true, std::sync::atomic::Ordering::SeqCst);
+	let progress = super::super::certification::CertificationProgress::default();
+	let result = super::super::certification::StoreCertification {
+		slab: &slab,
+		state_machine: &store_machine,
+		progress: &progress,
+		build: None,
+		locks: &locks,
+		hold_activation: false,
+	}
+	.activate_committed()
+	.await;
+	assert!(
+		result
+			.as_ref()
+			.err()
+			.is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted),
+		"DC340_SWEEP_OVERLAY_BOUNDARY: real activation must stop after flip before retirement"
+	);
+	drop(index);
+	let slab = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		reopen(&dir, slab, crypto),
+	)
+	.await
+	.expect("DC340_SWEEP_REOPEN: all prior index handles were released");
+	let index = slab.persistent_index().unwrap();
+	assert_eq!(
+		index.raw_parent_intent_count_for_test().await.unwrap(),
+		2,
+		"DC340_SWEEP_RAW_PREMISE"
+	);
+	assert_eq!(
+		refuse_recorded_intents(&slab, &machine(&state).await, &locks)
+			.await
+			.unwrap(),
+		1,
+		"DC340_SWEEP_CUT_OVERLAY: only the above-cut refused parent may be swept"
+	);
+	assert_eq!(
+		intent_state(&slab, live_rsv).await,
+		Some(ParentIntentState::Refused)
+	);
+	assert_eq!(
+		index
+			.raw_parent_intent_for_test(r.rsv, 0)
+			.await
+			.unwrap()
+			.unwrap()
+			.state,
+		ParentIntentState::Intent,
+		"DC340_SWEEP_RETIRED_RAW_STATE"
+	);
+	assert!(index.parent_intent(r.rsv, 0).await.unwrap().is_none());
+	assert!(
+		index
+			.validated_intent_stripes_through(cut, 256)
+			.await
+			.unwrap()
+			.iter()
+			.all(|v| !v),
+		"DC340_SWEEP_CUT_STRIPES"
+	);
+	assert!(
+		index
+			.version_owner(TENANT, retired_owner)
+			.await
+			.unwrap()
+			.is_none(),
+		"DC340_SWEEP_CUT_OWNER"
+	);
 }
 
 async fn copies(slab: &SlabManager, plan: &ChildPlan) -> Vec<usize> {

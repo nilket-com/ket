@@ -14,13 +14,32 @@
 use super::child_writes::SchemaGenerations;
 use super::*;
 use crate::consensus::TableDropLogicalFinalizeRequest;
-use crate::storage::index::certified_base::{CoherentFacts, DebtSource, VersionKey};
+use crate::storage::index::certified_base::{
+	CoherentFacts, DebtSource, RECLAIM_BURST_PAGES, VersionKey,
+};
 use crate::storage::manager::certified_cleanup::{ContentEvidence, ReclamationPlan, StoredCopy};
 
 /// Debt records retired per sweep step, at most.
 const DEBT_SWEEP_BATCH: usize = 64;
 
 impl WendelonDataServer {
+	pub(crate) async fn base_reclaim_pending(&self) -> std::io::Result<bool> {
+		match self.slab.persistent_index() {
+			Some(index) => index.pending_base_work().await,
+			None => Ok(false),
+		}
+	}
+
+	pub(crate) async fn base_reclaim_burst(&self) -> std::io::Result<bool> {
+		if let Some(index) = self.slab.persistent_index() {
+			return Ok(index
+				.reclaim_base_burst(RECLAIM_BURST_PAGES)
+				.await?
+				.blocked_on_proofs);
+		}
+		Ok(false)
+	}
+
 	pub(super) async fn roll_forward_one_prepared_drop(
 		&self,
 		state: &SmState,
@@ -83,6 +102,15 @@ impl WendelonDataServer {
 	/// records it reclaimed.
 	pub(crate) async fn certified_cleanup_step(&self) -> std::io::Result<usize> {
 		if !self.may_clean() {
+			return Ok(0);
+		}
+		let Some(index) = self.slab.persistent_index() else {
+			return Ok(0);
+		};
+		let Some(_proof_retirement) = index.try_retire_proofs() else {
+			return Ok(0);
+		};
+		if self.base_reclaim_pending().await? {
 			return Ok(0);
 		}
 		#[cfg(test)]
@@ -321,13 +349,19 @@ impl WendelonDataServer {
 		if !self.may_clean() {
 			return Ok(0);
 		}
+		let Some(index) = self.slab.persistent_index() else {
+			return Ok(0);
+		};
+		let Some(_proof_retirement) = index.try_retire_proofs() else {
+			return Ok(0);
+		};
+		if self.base_reclaim_pending().await? {
+			return Ok(0);
+		}
 		#[cfg(test)]
 		if self.cleanup_paused_for_test() {
 			return Ok(0);
 		}
-		let Some(index) = self.slab.persistent_index() else {
-			return Ok(0);
-		};
 		let after = *self.decisions.debt_cursor.lock().unwrap();
 		let page = index.debt_page(after, DEBT_SWEEP_BATCH).await?;
 		let mut retired = 0;

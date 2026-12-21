@@ -59,14 +59,16 @@ impl ParentLocks {
 		self.stripe(rsv).clone().try_lock_owned().ok()
 	}
 
-	/// DC-272: the stripes marked in `wanted` (one flag per stripe), acquired in
-	/// ascending stripe order, waiting for any producer that holds one. Taken
-	/// before, never under, the index write lock.
-	pub(crate) async fn fence(&self, wanted: &[bool]) -> ProducerFence {
-		let mut covered = vec![false; self.stripes.len()];
+	/// Fence exactly the intent stripes frozen by a raised cut barrier. A
+	/// producer on an unrelated stripe can continue while activation waits.
+	pub(crate) async fn fence_closed(
+		&self,
+		closed: crate::storage::index::certified_base::ClosedIntentStripes,
+	) -> ProducerFence {
+		assert_eq!(closed.mask().len(), self.stripes.len());
 		let mut guards = Vec::new();
-		for (stripe, lock) in self.stripes.iter().enumerate() {
-			if !wanted.get(stripe).copied().unwrap_or(false) {
+		for (needed, lock) in closed.mask().iter().zip(&self.stripes) {
+			if !*needed {
 				continue;
 			}
 			let guard = match lock.clone().try_lock_owned() {
@@ -78,11 +80,27 @@ impl ParentLocks {
 					lock.clone().lock_owned().await
 				}
 			};
-			covered[stripe] = true;
 			guards.push(guard);
 		}
 		ProducerFence {
-			covered,
+			gid: Some(closed.gid()),
+			t: Some(closed.t()),
+			barrier_identity: Some(closed.identity()),
+			_guards: guards,
+		}
+	}
+
+	/// Test-only constructor for direct index controls.
+	#[cfg(test)]
+	pub(crate) async fn fence_all(&self) -> ProducerFence {
+		let mut guards = Vec::with_capacity(self.stripes.len());
+		for lock in &self.stripes {
+			guards.push(lock.clone().lock_owned().await);
+		}
+		ProducerFence {
+			gid: None,
+			t: None,
+			barrier_identity: None,
 			_guards: guards,
 		}
 	}
@@ -95,27 +113,36 @@ impl ParentLocks {
 }
 
 /// DC-272: the producer stripes an activation holds while it retires intents.
-/// Built only by [`ParentLocks::fence`] (its guards are real); it is moved into
+/// Built from a closed intent-stripe set (its guards are real); it is moved into
 /// the index operation that commits or aborts, so the stripes stay held until
 /// that operation ends, even if its async caller is cancelled.
 pub(crate) struct ProducerFence {
-	covered: Vec<bool>,
+	gid: Option<u64>,
+	t: Option<u64>,
+	barrier_identity: Option<crate::storage::index::certified_base::CutBarrierIdentity>,
 	_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl ProducerFence {
-	/// Whether this fence holds `rsv`'s stripe.
-	pub(crate) fn covers(&self, rsv: u64) -> bool {
-		let stripes = self.covered.len() as u64;
-		stripes > 0 && self.covered[(rsv % stripes) as usize]
+	pub(crate) fn matches_cut(
+		&self,
+		gid: u64,
+		t: u64,
+		barrier_state: &std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+	) -> bool {
+		self.gid == Some(gid)
+			&& self.t == Some(t)
+			&& self
+				.barrier_identity
+				.as_ref()
+				.is_some_and(|identity| identity.matches(barrier_state))
+			|| cfg!(test) && self.gid.is_none() && self.t.is_none()
 	}
-
 	/// Test-only: every stripe of a fresh registry, uncontended.
 	#[cfg(test)]
 	pub(crate) async fn uncontended_for_test() -> Self {
 		let locks = ParentLocks::new();
-		let all = vec![true; locks.stripe_count()];
-		locks.fence(&all).await
+		locks.fence_all().await
 	}
 }
 
@@ -2073,6 +2100,22 @@ pub(crate) async fn refuse_recorded_intents(
 	Ok(refused)
 }
 
+/// D9: the ordinary sweep shares the result-proof retirement gate with cleanup.
+/// Keep the gate through the full scan so a new proof cannot start mid-sweep.
+async fn refuse_recorded_intents_after_result_guard(
+	slab: &SlabManager,
+	state_machine: &WendelonStateMachine,
+	locks: &ParentLocks,
+) -> std::io::Result<usize> {
+	let Some(index) = slab.persistent_index() else {
+		return Ok(0);
+	};
+	let Some(_proof_retirement) = index.try_retire_proofs() else {
+		return Ok(0);
+	};
+	refuse_recorded_intents(slab, state_machine, locks).await
+}
+
 /// The data server's decision state: parent locks, and in this mode the
 /// store's signer. One field in the bounded root.
 #[derive(Clone)]
@@ -2177,6 +2220,19 @@ pub(crate) struct DecisionPeer {
 	/// reused, unbuilt and unstaged, by the next pass.
 	#[cfg(test)]
 	pub(crate) skip_next_report: Arc<std::sync::atomic::AtomicBool>,
+	/// Test-only (DC-341): signed reports submitted by this data owner.
+	#[cfg(test)]
+	pub(crate) dc341_reports: Arc<
+		std::sync::Mutex<
+			Vec<crate::consensus::decisions::Signed<crate::consensus::decisions::ReportBody>>,
+		>,
+	>,
+	/// Test-only (DC-341): substitute one failing pending-marker read at certification.
+	#[cfg(test)]
+	pub(crate) dc341_fail_pending_read_once: Arc<std::sync::atomic::AtomicBool>,
+	/// Test-only (DC-341): fail the tuple read after an overlap worker exists.
+	#[cfg(test)]
+	pub(crate) dc341_fail_tuple_read_once: Arc<std::sync::atomic::AtomicBool>,
 	/// Test-only (ADR 0706): only the local certified cleanup step is paused,
 	/// so a held certified LSM job is the only work on its slabs.
 	#[cfg(test)]
@@ -2509,6 +2565,12 @@ impl Default for DecisionPeer {
 			#[cfg(test)]
 			skip_next_report: Default::default(),
 			#[cfg(test)]
+			dc341_reports: Default::default(),
+			#[cfg(test)]
+			dc341_fail_pending_read_once: Default::default(),
+			#[cfg(test)]
+			dc341_fail_tuple_read_once: Default::default(),
+			#[cfg(test)]
 			pause_local_cleanup: Default::default(),
 			#[cfg(test)]
 			pause_lease_refresh: Default::default(),
@@ -2688,6 +2750,19 @@ impl WendelonDataServer {
 		self.decisions.certification_work.snapshot()
 	}
 
+	#[cfg(test)]
+	pub(crate) fn certification_build_started_for_test(&self) -> tokio::sync::watch::Receiver<u64> {
+		self.decisions.certification_work.build_started()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn overlap_needs_repair_for_test(&self) -> u64 {
+		self.decisions
+			.certification_work
+			.overlap_needs_repair
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
 	/// Test-only (wendelon ADR 0123): this node's recent proposals (gid, target digest,
 	/// reason).
 	#[cfg(test)]
@@ -2849,7 +2924,12 @@ impl WendelonDataServer {
 
 	/// ADR 0699 S3c: marks intents whose parent is recorded Refused.
 	pub(crate) async fn sweep_refused_intents(&self) -> std::io::Result<usize> {
-		refuse_recorded_intents(&self.slab, &self.state_machine, &self.decisions.locks).await
+		refuse_recorded_intents_after_result_guard(
+			&self.slab,
+			&self.state_machine,
+			&self.decisions.locks,
+		)
+		.await
 	}
 
 	/// The holder's write of its child, then its plan's acknowledgements.

@@ -7049,6 +7049,128 @@ fn source_region<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 		.0
 }
 
+#[test]
+fn dc341_overlap_worker_has_no_repair_or_publication_path() {
+	let certification = read_workspace("crates/wendelon/src/network/data_server/certification.rs");
+	let worker = source_region(
+		&certification,
+		"async fn start_overlap(",
+		"async fn overlap_tuple_current(",
+	);
+	assert!(worker.contains("ReadOnlyCandidateBuild {"));
+	let cut_guard = worker
+		.find("accepted_reservations_above_cut(")
+		.expect("DC341_CUT_GUARD: missing accepted-child cut check");
+	let manifest = worker.find("build_candidate(").expect("DC341_WORKER_BUILD");
+	assert!(
+		cut_guard < manifest,
+		"DC341_CUT_GUARD: manifest read precedes cut check"
+	);
+	for forbidden in [
+		"repair_child_in(",
+		"stage_base(",
+		"restage_base(",
+		"report_for(",
+		"begin_write(",
+		"fence_all(",
+	] {
+		assert!(
+			!worker.contains(forbidden),
+			"DC341_WORKER_WRITE: {forbidden}"
+		);
+	}
+	let read_only = source_region(
+		&certification,
+		"impl CandidateProofMode for ReadOnlyCandidateBuild<'_> {",
+		"#[derive(Clone, Debug, PartialEq, Eq)]\nstruct OverlapTuple",
+	);
+	assert!(read_only.contains("BuildRefusal::NeedsRepair("));
+	assert!(
+		!read_only.contains("repair_child_in("),
+		"DC341_WORKER_REPAIR"
+	);
+	let current = source_region(
+		&certification,
+		"async fn overlap_tuple_current(",
+		"async fn publish_overlap(",
+	);
+	for guard in [
+		"base_validated.load(Ordering::Acquire)",
+		"index.open_nonce() != tuple.open_nonce",
+		"index.base_meta().await? != tuple.base",
+		"index.installed_cut().await? != CutState::Current(tuple.cut)",
+		"pending.target == target",
+		"pending.digest == digest",
+	] {
+		assert!(
+			current.contains(guard),
+			"DC341_STALE_RESULT: missing {guard}"
+		);
+	}
+	let candidate = source_region(
+		&certification,
+		"async fn build_candidate<M: CandidateProofMode>(",
+		"fn omit_aged<K: Ord, S>(",
+	);
+	let survivor =
+		read_workspace("crates/wendelon/src/network/data_server/certification/survivor_proofs.rs");
+	for (name, source) in [("candidate", candidate), ("survivor", survivor.as_str())] {
+		for forbidden in [
+			"begin_write(",
+			"repair_child_in(",
+			"persist_locked(",
+			"stage_base(",
+			"restage_base(",
+			"record_report(",
+		] {
+			assert!(
+				!source.contains(forbidden),
+				"DC341_PROOF_WRITE {name}: {forbidden}"
+			);
+		}
+	}
+	{
+		let source = read_workspace("crates/wendelon/src/network/data_server/cleanup.rs");
+		for function in ["certified_cleanup_step", "debt_sweep_step"] {
+			let region = source
+				.split_once(&format!("async fn {function}(&self)"))
+				.unwrap_or_else(|| panic!("DC341_RETIRE_GUARD: missing {function}"))
+				.1;
+			let region = region.lines().take(35).collect::<Vec<_>>().join("\n");
+			let guard = region
+				.find("index.try_retire_proofs()")
+				.expect("DC341_RETIRE_GUARD: missing gate");
+			let work = region
+				.find("self.base_reclaim_pending()")
+				.or_else(|| region.find("refuse_recorded_intents("))
+				.expect("DC341_RETIRE_GUARD: missing work");
+			assert!(guard < work, "DC341_RETIRE_GUARD: {function}");
+		}
+	}
+	let source = read_workspace("crates/wendelon/src/network/data_server/child_writes.rs");
+	let sweep = source_region(
+		&source,
+		"pub(crate) async fn sweep_refused_intents(&self)",
+		"/// The holder's write",
+	);
+	assert!(
+		sweep.contains("refuse_recorded_intents_after_result_guard("),
+		"DC341_RETIRE_GUARD: sweep must call the gated helper"
+	);
+	let wrapper = source_region(
+		&source,
+		"async fn refuse_recorded_intents_after_result_guard(",
+		"/// The data server's decision state",
+	);
+	let guard = wrapper
+		.find("index.try_retire_proofs()")
+		.expect("DC341_RETIRE_GUARD: missing refused-sweep gate");
+	let work = wrapper
+		.find("refuse_recorded_intents(slab, state_machine, locks)")
+		.expect("DC341_RETIRE_GUARD: missing refused-sweep work");
+	assert!(guard < work, "DC341_RETIRE_GUARD: refused sweep");
+}
+
 fn wendelon_cli_source() -> String {
 	read_workspace("crates/wendelon/src/cli.rs")
 }
@@ -13004,6 +13126,13 @@ enum LifecyclePermitOwner {
 /// Every production `lifecycle_permit()` / `under_permit(` site, as (file
 /// under `src/`, enclosing function, owner).
 const LIFECYCLE_PERMIT_CENSUS: &[(&str, &str, LifecyclePermitOwner)] = &[
+	// D9: run_data owns the child handle; clean close cancels and joins it,
+	// and forced cancellation aborts it via OverlapWorker::drop.
+	(
+		"network/data_server/certification.rs",
+		"start_overlap",
+		LifecyclePermitOwner::DrainedService("decision maintenance"),
+	),
 	(
 		"network/data_server/certification.rs",
 		"certification_step",
@@ -13638,7 +13767,7 @@ fn decision_maintenance_proposes_only_through_its_stop_aware_path() {
 	for step in [
 		".sweep_refused_intents()",
 		".validate_certified_base()",
-		"data_server.certification_step(&maintenance)",
+		".certification_step(&maintenance, &mut overlap)",
 		".certified_cleanup_step()",
 		".debt_sweep_step()",
 	] {
@@ -13889,4 +14018,136 @@ fn adr0156_the_aggregate_path_is_unreachable_under_parent_decisions() {
 		2,
 		"proved rows come from that read alone; the other mention is the executor's match"
 	);
+}
+
+/// ADR 0168 D3: staged and aged writes can only use the private slot-token
+/// helpers. Scan the production tree so a new module cannot bypass the gate.
+#[test]
+fn adr0168_staged_table_writes_require_the_slot_token() {
+	fn visit(dir: &Path, files: &mut Vec<PathBuf>) {
+		for entry in fs::read_dir(dir).unwrap() {
+			let path = entry.unwrap().path();
+			if path.is_dir() {
+				visit(&path, files);
+			} else if path.extension().is_some_and(|ext| ext == "rs") {
+				files.push(path);
+			}
+		}
+	}
+	let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+	let core = fs::read_to_string(root.join("storage/index/certified_base.rs")).unwrap();
+	for name in ["BASE_STAGED_TABLE", "BASE_AGED_STAGED_TABLE"] {
+		assert!(
+			core.contains(&format!("\nconst {name}:")),
+			"{name} must stay private to the slot-token module"
+		);
+	}
+	for signature in [
+		"fn guarded_stage_table<'txn>(",
+		"fn guarded_stage_rename(",
+		"fn guarded_stage_delete(",
+		"_slot: &StagedSlotGuard",
+	] {
+		assert!(
+			core.contains(signature),
+			"missing slot-token helper: {signature}"
+		);
+	}
+	let certification =
+		fs::read_to_string(root.join("network/data_server/certification.rs")).unwrap();
+	let activation = source_region(
+		&certification,
+		"let result = match index.preverify_activation(&activation).await? {",
+		"match result {",
+	);
+	let mut prior = 0;
+	for step in [
+		"raise_cut_barrier(&verified, &activation)",
+		"closed_intent_stripes(&barrier, self.locks.stripe_count())",
+		"fence_closed(closed)",
+		"activate_verified(activation, barrier, fence, verified)",
+	] {
+		let at = activation
+			.find(step)
+			.expect("DC340_BARRIER_ORDER: missing step");
+		assert!(at >= prior, "DC340_BARRIER_ORDER: {step} is out of order");
+		prior = at + step.len();
+	}
+	let begin = fs::read_to_string(root.join("storage/index/parent_intents.rs")).unwrap();
+	let begin = source_region(
+		&begin,
+		"pub(crate) async fn begin_parent_intent(",
+		"/// DC-272:",
+	);
+	let open = begin.find("let tx = db.begin_write()").unwrap();
+	let barrier = begin.find("barrier.lock()").unwrap_or_else(|| {
+		begin
+			.find("barrier\n")
+			.expect("DC340_BARRIER_ADMISSION: no transactional check")
+	});
+	let cut = begin.find("admission_cut_in(&tx)").unwrap();
+	assert!(
+		open < barrier && barrier < cut,
+		"DC340_BARRIER_ADMISSION: check must follow begin_write and precede installed cut"
+	);
+	let mut files = Vec::new();
+	visit(&root, &mut files);
+	for path in files {
+		if path == root.join("storage/index/certified_base.rs") {
+			continue;
+		}
+		let source = fs::read_to_string(&path).unwrap();
+		if path != root.join("storage/index/certified_base/paged_stage.rs") {
+			for literal in [
+				"\"base_staged_v1\"",
+				"\"base_aged_staged_v1\"",
+				"\"base_stage_provisional_v2\"",
+				"\"base_aged_provisional_v2\"",
+				"\"base_stage_obsolete_v2\"",
+				"\"base_aged_obsolete_v2\"",
+			] {
+				assert!(
+					!source.contains(literal),
+					"{} redeclares a staged table: {literal}",
+					path.display()
+				);
+			}
+		}
+		let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+		for name in [
+			"BASE_STAGED_TABLE",
+			"BASE_AGED_STAGED_TABLE",
+			"STAGE_PROVISIONAL_TABLE",
+			"AGED_PROVISIONAL_TABLE",
+			"STAGE_OBSOLETE_TABLE",
+			"AGED_OBSOLETE_TABLE",
+		] {
+			for operation in ["open_table(", "rename_table(", "delete_table("] {
+				for (start, _) in compact.match_indices(operation) {
+					let args = &compact[start + operation.len()..];
+					let mut depth = 0usize;
+					let end = args
+						.char_indices()
+						.find_map(|(offset, ch)| match ch {
+							'(' => {
+								depth += 1;
+								None
+							}
+							')' if depth == 0 => Some(offset),
+							')' => {
+								depth -= 1;
+								None
+							}
+							_ => None,
+						})
+						.expect("table operation has a closing parenthesis");
+					assert!(
+						!args[..end].contains(name),
+						"{} bypasses staged slot: {operation}...{name}",
+						path.display()
+					);
+				}
+			}
+		}
+	}
 }

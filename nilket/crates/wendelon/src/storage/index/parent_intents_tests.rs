@@ -63,6 +63,32 @@ fn record(version: &OwnedVersion, slab: u64) -> PersistentRecordRow {
 	}
 }
 
+#[test]
+fn retirement_pages_decode_one_large_manifest_without_retaining_it() {
+	let manifest: Vec<_> = (0..1_200u64)
+		.map(|i| {
+			let mut version = version(0, i + 10);
+			version.key_identity[..8].copy_from_slice(&i.to_be_bytes());
+			version
+		})
+		.collect();
+	let encoded = encode_intent(&intent(7, 2, manifest.clone())).unwrap();
+	let mut offset = 0;
+	let mut byte_offset = 0;
+	let mut recovered = Vec::new();
+	while offset < manifest.len() {
+		let page = decode_intent_page_for_base(&encoded, offset, byte_offset, 512).unwrap();
+		assert_eq!((page.tenant, page.rsv, page.ordinal), (TENANT, 7, 2));
+		assert!(page.versions.len() <= 512);
+		offset += page.versions.len();
+		byte_offset = page.next_byte_offset;
+		assert_eq!(page.finished, offset == manifest.len());
+		recovered.extend(page.versions);
+	}
+	assert_eq!(recovered, manifest);
+	assert!(decode_intent_page_for_base(&encoded, 512, 0, 512).is_err());
+}
+
 #[tokio::test]
 async fn an_intent_and_its_owners_commit_together_and_retries_see_it() {
 	let (_dir, path) = temp_path("begin");

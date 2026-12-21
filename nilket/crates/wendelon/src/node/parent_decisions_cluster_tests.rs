@@ -26,6 +26,19 @@ use arrow::record_batch::RecordBatch;
 const NODES: [u32; 3] = [41, 42, 43];
 const BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The active root becomes visible before paged reclaim has written old-base
+/// and retired-intent debt. A debt assertion waits on the same index it reads.
+async fn until_base_reclaimed(index: &crate::storage::index::PersistentLocalIndex) {
+	let deadline = tokio::time::Instant::now() + BOUND;
+	while index.pending_base_work().await.unwrap() {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"base reclaim did not drain before the debt assertion"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	}
+}
+
 fn address(id: u32) -> String {
 	format!("loopback://node-{id}")
 }
@@ -4486,6 +4499,7 @@ async fn certified_tier_cleanup_workflow(cut_after_acceptance: bool) {
 	)
 	.await;
 	let index = slab.persistent_index().unwrap();
+	until_base_reclaimed(&index).await;
 	let debt = |index: Arc<crate::storage::index::PersistentLocalIndex>| async move {
 		let mut debt: Vec<_> = index
 			.debt_page(None, 100)
@@ -5102,6 +5116,7 @@ async fn an_orderly_close_waits_for_a_held_certified_tier_step_and_records_clean
 	until_active(&cluster, 1).await;
 	expect_everywhere(&cluster, &descriptor, &expected, "before the held step").await;
 	let index = slab.persistent_index().unwrap();
+	until_base_reclaimed(&index).await;
 	let debt: Vec<_> = index
 		.debt_page(None, 100)
 		.await
@@ -8090,9 +8105,9 @@ async fn handoff_fixture(tag: &str) -> HandoffFixture {
 	jump_floor(&cluster, now + 60_000).await;
 	until_active(&cluster, 1).await;
 	expect_everywhere(&cluster, &descriptor, &expected, "before the handoff").await;
-	let debt: Vec<_> = slab
-		.persistent_index()
-		.unwrap()
+	let index = slab.persistent_index().unwrap();
+	until_base_reclaimed(&index).await;
+	let debt: Vec<_> = index
 		.debt_page(None, 100)
 		.await
 		.unwrap()

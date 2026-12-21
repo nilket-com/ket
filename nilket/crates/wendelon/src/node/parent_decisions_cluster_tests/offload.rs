@@ -999,6 +999,7 @@ async fn dc276_a_tiered_stores_skipped_rebuild_keeps_the_debt_of_a_copy_only_in_
 		check();
 		tokio::time::sleep(TICK).await;
 	}
+	until_base_reclaimed(&index).await;
 	let exact_debt = |index: Arc<crate::storage::index::PersistentLocalIndex>| async move {
 		index
 			.debt_page(None, 1 << 20)

@@ -407,6 +407,7 @@ async fn assert_generation_excludes_drop(observe_finalize: bool) {
 	let mut retired_children = std::collections::BTreeSet::new();
 	for node in NODES {
 		let index = cluster.node(node).slab.persistent_index().unwrap();
+		until_base_reclaimed(&index).await;
 		let debt = index.debt_page(None, 1 << 20).await.unwrap();
 		for entry in &t_before {
 			assert!(

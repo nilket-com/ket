@@ -13,9 +13,25 @@ use crate::consensus::decisions::ParentStatus;
 use crate::consensus::decisions::generations::{Pending, ReportBody};
 use crate::network::decision_proposals::MaintenanceProposals;
 use crate::storage::index::certified_base::{
-	ActivateRefusal, Activation, BaseEntry, StagedCandidate, chunk_sums,
+	ActivateRefusal, Activation, BaseEntry, StageRefusal, StagedCandidate, chunk_sums,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+fn overlap_phase(tuple: &OverlapTuple, phase: &'static str) {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	if !*ENABLED.get_or_init(|| std::env::var("DC340_TRACE").as_deref() == Ok("1")) {
+		return;
+	}
+	let digest = u64::from_le_bytes(tuple.digest[..8].try_into().unwrap());
+	eprintln!(
+		"DC341_PHASE node={} worker={:016x}-{:016x} gid={} at_us=- phase={phase}",
+		tuple.signer.node, tuple.open_nonce, digest, tuple.target.gid
+	);
+}
+
+#[cfg(not(test))]
+fn overlap_phase(_: &OverlapTuple, _: &'static str) {}
 
 /// Wendelon ADR 0130: the build's early survivor proofs.
 pub(crate) mod survivor_proofs;
@@ -41,9 +57,23 @@ struct ClosedChild {
 	recorded: super::reader::AcceptedChild,
 }
 
+fn accepted_reservations_above_cut(mut reservations: impl Iterator<Item = u64>, cut: u64) -> bool {
+	reservations.all(|rsv| rsv > cut)
+}
+
+/// The intent/owner proof lease is consumed only after every accepted child
+/// has been folded into these owned maps. Survivor slab proofs may then run
+/// while intent and owner retirement advances from its durable cursor.
+struct CapturedChildProofs {
+	winners: survivor_proofs::Winners,
+	descriptors: BTreeMap<(TenantId, TableObjectId), super::child_writes::SchemaGenerations>,
+}
+
 /// Why this store has no report for the pending target.
 #[derive(Debug)]
 pub(crate) enum BuildRefusal {
+	/// D9: a read-only worker found evidence that only the serial owner may repair.
+	NeedsRepair(String),
 	/// A survivor's copy is missing and could not be repaired.
 	Incomplete(String),
 	/// Two versions of one key at an equal full HLC with other content.
@@ -60,6 +90,7 @@ pub(crate) enum BuildRefusal {
 impl BuildRefusal {
 	fn describe(&self) -> String {
 		match self {
+			BuildRefusal::NeedsRepair(why) => format!("needs repair: {why}"),
 			BuildRefusal::Incomplete(why) => format!("incomplete: {why}"),
 			BuildRefusal::Conflict => "an equal-HLC conflict".into(),
 			BuildRefusal::NotInPlan => "a closed child outside this store's plan".into(),
@@ -71,6 +102,303 @@ impl BuildRefusal {
 }
 
 impl WendelonDataServer {
+	/// Start at most one read-only build for the currently owned successor.
+	/// The result guard starts before any proof read; the intent lease remains
+	/// held only until accepted manifests and owners are folded into winners.
+	async fn start_overlap(
+		self: &Arc<Self>,
+		stop: tokio::sync::watch::Receiver<bool>,
+	) -> std::io::Result<Option<OverlapWorker>> {
+		use crate::storage::index::certified_base::CutState;
+		use std::sync::atomic::Ordering;
+		if !self.decisions.base_validated.load(Ordering::Acquire)
+			|| self.decisions.behind_boundary.load(Ordering::Acquire)
+			|| *stop.borrow()
+		{
+			return Ok(None);
+		}
+		let Some(index) = self.slab.persistent_index() else {
+			return Ok(None);
+		};
+		let Some(signer) = self.decisions.signer.clone() else {
+			return Ok(None);
+		};
+		let result_guard = index.hold_result_proofs().await;
+		let manifest_lease = index.hold_intent_proofs().await;
+		let progress = self.certification_progress();
+		let certification = StoreCertification {
+			slab: &self.slab,
+			state_machine: &self.state_machine,
+			progress: &progress,
+			build: None,
+			locks: &self.decisions.locks,
+			#[cfg(test)]
+			hold_activation: false,
+		};
+		let Some(Work { pending, children }) = certification
+			.closed_work(signer.signer, self.decisions.retention_window_ms)
+			.await
+		else {
+			return Ok(None);
+		};
+		let base = index.base_meta().await?;
+		let CutState::Current(cut) = index.installed_cut().await? else {
+			return Ok(None);
+		};
+		if base.active_gid == 0
+			|| base.active_gid != cut.gid
+			|| base.active_gid != pending.target.predecessor_gid
+			|| base.staged.is_some()
+			|| pending.reports.contains_key(&signer.signer.node)
+		{
+			return Ok(None);
+		}
+		let tuple = OverlapTuple {
+			open_nonce: index.open_nonce(),
+			signer: signer.signer,
+			base,
+			cut,
+			target: pending.target.clone(),
+			digest: pending.digest,
+		};
+		let exclusion = crate::consensus::decisions::generations::policy_excludes_drops(
+			pending.target.survivor_policy,
+		)
+		.then_some(pending.target.t);
+		let aged_floor = crate::consensus::decisions::generations::policy_omits_aged(
+			pending.target.survivor_policy,
+		)
+		.then(|| pending.target.retention.floor_hlc())
+		.flatten();
+		let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+		let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+		let server = self.clone();
+		let owned_tuple = tuple.clone();
+		let worker_wake = wake.clone();
+		let join = tokio::spawn(async move {
+			let _wake_on_exit = WakeOnExit(worker_wake.clone());
+			under_permit(&server.slab, async {
+				overlap_phase(&owned_tuple, "worker_start");
+				// This check precedes the first accepted-child manifest read.
+				if !accepted_reservations_above_cut(
+					children.iter().map(|child| child.recorded.rsv),
+					owned_tuple.cut.t,
+				) {
+					return Ok(OverlapOutcome::Refused(BuildRefusal::NeedsRepair(
+						"accepted child reservation is at or below the installed cut".into(),
+					)));
+				}
+				let progress = server.certification_progress();
+				let certification = StoreCertification {
+					slab: &server.slab,
+					state_machine: &server.state_machine,
+					progress: &progress,
+					build: None,
+					locks: &server.decisions.locks,
+					#[cfg(test)]
+					hold_activation: false,
+				};
+				let mode = ReadOnlyCandidateBuild {
+					retention: server.mvcc_retention_policy,
+					now_ms: server.clock.now_ms(),
+					stop: &stop,
+					cancel: &cancel_rx,
+					trace_tuple: &owned_tuple,
+					wake: &worker_wake,
+					#[cfg(test)]
+					peer: Some(&server.decisions),
+				};
+				match certification
+					.build_candidate(
+						&mode,
+						&index,
+						&children,
+						exclusion,
+						aged_floor,
+						Some(manifest_lease),
+						#[cfg(test)]
+						None,
+					)
+					.await
+				{
+					Ok((entries, aged)) => {
+						overlap_phase(&owned_tuple, "survivor_end");
+						Ok(OverlapOutcome::Ready(OverlapReady {
+							tuple: owned_tuple,
+							entries,
+							aged,
+							_result_guard: result_guard,
+						}))
+					}
+					Err(refusal) => {
+						#[cfg(test)]
+						if matches!(refusal, BuildRefusal::NeedsRepair(_)) {
+							server
+								.decisions
+								.certification_work
+								.overlap_needs_repair
+								.fetch_add(1, Ordering::Relaxed);
+						}
+						Ok(OverlapOutcome::Refused(refusal))
+					}
+				}
+			})
+			.await
+		});
+		Ok(Some(OverlapWorker {
+			tuple,
+			cancel,
+			join,
+			wake,
+			#[cfg(test)]
+			join_witness: self.decisions.certification_work.clone(),
+		}))
+	}
+
+	/// A worker result is only a proof for this exact open, active root and
+	/// applied target. Validation loss or target supersession discards it.
+	async fn overlap_tuple_current(&self, tuple: &OverlapTuple) -> std::io::Result<bool> {
+		use crate::storage::index::certified_base::CutState;
+		use std::sync::atomic::Ordering;
+		#[cfg(test)]
+		if self
+			.decisions
+			.dc341_fail_tuple_read_once
+			.swap(false, Ordering::AcqRel)
+		{
+			return Err(std::io::Error::other("injected overlap tuple read error"));
+		}
+		if !self.decisions.base_validated.load(Ordering::Acquire)
+			|| self.decisions.behind_boundary.load(Ordering::Acquire)
+			|| self.decisions.signer.as_ref().map(|signer| signer.signer) != Some(tuple.signer)
+		{
+			return Ok(false);
+		}
+		let Some(index) = self.slab.persistent_index() else {
+			return Ok(false);
+		};
+		if index.open_nonce() != tuple.open_nonce
+			|| index.base_meta().await? != tuple.base
+			|| index.installed_cut().await? != CutState::Current(tuple.cut)
+		{
+			return Ok(false);
+		}
+		let node = tuple.signer.node;
+		let target = tuple.target.clone();
+		let digest = tuple.digest;
+		let configured_window = self.decisions.retention_window_ms;
+		Ok(self
+			.state_machine
+			.read_state(move |state| {
+				let Some(decisions) = state.decisions.as_ref() else {
+					return false;
+				};
+				let Some(pending) = decisions.generations().pending.as_ref() else {
+					return false;
+				};
+				pending.target == target
+					&& pending.digest == digest
+					&& !pending.reports.contains_key(&node)
+					&& crate::consensus::decisions::retention_gate(state, configured_window).is_ok()
+					&& pending.target.retention.window_ms == configured_window
+					&& pending.target.survivor_policy
+						== crate::consensus::decisions::generations::compose_survivor_policy(
+							state.pd_survivor_policy_at(pending.target.t),
+							pending.target.retention.floor_ms,
+						)
+			})
+			.await)
+	}
+
+	/// Only the serial data owner may stage and sign a read-only result. The
+	/// stage guard itself also refuses if a pending reclaim reappears.
+	async fn publish_overlap(
+		&self,
+		ready: OverlapReady,
+		maintenance: &MaintenanceProposals<'_>,
+	) -> std::io::Result<Option<crate::consensus::decisions::Signed<ReportBody>>> {
+		if *maintenance.stop_signal().borrow()
+			|| self.base_reclaim_pending().await?
+			|| !self.overlap_tuple_current(&ready.tuple).await?
+		{
+			return Ok(None);
+		}
+		let Some(index) = self.slab.persistent_index() else {
+			return Ok(None);
+		};
+		let Some(signer) = self.decisions.signer.as_ref() else {
+			return Ok(None);
+		};
+		let tuple = &ready.tuple;
+		let oldest_visible = StoreCertification {
+			slab: &self.slab,
+			state_machine: &self.state_machine,
+			progress: &self.certification_progress(),
+			build: None,
+			locks: &self.decisions.locks,
+			#[cfg(test)]
+			hold_activation: false,
+		}
+		.oldest_visible(&tuple.target.retention, &ready.entries)
+		.await;
+		let chunks = chunk_sums(&ready.entries);
+		let aged = crate::consensus::decisions::generations::policy_omits_aged(
+			tuple.target.survivor_policy,
+		)
+		.then(|| crate::storage::index::certified_base::aged_evidence(&ready.aged));
+		let candidate = StagedCandidate {
+			gid: tuple.target.gid,
+			target_digest: tuple.digest,
+			predecessor_gid: tuple.base.active_gid,
+			chunks: chunks.clone(),
+			oldest_visible,
+			aged,
+		};
+		let staged_rows = ready.entries.len() as u64;
+		// The policy/target read for oldest_visible can yield. Do not publish a
+		// result made stale while that read was in flight.
+		if *maintenance.stop_signal().borrow()
+			|| self.base_reclaim_pending().await?
+			|| !self.overlap_tuple_current(tuple).await?
+		{
+			return Ok(None);
+		}
+		maintenance.select(crate::network::decision_proposals::MaintenanceStep::CertifyStage);
+		if let Err(refusal) = index
+			.stage_base_with_stop(
+				candidate,
+				ready.entries,
+				ready.aged,
+				Some(maintenance.stop_signal()),
+			)
+			.await?
+		{
+			tracing::debug!(?refusal, "read-only successor proof could not stage");
+			return Ok(None);
+		}
+		let meta = index.base_meta().await?;
+		let Some(staged) = meta.staged.filter(|staged| {
+			staged.gid == tuple.target.gid && staged.target_digest == tuple.digest
+		}) else {
+			return Ok(None);
+		};
+		CertificationWork::add(&self.decisions.certification_work.staged_rows, staged_rows);
+		self.decisions
+			.built_gid
+			.store(tuple.target.gid, std::sync::atomic::Ordering::Release);
+		Ok(Some(crate::consensus::decisions::evidence::sign(
+			&signer.key,
+			ReportBody {
+				gid: staged.gid,
+				target_digest: staged.target_digest,
+				reporter: tuple.signer,
+				chunks: staged.chunks,
+				oldest_visible: staged.oldest_visible,
+			},
+			tuple.signer,
+		)))
+	}
+
 	/// One maintenance step under a lifecycle permit: activate a committed
 	/// generation, then, only once this start has validated its certified
 	/// base, build, stage and report the pending one. A step that is
@@ -80,8 +408,9 @@ impl WendelonDataServer {
 	/// is the step's one cut point; a stopped wait returns normally, so the
 	/// permit completes through this ordinary path.
 	pub(crate) async fn certification_step(
-		&self,
+		self: &Arc<Self>,
 		maintenance: &MaintenanceProposals<'_>,
+		overlap: &mut Option<OverlapWorker>,
 	) -> std::io::Result<()> {
 		self.under_permit(async {
 			#[cfg(test)]
@@ -92,20 +421,23 @@ impl WendelonDataServer {
 			// Test-only (wendelon ADR 0118): a held store activates, but does not
 			// certify.
 			#[cfg(test)]
-			if self
+			let held = self
 				.decisions
 				.hold_certification
-				.load(std::sync::atomic::Ordering::Acquire)
-			{
-				return Ok(());
-			}
-			if self
+				.load(std::sync::atomic::Ordering::Acquire);
+			#[cfg(not(test))]
+			let held = false;
+			let validated = self
 				.decisions
 				.base_validated
-				.load(std::sync::atomic::Ordering::Acquire)
-			{
-				self.certify_pending(maintenance).await?;
+				.load(std::sync::atomic::Ordering::Acquire);
+			if held || !validated {
+				if let Some(worker) = overlap.take() {
+					worker.stop_and_join().await;
+				}
+				return Ok(());
 			}
+			self.certify_pending(maintenance, overlap).await?;
 			Ok(())
 		})
 		.await
@@ -259,35 +591,140 @@ impl WendelonDataServer {
 	/// Builds, stages and reports the pending target's candidate. Only a
 	/// candidate whose every survivor is proved stored here is staged, and a
 	/// report is signed only from the durable staged metadata.
-	async fn certify_pending(&self, maintenance: &MaintenanceProposals<'_>) -> std::io::Result<()> {
-		let Some(repair) = self.repair_context() else {
+	async fn certify_pending(
+		self: &Arc<Self>,
+		maintenance: &MaintenanceProposals<'_>,
+		overlap: &mut Option<OverlapWorker>,
+	) -> std::io::Result<()> {
+		// DC-341: a flipped root can still own bounded reclaim work. Wait for
+		// its requeued bursts before scanning or building the next target.
+		if *maintenance.stop_signal().borrow() {
 			return Ok(());
-		};
-		let progress = self.certification_progress();
-		let report = StoreCertification {
-			slab: &self.slab,
-			state_machine: &self.state_machine,
-			progress: &progress,
-			locks: &self.decisions.locks,
-			build: Some(CandidateBuild {
-				repair: &repair,
-				retention: self.mvcc_retention_policy,
-				now_ms: self.clock.now_ms(),
-				configured_window_ms: self.decisions.retention_window_ms,
-				// The data server relies on this start's base validation for
-				// the winners it inherits (ADR 0107 C5 keeps that unchanged).
-				reprove_inherited: false,
-				step: Some(maintenance.step()),
-				stop: Some(maintenance.stop_signal()),
-				early_proof_reads: true,
-				#[cfg(test)]
-				peer: Some(&self.decisions),
-			}),
-			#[cfg(test)]
-			hold_activation: false,
 		}
-		.prepare_report()
-		.await?;
+		#[cfg(test)]
+		if self
+			.decisions
+			.dc341_fail_pending_read_once
+			.swap(false, Ordering::AcqRel)
+		{
+			return Err(std::io::Error::other("injected pending-marker read error"));
+		}
+		if self.base_reclaim_pending().await? {
+			let current = if let Some(worker) = overlap.as_ref() {
+				match self.overlap_tuple_current(&worker.tuple).await {
+					Ok(current) => current,
+					Err(error) => {
+						if let Some(worker) = overlap.take() {
+							worker.stop_and_join().await;
+						}
+						return Err(error);
+					}
+				}
+			} else {
+				true
+			};
+			if !current {
+				if let Some(worker) = overlap.as_ref() {
+					worker.cancel();
+				}
+				if overlap
+					.as_ref()
+					.is_some_and(|worker| worker.join.is_finished())
+				{
+					if let Some(worker) = overlap.take() {
+						let _ = worker.join().await;
+					}
+				}
+			}
+			if overlap.is_none() {
+				*overlap = self
+					.start_overlap(maintenance.stop_signal().clone())
+					.await?;
+			}
+			return Ok(());
+		}
+		let mut overlap_report = None;
+		let current = if let Some(worker) = overlap.as_ref() {
+			match self.overlap_tuple_current(&worker.tuple).await {
+				Ok(current) => current,
+				Err(error) => {
+					if let Some(worker) = overlap.take() {
+						worker.stop_and_join().await;
+					}
+					return Err(error);
+				}
+			}
+		} else {
+			true
+		};
+		if let Some(mut worker) = overlap.take() {
+			if !current {
+				worker.cancel();
+			}
+			let mut stop = maintenance.stop_signal().clone();
+			let result = tokio::select! {
+				biased;
+				_ = async { stop.wait_for(|stopping| *stopping).await.map(|_| ()) } => {
+					worker.cancel();
+					let _ = (&mut worker.join).await;
+					return Ok(());
+				},
+				result = &mut worker.join => result,
+			};
+			match result.map_err(|error| {
+				std::io::Error::other(format!("successor proof task: {error}"))
+			})?? {
+				OverlapOutcome::Ready(ready) => {
+					overlap_report = self.publish_overlap(ready, maintenance).await?;
+				}
+				OverlapOutcome::Refused(refusal) => {
+					tracing::debug!(reason = %refusal.describe(), "read-only successor proof refused; serial path may repair after drain");
+				}
+			}
+		}
+		if !self
+			.decisions
+			.base_validated
+			.load(std::sync::atomic::Ordering::Acquire)
+			|| self
+				.decisions
+				.behind_boundary
+				.load(std::sync::atomic::Ordering::Acquire)
+		{
+			return Ok(());
+		}
+		let report = if let Some(report) = overlap_report {
+			Some(report)
+		} else {
+			let Some(repair) = self.repair_context() else {
+				return Ok(());
+			};
+			let progress = self.certification_progress();
+			StoreCertification {
+				slab: &self.slab,
+				state_machine: &self.state_machine,
+				progress: &progress,
+				locks: &self.decisions.locks,
+				build: Some(CandidateBuild {
+					repair: &repair,
+					retention: self.mvcc_retention_policy,
+					now_ms: self.clock.now_ms(),
+					configured_window_ms: self.decisions.retention_window_ms,
+					// The data server relies on this start's base validation for
+					// the winners it inherits (ADR 0107 C5 keeps that unchanged).
+					reprove_inherited: false,
+					step: Some(maintenance.step()),
+					stop: Some(maintenance.stop_signal()),
+					early_proof_reads: true,
+					#[cfg(test)]
+					peer: Some(&self.decisions),
+				}),
+				#[cfg(test)]
+				hold_activation: false,
+			}
+			.prepare_report()
+			.await?
+		};
 		let Some(report) = report else {
 			return Ok(());
 		};
@@ -314,6 +751,12 @@ impl WendelonDataServer {
 		// candidate is restaged (`storage/index/certified_base.rs:464-466`) and a
 		// different one for the same gid is refused (`certified_base.rs:410-415`),
 		// so a report proposed again equals the committed one.
+		#[cfg(test)]
+		self.decisions
+			.dc341_reports
+			.lock()
+			.unwrap()
+			.push(report.clone());
 		let _ = maintenance.report(report).await;
 		Ok(())
 	}
@@ -360,6 +803,12 @@ pub(crate) struct CertificationProgress {
 #[derive(Debug, Default)]
 pub(crate) struct CertificationWork {
 	pub(crate) builds: std::sync::atomic::AtomicU64,
+	#[cfg(test)]
+	pub(crate) overlap_needs_repair: std::sync::atomic::AtomicU64,
+	#[cfg(test)]
+	pub(crate) overlap_stop_joins: std::sync::atomic::AtomicU64,
+	#[cfg(test)]
+	build_started: std::sync::OnceLock<tokio::sync::watch::Sender<u64>>,
 	pub(crate) base_entries_loaded: std::sync::atomic::AtomicU64,
 	pub(crate) staged_rows: std::sync::atomic::AtomicU64,
 	pub(crate) activations: std::sync::atomic::AtomicU64,
@@ -367,6 +816,20 @@ pub(crate) struct CertificationWork {
 }
 
 impl CertificationWork {
+	#[cfg(test)]
+	pub(crate) fn build_started(&self) -> tokio::sync::watch::Receiver<u64> {
+		self.build_started
+			.get_or_init(|| tokio::sync::watch::channel(0).0)
+			.subscribe()
+	}
+
+	#[cfg(test)]
+	fn note_build_started(&self) {
+		let count = self.builds.load(std::sync::atomic::Ordering::Relaxed);
+		self.build_started
+			.get_or_init(|| tokio::sync::watch::channel(0).0)
+			.send_replace(count);
+	}
 	fn add(counter: &std::sync::atomic::AtomicU64, by: u64) {
 		counter.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
 	}
@@ -431,6 +894,199 @@ impl CandidateBuild<'_> {
 	}
 }
 
+/// The overlapping worker has no repair context, staged-slot guard, writer,
+/// fence or report path. Its only capabilities are proof reads and a stop
+/// signal. The serial builder implements the same proof interface with its
+/// existing repair capability.
+pub(crate) struct ReadOnlyCandidateBuild<'a> {
+	retention: crate::storage::retention::MvccRetentionPolicy,
+	now_ms: u64,
+	stop: &'a tokio::sync::watch::Receiver<bool>,
+	cancel: &'a tokio::sync::watch::Receiver<bool>,
+	trace_tuple: &'a OverlapTuple,
+	wake: &'a std::sync::Arc<tokio::sync::Notify>,
+	#[cfg(test)]
+	peer: Option<&'a super::child_writes::DecisionPeer>,
+}
+
+pub(super) trait CandidateProofMode {
+	fn phase(&self, _phase: &'static str) {}
+	fn manifest_released(&self) {}
+	fn unproved(&self, refusal: super::reader::ReadRefusal) -> BuildRefusal {
+		BuildRefusal::Incomplete(format!("{refusal:?}"))
+	}
+	#[cfg(test)]
+	fn pause_before_first_manifest(&self) -> bool {
+		false
+	}
+	fn retention(&self) -> &crate::storage::retention::MvccRetentionPolicy;
+	fn now_ms(&self) -> u64;
+	fn reprove_inherited(&self) -> bool;
+	fn early_proof_reads(&self) -> bool;
+	fn stopping(&self) -> bool;
+	#[cfg(test)]
+	fn peer(&self) -> Option<&super::child_writes::DecisionPeer>;
+	async fn repair_child(
+		&self,
+		rsv: u64,
+		ordinal: u16,
+		generation: u64,
+	) -> Result<(), BuildRefusal>;
+}
+
+impl CandidateProofMode for CandidateBuild<'_> {
+	fn retention(&self) -> &crate::storage::retention::MvccRetentionPolicy {
+		&self.retention
+	}
+	fn now_ms(&self) -> u64 {
+		self.now_ms
+	}
+	fn reprove_inherited(&self) -> bool {
+		self.reprove_inherited
+	}
+	fn early_proof_reads(&self) -> bool {
+		self.early_proof_reads
+	}
+	fn stopping(&self) -> bool {
+		CandidateBuild::stopping(self)
+	}
+	#[cfg(test)]
+	fn peer(&self) -> Option<&super::child_writes::DecisionPeer> {
+		self.peer
+	}
+	async fn repair_child(
+		&self,
+		rsv: u64,
+		ordinal: u16,
+		generation: u64,
+	) -> Result<(), BuildRefusal> {
+		super::repair::repair_child_in(self.repair, rsv, ordinal, generation)
+			.await
+			.map_err(|refusal| BuildRefusal::Incomplete(format!("{refusal:?}")))
+	}
+}
+
+impl CandidateProofMode for ReadOnlyCandidateBuild<'_> {
+	fn manifest_released(&self) {
+		self.wake.notify_one();
+	}
+	fn unproved(&self, refusal: super::reader::ReadRefusal) -> BuildRefusal {
+		BuildRefusal::NeedsRepair(format!("{refusal:?}"))
+	}
+	#[cfg(test)]
+	fn pause_before_first_manifest(&self) -> bool {
+		true
+	}
+	fn phase(&self, phase: &'static str) {
+		overlap_phase(self.trace_tuple, phase);
+	}
+	fn retention(&self) -> &crate::storage::retention::MvccRetentionPolicy {
+		&self.retention
+	}
+	fn now_ms(&self) -> u64 {
+		self.now_ms
+	}
+	fn reprove_inherited(&self) -> bool {
+		false
+	}
+	fn early_proof_reads(&self) -> bool {
+		true
+	}
+	fn stopping(&self) -> bool {
+		*self.stop.borrow() || *self.cancel.borrow()
+	}
+	#[cfg(test)]
+	fn peer(&self) -> Option<&super::child_writes::DecisionPeer> {
+		self.peer
+	}
+	async fn repair_child(
+		&self,
+		rsv: u64,
+		ordinal: u16,
+		_generation: u64,
+	) -> Result<(), BuildRefusal> {
+		Err(BuildRefusal::NeedsRepair(format!(
+			"child ({rsv}, {ordinal})"
+		)))
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OverlapTuple {
+	open_nonce: u64,
+	signer: crate::consensus::decisions::Signer,
+	base: crate::storage::index::certified_base::BaseMeta,
+	cut: crate::storage::index::certified_base::InstalledCut,
+	target: crate::consensus::decisions::generations::Target,
+	digest: [u8; 32],
+}
+
+/// A successful read-only proof, including the process-local token that
+/// prevents proof-retiring cleanup until the serial owner consumes it.
+struct OverlapReady {
+	tuple: OverlapTuple,
+	entries: Vec<BaseEntry>,
+	aged: Vec<BaseEntry>,
+	_result_guard: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+enum OverlapOutcome {
+	Ready(OverlapReady),
+	Refused(BuildRefusal),
+}
+
+/// A cancelled worker also releases its leases. Wake reclaim even when it
+/// exits before the manifest-to-survivor transition.
+struct WakeOnExit(std::sync::Arc<tokio::sync::Notify>);
+
+impl Drop for WakeOnExit {
+	fn drop(&mut self) {
+		self.0.notify_one();
+	}
+}
+
+/// Owned by run_data, so forced cancellation aborts the proof task instead of
+/// detaching a worker that can outlive the node. Normal stop cancels and joins.
+pub(crate) struct OverlapWorker {
+	tuple: OverlapTuple,
+	cancel: tokio::sync::watch::Sender<bool>,
+	join: tokio::task::JoinHandle<std::io::Result<OverlapOutcome>>,
+	pub(crate) wake: std::sync::Arc<tokio::sync::Notify>,
+	#[cfg(test)]
+	join_witness: std::sync::Arc<CertificationWork>,
+}
+
+impl Drop for OverlapWorker {
+	fn drop(&mut self) {
+		self.join.abort();
+	}
+}
+
+impl OverlapWorker {
+	fn cancel(&self) {
+		self.cancel.send_replace(true);
+	}
+
+	async fn join(mut self) -> std::io::Result<OverlapOutcome> {
+		(&mut self.join)
+			.await
+			.map_err(|error| std::io::Error::other(format!("successor proof task: {error}")))?
+	}
+
+	pub(crate) async fn stop_and_join(self) {
+		#[cfg(test)]
+		let join_witness = self.join_witness.clone();
+		self.cancel();
+		if let Err(error) = self.join().await {
+			tracing::warn!(%error, "read-only successor proof could not join cleanly");
+		}
+		#[cfg(test)]
+		join_witness
+			.overlap_stop_joins
+			.fetch_add(1, Ordering::Release);
+	}
+}
+
 /// ADR 0699 S5a, ADR 0107 (wendelon): a store's part in certified generations,
 /// shared by the data server and a recovering replacement: activate the
 /// committed candidate; build, stage and sign the report of the pending one.
@@ -450,10 +1106,6 @@ pub(crate) struct StoreCertification<'a> {
 	pub(crate) hold_activation: bool,
 }
 
-/// DC-272: activations refused for an intent begun after their fence's read,
-/// retried within one step before the step ends with nothing installed.
-const ACTIVATION_FENCE_ATTEMPTS: usize = 3;
-
 impl StoreCertification<'_> {
 	/// Activates the committed generation's staged candidate, if it is not
 	/// active yet. A missing or mismatched candidate is behind the boundary.
@@ -462,120 +1114,112 @@ impl StoreCertification<'_> {
 		let Some(index) = self.slab.persistent_index() else {
 			return Ok(());
 		};
-		// DC-272: an activation refused because an intent was begun after its
-		// fence's read is retried with a fresh certificate and fence; past the
-		// bound, this step ends with nothing installed and the next one retries.
-		let mut unfenced = 0;
-		loop {
-			let current = self
-				.state_machine
-				.read_state(|state| {
-					state
-						.decisions
-						.as_ref()
-						.and_then(|decisions| decisions.generations().current.clone())
-				})
-				.await;
-			let Some(cert) = current else {
+		let current = self
+			.state_machine
+			.read_state(|state| {
+				state
+					.decisions
+					.as_ref()
+					.and_then(|decisions| decisions.generations().current.clone())
+			})
+			.await;
+		let Some(cert) = current else {
+			return Ok(());
+		};
+		#[cfg(test)]
+		if self.hold_activation {
+			return Ok(());
+		}
+		// DC-269: an installed generation's cut is checked against (or, when an
+		// earlier build left it unconfirmed, written from) this trusted
+		// certificate; another cut fails closed.
+		use crate::storage::index::certified_base::CutConfirmation;
+		match index
+			.confirm_installed_cut(cert.gid, cert.chunks.clone(), cert.t)
+			.await?
+		{
+			CutConfirmation::NotInstalled => {}
+			CutConfirmation::Upgraded => {
+				tracing::info!(
+					gid = cert.gid,
+					t = cert.t,
+					"the installed base's cut was written from its committed certificate"
+				);
 				return Ok(());
-			};
-			#[cfg(test)]
-			if self.hold_activation {
-				return Ok(());
 			}
-			// DC-269: an installed generation's cut is checked against (or, when an
-			// earlier build left it unconfirmed, written from) this trusted
-			// certificate; another cut fails closed.
-			use crate::storage::index::certified_base::CutConfirmation;
-			match index
-				.confirm_installed_cut(cert.gid, cert.chunks.clone(), cert.t)
-				.await?
+			CutConfirmation::Confirmed => return Ok(()),
+			// The committed generation is installed here with other chunks: it is
+			// not this certificate's base, and nothing is confirmed or written.
+			CutConfirmation::OtherBase => {
+				return Err(std::io::Error::new(
+					std::io::ErrorKind::InvalidData,
+					format!(
+						"generation {} is installed with chunks other than its committed certificate's",
+						cert.gid
+					),
+				));
+			}
+		}
+		// A candidate this run did not build and prove (one recovered from
+		// before this start) inherits no validation: reads and readiness close
+		// before it is installed, and after an unclean start its proof is owed
+		// again before any close may record the directory clean.
+		if self.progress.built_gid.load(Ordering::Acquire) != cert.gid {
+			self.progress.validated.store(false, Ordering::Release);
+			if let Some(owner) = self.slab.directory_owner()
+				&& !owner.previous_shutdown_clean()
 			{
-				CutConfirmation::NotInstalled => {}
-				CutConfirmation::Upgraded => {
-					tracing::info!(
-						gid = cert.gid,
-						t = cert.t,
-						"the installed base's cut was written from its committed certificate"
-					);
-					return Ok(());
-				}
-				CutConfirmation::Confirmed => return Ok(()),
-				// The committed generation is installed here with other chunks: it is
-				// not this certificate's base, and nothing is confirmed or written.
-				CutConfirmation::OtherBase => {
-					return Err(std::io::Error::new(
-						std::io::ErrorKind::InvalidData,
-						format!(
-							"generation {} is installed with chunks other than its committed certificate's",
-							cert.gid
-						),
-					));
-				}
+				owner.require_base_recovery();
 			}
-			// A candidate this run did not build and prove (one recovered from
-			// before this start) inherits no validation: reads and readiness close
-			// before it is installed, and after an unclean start its proof is owed
-			// again before any close may record the directory clean.
-			if self.progress.built_gid.load(Ordering::Acquire) != cert.gid {
-				self.progress.validated.store(false, Ordering::Release);
-				if let Some(owner) = self.slab.directory_owner()
-					&& !owner.previous_shutdown_clean()
-				{
-					owner.require_base_recovery();
-				}
+		}
+		// DC-340: verify the complete staged inventory before taking any
+		// producer stripe. The staged-slot guard from this read remains held
+		// through the root flip. A cut barrier closes intent admission before
+		// the stripe snapshot; only stripes with existing intents are fenced.
+		#[cfg(test)]
+		super::child_writes::registry_probe::note(
+			self.slab.data_dir(),
+			super::child_writes::registry_probe::Role::ActivationFence,
+			self.locks,
+		);
+		let activation = Activation {
+			gid: cert.gid,
+			target_digest: cert.target_digest,
+			predecessor_gid: cert.predecessor_gid,
+			chunks: cert.chunks.clone(),
+			t: cert.t,
+		};
+		let result = match index.preverify_activation(&activation).await? {
+			Ok(verified) => {
+				let barrier = index.raise_cut_barrier(&verified, &activation).await?;
+				let closed = index
+					.closed_intent_stripes(&barrier, self.locks.stripe_count())
+					.await?;
+				let fence = self.locks.fence_closed(closed).await;
+				index
+					.activate_verified(activation, barrier, fence, verified)
+					.await?
 			}
-			// DC-272: the producers of every intent this activation retires are
-			// fenced: their stripes, read from the recorded intents through t and
-			// taken in ascending order before the index write lock, move into the
-			// activation's own transaction.
-			#[cfg(test)]
-			super::child_writes::registry_probe::note(
-				self.slab.data_dir(),
-				super::child_writes::registry_probe::Role::ActivationFence,
-				self.locks,
-			);
-			let wanted = index
-				.intent_stripes_through(cert.t, self.locks.stripe_count())
-				.await?;
-			let fence = self.locks.fence(&wanted).await;
-			match index
-				.activate_base(
-					Activation {
-						gid: cert.gid,
-						target_digest: cert.target_digest,
-						predecessor_gid: cert.predecessor_gid,
-						chunks: cert.chunks.clone(),
-						t: cert.t,
-					},
-					fence,
-				)
-				.await?
-			{
-				Ok(()) => {
-					CertificationWork::add(&self.progress.work.activations, 1);
-					CertificationWork::add(
-						&self.progress.work.activation_rows,
-						cert.chunks.iter().map(|chunk| chunk.count).sum(),
-					);
-					return Ok(());
-				}
-				// Wendelon ADR 0122 D3: inconsistent aged evidence is damaged staging
-				// too: nothing was installed, labelled or cleared.
-				Err(
-					ActivateRefusal::NoMatchingCandidate
-					| ActivateRefusal::StagedRowsMismatch
-					| ActivateRefusal::AgedEvidenceMismatch,
-				) => {
-					self.progress.behind.store(true, Ordering::Release);
-					return Ok(());
-				}
-				Err(ActivateRefusal::ProducerUnfenced) => {
-					unfenced += 1;
-					if unfenced >= ACTIVATION_FENCE_ATTEMPTS {
-						return Ok(());
-					}
-				}
+			Err(refusal) => Err(refusal),
+		};
+		match result {
+			Ok(()) => {
+				CertificationWork::add(&self.progress.work.activations, 1);
+				CertificationWork::add(
+					&self.progress.work.activation_rows,
+					cert.chunks.iter().map(|chunk| chunk.count).sum(),
+				);
+				Ok(())
+			}
+			// Wendelon ADR 0122 D3: inconsistent aged evidence is damaged staging
+			// too: nothing was installed, labelled or cleared.
+			Err(
+				ActivateRefusal::NoMatchingCandidate
+				| ActivateRefusal::StagedRowsMismatch
+				| ActivateRefusal::AgedEvidenceMismatch,
+			) => {
+				self.progress.behind.store(true, Ordering::Release);
+				Ok(())
 			}
 		}
 	}
@@ -585,25 +1229,13 @@ impl StoreCertification<'_> {
 	/// report: no pending target, a base not at its predecessor, a candidate
 	/// not proved, or this store's report already applied. Only a candidate
 	/// whose every survivor is proved stored here is staged.
-	pub(crate) async fn prepare_report(
+	/// The one closed-set and policy snapshot shared by serial and read-only builds.
+	async fn closed_work(
 		&self,
-	) -> std::io::Result<Option<crate::consensus::decisions::Signed<ReportBody>>> {
-		let Some(build) = self.build.as_ref() else {
-			return Ok(None);
-		};
-		let Some(index) = self.slab.persistent_index() else {
-			return Ok(None);
-		};
-		// DC-296: a step that reaches its build after the stop builds nothing.
-		if build.stopping() {
-			return Ok(None);
-		}
-		let signer = build.repair.signer.clone();
-		let local = signer.signer;
-		let configured_window = build.configured_window_ms;
-		build.select(crate::network::decision_proposals::MaintenanceStep::CertifyClosedSet);
-		let work = self
-			.state_machine
+		local: crate::consensus::decisions::Signer,
+		configured_window: u64,
+	) -> Option<Work> {
+		self.state_machine
 			.read_state(move |state| {
 				let decisions = state.decisions.as_ref()?;
 				let pending = decisions.generations().pending.clone()?;
@@ -690,7 +1322,27 @@ impl StoreCertification<'_> {
 				}
 				Some(Work { pending, children })
 			})
-			.await;
+			.await
+	}
+
+	pub(crate) async fn prepare_report(
+		&self,
+	) -> std::io::Result<Option<crate::consensus::decisions::Signed<ReportBody>>> {
+		let Some(build) = self.build.as_ref() else {
+			return Ok(None);
+		};
+		let Some(index) = self.slab.persistent_index() else {
+			return Ok(None);
+		};
+		// DC-296: a step that reaches its build after the stop builds nothing.
+		if build.stopping() {
+			return Ok(None);
+		}
+		let signer = build.repair.signer.clone();
+		let local = signer.signer;
+		let configured_window = build.configured_window_ms;
+		build.select(crate::network::decision_proposals::MaintenanceStep::CertifyClosedSet);
+		let work = self.closed_work(local, configured_window).await;
 		let Some(Work { pending, children }) = work else {
 			return Ok(None);
 		};
@@ -729,6 +1381,7 @@ impl StoreCertification<'_> {
 							&children,
 							exclusion,
 							aged_floor,
+							None,
 							#[cfg(test)]
 							None,
 						)
@@ -774,12 +1427,22 @@ impl StoreCertification<'_> {
 						return Ok(None);
 					}
 					build.select(crate::network::decision_proposals::MaintenanceStep::CertifyStage);
-					if let Err(refusal) = index.restage_base(staged.clone(), entries, aged).await? {
-						tracing::warn!(
-							?refusal,
-							gid,
-							"a recovered candidate base does not match its staged evidence"
-						);
+					if let Err(refusal) = index
+						.restage_base_with_stop(staged.clone(), entries, aged, build.stop)
+						.await?
+					{
+						if refusal == StageRefusal::Stopped {
+							tracing::debug!(
+								gid,
+								"recovered candidate staging stopped with maintenance"
+							);
+						} else {
+							tracing::warn!(
+								?refusal,
+								gid,
+								"a recovered candidate base does not match its staged evidence"
+							);
+						}
 						return Ok(None);
 					}
 					built.store(gid, std::sync::atomic::Ordering::Release);
@@ -808,6 +1471,7 @@ impl StoreCertification<'_> {
 						&children,
 						exclusion,
 						aged_floor,
+						None,
 						#[cfg(test)]
 						twin.as_ref(),
 					)
@@ -847,6 +1511,7 @@ impl StoreCertification<'_> {
 							&children,
 							exclusion,
 							aged_floor,
+							None,
 							#[cfg(test)]
 							None,
 						)
@@ -885,7 +1550,11 @@ impl StoreCertification<'_> {
 					target_digest: candidate.target_digest,
 					chunks: candidate.chunks.clone(),
 				});
-				if index.stage_base(candidate, entries, aged).await?.is_err() {
+				if index
+					.stage_base_with_stop(candidate, entries, aged, build.stop)
+					.await?
+					.is_err()
+				{
 					return Ok(None);
 				}
 				#[cfg(test)]
@@ -932,36 +1601,37 @@ impl StoreCertification<'_> {
 
 	/// The child's manifest, repairing the child once if the local copy is
 	/// missing or incomplete.
-	async fn proved_manifest(
+	async fn proved_manifest<M: CandidateProofMode>(
 		&self,
-		build: &CandidateBuild<'_>,
+		build: &M,
 		index: &crate::storage::index::PersistentLocalIndex,
 		table: TableObjectId,
 		tenant: TenantId,
 		generation: u64,
 		child: &super::reader::AcceptedChild,
-	) -> Result<Vec<crate::storage::index::parent_intents::OwnedVersion>, super::reader::ReadRefusal>
-	{
+	) -> Result<Vec<crate::storage::index::parent_intents::OwnedVersion>, BuildRefusal> {
 		use super::reader::{LocalChild, ReadRefusal, local_child_in};
-		if let LocalChild::Ready(manifest) = local_child_in(index, table, tenant, child).await? {
+		let unproved = |refusal: ReadRefusal| build.unproved(refusal);
+		if let LocalChild::Ready(manifest) = local_child_in(index, table, tenant, child)
+			.await
+			.map_err(unproved)?
+		{
 			return Ok(manifest);
 		}
 		#[cfg(test)]
-		if let Some(peer) = build.peer {
+		if let Some(peer) = build.peer() {
 			peer.pause_at(super::child_writes::PauseStage::ReaderBeforeRepair)
 				.await;
 		}
-		super::repair::repair_child_in(build.repair, child.rsv, child.ordinal, generation)
+		build
+			.repair_child(child.rsv, child.ordinal, generation)
+			.await?;
+		match local_child_in(index, table, tenant, child)
 			.await
-			.map_err(|refusal| {
-				ReadRefusal::Transient(format!(
-					"({}, {}) could not be repaired: {refusal:?}",
-					child.rsv, child.ordinal
-				))
-			})?;
-		match local_child_in(index, table, tenant, child).await? {
+			.map_err(unproved)?
+		{
 			LocalChild::Ready(manifest) => Ok(manifest),
-			LocalChild::Missing => Err(ReadRefusal::Transient(format!(
+			LocalChild::Missing => Err(BuildRefusal::Incomplete(format!(
 				"({}, {}) is still incomplete after repair",
 				child.rsv, child.ordinal
 			))),
@@ -1016,21 +1686,23 @@ impl StoreCertification<'_> {
 	///   is proved stored here with its content too (ADR 0107 C5).
 	/// - Every table in the candidate, inherited ones included, must keep the
 	///   frozen policy.
-	async fn build_candidate(
+	async fn build_candidate<M: CandidateProofMode>(
 		&self,
-		build: &CandidateBuild<'_>,
+		build: &M,
 		index: &crate::storage::index::PersistentLocalIndex,
 		children: &[ClosedChild],
 		exclusion: Option<u64>,
 		aged_floor: Option<crate::schema::HybridTimestamp>,
+		manifest_lease: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 		#[cfg(test)] twin: Option<&reference_progress::twin::TwinRun<'_>>,
 	) -> Result<(Vec<BaseEntry>, Vec<BaseEntry>), BuildRefusal> {
 		use survivor_proofs::{ProofWindow, Slot};
 		let storage = |error: std::io::Error| BuildRefusal::Storage(error.to_string());
-		let unproved =
-			|refusal: super::reader::ReadRefusal| BuildRefusal::Incomplete(format!("{refusal:?}"));
+		let unproved = |refusal: super::reader::ReadRefusal| build.unproved(refusal);
 		let mut inherited = index.base_entries(false).await.map_err(storage)?;
 		CertificationWork::add(&self.progress.work.builds, 1);
+		#[cfg(test)]
+		self.progress.work.note_build_started();
 		CertificationWork::add(
 			&self.progress.work.base_entries_loaded,
 			inherited.len() as u64,
@@ -1068,8 +1740,8 @@ impl StoreCertification<'_> {
 		for (at, child) in children.iter().enumerate() {
 			// Test-only: a pause at the boundary between two children's proofs.
 			#[cfg(test)]
-			if at > 0
-				&& let Some(peer) = build.peer
+			if (at > 0 || build.pause_before_first_manifest())
+				&& let Some(peer) = build.peer()
 			{
 				peer.pause_at(super::child_writes::PauseStage::CertificationBetweenProofs)
 					.await;
@@ -1091,8 +1763,7 @@ impl StoreCertification<'_> {
 				.ok_or(BuildRefusal::NotInPlan)?;
 			let manifest = self
 				.proved_manifest(build, index, table, tenant, generation, &child.recorded)
-				.await
-				.map_err(unproved)?;
+				.await?;
 			for version in &manifest {
 				let tombstone = generations.is_tombstone(version);
 				let candidate = BaseEntry {
@@ -1122,6 +1793,17 @@ impl StoreCertification<'_> {
 			}
 			descriptors.insert((tenant, table), generations);
 		}
+		let captured = CapturedChildProofs {
+			winners,
+			descriptors,
+		};
+		drop(manifest_lease);
+		build.manifest_released();
+		build.phase("manifest_end");
+		let CapturedChildProofs {
+			mut winners,
+			descriptors,
+		} = captured;
 		// The frozen policy holds for every table in the candidate.
 		let state = self.state_machine.state_snapshot().await;
 		let tables: std::collections::BTreeSet<(TenantId, TableObjectId)> = winners
@@ -1130,9 +1812,9 @@ impl StoreCertification<'_> {
 			.collect();
 		for (tenant, table) in tables {
 			if crate::storage::retention::effective_table_retention(
-				&build.retention,
+				build.retention(),
 				state.table_lifecycle.retention_policy(tenant, table),
-				build.now_ms,
+				build.now_ms(),
 			)
 			.floor
 			.is_some()
@@ -1161,20 +1843,20 @@ impl StoreCertification<'_> {
 		// as it always has. Without them there is one window, the whole candidate, and no early
 		// proof.
 		#[cfg(test)]
-		let early_proof_reads = build.early_proof_reads
-			&& !build.peer.is_some_and(|peer| {
+		let early_proof_reads = build.early_proof_reads()
+			&& !build.peer().is_some_and(|peer| {
 				peer.ungrouped_proofs
 					.load(std::sync::atomic::Ordering::Acquire)
 			});
 		#[cfg(not(test))]
-		let early_proof_reads = build.early_proof_reads;
+		let early_proof_reads = build.early_proof_reads();
 		#[cfg(test)]
 		if let Some(twin) = twin {
 			twin.begin().await;
 		}
 		let mut early = early_proof_reads.then(|| ProofWindow::reserved(winners.len()));
 		#[cfg(test)]
-		if let (Some(window), Some(peer)) = (early.as_mut(), build.peer) {
+		if let (Some(window), Some(peer)) = (early.as_mut(), build.peer()) {
 			window.report_to(peer.proof_reads.clone());
 		}
 		let window_rows = early.as_ref().map_or(usize::MAX, ProofWindow::rows);
@@ -1191,7 +1873,7 @@ impl StoreCertification<'_> {
 					.await?;
 				// Test-only: a pause with the window's early proofs made and none used.
 				#[cfg(test)]
-				if let Some(peer) = build.peer {
+				if let Some(peer) = build.peer() {
 					peer.pause_at(super::child_writes::PauseStage::CertificationEarlyProofsMade)
 						.await;
 				}
@@ -1210,7 +1892,7 @@ impl StoreCertification<'_> {
 				let Some(at) = *source else {
 					// ADR 0107 C5: a recovered replacement proves what it inherits
 					// from its own stored data before it signs for it.
-					if build.reprove_inherited {
+					if build.reprove_inherited() {
 						entry_is_stored(self.slab, self.state_machine, entry)
 							.await
 							.map_err(BuildRefusal::Incomplete)?;
@@ -1260,14 +1942,9 @@ impl StoreCertification<'_> {
 					proved = prove().await.map_err(unproved)?;
 				}
 				if proved.is_none() && repaired.insert(at) {
-					super::repair::repair_child_in(
-						build.repair,
-						child.recorded.rsv,
-						child.recorded.ordinal,
-						child.generation,
-					)
-					.await
-					.map_err(|refusal| BuildRefusal::Incomplete(format!("{refusal:?}")))?;
+					build
+						.repair_child(child.recorded.rsv, child.recorded.ordinal, child.generation)
+						.await?;
 					// The repair may have changed what is stored: no early proof made
 					// before it is used after it.
 					if let Some(window) = early.as_mut() {
@@ -1296,7 +1973,7 @@ impl StoreCertification<'_> {
 					super::coordinator::row_position(descriptor, locality).map_err(storage)?
 				};
 				#[cfg(test)]
-				if let Some(peer) = build.peer
+				if let Some(peer) = build.peer()
 					&& peer
 						.ungrouped_proofs
 						.load(std::sync::atomic::Ordering::Acquire)
@@ -1380,6 +2057,21 @@ fn omit_aged<K: Ord, S>(
 		!omit
 	});
 	aged
+}
+
+#[cfg(test)]
+mod overlap_guard_tests {
+	use super::accepted_reservations_above_cut;
+
+	#[test]
+	fn accepted_child_at_or_below_installed_cut_refuses_before_manifest() {
+		assert!(accepted_reservations_above_cut([101, 102].into_iter(), 100));
+		assert!(!accepted_reservations_above_cut(
+			[100, 101].into_iter(),
+			100
+		));
+		assert!(!accepted_reservations_above_cut([99, 101].into_iter(), 100));
+	}
 }
 
 #[cfg(test)]

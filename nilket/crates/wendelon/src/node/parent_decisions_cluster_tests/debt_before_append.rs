@@ -181,6 +181,13 @@ async fn a_worker_begun_after_the_sweep_is_fenced_by_activation() {
 		index.base_meta().await.unwrap().active_gid >= 1
 	})
 	.await;
+	// The root flip publishes the cut before bounded reclaim finishes. Wait for
+	// the retirement page's debt; that page also removes the physical intent.
+	wait_for("the appended version has retirement debt", async || {
+		let debt = named(&index.debt_page(None, 1 << 20).await.unwrap(), &manifest);
+		debt.len() == manifest.len()
+	})
+	.await;
 	assert!(
 		index.parent_intent(rsv, 0).await.unwrap().is_none(),
 		"the intent retired"
@@ -281,6 +288,7 @@ async fn a_busy_stripe_skips_its_debt_while_unrelated_debt_progresses() {
 	pause.store(true, Release);
 	jump_floor(&cluster, now + 60_000).await;
 	until_active(&cluster, 1).await;
+	until_base_reclaimed(&index).await;
 	let debt_of = |rsv: u64| {
 		let index = index.clone();
 		async move {
@@ -450,6 +458,7 @@ async fn refused_version_across_activation_sweep_and_reopen(fail_publication: bo
 		async || index.base_meta().await.unwrap().active_gid >= 1,
 	)
 	.await;
+	until_base_reclaimed(&index).await;
 	let active_gid = index.base_meta().await.unwrap().active_gid;
 	let t = cluster
 		.node(leader)

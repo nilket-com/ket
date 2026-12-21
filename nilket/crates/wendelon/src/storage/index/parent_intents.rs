@@ -96,7 +96,7 @@ pub enum IntentRefusal {
 	/// The intent is not in a state that allows this transition.
 	WrongState,
 	/// DC-269: the parent was reserved at or before the installed certificate's
-	/// cut, which erased it: no intent may be begun for it.
+	/// cut, or a committed cut currently being installed. No intent may begin.
 	ErasedByInstalledCut,
 	/// DC-269: a generation is installed without its confirmed cut (an earlier
 	/// build installed it): no intent is begun until a certificate-aware step
@@ -131,6 +131,76 @@ pub(super) fn owner_key_for_base(tenant: TenantId, version: &OwnedVersion) -> [u
 /// ADR 0699 S5a: a stored intent, for the base activation.
 pub(super) fn decode_intent_for_base(bytes: &[u8]) -> std::io::Result<ParentIntent> {
 	decode_intent(bytes)
+}
+
+/// Decode at most one retirement page without retaining a whole child manifest.
+/// The byte cursor is committed with the page's owner and intent changes.
+pub(super) struct IntentPageForBase {
+	pub tenant: TenantId,
+	pub rsv: u64,
+	pub ordinal: u16,
+	pub versions: Vec<OwnedVersion>,
+	pub next_byte_offset: usize,
+	pub finished: bool,
+}
+
+pub(super) fn decode_intent_page_for_base(
+	bytes: &[u8],
+	offset: usize,
+	byte_offset: usize,
+	limit: usize,
+) -> std::io::Result<IntentPageForBase> {
+	fn take<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> std::io::Result<(T, &'a [u8])> {
+		postcard::take_from_bytes(bytes).map_err(|error| Error::new(ErrorKind::InvalidData, error))
+	}
+	let (tenant, rest) = take::<TenantId>(bytes)?;
+	let (rsv, rest) = take::<u64>(rest)?;
+	let (ordinal, rest) = take::<u16>(rest)?;
+	let (_, rest) = take::<[u8; 32]>(rest)?; // claim_digest
+	let (_, rest) = take::<u64>(rest)?; // range_start
+	let (_, rest) = take::<u64>(rest)?; // range_end
+	let (_, rest) = take::<[u8; 32]>(rest)?; // content
+	let (total, rest) = take::<usize>(rest)?; // postcard sequence length
+	let header_end = bytes.len() - rest.len();
+	if total > MAX_INTENT_ROWS || offset > total || limit == 0 {
+		return Err(Error::new(
+			ErrorKind::InvalidData,
+			"invalid retirement manifest cursor",
+		));
+	}
+	let start = if offset == 0 { header_end } else { byte_offset };
+	if start < header_end || start > bytes.len() {
+		return Err(Error::new(
+			ErrorKind::InvalidData,
+			"invalid retirement byte cursor",
+		));
+	}
+	let mut rest = &bytes[start..];
+	let count = (total - offset).min(limit);
+	let mut versions = Vec::with_capacity(count);
+	for _ in 0..count {
+		let (version, next) = take::<OwnedVersion>(rest)?;
+		versions.push(version);
+		rest = next;
+	}
+	let finished = offset + count == total;
+	if finished {
+		let (_, tail) = take::<ParentIntentState>(rest)?;
+		if !tail.is_empty() {
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"trailing retirement intent bytes",
+			));
+		}
+	}
+	Ok(IntentPageForBase {
+		tenant,
+		rsv,
+		ordinal,
+		versions,
+		next_byte_offset: bytes.len() - rest.len(),
+		finished,
+	})
 }
 
 fn owner_value(rsv: u64, ordinal: u16) -> [u8; 10] {
@@ -217,6 +287,43 @@ fn read_intent(
 		.map_err(redb_to_io)?
 		.map(|value| decode_intent(value.value()))
 		.transpose()
+}
+
+#[cfg(test)]
+impl PersistentLocalIndex {
+	pub(crate) async fn raw_parent_intent_for_test(
+		&self,
+		rsv: u64,
+		ordinal: u16,
+	) -> std::io::Result<Option<ParentIntent>> {
+		self.db
+			.run(move |db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				read_intent(&tx, rsv, ordinal)
+			})
+			.await
+	}
+
+	/// Remove only the local manifest so certification must request owner repair.
+	pub(crate) async fn drop_parent_intent_for_test(
+		&self,
+		rsv: u64,
+		ordinal: u16,
+	) -> std::io::Result<()> {
+		let _guard = self.write_lock.lock().await;
+		self.db
+			.run(move |db| {
+				let tx = db.begin_write().map_err(redb_to_io)?;
+				{
+					let mut intents = tx.open_table(PARENT_INTENTS_TABLE).map_err(redb_to_io)?;
+					intents
+						.remove(intent_key(rsv, ordinal).as_slice())
+						.map_err(redb_to_io)?;
+				}
+				tx.commit().map_err(redb_to_io)
+			})
+			.await
+	}
 }
 
 /// ADR 0164. Only a missing or incomplete intent is a repair candidate.
@@ -306,20 +413,30 @@ impl PersistentLocalIndex {
 			return Ok(Err(IntentRefusal::MalformedManifest));
 		}
 		let _guard = self.write_lock.lock().await;
+		let barrier = self.activation_cut_barrier.clone();
 		self.db
 			.run(move |db| {
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				let key = intent_key(intent.rsv, intent.ordinal);
+				// The write lock orders this check after the barrier was raised.
+				// It closes the stripe read without fencing pre-intent writers.
+				if barrier
+					.lock()
+					.unwrap()
+					.is_some_and(|(_, cut)| intent.rsv <= cut)
+				{
+					return Ok(Err(IntentRefusal::ErasedByInstalledCut));
+				}
 				// DC-269: checked in the transaction that would record the intent and
 				// its owners, under the write lock activation and publication take.
-				match super::certified_base::admission_cut_in(&tx)? {
-					CutState::Genesis => {}
-					CutState::Current(cut) if intent.rsv > cut.t => {}
+				let installed_cut = match super::certified_base::admission_cut_in(&tx)? {
+					CutState::Genesis => None,
+					CutState::Current(cut) if intent.rsv > cut.t => Some(cut.t),
 					CutState::Current(_) => return Ok(Err(IntentRefusal::ErasedByInstalledCut)),
 					CutState::Unconfirmed => {
 						return Ok(Err(IntentRefusal::InstalledCutUnconfirmed));
 					}
-				}
+				};
 				{
 					let mut meta = tx.open_table(META_TABLE).map_err(redb_to_io)?;
 					meta.insert(META_PARENT_INTENTS_INITIALIZED, &1u64)
@@ -342,10 +459,14 @@ impl PersistentLocalIndex {
 				for version in &intent.manifest {
 					let owner = owner_key(intent.tenant, version);
 					if let Some(current) = owners.get(owner.as_slice()).map_err(redb_to_io)? {
-						if current.value() != mine.as_slice() {
-							return Ok(Err(IntentRefusal::ForeignOwner));
+						let raw = current.value();
+						let rsv = u64::from_be_bytes(raw[..8].try_into().expect("owner value"));
+						if !installed_cut.is_some_and(|cut| rsv <= cut) {
+							if raw != mine.as_slice() {
+								return Ok(Err(IntentRefusal::ForeignOwner));
+							}
+							continue;
 						}
-						continue;
 					}
 					if record_copies(&records, intent.tenant, version)? > 0 {
 						return Ok(Err(IntentRefusal::ForeignVersion));
@@ -372,9 +493,10 @@ impl PersistentLocalIndex {
 	}
 
 	/// DC-272: which of `stripes` reservation stripes hold a recorded intent (in
-	/// any state) with `rsv <= t`. Reads intent keys only; the answer is one flag
-	/// per stripe, never the intents.
-	pub(crate) async fn intent_stripes_through(
+	/// any state) with `rsv <= t`, in the post-barrier read snapshot. Every intent
+	/// reclaim will decode is validated here, before the fence and the root flip;
+	/// producer stripes are not held during this potentially long read.
+	pub(crate) async fn validated_intent_stripes_through(
 		&self,
 		t: u64,
 		stripes: usize,
@@ -386,15 +508,53 @@ impl PersistentLocalIndex {
 					return Ok(wanted);
 				}
 				let tx = db.begin_read().map_err(redb_to_io)?;
+				let cut = super::certified_base::logical_cut_in(&tx)?;
+				if cut.is_some_and(|cut| t <= cut) {
+					return Ok(wanted);
+				}
 				let intents = match tx.open_table(PARENT_INTENTS_TABLE) {
 					Ok(table) => table,
 					Err(redb::TableError::TableDoesNotExist(_)) => return Ok(wanted),
 					Err(error) => return Err(redb_to_io(error)),
 				};
 				let high = intent_key(t, u16::MAX);
-				for row in intents.range(..=high.as_slice()).map_err(redb_to_io)? {
-					let (key, _) = row.map_err(redb_to_io)?;
-					let rsv = u64::from_be_bytes(key.value()[..8].try_into().expect("intent key"));
+				let lower = cut.map(|cut| intent_key(cut + 1, 0));
+				let rows = match &lower {
+					Some(lower) => intents
+						.range::<&[u8]>(lower.as_slice()..=high.as_slice())
+						.map_err(redb_to_io)?,
+					None => intents
+						.range::<&[u8]>(..=high.as_slice())
+						.map_err(redb_to_io)?,
+				};
+				for row in rows {
+					let (key, value) = row.map_err(redb_to_io)?;
+					let key: [u8; 10] = key.value().try_into().map_err(|_| {
+						Error::new(ErrorKind::InvalidData, "retirement intent key length")
+					})?;
+					let rsv = u64::from_be_bytes(key[..8].try_into().unwrap());
+					let ordinal = u16::from_be_bytes(key[8..].try_into().unwrap());
+					let mut offset = 0;
+					let mut byte_offset = 0;
+					loop {
+						let page = decode_intent_page_for_base(
+							value.value(),
+							offset,
+							byte_offset,
+							super::certified_base::RECLAIM_INTENT_VERSIONS,
+						)?;
+						if page.rsv != rsv || page.ordinal != ordinal {
+							return Err(Error::new(
+								ErrorKind::InvalidData,
+								"retirement intent key mismatch",
+							));
+						}
+						if page.finished {
+							break;
+						}
+						offset += page.versions.len();
+						byte_offset = page.next_byte_offset;
+					}
 					wanted[(rsv % stripes as u64) as usize] = true;
 				}
 				Ok(wanted)
@@ -417,6 +577,9 @@ impl PersistentLocalIndex {
 				let tx = db.begin_read().map_err(redb_to_io)?;
 				#[cfg(test)]
 				probe.read();
+				if super::certified_base::logical_cut_in(&tx)?.is_some_and(|cut| rsv <= cut) {
+					return Ok(ManifestProof::Missing);
+				}
 				let Some(intent) = read_intent(&tx, rsv, ordinal)? else {
 					return Ok(ManifestProof::Missing);
 				};
@@ -461,6 +624,9 @@ impl PersistentLocalIndex {
 				let tx = db.begin_read().map_err(redb_to_io)?;
 				#[cfg(test)]
 				probe.read();
+				if super::certified_base::logical_cut_in(&tx)?.is_some_and(|cut| rsv <= cut) {
+					return Ok(None);
+				}
 				read_intent(&tx, rsv, ordinal)
 			})
 			.await
@@ -478,6 +644,9 @@ impl PersistentLocalIndex {
 		self.db
 			.run(move |db| {
 				let tx = db.begin_write().map_err(redb_to_io)?;
+				if matches!(super::certified_base::admission_cut_in(&tx)?, CutState::Current(cut) if rsv <= cut.t) {
+					return Ok(Err(IntentRefusal::ErasedByInstalledCut));
+				}
 				let key = intent_key(rsv, ordinal);
 				{
 					let mut intents = match tx.open_table(PARENT_INTENTS_TABLE) {
@@ -532,13 +701,24 @@ impl PersistentLocalIndex {
 		self.db
 			.run(move |db| {
 				let tx = db.begin_read().map_err(redb_to_io)?;
+				let cut = super::certified_base::logical_cut_in(&tx)?;
 				let intents = match tx.open_table(PARENT_INTENTS_TABLE) {
 					Ok(table) => table,
 					Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
 					Err(error) => return Err(redb_to_io(error)),
 				};
 				let mut found = Vec::new();
-				for row in intents.iter().map_err(redb_to_io)? {
+				if cut == Some(u64::MAX) {
+					return Ok(found);
+				}
+				let lower = cut.map(|cut| intent_key(cut + 1, 0));
+				let rows = match &lower {
+					Some(lower) => intents
+						.range::<&[u8]>(lower.as_slice()..)
+						.map_err(redb_to_io)?,
+					None => intents.iter().map_err(redb_to_io)?,
+				};
+				for row in rows {
 					let (_, value) = row.map_err(redb_to_io)?;
 					let intent = decode_intent(value.value())?;
 					if states.contains(&intent.state) {
@@ -590,6 +770,7 @@ impl PersistentLocalIndex {
 				let tx = db.begin_read().map_err(redb_to_io)?;
 				#[cfg(test)]
 				probe.read();
+				let cut = super::certified_base::logical_cut_in(&tx)?;
 				let owners = match tx.open_table(PARENT_ROW_OWNERS_TABLE) {
 					Ok(table) => table,
 					Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -604,7 +785,8 @@ impl PersistentLocalIndex {
 							u64::from_be_bytes(bytes[..8].try_into().expect("owner value")),
 							u16::from_be_bytes(bytes[8..10].try_into().expect("owner value")),
 						)
-					}))
+					})
+					.filter(|(rsv, _)| cut.is_none_or(|cut| *rsv > cut)))
 			})
 			.await
 	}

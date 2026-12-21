@@ -421,3 +421,234 @@ async fn a_control_timeout_names_the_control_task_and_joins_its_owner() {
 			.unwrap();
 	}
 }
+
+/// DC-340 (Wendelon ADR 0168 D5): the paged reclaim of a parked base keeps going on the data
+/// owner's own requeue, not on the 500 ms ticker. Test-only small limits (two rows a page, one
+/// page a burst) make several reclaim passes from six base rows; the real page and burst
+/// constants are proved by the data-server burst control. Every reclaiming pass after the first
+/// is started by the owner's requeue or by this test's one request, never by a tick, so the
+/// owner selects a pending requeue before a ready tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_pending_base_reclaim_requeues_its_next_pass_without_a_tick() {
+	use crate::node::test_time::PassTrigger;
+	use crate::storage::index::certified_base::BaseReclaimLimits;
+	const ROWS: i64 = 6;
+	const NOT_A_TICK: [PassTrigger; 2] = [PassTrigger::Requeue, PassTrigger::TestRequest];
+	let limits = BaseReclaimLimits {
+		rows_per_page: 2,
+		pages_per_burst: 1,
+	};
+	let time = crate::node::test_time::TestTime::new();
+	let (mut cluster, leader, descriptor) = {
+		let time = time.clone();
+		ready_with(Cluster::start_with(move |_, cfg| {
+			cfg.test_time = Some(time.clone());
+			None
+		}))
+		.await
+	};
+	for node in NODES {
+		cluster
+			.node(node)
+			.slab
+			.persistent_index()
+			.unwrap()
+			.set_base_reclaim_limits_for_test(limits);
+	}
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	for key in 1..=ROWS {
+		assert_committed(
+			&write_through(
+				&cluster,
+				leader,
+				write_meta(&descriptor, 1, uuid_v7()),
+				named_rows(&descriptor, &[(key, "a")]),
+			)
+			.await,
+			"a row",
+		);
+	}
+	let floor = now + 60_000;
+	jump_floor(&cluster, floor).await;
+	until_active(&cluster, 1).await;
+	let id = NODES[2];
+	let index = cluster.node(id).slab.persistent_index().unwrap();
+	assert_eq!(
+		index.base_entries(false).await.unwrap().len(),
+		ROWS as usize,
+		"generation 1's base at node {id}"
+	);
+	let first_drain_deadline = tokio::time::Instant::now() + BOUND;
+	while index.base_reclaim_progress_for_test().await.pending_pages != 0 {
+		assert!(
+			tokio::time::Instant::now() < first_drain_deadline,
+			"generation 1's parked base drains before the generation 2 trace"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+	}
+	let settle = time.wakes(id).data.request();
+	time.wakes(id)
+		.data
+		.completed(settle, tokio::time::Instant::now() + BOUND)
+		.await
+		.unwrap();
+	let leader = cluster.leader().await;
+	assert_committed(
+		&write_through(
+			&cluster,
+			leader,
+			write_meta(&descriptor, 1, uuid_v7_at(floor + 1)),
+			named_rows(&descriptor, &[(1, "b")]),
+		)
+		.await,
+		"an update over the base",
+	);
+	let wake = time.wakes(id);
+	let passes = wake.data.watch_reclaim();
+	passes.lock().unwrap().clear();
+	jump_floor(&cluster, floor + 120_000).await;
+	until_active(&cluster, 2).await;
+	// A pass begun after this node's flip has run to its end.
+	let ticket = wake.data.request();
+	wake.data
+		.completed(ticket, tokio::time::Instant::now() + BOUND)
+		.await
+		.unwrap();
+	let progress = index.base_reclaim_progress_for_test().await;
+	assert_eq!(
+		progress.limits,
+		Some(limits),
+		"the small limits reached node {id}'s index"
+	);
+	let seen = passes.lock().unwrap().clone();
+	assert!(
+		seen.iter().any(|pass| pass.begun >= ticket),
+		"the requested pass is recorded: {seen:?}"
+	);
+	let reclaimed: u64 = seen.iter().map(|pass| pass.pages()).sum();
+	assert!(
+		reclaimed + progress.pending_pages > 0,
+		"DC340_REQUEUE_PENDING_PREMISE: generation 2 leaves generation 1's base parked for paged \
+		 reclaim at node {id}: {progress:?}, passes {seen:?}"
+	);
+	let pages = (ROWS as usize).div_ceil(limits.rows_per_page) as u64;
+	let bursts = pages.div_ceil(limits.pages_per_burst as u64) as usize;
+	let deadline = tokio::time::Instant::now() + BOUND;
+	let seen = loop {
+		let drained = index.base_reclaim_progress_for_test().await.pending_pages == 0;
+		let seen = passes.lock().unwrap().clone();
+		if drained && seen.iter().map(|pass| pass.pages()).sum::<u64>() >= pages {
+			break seen;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"DC340_REQUEUE_DRAIN: the parked base drains at node {id}: {seen:?}"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+	};
+	let reclaiming: Vec<_> = seen.iter().filter(|pass| pass.pages() > 0).collect();
+	assert!(
+		reclaiming.len() >= bursts,
+		"one burst a pass: {reclaiming:?}"
+	);
+	for pass in &reclaiming {
+		assert!(
+			pass.pages() <= limits.pages_per_burst as u64,
+			"a burst stays within its page limit: {pass:?}"
+		);
+	}
+	for pair in reclaiming.windows(2) {
+		assert!(
+			pair[1].after.pending_pages < pair[0].after.pending_pages,
+			"pending work only shrinks: {reclaiming:?}"
+		);
+	}
+	for pass in &reclaiming[1..] {
+		assert!(
+			NOT_A_TICK.contains(&pass.trigger),
+			"DC340_REQUEUE_NOT_TICK: a later burst waited for the ticker: {pass:?} in {reclaiming:?}"
+		);
+	}
+	assert!(
+		reclaiming[1..]
+			.iter()
+			.any(|pass| pass.trigger == PassTrigger::Requeue),
+		"the owner requeued itself: {reclaiming:?}"
+	);
+	// A close requested while a page is held must stop the requeue loop after
+	// this pass, leaving its remaining pages durable for the next open.
+	let (reached, arrived) = std::sync::mpsc::channel();
+	let (release, resume) = std::sync::mpsc::channel();
+	*index.reclaim_page_hold.lock().unwrap() =
+		Some(crate::storage::index::certified_base::BasePagePause {
+			reached,
+			release: resume,
+		});
+	let leader = cluster.leader().await;
+	assert_committed(
+		&write_through(
+			&cluster,
+			leader,
+			write_meta(&descriptor, 1, uuid_v7_at(floor + 120_001)),
+			named_rows(&descriptor, &[(1, "c")]),
+		)
+		.await,
+		"another update over the base",
+	);
+	passes.lock().unwrap().clear();
+	jump_floor(&cluster, floor + 240_000).await;
+	until_active(&cluster, 3).await;
+	tokio::task::spawn_blocking(move || arrived.recv_timeout(BOUND))
+		.await
+		.unwrap()
+		.expect("the third generation's reclaim page is held");
+	let still_pending = index.base_reclaim_progress_for_test().await.pending_pages;
+	assert!(
+		still_pending >= 2,
+		"stop premise: two or more pending pages: {still_pending}"
+	);
+	drop(index);
+	let mut closing = Box::pin(cluster.close_with_result(id));
+	tokio::select! {
+		result = &mut closing => panic!("close finished before the held page was released: {result:?}"),
+		_ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
+	}
+	let _ = release.send(());
+	let (result, clean) = tokio::time::timeout(BOUND, closing)
+		.await
+		.expect("DC340_REQUEUE_STOP: close waited for more than one pass");
+	result.unwrap();
+	assert!(
+		clean,
+		"close records a clean shutdown with durable pending reclaim"
+	);
+	let after_stop = passes.lock().unwrap().clone();
+	let reclaiming_after_stop: Vec<_> = after_stop.iter().filter(|pass| pass.pages() > 0).collect();
+	assert_eq!(
+		reclaiming_after_stop.len(),
+		1,
+		"DC340_REQUEUE_STOP: one reclaiming pass: {after_stop:?}"
+	);
+	assert!(
+		reclaiming_after_stop[0].after.pending_pages >= 1,
+		"DC340_REQUEUE_STOP: pending reclaim stays durable at close: {reclaiming_after_stop:?}"
+	);
+	assert!(
+		!after_stop
+			.iter()
+			.any(|pass| pass.begun > reclaiming_after_stop[0].begun),
+		"DC340_REQUEUE_STOP: requeue ignored stop: {after_stop:?}"
+	);
+	for node in cluster.nodes {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
+	}
+}
+
+#[path = "maintenance_step/pending_successor.rs"]
+mod pending_successor;
