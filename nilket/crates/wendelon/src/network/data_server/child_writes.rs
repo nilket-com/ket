@@ -2401,6 +2401,9 @@ pub(crate) enum PauseStage {
 	/// ADR 0707: in a certification step, after its candidate is durably
 	/// staged and its report signed, before the report is proposed.
 	CertificationBeforeReport,
+	/// ADR 0162: a replacement can still supersede a report after the final
+	/// local target check, before the signed command reaches the proposer.
+	CertificationAfterReportCheck,
 	/// DC-296: in a certification step whose same-gid candidate this process already built
 	/// (neither built nor staged again), before its staged readback.
 	CertificationReusedReadback,

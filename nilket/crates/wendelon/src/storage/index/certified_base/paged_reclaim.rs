@@ -181,7 +181,7 @@ impl PersistentLocalIndex {
 	}
 
 	async fn reclaim_parked_page(&self, rows_per_page: usize) -> std::io::Result<bool> {
-		let slot = self.lock_staged_slot().await;
+		let slot = self.lock_stage_mutation().await;
 		#[cfg(test)]
 		let budget = self.write_tx_budget.clone();
 		#[cfg(test)]
@@ -367,7 +367,7 @@ impl PersistentLocalIndex {
 		let Ok(_proofs_captured) = self.intent_proof_lease.clone().try_write_owned() else {
 			return Ok(ReclaimPage::BlockedOnProofs);
 		};
-		let slot = self.lock_staged_slot().await;
+		let slot = self.lock_stage_mutation().await;
 		let intent_page = self
 			.db
 			.run(|db| {
@@ -594,7 +594,7 @@ impl PersistentLocalIndex {
 	}
 
 	async fn reclaim_aged_page(&self) -> std::io::Result<bool> {
-		let slot = self.lock_staged_slot().await;
+		let slot = self.lock_stage_mutation().await;
 		let _write = self.write_lock.lock().await;
 		#[cfg(test)]
 		let budget = self.write_tx_budget.clone();
@@ -682,7 +682,7 @@ impl PersistentLocalIndex {
 	}
 
 	async fn finish_reclaim(&self) -> std::io::Result<bool> {
-		let slot = self.lock_staged_slot().await;
+		let slot = self.lock_stage_mutation().await;
 		let _write = self.write_lock.lock().await;
 		#[cfg(test)]
 		let budget = self.write_tx_budget.clone();

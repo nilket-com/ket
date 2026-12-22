@@ -3807,7 +3807,8 @@ async fn split_tasks_replacement_supersedes_a_staged_report_during_build() {
 	until_active(&cluster, 1).await;
 	write_at(&cluster, &descriptor, now + 60_001, &[(3, "c")]).await;
 	let server = cluster.node(leader).data_server.clone();
-	let (held, release) = server.pause_coordinator_for_test(PauseStage::CertificationBeforeReport);
+	let (held, release) =
+		server.pause_coordinator_for_test(PauseStage::CertificationAfterReportCheck);
 	jump_floor(&cluster, now + 75_000).await;
 	tokio::time::timeout(BOUND, held.notified())
 		.await
@@ -3871,6 +3872,121 @@ async fn split_tasks_replacement_supersedes_a_staged_report_during_build() {
 	release_next.notify_one();
 	let cert = until_certified_past(&cluster, 1, &control).await;
 	assert_eq!(cert.gid, staged.gid + 1);
+	until_replacement_active(&control.recovery_storage().await.unwrap(), &cert).await;
+	drop(server);
+	control.shutdown().await.unwrap();
+	for node in cluster.nodes.drain(..) {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
+	}
+}
+
+/// DC-345. Supersede the same report on the other side of the local check.
+/// No old command from the paused leader may be handed off, even if Raft
+/// would refuse it. Other members may already have reported the old target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn dc345_superseded_report_is_skipped_before_submission() {
+	use crate::network::data_server::child_writes::PauseStage;
+	let (cluster, leader, descriptor) = ready().await;
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	write_at(&cluster, &descriptor, now, &[(1, "a"), (2, "b")]).await;
+	jump_floor(&cluster, now + 60_000).await;
+	until_active(&cluster, 1).await;
+	write_at(&cluster, &descriptor, now + 60_001, &[(3, "c")]).await;
+	let server = cluster.node(leader).data_server.clone();
+	let (held, release) = server.pause_coordinator_for_test(PauseStage::CertificationBeforeReport);
+	jump_floor(&cluster, now + 75_000).await;
+	tokio::time::timeout(BOUND, held.notified())
+		.await
+		.expect("signed before replacement");
+	let staged = cluster
+		.node(leader)
+		.slab
+		.persistent_index()
+		.unwrap()
+		.base_meta()
+		.await
+		.unwrap()
+		.staged
+		.unwrap();
+	assert_eq!(staged.gid, 2);
+	assert_eq!(cluster.leader().await, leader);
+	let (
+		Replaced {
+			mut cluster, lost, ..
+		},
+		control,
+		_,
+	) = replace_after_writes(cluster, leader, descriptor, now, false, false).await;
+	assert_ne!(lost, leader);
+	// The recheck reads the paused member, which may lag a new leader.
+	let deadline = tokio::time::Instant::now() + BOUND;
+	loop {
+		let local = cluster
+			.node(leader)
+			.state_machine
+			.read_state(move |state| {
+				let pending = state.decisions.as_ref()?.generations().pending.as_ref()?;
+				Some((pending.target.gid, pending.reports.contains_key(&leader)))
+			})
+			.await;
+		if let Some((gid, reported)) = local
+			&& gid > staged.gid
+		{
+			assert_eq!(gid, staged.gid + 1);
+			assert!(!reported);
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"DC345_LOCAL_SUCCESSOR"
+		);
+		tokio::time::sleep(TICK).await;
+	}
+	let (next, release_next) = server.pause_coordinator_for_test(PauseStage::CertificationStep);
+	release.notify_one();
+	tokio::time::timeout(BOUND, next.notified())
+		.await
+		.expect("the held step finished and certification resumed");
+	let submitted = server
+		.decision_peer_for_test()
+		.dc341_reports
+		.lock()
+		.unwrap()
+		.clone();
+	let (entries, ()) = committed_with(&cluster, leader, |_| ()).await;
+	let proposed = submitted.iter().any(|r| {
+		r.body.reporter.node == leader
+			&& r.body.gid == staged.gid
+			&& r.body.target_digest == staged.target_digest
+	});
+	let recorded = entries.iter().filter_map(decision_of).any(|command| {
+		matches!(command, DecisionCommand::Report { report }
+			if report.body.reporter.node == leader && report.body.gid == staged.gid
+			&& report.body.target_digest == staged.target_digest)
+	});
+	assert!(!proposed && !recorded, "DC345_SUPERSEDED_REPORT_SUBMITTED");
+	release_next.notify_one();
+	let cert = until_certified_past(&cluster, 1, &control).await;
+	assert_eq!(cert.gid, staged.gid + 1);
+	assert!(
+		server
+			.decision_peer_for_test()
+			.dc341_reports
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|r| r.body.reporter.node == leader
+				&& r.body.gid == cert.gid
+				&& r.body.target_digest == cert.target_digest
+				&& !r.signature.is_empty()),
+		"DC345_SUCCESSOR_REPORT_MISSING"
+	);
 	until_replacement_active(&control.recovery_storage().await.unwrap(), &cert).await;
 	drop(server);
 	control.shutdown().await.unwrap();

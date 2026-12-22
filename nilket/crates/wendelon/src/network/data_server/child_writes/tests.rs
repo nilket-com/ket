@@ -3591,3 +3591,182 @@ mod verification_order;
 
 #[path = "verifier_runs/tests.rs"]
 mod verifier_runs;
+
+/// Use the same cut-bound stage call as the production report path.
+async fn dc345_stage_at(
+	index: &crate::storage::index::PersistentLocalIndex,
+	staged: crate::storage::index::certified_base::StagedCandidate,
+	rows: Vec<crate::storage::index::certified_base::BaseEntry>,
+	aged: Vec<crate::storage::index::certified_base::BaseEntry>,
+	cut: u64,
+) {
+	index
+		.stage_base_with_stop(staged, rows, aged, Some(cut), None)
+		.await
+		.unwrap()
+		.unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Dc345Path {
+	Published,
+	Reopened,
+	DamagedRow,
+	DamagedAged,
+}
+
+/// Drive the real certification installer with a committed certificate. One
+/// closed intent at either size. Stage and activation have independent meters.
+async fn dc345_install(n: usize, path: Dc345Path) -> [usize; 4] {
+	use crate::consensus::decisions::generations::Certificate;
+	use crate::storage::index::certified_base::{
+		BaseEntry, StagedCandidate, aged_evidence, chunk_sums,
+	};
+	use std::sync::atomic::Ordering::SeqCst;
+	let (dir, slab, crypto) = manager_with_crypto().await;
+	let index = slab.persistent_index().unwrap();
+	let table = descriptor(pk(), 1).table_object_id;
+	let make = |i: usize| {
+		let mut id = [0; 32];
+		id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+		BaseEntry {
+			tenant: TENANT,
+			table,
+			key_identity: id,
+			hlc: HLC,
+			row_digest: id,
+			tombstone: false,
+			position: 0,
+		}
+	};
+	let rows: Vec<_> = (0..n).map(make).collect();
+	let aged: Vec<_> = (n..2 * n).map(make).collect();
+	let candidate = StagedCandidate {
+		gid: 1,
+		target_digest: [7; 32],
+		predecessor_gid: 0,
+		chunks: chunk_sums(&rows),
+		oldest_visible: None,
+		aged: Some(aged_evidence(&aged)),
+	};
+	let cut = 1;
+	dc345_stage_at(&index, candidate.clone(), rows, aged, cut).await;
+	let visits = |c: &[std::sync::atomic::AtomicUsize; 4]| {
+		std::array::from_fn::<_, 4, _>(|i| c[i].load(SeqCst))
+	};
+	assert_eq!(
+		visits(&index.dc345_visits),
+		[n, n, 0, 0],
+		"DC345_PROVISIONAL_COUNTS"
+	);
+	let staged = index.base_meta().await.unwrap();
+	assert_eq!(staged.staged.as_ref(), Some(&candidate));
+	drop(index);
+	let slab = if path == Dc345Path::Reopened {
+		reopen(&dir, slab, crypto).await
+	} else {
+		slab
+	};
+	let index = slab.persistent_index().unwrap();
+	let intent = dc340_intent(cut, 1);
+	assert_eq!(intent.manifest.len(), 1);
+	let version = intent.manifest[0];
+	index
+		.begin_parent_intent(intent.clone())
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(
+		index.version_owner(TENANT, version).await.unwrap(),
+		Some((cut, 0))
+	);
+	let before = index.installed_cut().await.unwrap();
+	let debt = index.debt_page(None, 100).await.unwrap();
+	match path {
+		Dc345Path::DamagedRow => index.drop_staged_row_for_test().await.unwrap(),
+		Dc345Path::DamagedAged => index.tamper_aged_staged_for_test().await.unwrap(),
+		_ => {}
+	}
+	assert_eq!(index.base_meta().await.unwrap(), staged);
+	let mut state = fixture::base(3);
+	state
+		.decisions
+		.as_mut()
+		.unwrap()
+		.set_current_generation_for_test(Certificate {
+			gid: 1,
+			target_digest: candidate.target_digest,
+			t: cut,
+			predecessor_gid: 0,
+			chunks: candidate.chunks.clone(),
+			committed_at: 2,
+			retention: Default::default(),
+			oldest_visible: None,
+		});
+	let machine = machine(&state).await;
+	let progress = super::super::certification::CertificationProgress::default();
+	if path != Dc345Path::Reopened {
+		progress.built_gid.store(1, SeqCst);
+		progress.validated.store(true, SeqCst);
+	}
+	let locks = ParentLocks::new();
+	super::super::certification::StoreCertification {
+		slab: &slab,
+		state_machine: &machine,
+		progress: &progress,
+		build: None,
+		locks: &locks,
+		hold_activation: false,
+	}
+	.activate_committed()
+	.await
+	.unwrap();
+	let counts = visits(&index.dc345_visits);
+	let meta = index.base_meta().await.unwrap();
+	eprintln!(
+		"DC345_SCAN {path:?} n={n} visits={counts:?} active={}",
+		meta.active_gid
+	);
+	if matches!(path, Dc345Path::DamagedRow | Dc345Path::DamagedAged) {
+		assert!(progress.behind.load(SeqCst), "DC345_DAMAGE_NOT_REFUSED");
+		assert_eq!(meta, staged);
+		assert_eq!(
+			index.version_owner(TENANT, version).await.unwrap(),
+			Some((cut, 0))
+		);
+		assert_eq!(index.parent_intent(cut, 0).await.unwrap(), Some(intent));
+		assert_eq!(index.installed_cut().await.unwrap(), before);
+		assert_eq!(index.debt_page(None, 100).await.unwrap(), debt);
+		assert!(!index.pending_base_work().await.unwrap());
+		assert!(index.base_entries(false).await.unwrap().is_empty());
+	} else {
+		assert!(!progress.behind.load(SeqCst));
+		assert_eq!(meta.active_gid, 1);
+		assert_eq!(index.version_owner(TENANT, version).await.unwrap(), None);
+		assert!(index.parent_intent(cut, 0).await.unwrap().is_none());
+		assert_eq!(meta.active_chunks, candidate.chunks);
+		assert_eq!(
+			chunk_sums(&index.base_entries(false).await.unwrap()),
+			candidate.chunks
+		);
+	}
+	counts
+}
+
+#[tokio::test]
+async fn dc345_reopen_and_damage_require_full_verification() {
+	assert_eq!(dc345_install(8, Dc345Path::Reopened).await, [0, 0, 8, 8]);
+	assert_eq!(dc345_install(8, Dc345Path::DamagedRow).await, [8, 8, 7, 0]);
+	assert_eq!(dc345_install(8, Dc345Path::DamagedAged).await, [8, 8, 8, 8]);
+}
+
+#[tokio::test]
+async fn dc345_a_verified_publication_needs_no_activation_scan() {
+	let small = dc345_install(1_000, Dc345Path::Published).await;
+	let large = dc345_install(50_000, Dc345Path::Published).await;
+	assert_eq!(
+		[small, large],
+		[[1_000, 1_000, 0, 0], [50_000, 50_000, 0, 0]],
+		"DC345_NO_POST_COMMIT_SCAN"
+	);
+}

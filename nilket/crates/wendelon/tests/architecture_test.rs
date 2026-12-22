@@ -14057,7 +14057,7 @@ fn adr0168_staged_table_writes_require_the_slot_token() {
 		fs::read_to_string(root.join("network/data_server/certification.rs")).unwrap();
 	let activation = source_region(
 		&certification,
-		"let result = match index.preverify_activation(&activation).await? {",
+		".preverify_committed(&activation, cert.oldest_visible, validated)",
 		"match result {",
 	);
 	let mut prior = 0;
@@ -14094,6 +14094,7 @@ fn adr0168_staged_table_writes_require_the_slot_token() {
 	visit(&root, &mut files);
 	for path in files {
 		if path == root.join("storage/index/certified_base.rs") {
+			// ADR 0169 inventories this module including its raw damage fixtures.
 			continue;
 		}
 		let source = fs::read_to_string(&path).unwrap();
@@ -14150,4 +14151,199 @@ fn adr0168_staged_table_writes_require_the_slot_token() {
 			}
 		}
 	}
+}
+
+/// ADR 0169. Include test writers in the inventory. A damage helper can change
+/// either root without changing the revision or staged metadata.
+#[test]
+fn adr0169_stage_proof_writers_revoke_under_exclusion() {
+	fn compact(src: &str) -> String {
+		src.parse::<proc_macro2::TokenStream>()
+			.unwrap()
+			.to_string()
+			.chars()
+			.filter(|c| !c.is_whitespace())
+			.collect()
+	}
+	fn ordered(src: &str, name: &str, required: &[&str]) {
+		let start = src.split_once(&format!("fn {name}(")).unwrap().1;
+		let body = compact(&format!(
+			"fn {name}({} }}",
+			start.split_once("\n\t}").unwrap().0
+		));
+		let mut rest = body.as_str();
+		for &token in required {
+			rest = rest
+				.split_once(token)
+				.unwrap_or_else(|| panic!("DC345_WRITER_GUARD {name} missing {token}"))
+				.1;
+		}
+	}
+	let index = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/storage/index");
+	let core = fs::read_to_string(index.join("certified_base.rs")).unwrap();
+	let parts = index.join("certified_base");
+	let stage = fs::read_to_string(parts.join("paged_stage.rs")).unwrap();
+	let install = fs::read_to_string(parts.join("paged_install.rs")).unwrap();
+	let reclaim = fs::read_to_string(parts.join("paged_reclaim.rs")).unwrap();
+	let all = compact(&core);
+	// Both raw typed opens and aliases (including wrong-type fixtures) are
+	// inventoried, even in the module excluded by the cross-tree 0168 guard.
+	for (token, count) in [
+		("BASE_STAGED_TABLE", 10),
+		("BASE_AGED_STAGED_TABLE", 8),
+		("STAGE_PROVISIONAL_TABLE", 5),
+		("STAGE_PROGRESS_TABLE", 4),
+		(".open_table(definition)", 8),
+		(".delete_table(", 3),
+		(".rename_table(", 1),
+		(".insert(BASE_META_KEY,", 3),
+		(".open_table(other)", 2),
+		(".open_table(BASE_ACTIVE_TABLE)", 7),
+		(".begin_write()", 23),
+	] {
+		assert_eq!(
+			all.matches(token).count(),
+			count,
+			"DC345_WRITER_INVENTORY {token}"
+		);
+	}
+	for token in [
+		"_slot.revoke();tx.open_table(definition)",
+		"_slot.revoke();tx.rename_table(from,to)",
+		"_slot.revoke();tx.delete_table(definition)",
+	] {
+		assert!(all.contains(token), "DC345_WRITER_GUARD {token}");
+	}
+	ordered(
+		&core,
+		"staged_mutation_guard_for_test",
+		&["try_lock_owned()", "guard.revoke();", "guard"],
+	);
+	ordered(
+		&core,
+		"lock_stage_mutation",
+		&["lock_staged_slot().await", "slot.revoke();", "slot"],
+	);
+	for name in [
+		"drop_staged_row_for_test",
+		"damage_staged_row_for_test",
+		"tamper_aged_staged_for_test",
+		"tamper_base_entry_for_test",
+		"set_staged_oldest_for_test",
+		"dc345_exhausted_revision_never_carries_a_proof",
+		"an_activation_refuses_a_table_of_another_type_and_leaves_it",
+	] {
+		ordered(
+			&core,
+			name,
+			&[
+				"staged_mutation_guard_for_test().await",
+				".run(move|db|",
+				"let_slot=slot;",
+				"db.begin_write()",
+				"tx.commit()",
+			],
+		);
+	}
+	for name in [
+		"stage_recovered_page",
+		"correct_recovered_positions",
+		"discard_recovered_staging",
+		"publish_recovered",
+		"set_active_chunks_for_test",
+		"set_installed_cut_for_test",
+	] {
+		ordered(
+			&core,
+			name,
+			&[
+				"lock_stage_mutation().await",
+				"write_lock.lock()",
+				"let_slot=slot;",
+				"db.begin_write()",
+				"tx.commit()",
+			],
+		);
+	}
+	ordered(
+		&core,
+		"confirm_installed_cut",
+		&[
+			"lock_staged_slot().await",
+			"let_slot=slot;",
+			"_slot.revoke()",
+			"settle_cut(",
+		],
+	);
+	for name in [
+		"reclaim_parked_page",
+		"reclaim_intent_page",
+		"reclaim_aged_page",
+		"finish_reclaim",
+	] {
+		ordered(
+			&reclaim,
+			name,
+			&[
+				"lock_stage_mutation().await",
+				"let_slot=slot;",
+				"db.begin_write()",
+				"guarded_stage_table(",
+			],
+		);
+	}
+	ordered(
+		&stage,
+		"stage_candidate_pages",
+		&[
+			"lock_staged_slot().await",
+			"slot.revoke()",
+			".clear_stage_table(",
+			"db.begin_read()",
+			"chunks.finish()==verified.chunks&&aged_ok",
+			"let_slot=slot;",
+			"STAGE_PROVISIONAL_TABLE,BASE_STAGED_TABLE",
+			"AGED_PROVISIONAL_TABLE,BASE_AGED_STAGED_TABLE",
+			"tx.commit().map_err(redb_to_io)?;",
+			"revision!=u64::MAX",
+			"=Some(PublishedStage{",
+		],
+	);
+	ordered(
+		&stage,
+		"clear_stage_table",
+		&[
+			"let_slot=slot_for_clear;",
+			"db.begin_write()",
+			"guarded_stage_table(",
+			"guarded_stage_delete(",
+		],
+	);
+	ordered(
+		&install,
+		"verify_stage",
+		&[
+			"lock_staged_slot().await",
+			"guard.take_proof()",
+			"db.begin_read()",
+			"BASE_STAGED_TABLE",
+			"BASE_AGED_STAGED_TABLE",
+			"proof.covers(",
+		],
+	);
+	ordered(
+		&install,
+		"activate_verified",
+		&[
+			"verified.guard.belongs_to(self)",
+			"let_slot=verified.guard;",
+			"db.begin_write()",
+			"revision!=verified.revision",
+			"meta!=verified.meta",
+			"guarded_stage_table(",
+			"guarded_stage_table(",
+			"guarded_stage_rename(",
+			"tx.commit()",
+		],
+	);
 }

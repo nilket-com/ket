@@ -214,6 +214,16 @@ async fn query(
 	deadline_ms: u64,
 	attempts: Attempts,
 ) -> std::io::Result<Vec<(i64, String)>> {
+	query_attempts(client, descriptor, deadline_ms, attempts, None).await
+}
+
+async fn query_attempts(
+	client: &WendelonClient,
+	descriptor: &TableSchemaDescriptor,
+	deadline_ms: u64,
+	attempts: Attempts,
+	single_member: Option<u32>,
+) -> std::io::Result<Vec<(i64, String)>> {
 	let mut meta: crate::schema::TableQueryRequestMeta = bytemuck::Zeroable::zeroed();
 	meta.expected_epoch = client.epoch();
 	meta.tenant_id = TenantId::ZERO;
@@ -234,7 +244,14 @@ async fn query(
 				row_identity: crate::client::core::RowIdentityProjection::None,
 			},
 			move |attempt| {
-				attempts.lock().unwrap().push(attempt.request_id);
+				let mut sent = attempts.lock().unwrap();
+				if let Some(member) = single_member {
+					assert_eq!(attempt.target.id, member);
+					if !sent.is_empty() {
+						return Err(std::io::Error::other("DC345_SECOND_ATTEMPT_STOPPED"));
+					}
+				}
+				sent.push(attempt.request_id);
 				Ok(Box::new(()) as crate::client::core::TableQueryAttemptGuard)
 			},
 		)
@@ -299,7 +316,8 @@ async fn first_lag(
 				.skip(after)
 				.find_map(|event| match event {
 					ActivationWaitEvent::Lag { request_id, k, .. } => Some((request_id, k)),
-					ActivationWaitEvent::Admitted { .. } => None,
+					ActivationWaitEvent::Admitted { .. }
+					| ActivationWaitEvent::LocalExpiry { .. } => None,
 				}) {
 			return (request_id, k);
 		}
@@ -318,7 +336,7 @@ fn admitted_ids(
 		.iter()
 		.filter_map(|event| match event {
 			ActivationWaitEvent::Admitted { request_id, k } => Some((*request_id, *k)),
-			ActivationWaitEvent::Lag { .. } => None,
+			ActivationWaitEvent::Lag { .. } | ActivationWaitEvent::LocalExpiry { .. } => None,
 		})
 		.collect()
 }
@@ -649,4 +667,132 @@ fn only_an_active_generation_behind_the_committed_one_is_a_lag() {
 		generation_authority(1, 2),
 		Err(AuthorityRefusal::Refused(reason)) if reason.contains("stale observation")
 	));
+}
+
+/// Stop only an actual post-commit scan. A proof hit must bypass the row
+/// hook entirely. Reject a second client attempt before it can reach a server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn dc345_a_published_base_admits_the_first_read_without_a_rescan() {
+	use crate::network::data_server::reader::ActivationWaitEvent;
+	use crate::storage::index::certified_base::BasePagePause;
+	use std::sync::atomic::Ordering::SeqCst;
+	let Lagging {
+		cluster,
+		leader,
+		descriptor,
+		held,
+		other,
+		hold,
+		expected,
+	} = lagging_member().await;
+	assert_eq!(generations_at(&cluster, held).await, (1, 0));
+	let cert = cluster
+		.node(held)
+		.state_machine
+		.read_state(|state| {
+			state
+				.decisions
+				.as_ref()
+				.unwrap()
+				.generations()
+				.current
+				.clone()
+				.unwrap()
+		})
+		.await;
+	assert_eq!(cert.gid, 1);
+	assert_eq!(
+		read_rows(&client_through_only(&cluster, other, leader), &descriptor).await,
+		Ok(expected.clone())
+	);
+	let index = cluster.node(held).slab.persistent_index().unwrap();
+	let staged = index.base_meta().await.unwrap().staged.unwrap();
+	assert_eq!(staged.gid, cert.gid);
+	assert_eq!(staged.target_digest, cert.target_digest);
+	assert_eq!(staged.chunks, cert.chunks);
+	assert!(index.dc345_visits[0].load(SeqCst) > 0);
+	let (reached, arrived) = std::sync::mpsc::channel();
+	let (release, resume) = std::sync::mpsc::channel();
+	*index.base_verify_pause.lock().unwrap() = Some(BasePagePause {
+		reached,
+		release: resume,
+	});
+	hold.store(false, Release);
+	let paused = tokio::time::timeout(BOUND, async {
+		loop {
+			if arrived.try_recv().is_ok() {
+				break true;
+			}
+			if index.base_meta().await.unwrap().active_gid == 1 {
+				break false;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("DC345_NO_ACTIVATION");
+	let client = client_through_only(&cluster, held, leader);
+	let tried = attempts();
+	let first = events(&cluster, held).len();
+	let started = tokio::time::Instant::now();
+	let answer = tokio::time::timeout(
+		std::time::Duration::from_secs(15),
+		query_attempts(&client, &descriptor, 0, tried.clone(), Some(held)),
+	)
+	.await;
+	let elapsed = started.elapsed();
+	let observed = events(&cluster, held);
+	let seen = &observed[first..];
+	// Always unblock before checking the verdict. Dropping the sender on
+	// unwind also releases BasePagePause, including on a premise failure.
+	let _ = release.send(());
+	index.base_verify_pause.lock().unwrap().take();
+	let answer = answer.expect("DC345_ATTEMPT_HUNG");
+	let sent = tried.lock().unwrap().clone();
+	assert_eq!(sent.len(), 1);
+	let id = sent[0];
+	let admissions = admitted_ids(seen);
+	if paused {
+		let k = seen
+			.iter()
+			.find_map(|e| match e {
+				ActivationWaitEvent::Lag {
+					request_id,
+					k,
+					committed: 1,
+					active: 0,
+				} if *request_id == id => Some(*k),
+				_ => None,
+			})
+			.expect("DC345_NO_LAG");
+		assert!(k >= cert.committed_at);
+		assert!(seen.contains(&ActivationWaitEvent::LocalExpiry { request_id: id, k }));
+		assert!(elapsed >= std::time::Duration::from_secs(5));
+		assert!(admissions.is_empty());
+		assert_eq!(
+			answer.unwrap_err().to_string(),
+			"DC345_SECOND_ATTEMPT_STOPPED"
+		);
+		eprintln!(
+			"DC345_LAG member={held} committed=1 active=0 k={k} commit={} local_expiry=1 admitted=0",
+			cert.committed_at
+		);
+	} else {
+		assert_eq!(answer.unwrap(), expected);
+		assert_eq!(admissions.len(), 1);
+		assert_eq!(admissions[0].0, id);
+		assert!(admissions[0].1 >= cert.committed_at);
+		assert_eq!(index.dc345_visits[2].load(SeqCst), 0);
+		assert_eq!(index.dc345_visits[3].load(SeqCst), 0);
+	}
+	tokio::time::timeout(BOUND, async {
+		while generations_at(&cluster, held).await != (1, 1) {
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("DC345_RECOVERY_TIMEOUT");
+	assert_eq!(read_rows(&client, &descriptor).await, Ok(expected));
+	eprintln!("DC345_FRESH_ROWS_OK member={held}");
+	assert!(!paused, "DC345_FIRST_READ_BLOCKED_BY_POST_COMMIT_SCAN");
 }

@@ -874,12 +874,16 @@ pub(crate) struct PersistentLocalIndex {
 	result_proof_guard: std::sync::Arc<tokio::sync::RwLock<()>>,
 	/// Serializes mutations of the staged and aged slots from pre-read through
 	/// the committed root flip without blocking ordinary parent-intent writers.
-	staged_slot_guard: std::sync::Arc<Mutex<()>>,
+	staged_slot_guard: std::sync::Arc<Mutex<certified_base::StageSlot>>,
 	/// A committed certificate's cut while its staged root is being installed.
 	/// The write lock orders raising it against intent creation.
 	activation_cut_barrier: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
 	#[cfg(test)]
 	pub(crate) stage_page_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
+	#[cfg(test)]
+	stage_commit_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
+	#[cfg(test)]
+	fail_stage_publication: std::sync::atomic::AtomicBool,
 	#[cfg(test)]
 	pub(crate) stage_publish_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
 	#[cfg(test)]
@@ -888,6 +892,9 @@ pub(crate) struct PersistentLocalIndex {
 	pub(crate) base_install_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
 	#[cfg(test)]
 	pub(crate) base_install_max_tx_rows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+	#[cfg(test)]
+	// DC-345: provisional rows, provisional aged, activation rows and activation aged.
+	pub(crate) dc345_visits: std::sync::Arc<[std::sync::atomic::AtomicUsize; 4]>,
 	#[cfg(test)]
 	pub(crate) base_verify_peak_buffer_rows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 	#[cfg(test)]
@@ -1660,7 +1667,7 @@ impl PersistentLocalIndex {
 			reclaim_lock: Mutex::new(()),
 			intent_proof_lease: std::sync::Arc::new(tokio::sync::RwLock::new(())),
 			result_proof_guard: std::sync::Arc::new(tokio::sync::RwLock::new(())),
-			staged_slot_guard: std::sync::Arc::new(Mutex::new(())),
+			staged_slot_guard: Default::default(),
 			activation_cut_barrier: std::sync::Arc::new(std::sync::Mutex::new(None)),
 			live_ops: std::sync::Arc::new(dashmap::DashSet::new()),
 			open_nonce: rand::random::<u64>(),
@@ -1671,6 +1678,10 @@ impl PersistentLocalIndex {
 			#[cfg(test)]
 			stage_page_pause: Default::default(),
 			#[cfg(test)]
+			stage_commit_pause: Default::default(),
+			#[cfg(test)]
+			fail_stage_publication: Default::default(),
+			#[cfg(test)]
 			stage_publish_pause: Default::default(),
 			#[cfg(test)]
 			base_verify_pause: Default::default(),
@@ -1678,6 +1689,8 @@ impl PersistentLocalIndex {
 			base_install_pause: Default::default(),
 			#[cfg(test)]
 			base_install_max_tx_rows: Default::default(),
+			#[cfg(test)]
+			dc345_visits: Default::default(),
 			#[cfg(test)]
 			base_verify_peak_buffer_rows: Default::default(),
 			#[cfg(test)]

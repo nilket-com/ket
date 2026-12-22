@@ -34,7 +34,38 @@ mod paged_stage;
 /// Proof that staged and aged table mutations are excluded from a concurrent
 /// verification and root flip. Only this module can construct the token.
 struct StagedSlotGuard {
-	_guard: tokio::sync::OwnedMutexGuard<()>,
+	slot: tokio::sync::OwnedMutexGuard<StageSlot>,
+}
+
+/// Volatile and private to a single open. The async lock excludes other jobs.
+/// The inner lock permits a shared guard to update the proof in a blocking
+/// job without assuming the submitting future is still alive.
+#[derive(Default)]
+pub(super) struct StageSlot {
+	proof: std::sync::Mutex<Option<PublishedStage>>,
+}
+
+struct PublishedStage {
+	candidate: StagedCandidate,
+	t: u64,
+	revision: u64,
+}
+
+impl StagedSlotGuard {
+	fn take_proof(&self) -> Option<PublishedStage> {
+		self.slot.proof.lock().unwrap().take()
+	}
+
+	fn revoke(&self) {
+		drop(self.take_proof());
+	}
+
+	fn belongs_to(&self, index: &PersistentLocalIndex) -> bool {
+		std::sync::Arc::ptr_eq(
+			tokio::sync::OwnedMutexGuard::mutex(&self.slot),
+			&index.staged_slot_guard,
+		)
+	}
 }
 
 /// Raised after staged verification and before the closed intent-stripe read.
@@ -122,8 +153,14 @@ impl PersistentLocalIndex {
 
 	async fn lock_staged_slot(&self) -> std::sync::Arc<StagedSlotGuard> {
 		std::sync::Arc::new(StagedSlotGuard {
-			_guard: self.staged_slot_guard.clone().lock_owned().await,
+			slot: self.staged_slot_guard.clone().lock_owned().await,
 		})
+	}
+
+	async fn lock_stage_mutation(&self) -> std::sync::Arc<StagedSlotGuard> {
+		let slot = self.lock_staged_slot().await;
+		slot.revoke();
+		slot
 	}
 }
 
@@ -132,6 +169,7 @@ fn guarded_stage_table<'txn>(
 	_slot: &StagedSlotGuard,
 	definition: TableDefinition<'static, &'static [u8], &'static [u8]>,
 ) -> std::io::Result<redb::Table<'txn, &'static [u8], &'static [u8]>> {
+	_slot.revoke();
 	tx.open_table(definition).map_err(redb_to_io)
 }
 
@@ -148,6 +186,7 @@ fn guarded_stage_rename(
 	from: TableDefinition<'static, &'static [u8], &'static [u8]>,
 	to: TableDefinition<'static, &'static [u8], &'static [u8]>,
 ) -> std::io::Result<()> {
+	_slot.revoke();
 	tx.rename_table(from, to).map_err(redb_to_io)
 }
 
@@ -156,6 +195,7 @@ fn guarded_stage_delete(
 	_slot: &StagedSlotGuard,
 	definition: TableDefinition<'static, &'static [u8], &'static [u8]>,
 ) -> std::io::Result<bool> {
+	_slot.revoke();
 	tx.delete_table(definition).map_err(redb_to_io)
 }
 
@@ -186,6 +226,14 @@ pub(crate) mod staged_scan_faults {
 			.lock()
 			.expect("staged scan faults")
 			.push((database(db), scan, row));
+	}
+
+	pub(super) fn armed(db: &redb::Database) -> bool {
+		FAULTS
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|fault| fault.0 == database(db))
 	}
 
 	/// The row armed for `scan` on `db`, if any, consumed: taken once, before the scan.
@@ -695,7 +743,8 @@ pub fn chunk_sums<'a>(entries: impl IntoIterator<Item = &'a BaseEntry>) -> Vec<C
 	)
 }
 
-/// The staged candidate for one target.
+/// The staged candidate for one target. Its durable encoding excludes the
+/// cut, which only a live publication can bind to the inventory read-back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedCandidate {
 	pub gid: u64,
@@ -1085,15 +1134,14 @@ impl PersistentLocalIndex {
 			.await
 	}
 
-	/// Stages the complete candidate for one target, durably, in one
-	/// transaction, fenced against the active predecessor and later targets.
+	/// Direct, unbound callers cannot carry verification into activation.
 	pub(crate) async fn stage_base(
 		&self,
 		candidate: StagedCandidate,
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
 	) -> std::io::Result<Result<(), StageRefusal>> {
-		self.stage_base_with_stop(candidate, entries, aged, None)
+		self.stage_base_with_stop(candidate, entries, aged, None, None)
 			.await
 	}
 
@@ -1102,12 +1150,13 @@ impl PersistentLocalIndex {
 		candidate: StagedCandidate,
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
+		cut: Option<u64>,
 		stop: Option<&tokio::sync::watch::Receiver<bool>>,
 	) -> std::io::Result<Result<(), StageRefusal>> {
 		#[cfg(test)]
 		let (gid, target) = (candidate.gid, candidate.target_digest);
 		let outcome = self
-			.stage_candidate_pages(candidate, entries, aged, false, stop)
+			.stage_candidate_pages(candidate, entries, aged, false, cut, stop)
 			.await;
 		#[cfg(test)]
 		if let (Some(trace), Ok(result)) = (self.write_tx_budget.stage_attempts.get(), &outcome) {
@@ -1130,9 +1179,11 @@ impl PersistentLocalIndex {
 		certificate: StagedCandidate,
 		entries: Vec<BaseEntry>,
 	) -> std::io::Result<Result<(), InstallRefusal>> {
+		let slot = self.lock_stage_mutation().await;
 		let _guard = self.write_lock.lock().await;
 		self.db
 			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				let mut meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
 				let meta = read_meta(&meta_table)?;
@@ -1190,9 +1241,11 @@ impl PersistentLocalIndex {
 		certificate: StagedCandidate,
 		corrections: Vec<(BaseEntry, u64)>,
 	) -> std::io::Result<Result<(), InstallRefusal>> {
+		let slot = self.lock_stage_mutation().await;
 		let _guard = self.write_lock.lock().await;
 		self.db
 			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				let meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
 				let meta = read_meta(&meta_table)?;
@@ -1287,9 +1340,11 @@ impl PersistentLocalIndex {
 	pub(crate) async fn discard_recovered_staging(
 		&self,
 	) -> std::io::Result<Result<(), InstallRefusal>> {
+		let slot = self.lock_stage_mutation().await;
 		let _guard = self.write_lock.lock().await;
 		self.db
 			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				let mut meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
 				let meta = read_meta(&meta_table)?;
@@ -1327,9 +1382,11 @@ impl PersistentLocalIndex {
 		certificate: StagedCandidate,
 		t: u64,
 	) -> std::io::Result<Result<(), InstallRefusal>> {
+		let slot = self.lock_stage_mutation().await;
 		let _guard = self.write_lock.lock().await;
 		self.db
 			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				let mut meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
 				let meta = read_meta(&meta_table)?;
@@ -1433,9 +1490,11 @@ impl PersistentLocalIndex {
 		chunks: Vec<ChunkSum>,
 		t: u64,
 	) -> std::io::Result<CutConfirmation> {
+		let slot = self.lock_staged_slot().await;
 		let _guard = self.write_lock.lock().await;
 		self.db
 			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				let mut meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
 				let meta = read_meta(&meta_table)?;
@@ -1444,6 +1503,9 @@ impl PersistentLocalIndex {
 				}
 				if meta.active_chunks != chunks {
 					return Ok(CutConfirmation::OtherBase);
+				}
+				if read_cut(&meta_table, gid)? == CutState::Unconfirmed {
+					_slot.revoke();
 				}
 				let confirmation = settle_cut(&mut meta_table, gid, t)?;
 				if confirmation == CutConfirmation::Upgraded {
@@ -1462,9 +1524,11 @@ impl PersistentLocalIndex {
 		&self,
 		cut: Option<InstalledCut>,
 	) -> std::io::Result<()> {
+		let slot = self.lock_stage_mutation().await;
 		let _guard = self.write_lock.lock().await;
 		self.db
 			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				{
 					let mut table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
@@ -1488,9 +1552,11 @@ impl PersistentLocalIndex {
 		&self,
 		chunks: Vec<ChunkSum>,
 	) -> std::io::Result<()> {
+		let slot = self.lock_stage_mutation().await;
 		let _guard = self.write_lock.lock().await;
 		self.db
 			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				{
 					let mut table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
@@ -1533,7 +1599,7 @@ impl PersistentLocalIndex {
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
 	) -> std::io::Result<Result<(), StageRefusal>> {
-		self.stage_candidate_pages(candidate, entries, aged, true, None)
+		self.stage_candidate_pages(candidate, entries, aged, true, None, None)
 			.await
 	}
 
@@ -1542,9 +1608,10 @@ impl PersistentLocalIndex {
 		candidate: StagedCandidate,
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
+		cut: Option<u64>,
 		stop: Option<&tokio::sync::watch::Receiver<bool>>,
 	) -> std::io::Result<Result<(), StageRefusal>> {
-		self.stage_candidate_pages(candidate, entries, aged, true, stop)
+		self.stage_candidate_pages(candidate, entries, aged, true, cut, stop)
 			.await
 	}
 
@@ -1877,25 +1944,33 @@ impl PersistentLocalIndex {
 			.await
 	}
 
-	/// Count an actual wait on the mutation exclusion lock. GREEN changes this
-	/// lock to the staged-slot guard while preserving the same observation.
-	async fn staged_mutation_guard_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
-		match self.staged_slot_guard.clone().try_lock_owned() {
+	pub(crate) async fn published_slot_free_for_test(&self) -> bool {
+		let guard = self.lock_staged_slot().await;
+		guard.slot.proof.lock().unwrap().is_some()
+	}
+
+	/// Count actual waits and revoke even if the test leaves the revision intact.
+	async fn staged_mutation_guard_for_test(&self) -> StagedSlotGuard {
+		let slot = match self.staged_slot_guard.clone().try_lock_owned() {
 			Ok(guard) => guard,
 			Err(_) => {
 				self.staged_mutation_waiters_for_test
 					.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 				self.staged_slot_guard.clone().lock_owned().await
 			}
-		}
+		};
+		let guard = StagedSlotGuard { slot };
+		guard.revoke();
+		guard
 	}
 
 	/// Test-only: remove one staged row and leave the metadata, as damage to
 	/// the staged evidence would.
 	pub(crate) async fn drop_staged_row_for_test(&self) -> std::io::Result<()> {
-		let _guard = self.staged_mutation_guard_for_test().await;
+		let slot = self.staged_mutation_guard_for_test().await;
 		self.db
-			.run(|db| {
+			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				{
 					let mut staged = tx.open_table(BASE_STAGED_TABLE).map_err(redb_to_io)?;
@@ -1917,8 +1992,10 @@ impl PersistentLocalIndex {
 	/// Test-only: alter one active entry's row digest and leave the metadata,
 	/// as physical damage to the base would.
 	pub(crate) async fn tamper_base_entry_for_test(&self) -> std::io::Result<()> {
+		let slot = self.staged_mutation_guard_for_test().await;
 		self.db
-			.run(|db| {
+			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				{
 					let mut active = tx.open_table(BASE_ACTIVE_TABLE).map_err(redb_to_io)?;
@@ -1955,9 +2032,10 @@ impl PersistentLocalIndex {
 	/// Test-only (wendelon ADR 0122 D3): changes one staged aged row's digest,
 	/// offline, leaving the staged candidate's metadata as it is.
 	pub(crate) async fn tamper_aged_staged_for_test(&self) -> std::io::Result<()> {
-		let _guard = self.staged_mutation_guard_for_test().await;
+		let slot = self.staged_mutation_guard_for_test().await;
 		self.db
-			.run(|db| {
+			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				{
 					let mut table = tx.open_table(BASE_AGED_STAGED_TABLE).map_err(redb_to_io)?;
@@ -1985,9 +2063,10 @@ impl PersistentLocalIndex {
 		&self,
 		oldest_visible: Option<crate::schema::HybridTimestamp>,
 	) -> std::io::Result<()> {
-		let _guard = self.staged_mutation_guard_for_test().await;
+		let slot = self.staged_mutation_guard_for_test().await;
 		self.db
 			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				{
 					let mut table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
@@ -2012,9 +2091,10 @@ impl PersistentLocalIndex {
 		&self,
 		damage: impl FnOnce(&mut Vec<u8>) + Send + 'static,
 	) -> std::io::Result<()> {
-		let _guard = self.staged_mutation_guard_for_test().await;
+		let slot = self.staged_mutation_guard_for_test().await;
 		self.db
 			.run(move |db| {
+				let _slot = slot;
 				let tx = db.begin_write().map_err(redb_to_io)?;
 				{
 					let names: Vec<_> = tx
@@ -3131,7 +3211,13 @@ mod tests {
 		let stage_entries = entries.clone();
 		let stage = tokio::spawn(async move {
 			stage_index
-				.stage_base_with_stop(stage_candidate, stage_entries, Vec::new(), Some(&stop_rx))
+				.stage_base_with_stop(
+					stage_candidate,
+					stage_entries,
+					Vec::new(),
+					None,
+					Some(&stop_rx),
+				)
 				.await
 		});
 		dc340_arrived(arrived).await;
@@ -4394,6 +4480,274 @@ mod tests {
 			chunks: staged.chunks.clone(),
 			t,
 		}
+	}
+
+	fn dc345_rows(gid: u64) -> (StagedCandidate, Vec<BaseEntry>, Vec<BaseEntry>) {
+		let rows = vec![entry(1, 10, 0), entry(2, 12, 1)];
+		let aged = vec![entry(3, 5, 1)];
+		let staged = StagedCandidate {
+			oldest_visible: Some(rows[0].hlc),
+			aged: Some(aged_evidence(&aged)),
+			..candidate(gid, 0, &rows)
+		};
+		(staged, rows, aged)
+	}
+
+	async fn dc345_publish(index: &PersistentLocalIndex, gid: u64) -> StagedCandidate {
+		let (staged, rows, aged) = dc345_rows(gid);
+		index
+			.stage_base_with_stop(staged.clone(), rows, aged, Some(10), None)
+			.await
+			.unwrap()
+			.unwrap();
+		staged
+	}
+
+	fn dc345_scans(index: &PersistentLocalIndex) -> [usize; 4] {
+		std::array::from_fn(|i| index.dc345_visits[i].load(std::sync::atomic::Ordering::SeqCst))
+	}
+
+	#[tokio::test]
+	async fn dc345_publication_binds_every_field() {
+		let (_dir, index) = open("dc345-fields").await;
+		let staged = dc345_publish(&index, 1).await;
+		let slot = index.lock_staged_slot().await;
+		let proof = slot.take_proof().expect("DC345_PROOF_MISSING");
+		let revision = proof.revision;
+		assert!(proof.covers(&staged, revision, 10));
+		assert!(!proof.covers(&staged, revision + 1, 10), "DC345_REVISION");
+		assert!(!proof.covers(&staged, revision, 11), "DC345_CUT");
+		for field in 0..8 {
+			let mut wrong = staged.clone();
+			match field {
+				0 => wrong.gid += 1,
+				1 => wrong.predecessor_gid += 1,
+				2 => wrong.target_digest[0] ^= 1,
+				3 => wrong.chunks[0].root[0] ^= 1,
+				4 => wrong.oldest_visible = None,
+				5 => wrong.aged = None,
+				6 => wrong.aged.as_mut().unwrap().count += 1,
+				_ => wrong.aged.as_mut().unwrap().digest[0] ^= 1,
+			}
+			assert!(!proof.covers(&wrong, revision, 10), "DC345_BINDING {field}");
+		}
+		let exhausted = PublishedStage {
+			revision: u64::MAX,
+			..proof
+		};
+		assert!(!exhausted.covers(&staged, u64::MAX, 10), "DC345_EXHAUSTED");
+	}
+
+	#[tokio::test]
+	async fn dc345_certificate_mismatches_refuse_before_the_barrier() {
+		for field in 0..6 {
+			let (_dir, index) = open(&format!("dc345-cert-{field}")).await;
+			let staged = dc345_publish(&index, 1).await;
+			let mut request = activation_of(&staged, 10);
+			let mut oldest = staged.oldest_visible;
+			match field {
+				0 => request.gid += 1,
+				1 => request.predecessor_gid += 1,
+				2 => request.target_digest[0] ^= 1,
+				3 => request.chunks[0].root[0] ^= 1,
+				4 => request.t += 1,
+				_ => oldest = None,
+			}
+			let result = index
+				.preverify_committed(&request, oldest, true)
+				.await
+				.unwrap();
+			assert!(
+				matches!(result, Err(ActivateRefusal::NoMatchingCandidate)),
+				"DC345_CERTIFICATE {field}"
+			);
+			drop(result);
+			assert_eq!(index.base_meta().await.unwrap().staged, Some(staged));
+			assert_eq!(index.installed_cut().await.unwrap(), CutState::Genesis);
+			assert!(!index.pending_base_work().await.unwrap());
+			assert!(index.lock_staged_slot().await.take_proof().is_none());
+		}
+	}
+
+	#[tokio::test]
+	async fn dc345_a_proof_is_local_consumable_and_replaced_only_by_publication() {
+		let (_dir, index) = open("dc345-consume").await;
+		let (_other_dir, other) = open("dc345-other").await;
+		let staged = dc345_publish(&index, 1).await;
+		dc345_publish(&other, 1).await;
+		let request = activation_of(&staged, 10);
+		let verified = index
+			.preverify_committed(&request, staged.oldest_visible, true)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(dc345_scans(&index), [2, 1, 0, 0], "DC345_HIT");
+		assert!(
+			other.raise_cut_barrier(&verified, &request).await.is_err(),
+			"DC345_OTHER_OPEN"
+		);
+		drop(verified);
+		// A no-op retry sees matching metadata and rows, but minted no proof.
+		dc345_publish(&index, 1).await;
+		drop(
+			index
+				.preverify_committed(&request, staged.oldest_visible, true)
+				.await
+				.unwrap()
+				.unwrap(),
+		);
+		assert_eq!(dc345_scans(&index), [2, 1, 2, 1], "DC345_REPLAY");
+		let (_, rows, aged) = dc345_rows(1);
+		index
+			.restage_base_with_stop(staged.clone(), rows, aged, Some(10), None)
+			.await
+			.unwrap()
+			.unwrap();
+		drop(
+			index
+				.preverify_committed(&request, staged.oldest_visible, true)
+				.await
+				.unwrap()
+				.unwrap(),
+		);
+		assert_eq!(dc345_scans(&index), [4, 2, 2, 1], "DC345_RESTAGE");
+		let next = dc345_publish(&other, 2).await;
+		assert!(
+			other
+				.preverify_committed(&request, staged.oldest_visible, true)
+				.await
+				.unwrap()
+				.is_err(),
+			"DC345_SUPERSEDED"
+		);
+		assert_eq!(other.base_meta().await.unwrap().staged, Some(next));
+	}
+
+	#[tokio::test]
+	async fn dc345_direct_unvalidated_and_faulted_reads_cannot_skip_verification() {
+		use staged_scan_faults::{Scan, arm};
+		for mode in 0..4 {
+			let (_dir, index) = open(&format!("dc345-fallback-{mode}")).await;
+			let staged = dc345_publish(&index, 1).await;
+			let request = activation_of(&staged, 10);
+			if mode >= 2 {
+				arm(
+					&index.db.test_handle(),
+					if mode == 2 { Scan::Check } else { Scan::Copy },
+					1,
+				);
+			}
+			let result = if mode == 0 {
+				index.preverify_activation(&request).await
+			} else {
+				index
+					.preverify_committed(&request, staged.oldest_visible, mode != 1)
+					.await
+			};
+			if mode < 2 {
+				drop(result.unwrap().unwrap());
+				assert_eq!(dc345_scans(&index), [2, 1, 2, 1], "DC345_FALLBACK {mode}");
+			} else {
+				assert!(
+					result
+						.is_err_and(|e| e.to_string().contains("injected staged-table read fault")),
+					"DC345_FAULT {mode}"
+				);
+				assert_eq!(index.base_meta().await.unwrap().staged, Some(staged));
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn dc345_reopen_never_reconstructs_a_publication_from_metadata() {
+		let (dir, index) = open("dc345-no-inheritance").await;
+		let staged = dc345_publish(&index, 1).await;
+		drop(index);
+		let reopened = PersistentLocalIndex::open(dir.join("index.redb"))
+			.await
+			.unwrap();
+		// Even a caller claiming validation cannot manufacture a same-open proof.
+		drop(
+			reopened
+				.preverify_committed(&activation_of(&staged, 10), staged.oldest_visible, true)
+				.await
+				.unwrap()
+				.unwrap(),
+		);
+		assert_eq!(dc345_scans(&reopened), [0, 0, 2, 1], "DC345_REOPEN_SCAN");
+	}
+
+	#[tokio::test]
+	async fn dc345_exhausted_revision_never_carries_a_proof() {
+		let (_dir, index) = open("dc345-exhausted").await;
+		let slot = index.staged_mutation_guard_for_test().await;
+		index
+			.db
+			.run(move |db| {
+				let _slot = slot;
+				let tx = db.begin_write().map_err(redb_to_io)?;
+				tx.open_table(STAGE_PROGRESS_TABLE)
+					.map_err(redb_to_io)?
+					.insert("stage_revision", u64::MAX - 1)
+					.map_err(redb_to_io)?;
+				tx.commit().map_err(redb_to_io)
+			})
+			.await
+			.unwrap();
+		let staged = dc345_publish(&index, 1).await;
+		assert!(
+			!index.published_slot_free_for_test().await,
+			"DC345_EXHAUSTED_PUBLISH"
+		);
+		drop(
+			index
+				.preverify_committed(&activation_of(&staged, 10), staged.oldest_visible, true)
+				.await
+				.unwrap()
+				.unwrap(),
+		);
+		assert_eq!(dc345_scans(&index), [2, 1, 2, 1], "DC345_EXHAUSTED_SCAN");
+	}
+
+	#[tokio::test]
+	async fn dc345_publication_failure_and_cancelled_waiter() {
+		let (_dir, index) = open("dc345-cancel").await;
+		dc345_publish(&index, 1).await;
+		let (staged, rows, aged) = dc345_rows(2);
+		index
+			.fail_stage_publication
+			.store(true, std::sync::atomic::Ordering::SeqCst);
+		let err = index
+			.stage_base_with_stop(staged, rows, aged, Some(10), None)
+			.await
+			.unwrap_err();
+		assert_eq!(err.to_string(), "injected stage publication failure");
+		assert!(index.base_meta().await.unwrap().staged.is_none());
+		assert!(
+			index.lock_staged_slot().await.take_proof().is_none(),
+			"DC345_FAILED_PUBLISH"
+		);
+		let index = std::sync::Arc::new(index);
+		let (hold, arrived, release) = dc340_hold();
+		*index.stage_commit_pause.lock().unwrap() = Some(hold);
+		let worker = index.clone();
+		let waiter = tokio::spawn(async move { dc345_publish(&worker, 2).await });
+		dc340_arrived(arrived).await;
+		waiter.abort();
+		assert!(waiter.await.unwrap_err().is_cancelled());
+		assert!(
+			index.staged_slot_guard.try_lock().is_err(),
+			"DC345_JOB_RELEASED_SLOT"
+		);
+		release.send(()).unwrap();
+		let (staged, _, _) = dc345_rows(2);
+		let verified = index
+			.preverify_committed(&activation_of(&staged, 10), staged.oldest_visible, true)
+			.await
+			.unwrap()
+			.unwrap();
+		drop(verified);
+		assert_eq!(dc345_scans(&index), [6, 3, 0, 0], "DC345_CANCELLED_PUBLISH");
 	}
 
 	fn as_entry(version: &OwnedVersion) -> BaseEntry {
@@ -5699,9 +6053,11 @@ mod tests {
 				(BASE_ACTIVE_TABLE, ACTIVE_AS_NUMBERS),
 				(BASE_STAGED_TABLE, STAGED_AS_NUMBERS),
 			][which];
+			let slot = index.staged_mutation_guard_for_test().await;
 			index
 				.db
 				.run(move |db| {
+					let _slot = slot;
 					let tx = db.begin_write().map_err(redb_to_io)?;
 					tx.delete_table(typed).map_err(redb_to_io)?;
 					tx.open_table(other)

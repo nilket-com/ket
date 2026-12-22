@@ -210,6 +210,10 @@ pub(crate) fn generation_authority(committed: u64, active: u64) -> Result<(), Au
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActivationWaitEvent {
+	LocalExpiry {
+		request_id: crate::schema::TableQueryRequestId,
+		k: u64,
+	},
 	Lag {
 		request_id: crate::schema::TableQueryRequestId,
 		k: u64,
@@ -317,6 +321,13 @@ impl ReadAuthority {
 		};
 		// Cancellation, then the deadline, then the local limit, then the answer.
 		let outcome = bound.run(limited).await;
+		#[cfg(test)]
+		if matches!(&outcome, Ok(None)) && last_lag.is_some() {
+			peer.record_activation_wait(ActivationWaitEvent::LocalExpiry {
+				request_id,
+				k: self.k,
+			});
+		}
 		match outcome? {
 			Some(admitted) => admitted,
 			None => Err(ReadRefusal::Transient(match last_lag {

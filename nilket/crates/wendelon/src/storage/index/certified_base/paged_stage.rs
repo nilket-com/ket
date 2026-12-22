@@ -97,6 +97,7 @@ impl PersistentLocalIndex {
 		mut entries: Vec<BaseEntry>,
 		mut aged: Vec<BaseEntry>,
 		restage: bool,
+		cut: Option<u64>,
 		stop: Option<&tokio::sync::watch::Receiver<bool>>,
 	) -> std::io::Result<Result<(), StageRefusal>> {
 		let slot = self.lock_staged_slot().await;
@@ -151,6 +152,8 @@ impl PersistentLocalIndex {
 			return Ok(Err(StageRefusal::Stopped));
 		}
 
+		// Even an interrupted reset or partial clear invalidates prior evidence.
+		slot.revoke();
 		// A prior, interrupted staging attempt is discarded a bounded page at
 		// a time. The previously reported stage stays intact until reset below.
 		for definition in [
@@ -371,6 +374,8 @@ impl PersistentLocalIndex {
 		// changed row or an incomplete cursor cannot become reportable.
 		let verified = candidate.clone();
 		let expected_rows = entries.len() as u64;
+		#[cfg(test)]
+		let visits = self.dc345_visits.clone();
 		self.db
 			.run(move |db| {
 				let tx = db.begin_read().map_err(redb_to_io)?;
@@ -388,6 +393,8 @@ impl PersistentLocalIndex {
 				}
 				let mut chunks = crate::consensus::decisions::generations::ChunkAccumulator::new();
 				for row in table.iter().map_err(redb_to_io)? {
+					#[cfg(test)]
+					visits[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let (_, value) = row.map_err(redb_to_io)?;
 					let entry = decode_entry(value.value())?;
 					chunks.add(entry.chunk(), &entry.preimage());
@@ -396,6 +403,8 @@ impl PersistentLocalIndex {
 				let mut hash = blake3::Hasher::new_derive_key("wendelon aged evidence v1");
 				let mut count = 0u64;
 				for row in aged.iter().map_err(redb_to_io)? {
+					#[cfg(test)]
+					visits[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let (key, value) = row.map_err(redb_to_io)?;
 					let entry = decode_entry(value.value())?;
 					hash.update(key.value());
@@ -441,6 +450,12 @@ impl PersistentLocalIndex {
 		}
 		#[cfg(test)]
 		let budget = self.write_tx_budget.clone();
+		#[cfg(test)]
+		let commit_hold = self.stage_commit_pause.lock().unwrap().take();
+		#[cfg(test)]
+		let fail_publication = self
+			.fail_stage_publication
+			.swap(false, std::sync::atomic::Ordering::SeqCst);
 		self.db
 			.run(move |db| {
 				// Keep the slot locked if the async caller is cancelled while the
@@ -473,7 +488,7 @@ impl PersistentLocalIndex {
 				guarded_stage_rename(&tx, &_slot, AGED_PROVISIONAL_TABLE, BASE_AGED_STAGED_TABLE)?;
 				let mut meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
 				let mut meta = read_meta(&meta_table)?;
-				meta.staged = Some(candidate);
+				meta.staged = Some(candidate.clone());
 				let bytes = encode(&meta)?;
 				meta_table
 					.insert(BASE_META_KEY, bytes.as_slice())
@@ -499,7 +514,26 @@ impl PersistentLocalIndex {
 					.insert(STAGE_REVISION_KEY, revision)
 					.map_err(redb_to_io)?;
 				drop(progress);
+				#[cfg(test)]
+				if fail_publication {
+					return Err(Error::other("injected stage publication failure"));
+				}
 				tx.commit().map_err(redb_to_io)?;
+				#[cfg(test)]
+				if let Some(hold) = commit_hold {
+					hold.pause();
+				}
+				// This job owns both root renames and the proof, even if the
+				// future waiting for its result has already been dropped.
+				if let Some(t) = cut
+					&& revision != u64::MAX
+				{
+					*_slot.slot.proof.lock().unwrap() = Some(PublishedStage {
+						candidate,
+						t,
+						revision,
+					});
+				}
 				#[cfg(test)]
 				{
 					let mut record =

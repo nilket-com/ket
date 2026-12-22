@@ -8,6 +8,26 @@ pub(crate) struct VerifiedStage {
 	// the caller while redb is committing the flip.
 	guard: std::sync::Arc<StagedSlotGuard>,
 	revision: u64,
+	meta: BaseMeta,
+	t: u64,
+}
+
+impl StagedCandidate {
+	fn matches_activation(&self, activation: &Activation) -> bool {
+		self.gid == activation.gid
+			&& self.target_digest == activation.target_digest
+			&& self.predecessor_gid == activation.predecessor_gid
+			&& self.chunks == activation.chunks
+	}
+}
+
+impl PublishedStage {
+	pub(super) fn covers(&self, candidate: &StagedCandidate, revision: u64, t: u64) -> bool {
+		revision != u64::MAX
+			&& self.revision == revision
+			&& self.t == t
+			&& &self.candidate == candidate
+	}
 }
 
 impl PersistentLocalIndex {
@@ -15,9 +35,19 @@ impl PersistentLocalIndex {
 	/// set. The staged-slot guard held by `verified` serializes activations.
 	pub(crate) async fn raise_cut_barrier(
 		&self,
-		_verified: &VerifiedStage,
+		verified: &VerifiedStage,
 		activation: &Activation,
 	) -> std::io::Result<CutBarrier> {
+		if !verified.guard.belongs_to(self)
+			|| verified.t != activation.t
+			|| !verified
+				.meta
+				.staged
+				.as_ref()
+				.is_some_and(|s| s.matches_activation(activation))
+		{
+			return Err(Error::new(ErrorKind::InvalidData, "wrong verified stage"));
+		}
 		let _write = self.write_lock.lock().await;
 		let mut state = self.activation_cut_barrier.lock().unwrap();
 		if state.is_some() {
@@ -58,19 +88,45 @@ impl PersistentLocalIndex {
 		})
 	}
 
+	#[cfg(test)]
 	pub(crate) async fn preverify_activation(
 		&self,
 		activation: &Activation,
 	) -> std::io::Result<Result<VerifiedStage, ActivateRefusal>> {
+		self.verify_stage(activation, None).await
+	}
+
+	pub(crate) async fn preverify_committed(
+		&self,
+		activation: &Activation,
+		oldest_visible: Option<HybridTimestamp>,
+		validated: bool,
+	) -> std::io::Result<Result<VerifiedStage, ActivateRefusal>> {
+		self.verify_stage(activation, Some((oldest_visible, validated)))
+			.await
+	}
+
+	async fn verify_stage(
+		&self,
+		activation: &Activation,
+		certificate: Option<(Option<HybridTimestamp>, bool)>,
+	) -> std::io::Result<Result<VerifiedStage, ActivateRefusal>> {
 		let guard = self.lock_staged_slot().await;
+		// One use, including refusal, cancellation, or a later failed flip.
+		let published = guard.take_proof();
+		let t = activation.t;
+		let snapshot_guard = guard.clone();
 		let activation = activation.clone();
 		#[cfg(test)]
 		let pause = self.base_verify_pause.lock().unwrap().take();
 		#[cfg(test)]
 		let peak = self.base_verify_peak_buffer_rows.clone();
+		#[cfg(test)]
+		let visits = self.dc345_visits.clone();
 		let result = self
 			.db
 			.run(move |db| {
+				let _slot = snapshot_guard;
 				let tx = db.begin_read().map_err(redb_to_io)?;
 				let meta_table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
 				let meta = read_meta(&meta_table)?;
@@ -81,14 +137,26 @@ impl PersistentLocalIndex {
 					Err(redb::TableError::TableDoesNotExist(_)) if meta.active_gid == 0 => {}
 					Err(error) => return Err(redb_to_io(error)),
 				}
-				let matches = meta.staged.as_ref().is_some_and(|staged| {
-					staged.gid == activation.gid
-						&& staged.target_digest == activation.target_digest
-						&& staged.predecessor_gid == activation.predecessor_gid
-						&& staged.chunks == activation.chunks
-				}) && meta.active_gid == activation.predecessor_gid;
-				if !matches {
+				let Some(candidate) = meta.staged.as_ref() else {
 					return Ok(Err(ActivateRefusal::NoMatchingCandidate));
+				};
+				if !candidate.matches_activation(&activation)
+					|| meta.active_gid != activation.predecessor_gid
+					|| certificate.is_some_and(|(oldest, _)| candidate.oldest_visible != oldest)
+				{
+					return Ok(Err(ActivateRefusal::NoMatchingCandidate));
+				}
+				match tx.open_table(RECLAIM_PROGRESS_TABLE) {
+					Ok(progress) => {
+						if progress.get("pending_gid").map_err(redb_to_io)?.is_some() {
+							return Err(Error::new(
+								ErrorKind::WouldBlock,
+								"previous base reclaim is pending",
+							));
+						}
+					}
+					Err(redb::TableError::TableDoesNotExist(_)) => {}
+					Err(error) => return Err(redb_to_io(error)),
 				}
 				let progress = tx.open_table(STAGE_PROGRESS_TABLE).map_err(redb_to_io)?;
 				let revision = progress
@@ -97,6 +165,18 @@ impl PersistentLocalIndex {
 					.map(|value| value.value())
 					.unwrap_or(0);
 				let staged = read_staged_table(&tx, BASE_STAGED_TABLE)?;
+				let aged = read_staged_table(&tx, BASE_AGED_STAGED_TABLE)?;
+				let eligible = matches!(certificate, Some((_, true)));
+				#[cfg(test)]
+				let eligible = eligible && !staged_scan_faults::armed(db);
+				if eligible && let Some(proof) = published {
+					if proof.t != t {
+						return Ok(Err(ActivateRefusal::NoMatchingCandidate));
+					}
+					if proof.covers(candidate, revision, t) {
+						return Ok(Ok((revision, meta)));
+					}
+				}
 				let mut chunks = crate::consensus::decisions::generations::ChunkAccumulator::new();
 				let mut first_decode_error = None;
 				#[cfg(test)]
@@ -105,6 +185,8 @@ impl PersistentLocalIndex {
 					0,
 				);
 				for row in staged.iter().map_err(redb_to_io)? {
+					#[cfg(test)]
+					visits[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let row = row.map_err(redb_to_io);
 					#[cfg(test)]
 					let row = staged_scan_faults::inject(
@@ -137,10 +219,11 @@ impl PersistentLocalIndex {
 				if chunks.finish() != activation.chunks {
 					return Ok(Err(ActivateRefusal::StagedRowsMismatch));
 				}
-				let aged = read_staged_table(&tx, BASE_AGED_STAGED_TABLE)?;
 				let mut aged_hash = blake3::Hasher::new_derive_key("wendelon aged evidence v1");
 				let mut aged_count = 0u64;
 				for row in aged.iter().map_err(redb_to_io)? {
+					#[cfg(test)]
+					visits[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let (key, value) = row.map_err(redb_to_io)?;
 					let entry = decode_entry(value.value())?;
 					aged_hash.update(key.value());
@@ -180,7 +263,7 @@ impl PersistentLocalIndex {
 						}
 					}
 				}
-				Ok(Ok(revision))
+				Ok(Ok((revision, meta)))
 			})
 			.await?;
 		#[cfg(test)]
@@ -192,7 +275,12 @@ impl PersistentLocalIndex {
 					.unwrap();
 			}
 		}
-		Ok(result.map(|revision| VerifiedStage { guard, revision }))
+		Ok(result.map(|(revision, meta)| VerifiedStage {
+			guard,
+			revision,
+			meta,
+			t,
+		}))
 	}
 
 	pub(crate) async fn activate_verified(
@@ -202,7 +290,9 @@ impl PersistentLocalIndex {
 		fence: crate::network::data_server::child_writes::ProducerFence,
 		verified: VerifiedStage,
 	) -> std::io::Result<Result<(), ActivateRefusal>> {
-		if (barrier.gid(), barrier.t()) != (activation.gid, activation.t)
+		if !verified.guard.belongs_to(self)
+			|| verified.t != activation.t
+			|| (barrier.gid(), barrier.t()) != (activation.gid, activation.t)
 			|| !std::sync::Arc::ptr_eq(&barrier.state, &self.activation_cut_barrier)
 			|| *self.activation_cut_barrier.lock().unwrap() != Some((activation.gid, activation.t))
 			|| !fence.matches_cut(activation.gid, activation.t, &self.activation_cut_barrier)
@@ -234,14 +324,32 @@ impl PersistentLocalIndex {
 				if revision != verified.revision {
 					return Ok(Err(ActivateRefusal::StagedRowsMismatch));
 				}
-				let matches = meta.staged.as_ref().is_some_and(|staged| {
-					staged.gid == activation.gid
-						&& staged.target_digest == activation.target_digest
-						&& staged.predecessor_gid == activation.predecessor_gid
-						&& staged.chunks == activation.chunks
-				}) && meta.active_gid == activation.predecessor_gid;
-				if !matches {
+				if meta != verified.meta
+					|| meta.active_gid != activation.predecessor_gid
+					|| !meta
+						.staged
+						.as_ref()
+						.is_some_and(|s| s.matches_activation(&activation))
+				{
 					return Ok(Err(ActivateRefusal::NoMatchingCandidate));
+				}
+				// Write-side opens can create missing tables. Require existence
+				// as well as type before a name-only redb rename.
+				let mut base = false;
+				let mut aged = false;
+				let mut active = false;
+				for table in tx.list_tables().map_err(redb_to_io)? {
+					base |= table.name() == BASE_STAGED_TABLE.name();
+					aged |= table.name() == BASE_AGED_STAGED_TABLE.name();
+					active |= table.name() == BASE_ACTIVE_TABLE.name();
+				}
+				if !base || !aged || (!active && meta.active_gid != 0) {
+					return Err(Error::new(ErrorKind::InvalidData, "missing base root"));
+				}
+				guarded_stage_table(&tx, &_slot, BASE_STAGED_TABLE)?;
+				guarded_stage_table(&tx, &_slot, BASE_AGED_STAGED_TABLE)?;
+				if active {
+					tx.open_table(BASE_ACTIVE_TABLE).map_err(redb_to_io)?;
 				}
 				if tx
 					.open_table(RECLAIM_PROGRESS_TABLE)
@@ -271,11 +379,7 @@ impl PersistentLocalIndex {
 					drop(parked);
 					tx.delete_table(PARKED_BASE_TABLE).map_err(redb_to_io)?;
 				}
-				if tx
-					.list_tables()
-					.map_err(redb_to_io)?
-					.any(|t| t.name() == BASE_ACTIVE_TABLE.name())
-				{
+				if active {
 					tx.rename_table(BASE_ACTIVE_TABLE, PARKED_BASE_TABLE)
 						.map_err(redb_to_io)?;
 				} else {

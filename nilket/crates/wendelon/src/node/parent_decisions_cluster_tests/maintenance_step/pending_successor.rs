@@ -251,6 +251,10 @@ async fn run_pending_successor(scenario: Scenario) {
 		.unwrap()
 		.expect("first parked page");
 	until_active(&cluster, 2).await;
+	let before_successor = index
+		.dc345_visits
+		.each_ref()
+		.map(|v| v.load(Ordering::SeqCst));
 	let cursor = index.parked_cursor_for_test().await.unwrap();
 	assert_eq!(cursor, Some((1, 1, 2, ROWS - 2)), "DC341_PARKED_PREMISE");
 	let builds_before = node.data_server.certification_work_for_test()[0];
@@ -1308,6 +1312,19 @@ async fn run_pending_successor(scenario: Scenario) {
 	);
 	until_active(&cluster, 3).await;
 	assert_eq!(index.base_meta().await.unwrap().active_gid, 3);
+	if scenario == Scenario::Normal {
+		assert!(index.dc345_visits[0].load(Ordering::SeqCst) > before_successor[0]);
+		assert_eq!(
+			index.dc345_visits[2].load(Ordering::SeqCst),
+			before_successor[2],
+			"DC345_D9_BASE_RESCAN"
+		);
+		assert_eq!(
+			index.dc345_visits[3].load(Ordering::SeqCst),
+			before_successor[3],
+			"DC345_D9_AGED_RESCAN"
+		);
+	}
 	let submitted = node
 		.data_server
 		.decision_peer_for_test()

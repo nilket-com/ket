@@ -512,6 +512,14 @@ async fn a_certification_step_at_its_report_when_the_stop_comes_builds_nothing_a
 	tokio::time::timeout(BOUND, reached.notified())
 		.await
 		.expect("the leader's report is held after durable staging");
+	let index = cluster.node(leader).slab.persistent_index().unwrap();
+	assert!(
+		tokio::time::timeout(BOUND, index.published_slot_free_for_test())
+			.await
+			.expect("DC345_REPORT_PINNED_SLOT"),
+		"DC345_REPORT_PINNED_SLOT"
+	);
+	drop(index);
 	let held = work.snapshot();
 	assert!(
 		held[0] >= 1 && held[2] >= 1,

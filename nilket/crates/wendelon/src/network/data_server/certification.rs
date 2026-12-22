@@ -40,6 +40,25 @@ pub(crate) mod survivor_proofs;
 #[path = "certification/reference_progress/tests.rs"]
 pub(crate) mod reference_progress;
 
+async fn report_still_due(
+	machine: &crate::consensus::raft_storage::WendelonStateMachine,
+	gid: u64,
+	digest: [u8; 32],
+	reporter: u32,
+) -> bool {
+	machine
+		.read_state(move |state| {
+			state
+				.decisions
+				.as_ref()
+				.and_then(|d| d.generations().pending.as_ref())
+				.is_some_and(|p| {
+					p.target.gid == gid && p.digest == digest && !p.reports.contains_key(&reporter)
+				})
+		})
+		.await
+}
+
 /// The pending target and the closed set's Accepted children, as recorded.
 struct Work {
 	pending: Pending,
@@ -369,6 +388,7 @@ impl WendelonDataServer {
 				candidate,
 				ready.entries,
 				ready.aged,
+				Some(tuple.target.t),
 				Some(maintenance.stop_signal()),
 			)
 			.await?
@@ -741,6 +761,19 @@ impl WendelonDataServer {
 		self.decisions
 			.pause_at(super::child_writes::PauseStage::CertificationBeforeReport)
 			.await;
+		// Publication released the slot. A report wait (or its cancellation)
+		// must never keep the slot pinned. Recheck after the last possible pause.
+		if *maintenance.stop_signal().borrow()
+			|| !report_still_due(
+				&self.state_machine,
+				report.body.gid,
+				report.body.target_digest,
+				report.body.reporter.node,
+			)
+			.await || *maintenance.stop_signal().borrow()
+		{
+			return Ok(());
+		}
 		// Replay basis: skipped above while applied state holds this node's
 		// report, and signed from the durable staged metadata. An identical copy
 		// returns ReportRecorded and inserts nothing; one after the target was
@@ -757,6 +790,10 @@ impl WendelonDataServer {
 			.lock()
 			.unwrap()
 			.push(report.clone());
+		#[cfg(test)]
+		self.decisions
+			.pause_at(super::child_writes::PauseStage::CertificationAfterReportCheck)
+			.await;
 		let _ = maintenance.report(report).await;
 		Ok(())
 	}
@@ -1172,7 +1209,7 @@ impl StoreCertification<'_> {
 				owner.require_base_recovery();
 			}
 		}
-		// DC-340: verify the complete staged inventory before taking any
+		// DC-345: verify the published binding or read back the inventory before taking any
 		// producer stripe. The staged-slot guard from this read remains held
 		// through the root flip. A cut barrier closes intent admission before
 		// the stripe snapshot; only stripes with existing intents are fenced.
@@ -1189,7 +1226,12 @@ impl StoreCertification<'_> {
 			chunks: cert.chunks.clone(),
 			t: cert.t,
 		};
-		let result = match index.preverify_activation(&activation).await? {
+		let validated = self.progress.validated.load(Ordering::Acquire)
+			&& self.progress.built_gid.load(Ordering::Acquire) == cert.gid;
+		let result = match index
+			.preverify_committed(&activation, cert.oldest_visible, validated)
+			.await?
+		{
 			Ok(verified) => {
 				let barrier = index.raise_cut_barrier(&verified, &activation).await?;
 				let closed = index
@@ -1372,6 +1414,11 @@ impl StoreCertification<'_> {
 				// its staged rows are restored to exactly that inventory. A
 				// mismatch fails closed: nothing is overwritten and nothing is
 				// reported. This holds whether or not its report is recorded.
+				if staged.target_digest != pending.digest
+					|| staged.predecessor_gid != pending.target.predecessor_gid
+				{
+					return Ok(None);
+				}
 				if built.load(std::sync::atomic::Ordering::Acquire) != gid {
 					reused = false;
 					let (entries, aged) = match self
@@ -1428,7 +1475,13 @@ impl StoreCertification<'_> {
 					}
 					build.select(crate::network::decision_proposals::MaintenanceStep::CertifyStage);
 					if let Err(refusal) = index
-						.restage_base_with_stop(staged.clone(), entries, aged, build.stop)
+						.restage_base_with_stop(
+							staged.clone(),
+							entries,
+							aged,
+							Some(pending.target.t),
+							build.stop,
+						)
 						.await?
 					{
 						if refusal == StageRefusal::Stopped {
@@ -1551,7 +1604,13 @@ impl StoreCertification<'_> {
 					chunks: candidate.chunks.clone(),
 				});
 				if index
-					.stage_base_with_stop(candidate, entries, aged, build.stop)
+					.stage_base_with_stop(
+						candidate,
+						entries,
+						aged,
+						Some(pending.target.t),
+						build.stop,
+					)
 					.await?
 					.is_err()
 				{
@@ -1586,6 +1645,12 @@ impl StoreCertification<'_> {
 		}) else {
 			return Ok(None);
 		};
+		if build.stopping()
+			|| !report_still_due(self.state_machine, gid, pending.digest, local.node).await
+			|| build.stopping()
+		{
+			return Ok(None);
+		}
 		Ok(Some(crate::consensus::decisions::evidence::sign(
 			&signer.key,
 			ReportBody {
