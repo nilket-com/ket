@@ -2970,6 +2970,12 @@ fn default_distributed_execution_context() -> ExecutionContext {
 
 #[async_trait::async_trait]
 trait MutationSourceExecutor: Sync {
+	async fn execute_update_source(
+		&self,
+		plan: &ExecutionPlan,
+		fence: crate::storage::ScanFence,
+	) -> Result<Vec<RecordBatch>, QueryError>;
+
 	async fn execute_read_plan(&self, plan: &ExecutionPlan)
 	-> Result<Vec<RecordBatch>, QueryError>;
 
@@ -2987,6 +2993,19 @@ struct LocalMutationSourceExecutor<'a> {
 
 #[async_trait::async_trait]
 impl MutationSourceExecutor for LocalMutationSourceExecutor<'_> {
+	async fn execute_update_source(
+		&self,
+		plan: &ExecutionPlan,
+		fence: crate::storage::ScanFence,
+	) -> Result<Vec<RecordBatch>, QueryError> {
+		let context = self.executor.context().clone().with_update_fence(fence);
+		let executor = Executor::with_context(adapter_access::storage_arc(self.executor), context);
+		executor
+			.execute_bound(plan, None)
+			.await
+			.map_err(QueryError::Execution)
+	}
+
 	async fn execute_read_plan(
 		&self,
 		plan: &ExecutionPlan,
@@ -3028,6 +3047,22 @@ where
 	Registry: WorkerRegistry + ?Sized,
 	Transport: ToronTransport + ?Sized,
 {
+	async fn execute_update_source(
+		&self,
+		plan: &ExecutionPlan,
+		fence: crate::storage::ScanFence,
+	) -> Result<Vec<RecordBatch>, QueryError> {
+		let context = self.context.clone().with_update_fence(fence);
+		self.coordinator
+			.execute_bound_distributed_with_context(
+				plan.clone(),
+				&context,
+				self.query_budget,
+				self.active_query.clone(),
+			)
+			.await
+	}
+
 	async fn execute_read_plan(
 		&self,
 		plan: &ExecutionPlan,
@@ -3652,9 +3687,37 @@ async fn execute_write_plan_with_source(
 			profile_hint,
 			returning,
 		} => {
-			let source_batches = source_executor.execute_read_plan(source).await?;
+			use crate::storage::{UpdateAuthority, UpdateTarget};
+			let target = UpdateTarget {
+				tenant_id: context.tenant_id,
+				table_id: *local_table_id,
+				table_object_id: *table,
+				physical_descriptor_fingerprint: *fingerprint,
+				operation_id,
+				deadline: context.deadline,
+			};
+			let authority = writer.begin_update(target).await?;
+			let source_batches = match authority {
+				UpdateAuthority::Today => source_executor.execute_read_plan(source).await?,
+				UpdateAuthority::Conditional(fence) => {
+					if fence.target() != *table {
+						return Err(StorageError::UpdateTableChanged.into());
+					}
+					source_executor.execute_update_source(source, fence).await?
+				}
+			};
 			let Some(payload) = write::materialize_update_select_batch(schema, &source_batches)?
 			else {
+				// A concurrent execution with our id may have removed the match.
+				// A fresh lookup after all scans is the zero-row linearization point.
+				if let UpdateAuthority::Conditional(fence) = authority {
+					match writer.begin_update(target).await? {
+						UpdateAuthority::Conditional(after) => {
+							writer.validate_empty_update(fence, after)?;
+						}
+						_ => return Err(StorageError::MutationUnknown.into()),
+					}
+				}
 				return if returning.is_some() {
 					Ok(Vec::new())
 				} else {
@@ -3668,21 +3731,25 @@ async fn execute_write_plan_with_source(
 				.as_ref()
 				.map(|batches| batch_row_count(batches))
 				.unwrap_or(0);
-			let outcome = writer
-				.write(WriteRequest {
-					session_id: context.session_id,
-					query_id: context.query_id,
-					tenant_id: context.tenant_id,
-					table_id: *local_table_id,
-					table_object_id: *table,
-					physical_descriptor_fingerprint: *fingerprint,
-					payload,
-					profile_hint: Some(*profile_hint),
-					trace_context: context.trace_context,
-					operation_id: Some(operation_id),
-					deadline: context.deadline,
-				})
-				.await?;
+			let request = WriteRequest {
+				session_id: context.session_id,
+				query_id: context.query_id,
+				tenant_id: context.tenant_id,
+				table_id: *local_table_id,
+				table_object_id: *table,
+				physical_descriptor_fingerprint: *fingerprint,
+				payload,
+				profile_hint: Some(*profile_hint),
+				trace_context: context.trace_context,
+				operation_id: Some(operation_id),
+				deadline: context.deadline,
+			};
+			let outcome = match authority {
+				UpdateAuthority::Today => writer.write(request).await?,
+				UpdateAuthority::Conditional(fence) => {
+					writer.conditional_write(request, fence).await?
+				}
+			};
 			if let Some(batches) = returning_batches {
 				verify_write_returning_receipt("UPDATE", outcome.rows, returning_row_count)?;
 				Ok(batches)

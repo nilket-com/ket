@@ -1536,9 +1536,35 @@ pub(crate) fn adr063_coordinator_update_uses_storage_write_not_delete() {
 			.expect("coordinator update arm end");
 	let update_arm = &coordinator[update_start..update_end];
 
-	assert!(update_arm.contains("source_executor.execute_read_plan(source).await?"));
+	// ADR 0063 D16 still applies to Today. ParentDecisions takes K before any scan.
+	let begin = update_arm
+		.find("writer.begin_update(target).await?")
+		.unwrap();
+	let today = update_arm
+		.find("UpdateAuthority::Today => source_executor.execute_read_plan(source)")
+		.unwrap();
+	let fenced = update_arm
+		.find("source_executor.execute_update_source(source, fence)")
+		.unwrap();
+	let barrier = update_arm
+		.rfind("writer.begin_update(target).await?")
+		.unwrap();
+	let submit = update_arm
+		.find("writer.conditional_write(request, fence)")
+		.unwrap();
+	let coverage = update_arm
+		.find("writer.validate_empty_update(fence, after)?")
+		.unwrap();
+	assert!(
+		begin < today
+			&& begin < fenced
+			&& fenced < barrier
+			&& barrier < coverage
+			&& coverage < submit
+	);
 	assert!(update_arm.contains("write::materialize_update_select_batch(schema, &source_batches)"));
-	assert!(update_arm.contains("write(WriteRequest"));
+	assert!(update_arm.contains("let request = WriteRequest"));
+	assert!(update_arm.contains("UpdateAuthority::Today => writer.write(request).await?"));
 	assert!(update_arm.contains("profile_hint: Some(*profile_hint)"));
 	assert!(update_arm.contains("affected_count_batch(outcome.rows)"));
 	assert!(!update_arm.contains("delete_rows"));

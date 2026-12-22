@@ -109,6 +109,7 @@ impl StorageWrite for ResolvingWrite {
 		assert_eq!(operation_id.client_uuid, self.expected_uuid);
 		assert_eq!(operation_id.sequence_no, 0);
 		Ok(ResolvedMutationOutcome {
+			refusal_cause: None,
 			resolution: MutationResolution::Present,
 			write_status: 19,
 			stop_reason: 1,
@@ -242,7 +243,10 @@ impl Drop for WorkerHarness {
 	}
 }
 
-async fn spawn_worker(storage: Arc<InMemoryTableStorage>, worker_id: WorkerId) -> WorkerHarness {
+async fn spawn_worker(
+	storage: Arc<dyn toron::storage::StorageScan>,
+	worker_id: WorkerId,
+) -> WorkerHarness {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
 		.await
 		.expect("bind worker");
@@ -416,5 +420,192 @@ fn worker_entry(worker_id: WorkerId, endpoint: WorkerEndpoint) -> WorkerEntry {
 			active_tasks: ActiveTaskCount::default(),
 		},
 		status: WorkerStatus::Live,
+	}
+}
+
+mod fenced_updates {
+	use super::*;
+	use std::sync::Mutex;
+	use toron::error::{QueryError, StorageError};
+	use toron::storage::{
+		ScanFence, ScanOrigin, ScanRequest, ScanStream, StorageScan, UpdateAuthority, UpdateTarget,
+		WriteOutcome,
+	};
+
+	#[derive(Clone, Copy)]
+	enum Case {
+		Write,
+		KnownBefore,
+		KnownAfter,
+		LookupFailed,
+		Empty,
+	}
+
+	struct Probe {
+		case: Case,
+		id: QueryId,
+		events: Mutex<Vec<&'static str>>,
+		fence: Mutex<Option<ScanFence>>,
+	}
+
+	#[async_trait::async_trait]
+	impl StorageScan for Probe {
+		async fn scan(&self, request: ScanRequest) -> Result<ScanStream, StorageError> {
+			self.events.lock().unwrap().push("scan");
+			let expected = self.fence.lock().unwrap().expect("no pre-scan lookup");
+			assert_eq!(request.update_fence(), Some(&expected));
+			assert_eq!(request.table_object_id, expected.target());
+			assert_eq!(request.read_bound, HlcBound(0));
+			let batches = if matches!(self.case, Case::Write) {
+				vec![people_batch()]
+			} else {
+				vec![]
+			};
+			Ok(ScanStream::from_batches(
+				Arc::new(people_schema()),
+				request.session_id,
+				request.query_id,
+				ScanOrigin::BaseRelation,
+				batches,
+			))
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl StorageWrite for Probe {
+		async fn begin_update(&self, t: UpdateTarget) -> Result<UpdateAuthority, StorageError> {
+			assert_eq!(t.operation_id.client_uuid, *self.id.get().as_bytes());
+			let mut events = self.events.lock().unwrap();
+			let first = events.is_empty();
+			events.push("lookup");
+			if matches!(self.case, Case::KnownBefore)
+				|| (!first && matches!(self.case, Case::KnownAfter))
+			{
+				return Err(StorageError::OperationRecorded("applied".into()));
+			}
+			if !first && matches!(self.case, Case::LookupFailed) {
+				return Err(StorageError::MutationUnknown);
+			}
+			// The worker has to decode a complete Wendelon fence, including the identity.
+			let scope = (
+				nilket_primitives::schema::TenantId::new(t.tenant_id.0),
+				t.table_object_id,
+				1u64,
+				t.operation_id.client_uuid,
+				t.operation_id.sequence_no,
+			);
+			let bytes = postcard::to_stdvec(&(scope, [9u8; 16], 67u64)).unwrap();
+			let token = ScanFence::new(t.table_object_id, &bytes)?;
+			*self.fence.lock().unwrap() = Some(token);
+			Ok(UpdateAuthority::Conditional(token))
+		}
+		async fn write(&self, _: WriteRequest) -> Result<WriteOutcome, StorageError> {
+			panic!("PD UPDATE took the unconditional path")
+		}
+		async fn conditional_write(
+			&self,
+			r: WriteRequest,
+			token: ScanFence,
+		) -> Result<WriteOutcome, StorageError> {
+			self.events.lock().unwrap().push("write");
+			assert_eq!(Some(token), *self.fence.lock().unwrap());
+			assert_eq!(
+				r.operation_id.unwrap().client_uuid,
+				*self.id.get().as_bytes()
+			);
+			assert_eq!(r.payload.num_rows(), 3);
+			Ok(WriteOutcome::new(3))
+		}
+	}
+
+	async fn exercise(distributed: bool, case: Case) {
+		let catalog = Arc::new(catalog_with_tables([table_descriptor(
+			1,
+			"people",
+			people_schema(),
+		)]));
+		let id = QueryId::new();
+		let ctx = ExecutionContext::new(SessionId(1), id, TenantId(1), HlcBound(0));
+		let probe = Arc::new(Probe {
+			case,
+			id,
+			events: Mutex::default(),
+			fence: Mutex::default(),
+		});
+		let plan = SqlPlanner::new()
+			.plan("UPDATE people SET name = 'Updated'")
+			.unwrap();
+		let result = if distributed {
+			let worker = spawn_worker(probe.clone(), WorkerId::from_u128(42)).await;
+			DistributedQueryCoordinator::with_writer(
+				catalog,
+				Arc::new(StaticWorkerRegistry::new([worker.entry.clone()])),
+				Arc::new(MemoryManager::new(16, 1024 * 1024)),
+				Arc::new(toron::server::transport::TcpTransport::new()),
+				PlannerConfig::default(),
+				QueryBudget::test_default(),
+				probe.clone(),
+			)
+			.execute_query_with_context(&plan, ctx)
+			.await
+		} else {
+			QueryCoordinator::with_writer(
+				catalog,
+				Executor::with_context(probe.clone(), ctx),
+				PlannerConfig::default(),
+				probe.clone(),
+			)
+			.execute_mutation_with_query_id(&plan, id)
+			.await
+		};
+		let events = probe.events.lock().unwrap();
+		match case {
+			Case::Write => {
+				result.unwrap();
+				assert_eq!(*events, ["lookup", "scan", "write"]);
+			}
+			Case::KnownBefore | Case::KnownAfter => {
+				assert!(matches!(
+					result,
+					Err(QueryError::Storage(StorageError::OperationRecorded(_)))
+				));
+				if matches!(case, Case::KnownBefore) {
+					assert_eq!(*events, ["lookup"]);
+				} else {
+					assert_eq!(*events, ["lookup", "scan", "lookup"]);
+				}
+			}
+			Case::Empty | Case::LookupFailed => {
+				assert_eq!(*events, ["lookup", "scan", "lookup"]);
+				if matches!(case, Case::Empty) {
+					assert_eq!(deleted_count(&result.unwrap()), 0);
+				} else {
+					assert!(matches!(
+						result,
+						Err(QueryError::Storage(StorageError::MutationUnknown))
+					));
+				}
+			}
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn both_executors_fence_before_read_and_send_one_conditional_write() {
+		for distributed in [false, true] {
+			exercise(distributed, Case::Write).await;
+		}
+	}
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn recorded_ids_skip_the_scan_and_zero_requires_a_second_lookup() {
+		for distributed in [false, true] {
+			for case in [
+				Case::KnownBefore,
+				Case::KnownAfter,
+				Case::LookupFailed,
+				Case::Empty,
+			] {
+				exercise(distributed, case).await;
+			}
+		}
 	}
 }

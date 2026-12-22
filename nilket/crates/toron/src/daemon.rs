@@ -1092,7 +1092,7 @@ async fn handle_sql_connection(
 				Ok(OperationAnswer::Mutation(outcome)) => {
 					let response = SqlFrame::response(
 						frame.query_id,
-						SqlMessage::MutationOutcome(public_mutation_outcome(
+						SqlMessage::mutation_outcome(public_mutation_outcome(
 							request.operation_query_id,
 							&outcome,
 						)),
@@ -1485,6 +1485,8 @@ async fn handle_sql_connection(
 						SqlErrorCode::CancellationUnsupported => "cancellation_unsupported",
 						SqlErrorCode::NoLiveWorker => "no_live_worker",
 						SqlErrorCode::Internal => "internal",
+						SqlErrorCode::WriteConflict => "write_conflict",
+						SqlErrorCode::OperationRecorded => "operation_recorded",
 					};
 					query_span.record("toron.error_class", error_class);
 					if crate::telemetry::enabled() {
@@ -2004,6 +2006,7 @@ async fn handle_sql_connection(
 		| SqlMessage::RuneError(_)
 		| SqlMessage::Healthy(_)
 		| SqlMessage::MutationOutcome(_)
+		| SqlMessage::RefusedMutation(_)
 		| SqlMessage::CtasOutcome(_)
 		| SqlMessage::MaterializeOutcome(_)
 		| SqlMessage::PdCtasOutcome(_) => {
@@ -2183,6 +2186,15 @@ fn public_mutation_outcome(
 		stop_reason: public_mutation_stop_reason(outcome.stop_reason),
 		commit_knowledge: public_mutation_commit_knowledge(outcome.commit_knowledge),
 		delete_counts: outcome.delete_counts,
+		refusal_cause: outcome.refusal_cause.map(|cause| {
+			use crate::storage::WriteConflictCause as Cause;
+			use toron_client::MutationRefusalCause as Public;
+			match cause {
+				Cause::NewerVersion => Public::NewerVersion,
+				Cause::RowChanged => Public::RowChanged,
+				Cause::CutExpired => Public::CutExpired,
+			}
+		}),
 	}
 }
 
@@ -2510,6 +2522,18 @@ fn map_sql_query_error(error: QueryError) -> (SqlErrorCode, String) {
 		QueryError::Binding(BindingError::Catalog(_)) => (SqlErrorCode::CatalogError, None),
 		QueryError::Binding(_) => (SqlErrorCode::BindingError, None),
 		QueryError::Catalog(_) => (SqlErrorCode::CatalogError, None),
+		QueryError::Storage(crate::error::StorageError::WriteConflict(_)) => {
+			(SqlErrorCode::WriteConflict, None)
+		}
+		QueryError::Storage(crate::error::StorageError::OperationRecorded(_)) => {
+			(SqlErrorCode::OperationRecorded, None)
+		}
+		QueryError::Storage(crate::error::StorageError::UpdateTableChanged) => {
+			(SqlErrorCode::CatalogError, None)
+		}
+		QueryError::Storage(crate::error::StorageError::MutationTimeout) => {
+			(SqlErrorCode::StatementTimeout, None)
+		}
 		QueryError::Storage(crate::error::StorageError::Cancelled)
 		| QueryError::Execution(crate::error::ExecutionError::Storage(
 			crate::error::StorageError::Cancelled,
@@ -3563,6 +3587,7 @@ mod resolve_outcome_tests {
 
 	fn expired() -> crate::storage::ResolvedMutationOutcome {
 		crate::storage::ResolvedMutationOutcome {
+			refusal_cause: None,
 			resolution: crate::storage::MutationResolution::Expired,
 			write_status: 0,
 			stop_reason: 0,
@@ -3945,6 +3970,17 @@ mod storage_error_sql_mapping_tests {
 				"DescriptorEvolved",
 				StorageError::DescriptorEvolved { table_id: table },
 			),
+			(
+				"WriteConflict",
+				StorageError::WriteConflict(crate::storage::WriteConflictCause::RowChanged),
+			),
+			(
+				"OperationRecorded",
+				StorageError::OperationRecorded("applied".into()),
+			),
+			("UpdateTableChanged", StorageError::UpdateTableChanged),
+			("MutationUnknown", StorageError::MutationUnknown),
+			("MutationTimeout", StorageError::MutationTimeout),
 			("Cancelled", StorageError::Cancelled),
 			(
 				"ReadBoundUnavailable",

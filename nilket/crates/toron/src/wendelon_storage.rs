@@ -9,8 +9,9 @@ use crate::ir::{ColumnOrdinal, TableId};
 use crate::storage::{
 	CreateLogicalTypeOutcome, CreateLogicalTypeRequest, DeleteRowsOutcome, DeleteRowsRequest,
 	DropTableStorageOutcome, DropTableStorageRequest, MutationResolution, ResolvedMutationOutcome,
-	RowIdentityProjection, ScanOrigin, ScanRequest, ScanStream, StorageAdmin, StorageDeleteRows,
-	StorageScan, StorageWrite, TenantId, WriteOutcome, WriteRequest,
+	RowIdentityProjection, ScanFence, ScanOrigin, ScanRequest, ScanStream, StorageAdmin,
+	StorageDeleteRows, StorageScan, StorageWrite, TenantId, UpdateAuthority, UpdateTarget,
+	WriteConflictCause, WriteOutcome, WriteRequest,
 };
 use crate::wendelon_storage_error::storage_error_from_client;
 use futures::StreamExt;
@@ -142,6 +143,20 @@ fn map_wendelon_client_error_to_storage(
 	table_id: TableId,
 	error: wendelon_client::ClientError,
 ) -> StorageError {
+	if let wendelon_client::ClientError::MutationStopped {
+		status: nilket_primitives::schema::WriteStatus::WRITE_REFUSED,
+		knowledge: wendelon::schema::MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
+		refusal: Some(refusal),
+		..
+	} = &error
+	{
+		if matches!(refusal, wendelon_client::WriteRefusal::ReserveTableChanged) {
+			return StorageError::UpdateTableChanged;
+		}
+		if let Some(cause) = conflict_cause(*refusal) {
+			return StorageError::WriteConflict(cause);
+		}
+	}
 	match error {
 		wendelon_client::ClientError::Io(error)
 			if error.kind() == std::io::ErrorKind::Interrupted
@@ -219,15 +234,94 @@ fn wendelon_table_query_trace_context_with_enabled(
 	}
 }
 
+/// ADR 0632. Only the adapter knows the fence encoding. A worker derives
+/// the routing object from the same token it passes to storage. There is no
+/// independent object selector in the frame that could skip the target.
+pub(crate) mod fence_wire {
+	use crate::error::StorageError;
+	use crate::storage::ScanFence;
+	use serde::{Deserialize, Deserializer, Serialize, Serializer};
+	use wendelon_client::UpdateFence;
+
+	fn invalid() -> StorageError {
+		StorageError::Internal {
+			message: "invalid update fence".into(),
+		}
+	}
+
+	pub(crate) fn pack(fence: UpdateFence) -> Result<ScanFence, StorageError> {
+		let mut buf = [0_u8; 96];
+		let bytes = postcard::to_slice(&fence, &mut buf).map_err(|_| invalid())?;
+		ScanFence::new(fence.table_object_id(), bytes)
+	}
+
+	pub(super) fn unpack(token: &ScanFence) -> Result<UpdateFence, StorageError> {
+		let (value, tail) =
+			postcard::take_from_bytes::<UpdateFence>(token.bytes()).map_err(|_| invalid())?;
+		if !tail.is_empty()
+			|| value.table_object_id() != token.target()
+			|| pack(value)?.bytes() != token.bytes()
+		{
+			return Err(invalid());
+		}
+		Ok(value)
+	}
+
+	pub(crate) fn serialize<S: Serializer>(
+		value: &Option<ScanFence>,
+		serializer: S,
+	) -> Result<S::Ok, S::Error> {
+		value
+			.as_ref()
+			.map(unpack)
+			.transpose()
+			.map_err(serde::ser::Error::custom)?
+			.serialize(serializer)
+	}
+
+	pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+		deserializer: D,
+	) -> Result<Option<ScanFence>, D::Error> {
+		Option::<UpdateFence>::deserialize(deserializer)?
+			.map(pack)
+			.transpose()
+			.map_err(serde::de::Error::custom)
+	}
+}
+
+fn scan_fence(
+	request: &ScanRequest,
+	generation: u64,
+	token: &crate::storage::ScanFence,
+) -> Result<wendelon_client::UpdateFence, StorageError> {
+	let fence = fence_wire::unpack(token)?;
+	if fence.tenant_id().get() != request.tenant_id.0
+		|| fence.table_object_id() != request.table_object_id
+		|| fence.schema_generation() != generation
+		|| request.read_bound.0 != 0
+	{
+		return Err(StorageError::Internal {
+			message: "update fence does not match the target scan".into(),
+		});
+	}
+	Ok(fence)
+}
+
 /// Everything the caller's `ScanRequest` decides about the Wendelon table query, in one
 /// pure mapping. The caller deadline crosses here (ADR 541): dropping it silently
 /// re-creates the unbounded-total defect, so the mapping is unit-tested field by field.
-fn wendelon_table_query_options(request: &ScanRequest) -> wendelon_client::TableQueryOptions {
+fn wendelon_table_query_options(
+	request: &ScanRequest,
+	generation: u64,
+) -> Result<wendelon_client::TableQueryOptions, StorageError> {
 	let mut options = wendelon_client::TableQueryOptions {
 		trace_context: wendelon_table_query_trace_context(request),
 		deadline: request.deadline,
 		..wendelon_client::TableQueryOptions::default()
 	};
+	if let Some(token) = request.update_fence() {
+		options.update_fence = Some(scan_fence(request, generation, token)?);
+	}
 	if request.read_bound.0 > 0 {
 		options.as_of_hlc = Some(nilket_primitives::schema::HybridTimestamp {
 			physical_ms: request.read_bound.0,
@@ -243,7 +337,7 @@ fn wendelon_table_query_options(request: &ScanRequest) -> wendelon_client::Table
 	options.row_limit = request
 		.row_limit
 		.and_then(|limit| std::num::NonZeroU64::new(limit as u64));
-	options
+	Ok(options)
 }
 
 #[async_trait::async_trait]
@@ -271,8 +365,7 @@ impl StorageScan for WendelonStorageScan {
 			});
 		}
 
-		let options = wendelon_table_query_options(&request);
-
+		let options = wendelon_table_query_options(&request, descriptor.schema_generation)?;
 		let mut pbc = request.pbc_predicate.take().unwrap_or_default();
 		if let Some(projected_columns) = &request.projected_columns {
 			append_projection(&mut pbc, projected_columns)?;
@@ -408,8 +501,208 @@ impl WendelonStorageWrite {
 	}
 }
 
+fn conflict_cause(reason: wendelon_client::WriteRefusal) -> Option<WriteConflictCause> {
+	use wendelon_client::{RefusalCause as Cause, WriteRefusal::*};
+	match reason {
+		Recorded(Cause::RowChanged) => Some(WriteConflictCause::RowChanged),
+		Recorded(Cause::NewerVersion) => Some(WriteConflictCause::NewerVersion),
+		Recorded(Cause::CutExpired) | ReserveCutExpired => Some(WriteConflictCause::CutExpired),
+		_ => None,
+	}
+}
+
+fn update_authority(
+	outcome: wendelon_client::UpdateFenceOutcome,
+	target: UpdateTarget,
+	generation: u64,
+) -> Result<UpdateAuthority, StorageError> {
+	use wendelon_client::{TableResolution as Record, UpdateFenceOutcome::*};
+	match outcome {
+		Today => Ok(UpdateAuthority::Today),
+		Fresh(fence) => {
+			validate_update_scope(fence, target, generation)?;
+			Ok(UpdateAuthority::Conditional(fence_wire::pack(fence)?))
+		}
+		Recorded(Record::Accepted { .. } | Record::Noop { .. }) => {
+			Err(StorageError::OperationRecorded("applied".into()))
+		}
+		Recorded(Record::Reserved { .. }) => {
+			Err(StorageError::OperationRecorded("still open".into()))
+		}
+		Recorded(Record::Refused { cause, .. }) => Err(StorageError::OperationRecorded(format!(
+			"refused ({cause:?})"
+		))),
+		Retired | Recorded(Record::Expired) => Err(StorageError::OperationRecorded(
+			"retired, outcome no longer known".into(),
+		)),
+		TableChanged => Err(StorageError::UpdateTableChanged),
+		UnsupportedTable => Err(StorageError::Internal {
+			message: "table does not support conditional UPDATE".into(),
+		}),
+		InvalidIdentity | Recorded(Record::InvalidIdentity | Record::Unknown) => {
+			Err(StorageError::MutationUnknown)
+		}
+	}
+}
+
+// Both lookups already validated the same target and operation. An empty
+// result also depends on the second barrier covering the original read.
+fn covering_barrier(
+	before: &crate::storage::ScanFence,
+	after: &crate::storage::ScanFence,
+) -> Result<(), StorageError> {
+	let a = fence_wire::unpack(before)?;
+	let b = fence_wire::unpack(after)?;
+	if b.cluster_id() != a.cluster_id()
+		|| b.applied_index() < a.applied_index()
+		|| b.schema_generation() != a.schema_generation()
+		|| b.table_object_id() != a.table_object_id()
+		|| b.tenant_id() != a.tenant_id()
+	{
+		return Err(StorageError::MutationUnknown);
+	}
+	Ok(())
+}
+
+fn validate_update_scope(
+	fence: wendelon_client::UpdateFence,
+	target: UpdateTarget,
+	generation: u64,
+) -> Result<(), StorageError> {
+	if fence.table_object_id() != target.table_object_id
+		|| fence.tenant_id().get() != target.tenant_id.0
+		|| fence.schema_generation() != generation
+	{
+		return Err(StorageError::UpdateTableChanged);
+	}
+	if !fence.matches_operation(target.operation_id) || fence.applied_index() == 0 {
+		return Err(StorageError::MutationUnknown);
+	}
+	Ok(())
+}
+
+impl WendelonStorageWrite {
+	async fn lookup_update(
+		&self,
+		target: UpdateTarget,
+		generation: u64,
+	) -> Result<UpdateAuthority, StorageError> {
+		let pending = self.client.update_fence(
+			nilket_primitives::schema::TenantId::new(target.tenant_id.0),
+			target.table_object_id,
+			generation,
+			target.operation_id,
+		);
+		let result = match target.deadline {
+			Some(end) => tokio::time::timeout_at(end.into(), pending)
+				.await
+				.map_err(|_| StorageError::MutationTimeout)?,
+			None => pending.await,
+		}
+		.map_err(|_| StorageError::MutationUnknown)?;
+		update_authority(result, target, generation)
+	}
+}
+
+// After a possibly delivered attempt, no unrecorded answer authorizes a new id.
+// The client already retries the identical bytes within the caller deadline.
+fn after_uncertain_lookup(answer: Result<UpdateAuthority, StorageError>) -> StorageError {
+	match answer {
+		Err(e @ (StorageError::OperationRecorded(_) | StorageError::MutationTimeout)) => e,
+		_ => StorageError::MutationUnknown,
+	}
+}
+
 #[async_trait::async_trait]
 impl StorageWrite for WendelonStorageWrite {
+	async fn begin_update(&self, target: UpdateTarget) -> Result<UpdateAuthority, StorageError> {
+		let descriptor = self
+			.descriptor_registry
+			.descriptor(target.tenant_id, target.table_id)?;
+		if descriptor.table_object_id != target.table_object_id
+			|| descriptor.physical_descriptor_fingerprint != target.physical_descriptor_fingerprint
+		{
+			return Err(StorageError::UpdateTableChanged);
+		}
+		self.lookup_update(target, descriptor.schema_generation)
+			.await
+	}
+
+	fn validate_empty_update(
+		&self,
+		before: crate::storage::ScanFence,
+		after: crate::storage::ScanFence,
+	) -> Result<(), StorageError> {
+		covering_barrier(&before, &after)
+	}
+
+	async fn conditional_write(
+		&self,
+		request: WriteRequest,
+		token: ScanFence,
+	) -> Result<WriteOutcome, StorageError> {
+		use nilket_primitives::schema::WriteStatus;
+		use wendelon_client::ClientError;
+		let target = UpdateTarget {
+			tenant_id: request.tenant_id,
+			table_id: request.table_id,
+			table_object_id: request.table_object_id,
+			physical_descriptor_fingerprint: request.physical_descriptor_fingerprint,
+			operation_id: request.operation_id.ok_or(StorageError::MutationUnknown)?,
+			deadline: request.deadline,
+		};
+		let descriptor = self
+			.descriptor_registry
+			.descriptor(target.tenant_id, target.table_id)?;
+		let fence = fence_wire::unpack(&token)?;
+		validate_update_scope(fence, target, descriptor.schema_generation)?;
+		if descriptor.table_object_id != target.table_object_id
+			|| descriptor.physical_descriptor_fingerprint != target.physical_descriptor_fingerprint
+			|| request.payload.schema().as_ref()
+				!= &descriptor
+					.arrow_schema()
+					.map_err(|_| StorageError::UpdateTableChanged)?
+		{
+			return Err(StorageError::UpdateTableChanged);
+		}
+		let options = wendelon_client::WriteOptions {
+			await_finalization: true,
+			deadline: target.deadline,
+			operation_id: Some(target.operation_id),
+			..Default::default()
+		};
+		let tenant = nilket_primitives::schema::TenantId::new(target.tenant_id.0);
+		match self
+			.client
+			.conditional_table_write(tenant, &descriptor, request.payload, options, fence)
+			.await
+		{
+			Ok(receipt) => Ok(WriteOutcome::new(receipt.rows)),
+			Err(ClientError::MutationStopped {
+				status: WriteStatus::WRITE_DEADLINE_EXCEEDED,
+				..
+			}) => Err(StorageError::MutationTimeout),
+			Err(
+				ClientError::WriteFailed {
+					status: WriteStatus::WRITE_KEY_CONFLICT,
+				}
+				| ClientError::MutationStopped {
+					status:
+						WriteStatus::WRITE_STALLED
+						| WriteStatus::WRITE_OPERATION_EXPIRED
+						| WriteStatus::WRITE_ATTEMPTS_EXHAUSTED,
+					..
+				}
+				| ClientError::Io(_)
+				| ClientError::MutationAnswerInconsistent { .. },
+			) => Err(after_uncertain_lookup(
+				self.lookup_update(target, descriptor.schema_generation)
+					.await,
+			)),
+			Err(error) => Err(map_wendelon_client_error_to_storage(target.table_id, error)),
+		}
+	}
+
 	async fn write(&self, request: WriteRequest) -> Result<WriteOutcome, StorageError> {
 		let descriptor = self
 			.descriptor_registry
@@ -474,12 +767,18 @@ impl StorageWrite for WendelonStorageWrite {
 			})?;
 		Ok(match outcome {
 			wendelon_client::ResolvedMutationOutcome::Present {
+				refusal,
 				status,
 				reason,
 				knowledge,
 				delete_counts,
 				..
 			} => ResolvedMutationOutcome {
+				// Only a recorded decision can be returned by ResolveMutation.
+				refusal_cause: match refusal {
+					Some(r @ wendelon_client::WriteRefusal::Recorded(_)) => conflict_cause(r),
+					_ => None,
+				},
 				resolution: MutationResolution::Present,
 				write_status: status.0,
 				stop_reason: reason.0,
@@ -487,6 +786,7 @@ impl StorageWrite for WendelonStorageWrite {
 				delete_counts,
 			},
 			wendelon_client::ResolvedMutationOutcome::Expired { .. } => ResolvedMutationOutcome {
+				refusal_cause: None,
 				resolution: MutationResolution::Expired,
 				write_status: nilket_primitives::schema::WriteStatus::WRITE_OPERATION_EXPIRED.0,
 				stop_reason: wendelon::schema::MutationStopReason::NONE.0,
@@ -494,6 +794,7 @@ impl StorageWrite for WendelonStorageWrite {
 				delete_counts: None,
 			},
 			wendelon_client::ResolvedMutationOutcome::Unknown { .. } => ResolvedMutationOutcome {
+				refusal_cause: None,
 				resolution: MutationResolution::Unknown,
 				write_status: nilket_primitives::schema::WriteStatus::WRITE_OPERATION_UNKNOWN.0,
 				stop_reason: wendelon::schema::MutationStopReason::NONE.0,
@@ -726,12 +1027,153 @@ mod tests {
 	}
 
 	#[test]
+	fn a_missing_answer_never_invites_a_fresh_id() {
+		use super::{UpdateAuthority, after_uncertain_lookup};
+		use crate::error::StorageError::*;
+		for outcome in [
+			Ok(UpdateAuthority::Today),
+			Ok(UpdateAuthority::Conditional(
+				crate::storage::ScanFence::new(TableObjectId::new([1; 16]), &[1]).unwrap(),
+			)),
+			Err(UpdateTableChanged),
+			Err(WriteConflict(
+				crate::storage::WriteConflictCause::CutExpired,
+			)),
+			Err(MutationUnknown),
+		] {
+			assert!(matches!(after_uncertain_lookup(outcome), MutationUnknown));
+		}
+		assert!(matches!(
+			after_uncertain_lookup(Err(MutationTimeout)),
+			MutationTimeout
+		));
+		assert!(matches!(
+			after_uncertain_lookup(Err(OperationRecorded("applied".into()))),
+			OperationRecorded(_)
+		));
+	}
+
+	#[test]
+	fn a_second_lookup_must_cover_the_first_cut_in_the_same_cluster() {
+		let table = TableObjectId::new([5; 16]);
+		let token = |cluster: u8, cut: u64, generation: u64| {
+			let bytes = postcard::to_stdvec(&(
+				(
+					nilket_primitives::schema::TenantId::new(3),
+					table,
+					generation,
+					[7u8; 16],
+					0u64,
+				),
+				[cluster; 16],
+				cut,
+			))
+			.unwrap();
+			crate::storage::ScanFence::new(table, &bytes).unwrap()
+		};
+		let before = token(9, 67, 4);
+		assert!(covering_barrier(&before, &before).is_ok());
+		assert!(covering_barrier(&before, &token(9, 68, 4)).is_ok());
+		for second in [token(9, 66, 4), token(8, 68, 4), token(9, 68, 5)] {
+			assert!(matches!(
+				covering_barrier(&before, &second),
+				Err(StorageError::MutationUnknown)
+			));
+		}
+	}
+
+	#[test]
+	fn target_fence_checks_the_entire_local_binding() {
+		let mut request = table_scan_request(RowIdentityProjection::None);
+		let bytes = postcard::to_stdvec(&(
+			(
+				nilket_primitives::schema::TenantId::new(request.tenant_id.0),
+				request.table_object_id,
+				4_u64,
+				[7u8; 16],
+				0_u64,
+			),
+			[9u8; 16],
+			67_u64,
+		))
+		.unwrap();
+		let token = crate::storage::ScanFence::new(request.table_object_id, &bytes).unwrap();
+		let check = |request: &ScanRequest, generation| scan_fence(request, generation, &token);
+		let fence = check(&request, 4).unwrap();
+		assert_eq!(fence.cluster_id(), [9; 16]);
+		assert_eq!(fence.applied_index(), 67);
+		assert_eq!(postcard::to_stdvec(&fence).unwrap(), bytes);
+		assert!(check(&request, 5).is_err());
+		request.read_bound = HlcBound(1);
+		assert!(check(&request, 4).is_err());
+		request.read_bound = HlcBound(0);
+		request.tenant_id = TenantId(4);
+		assert!(check(&request, 4).is_err());
+		request.tenant_id = TenantId(3);
+		request.table_object_id = TableObjectId::new([8; 16]);
+		assert!(check(&request, 4).is_err());
+	}
+
+	/// The executor attaches the fence to the request; only the scan options carry it on
+	/// to storage. Without it the target would be read as an ordinary scan.
+	#[tokio::test]
+	async fn the_statement_fence_reaches_the_storage_scan_options() {
+		#[derive(Default)]
+		struct Capture(std::sync::Mutex<Option<ScanRequest>>);
+		#[async_trait::async_trait]
+		impl StorageScan for Capture {
+			async fn scan(&self, request: ScanRequest) -> Result<ScanStream, StorageError> {
+				*self.0.lock().unwrap() = Some(request);
+				Err(StorageError::Cancelled)
+			}
+		}
+
+		let request = table_scan_request(RowIdentityProjection::None);
+		let bytes = postcard::to_stdvec(&(
+			(
+				nilket_primitives::schema::TenantId::new(request.tenant_id.0),
+				request.table_object_id,
+				4_u64,
+				[7u8; 16],
+				0_u64,
+			),
+			[9u8; 16],
+			67_u64,
+		))
+		.unwrap();
+		let token = ScanFence::new(request.table_object_id, &bytes).unwrap();
+		let mut context = crate::exec::ExecutionContext::local_test().with_update_fence(token);
+		context.read_bound = HlcBound(0);
+		let seen = std::sync::Arc::new(Capture::default());
+		let executor = crate::exec::Executor::with_context(seen.clone(), context);
+		assert!(
+			crate::adapter_access::open_scan(&executor, request.clone())
+				.await
+				.is_err()
+		);
+		let fenced = seen.0.lock().unwrap().take().expect("one storage scan");
+
+		let options = wendelon_table_query_options(&fenced, 4).unwrap();
+		let fence = options
+			.update_fence
+			.expect("the target scan lost its fence");
+		assert_eq!(postcard::to_stdvec(&fence).unwrap(), bytes);
+		assert!(wendelon_table_query_options(&fenced, 5).is_err());
+		assert!(
+			wendelon_table_query_options(&request, 4)
+				.unwrap()
+				.update_fence
+				.is_none()
+		);
+	}
+
+	#[test]
 	fn adr541_caller_deadline_crosses_to_wendelon_options() {
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
 		let mut request = table_scan_request(RowIdentityProjection::None);
 		request.deadline = Some(deadline);
 
-		let options = wendelon_table_query_options(&request);
+		let options = wendelon_table_query_options(&request, 1).unwrap();
 
 		assert_eq!(options.deadline, Some(deadline));
 	}
@@ -740,7 +1182,7 @@ mod tests {
 	fn adr541_absent_caller_deadline_stays_absent() {
 		let request = table_scan_request(RowIdentityProjection::None);
 
-		let options = wendelon_table_query_options(&request);
+		let options = wendelon_table_query_options(&request, 1).unwrap();
 
 		assert_eq!(options.deadline, None);
 	}
@@ -793,46 +1235,38 @@ mod tests {
 	}
 
 	fn table_scan_request(row_identity: RowIdentityProjection) -> ScanRequest {
-		ScanRequest {
-			session_id: SessionId(1),
-			query_id: QueryId::from_u128(2),
-			tenant_id: TenantId(3),
-			table_id: TableId(4),
-			table_object_id: TableObjectId::new([5; 16]),
-			physical_descriptor_fingerprint: fingerprint([7; 32]),
-			read_bound: HlcBound(0),
-			projected_columns: None,
-			pbc_predicate: None,
-			runtime_filter: None,
+		ScanRequest::unfenced(
+			SessionId(1),
+			QueryId::from_u128(2),
+			TenantId(3),
+			TableId(4),
+			crate::storage::ScanTablePin {
+				table_object_id: TableObjectId::new([5; 16]),
+				physical_descriptor_fingerprint: fingerprint([7; 32]),
+			},
+			HlcBound(0),
 			row_identity,
-			profile_hint: None,
-			trace_context: None,
-			morsel: None,
-			row_limit: None,
-			downstream_cancellation: None,
-			deadline: None,
-		}
+		)
 	}
 
 	fn test_request(runtime_filter: Option<RuntimeFilterDescriptor>) -> ScanRequest {
-		ScanRequest {
-			session_id: SessionId(1),
-			query_id: QueryId::from_u128(2),
-			tenant_id: TenantId(3),
-			table_id: TableId(4),
-			table_object_id: TableObjectId::new([5; 16]),
-			physical_descriptor_fingerprint: fingerprint([7; 32]),
-			read_bound: HlcBound(0),
-			projected_columns: Some(vec![ColumnOrdinal(1)]),
-			pbc_predicate: None,
-			runtime_filter,
-			row_identity: RowIdentityProjection::None,
-			profile_hint: None,
-			trace_context: None,
-			morsel: Some((MorselId(1), 2)),
-			row_limit: None,
-			downstream_cancellation: None,
-			deadline: None,
+		{
+			let mut request = ScanRequest::unfenced(
+				SessionId(1),
+				QueryId::from_u128(2),
+				TenantId(3),
+				TableId(4),
+				crate::storage::ScanTablePin {
+					table_object_id: TableObjectId::new([5; 16]),
+					physical_descriptor_fingerprint: fingerprint([7; 32]),
+				},
+				HlcBound(0),
+				RowIdentityProjection::None,
+			);
+			request.projected_columns = Some(vec![ColumnOrdinal(1)]);
+			request.runtime_filter = runtime_filter;
+			request.morsel = Some((MorselId(1), 2));
+			request
 		}
 	}
 
@@ -1157,6 +1591,50 @@ mod table_error_mapping_tests {
 		}
 		fixture.finish();
 	}
+	#[test]
+	fn only_definite_conflicts_advise_retry_and_table_change_is_distinct() {
+		use crate::{error::StorageError, storage::WriteConflictCause as Conflict};
+		use wendelon_client::{RefusalCause as Cause, WriteRefusal::*};
+		let map = |refusal, knowledge| {
+			super::map_wendelon_client_error_to_storage(
+				TableId(1),
+				ClientError::MutationStopped {
+					operation_id: ClientWriteId {
+						client_uuid: [7; 16],
+						sequence_no: 0,
+						idempotency_ttl_ms: 60_000,
+						_pad: 0,
+					},
+					status: WriteStatus::WRITE_REFUSED,
+					reason: MutationStopReason::NONE,
+					knowledge,
+					refusal: Some(refusal),
+				},
+			)
+		};
+		for (reason, expected) in [
+			(Recorded(Cause::RowChanged), Conflict::RowChanged),
+			(Recorded(Cause::NewerVersion), Conflict::NewerVersion),
+			(Recorded(Cause::CutExpired), Conflict::CutExpired),
+			(ReserveCutExpired, Conflict::CutExpired),
+		] {
+			assert!(
+				matches!(map(reason, MutationCommitKnowledge::KNOWN_NOT_COMMITTED), StorageError::WriteConflict(cause) if cause == expected)
+			);
+			assert!(!matches!(
+				map(reason, MutationCommitKnowledge::INDETERMINATE),
+				StorageError::WriteConflict(_)
+			));
+		}
+		assert!(matches!(
+			map(
+				ReserveTableChanged,
+				MutationCommitKnowledge::KNOWN_NOT_COMMITTED
+			),
+			StorageError::UpdateTableChanged
+		));
+	}
+
 	/// Wendelon ADR 0156 D6: a write or DELETE refused because its table's retained schema
 	/// generations are unservable surfaces named: its message and its audit class say
 	/// `table_schema_unservable`, its source keeps the operation, the write status and the

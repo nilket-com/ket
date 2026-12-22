@@ -964,6 +964,12 @@ impl CapturingWrite {
 
 #[async_trait]
 impl StorageWrite for CapturingWrite {
+	async fn begin_update(
+		&self,
+		_target: toron::storage::UpdateTarget,
+	) -> Result<toron::storage::UpdateAuthority, toron::error::StorageError> {
+		Ok(toron::storage::UpdateAuthority::Today)
+	}
 	async fn write(&self, request: WriteRequest) -> Result<WriteOutcome, StorageError> {
 		self.calls.fetch_add(1, Ordering::SeqCst);
 		if let Some(table_id) = *self.fail_descriptor_evolved.lock().expect("fail lock") {

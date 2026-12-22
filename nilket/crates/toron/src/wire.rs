@@ -15,7 +15,8 @@ pub struct ProtocolVersion(pub u16);
 
 impl ProtocolVersion {
 	/// ADR 628 B0: version 3 carries the lease outcome on `QueryLeaseAccepted`.
-	pub const CURRENT: Self = Self(3);
+	/// ADR 0632: version 4 carries the statement fence in the task context.
+	pub const CURRENT: Self = Self(4);
 
 	pub const fn new(value: u16) -> Self {
 		Self(value)
@@ -404,6 +405,28 @@ mod tests {
 			let decoded = WireEnvelope::decode(&envelope.encode()).expect("decode");
 			assert_eq!(decoded, envelope);
 			assert!(decoded.payload_len_matches());
+		}
+	}
+
+	#[test]
+	fn start_task_requires_version_four_on_both_sides() {
+		let old = ProtocolVersion::new(3);
+		let current = ProtocolVersion::CURRENT;
+		assert_eq!(current.get(), 4);
+		let mut envelope = WireEnvelope::try_new(
+			MessageKind::StartTask,
+			identity_for(MessageKind::StartTask),
+			None,
+			None,
+			vec![],
+		)
+		.unwrap();
+		for (sent, accepted) in [(old, current), (current, old)] {
+			envelope.protocol_version = sent;
+			assert!(matches!(
+				envelope.validate_runtime(accepted,FrameByteLen::from_u32(1024)),
+				Err(RuntimeError::ProtocolMismatch{expected,observed}) if expected==accepted && observed==sent
+			));
 		}
 	}
 

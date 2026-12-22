@@ -96,6 +96,30 @@ impl LiveCluster {
 		toron_workers: &[Uuid],
 		deadline: Instant,
 	) -> Self {
+		Self::form_with_authority(label, tenants, toron_workers, deadline, true)
+	}
+
+	/// ADR 0632 uses matched RF1 authority controls and separate RF3 PD cases.
+	pub fn form_with_authority(
+		label: &str,
+		tenants: &[u64],
+		toron_workers: &[Uuid],
+		deadline: Instant,
+		pd: bool,
+	) -> Self {
+		Self::form_with_size(label, tenants, toron_workers, deadline, pd, 3)
+	}
+
+	pub fn form_with_size(
+		label: &str,
+		tenants: &[u64],
+		toron_workers: &[Uuid],
+		deadline: Instant,
+		pd: bool,
+		count: usize,
+	) -> Self {
+		assert!(count == 1 || count == 3);
+		let nodes = &NODES[..count];
 		let started_at = Instant::now();
 		let root = std::env::temp_dir().join(format!(
 			"nilket-e2e-{label}-{}-{}",
@@ -112,7 +136,7 @@ impl LiveCluster {
 		let trusted = TrustedSignerTables::from_secrets(&secrets);
 		let unlock_secret = random32();
 
-		let placed: Vec<(String, [String; 3])> = NODES
+		let placed: Vec<(String, [String; 3])> = nodes
 			.iter()
 			.map(|_| {
 				(
@@ -123,22 +147,22 @@ impl LiveCluster {
 			.collect();
 		let seed_address = placed[0].0.clone();
 
-		let mut members = Vec::with_capacity(NODES.len());
+		let mut members = Vec::with_capacity(nodes.len());
 		for ((&id, secret), (address, [health, ready, metrics])) in
-			NODES.iter().zip(&secrets).zip(&placed)
+			nodes.iter().zip(&secrets).zip(&placed)
 		{
 			let dir = root.join(format!("node-{id}"));
 			let data_dir = dir.join("data");
 			std::fs::create_dir_all(&data_dir).expect("create node data dir");
 			write_private(&dir.join("kek-unlock"), &unlock_secret);
-			if id == NODES[0] {
+			if pd && id == nodes[0] {
 				std::fs::write(data_dir.join("FORMATION_INTENT"), b"")
 					.expect("write FORMATION_INTENT");
 			}
 			let toml = render_wendelon_config(&WendelonNodeConfigParams {
 				node_id: id,
 				advertise_address: address,
-				seed_node_id: NODES[0],
+				seed_node_id: nodes[0],
 				seed_address: &seed_address,
 				health_addr: health,
 				ready_addr: ready,
@@ -147,6 +171,28 @@ impl LiveCluster {
 				trusted: &trusted,
 				pki: &pki,
 			});
+			let toml = toml.replace(
+				"replication_factor = 3",
+				&format!("replication_factor = {count}"),
+			);
+			let toml = if pd {
+				toml
+			} else {
+				let key = "decision_authority = \"parent-decisions\"";
+				assert_eq!(toml.matches(key).count(), 1);
+				let today = toml.replace(key, "decision_authority = \"today\"");
+				let mut in_decisions = false;
+				today
+					.lines()
+					.filter(|line| {
+						if line.starts_with('[') {
+							in_decisions = *line == "[identity.trusted_decision_signers]";
+						}
+						!in_decisions && !line.starts_with("decision_signing_secret =")
+					})
+					.collect::<Vec<_>>()
+					.join("\n") + "\n"
+			};
 			let config = dir.join("wendelon.toml");
 			write_private(&config, toml.as_bytes());
 			members.push(WendelonMember {
@@ -171,9 +217,9 @@ impl LiveCluster {
 
 		// ADR 0726 enrollment: start node 1 first, copy its complete 104-byte sealed root KEK
 		// owner-only into nodes 2 and 3's empty data directories, then start nodes 2 and 3.
-		cluster.start_wendelon_node(NODES[0]);
+		cluster.start_wendelon_node(nodes[0]);
 		let sealed_rel = Path::new(".wendelon").join("local-sealed-root-kek.bin");
-		let forming_root = cluster.member(NODES[0]).data_dir.join(&sealed_rel);
+		let forming_root = cluster.member(nodes[0]).data_dir.join(&sealed_rel);
 		let sealed = loop {
 			if let Some(exited) = cluster.check_unexpected_exit(&[]) {
 				panic!("formation: {exited} while waiting for sealed root KEK");
@@ -189,18 +235,23 @@ impl LiveCluster {
 			);
 			std::thread::sleep(Duration::from_millis(50));
 		};
-		for &id in &NODES[1..] {
+		for &id in &nodes[1..] {
 			let target = cluster.member(id).data_dir.join(&sealed_rel);
 			std::fs::create_dir_all(target.parent().unwrap()).expect("create .wendelon dir");
 			write_private(&target, &sealed);
 		}
-		cluster.start_wendelon_node(NODES[1]);
-		cluster.start_wendelon_node(NODES[2]);
+		for &id in &nodes[1..] {
+			cluster.start_wendelon_node(id);
+		}
 
-		for &id in &NODES {
+		for &id in nodes {
 			cluster.wait_wendelon_ready(id, deadline, "formation");
 		}
-		cluster.assert_all_pd_markers("formation");
+		if pd {
+			cluster.assert_all_pd_markers("formation");
+		} else {
+			cluster.assert_today();
+		}
 		cluster
 	}
 
@@ -320,7 +371,7 @@ impl LiveCluster {
 		for label in toron_labels {
 			self.stop_toron(&label);
 		}
-		for &id in &NODES {
+		for id in self.members.iter().map(|m| m.id).collect::<Vec<_>>() {
 			self.stop_wendelon_node(id);
 		}
 	}
@@ -340,6 +391,18 @@ impl LiveCluster {
 			}
 		}
 		None
+	}
+
+	pub fn assert_today(&self) {
+		for member in &self.members {
+			assert!(
+				!member
+					.data_dir
+					.join(super::config::PARENT_DECISIONS_MARKER_FILE)
+					.try_exists()
+					.unwrap()
+			);
+		}
 	}
 
 	pub fn assert_all_pd_markers(&self, phase: &str) {
@@ -399,7 +462,10 @@ impl LiveCluster {
 				panic!("{what}: {exited} while waiting for Wendelon node {id}");
 			}
 			let insp = self.inspect_wendelon(id);
-			if insp.ready && insp.node_ids("cluster_members") == Some(NODES.to_vec()) {
+			if insp.ready
+				&& insp.node_ids("cluster_members")
+					== Some(self.members.iter().map(|m| m.id).collect())
+			{
 				return;
 			}
 			assert!(
@@ -537,6 +603,7 @@ impl LiveCluster {
 
 	pub fn create_tenant(&self, tenant_id: u64) {
 		let tenant_str = tenant_id.to_string();
+		let rf = self.members.len().to_string();
 		let out = self.tenant_command(
 			NODES[0],
 			&[
@@ -544,7 +611,7 @@ impl LiveCluster {
 				"--tenant",
 				&tenant_str,
 				"--replication-factor",
-				"3",
+				&rf,
 			],
 		);
 		assert!(
@@ -552,7 +619,7 @@ impl LiveCluster {
 			"tenant create {tenant_id}: {}",
 			out.summary()
 		);
-		for &id in &NODES {
+		for id in self.members.iter().map(|m| m.id).collect::<Vec<_>>() {
 			let get = self.tenant_command(id, &["get", "--tenant", &tenant_str]);
 			assert!(
 				get.succeeded(),

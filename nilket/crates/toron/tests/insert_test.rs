@@ -1325,25 +1325,18 @@ fn write_request(binding: &TableBinding, payload: RecordBatch) -> WriteRequest {
 }
 
 fn scan_request(binding: &TableBinding) -> ScanRequest {
-	ScanRequest {
-		session_id: SessionId(1),
-		query_id: QueryId::from_u128(1),
-		tenant_id: TenantId(1),
-		table_id: binding.local_table_id,
-		table_object_id: binding.table,
-		physical_descriptor_fingerprint: binding.fingerprint,
-		read_bound: HlcBound(1),
-		projected_columns: None,
-		pbc_predicate: None,
-		runtime_filter: None,
-		row_identity: RowIdentityProjection::None,
-		profile_hint: None,
-		trace_context: None,
-		morsel: None,
-		row_limit: None,
-		downstream_cancellation: None,
-		deadline: None,
-	}
+	ScanRequest::unfenced(
+		SessionId(1),
+		QueryId::from_u128(1),
+		TenantId(1),
+		binding.local_table_id,
+		toron::storage::ScanTablePin {
+			table_object_id: binding.table,
+			physical_descriptor_fingerprint: binding.fingerprint,
+		},
+		HlcBound(1),
+		RowIdentityProjection::None,
+	)
 }
 
 fn scan_plan(binding: &TableBinding) -> ExecutionPlan {

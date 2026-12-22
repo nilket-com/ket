@@ -109,7 +109,7 @@ pub enum SqlMessage {
 	ExecuteRune(ExecuteRuneRequest),
 	RuneError(RuneFailure),
 	ResolveMutation(ResolveMutationRequest),
-	MutationOutcome(MutationOutcomeResponse),
+	MutationOutcome(#[serde(with = "legacy_mutation")] MutationOutcomeResponse),
 	// Append-only ADR 548 composite CTAS resolution.
 	CtasOutcome(CtasOutcomeResponse),
 	// Append-only ADR 574 materialization receipt.
@@ -118,6 +118,63 @@ pub enum SqlMessage {
 	// from its decision chain. A decoder built before this variant rejects the frame
 	// (an unknown discriminant); it is never read as another message.
 	PdCtasOutcome(PdCtasOutcomeResponse),
+	/// ADR 0632. Older decoders reject this new tag instead of dropping a cause.
+	RefusedMutation(MutationOutcomeResponse),
+}
+
+impl SqlMessage {
+	pub fn mutation_outcome(outcome: MutationOutcomeResponse) -> Self {
+		if outcome.refusal_cause.is_some() {
+			Self::RefusedMutation(outcome)
+		} else {
+			Self::MutationOutcome(outcome)
+		}
+	}
+}
+
+// Tag 10 has exactly six fields. Postcard has no trailing optional fields.
+mod legacy_mutation {
+	use super::*;
+	pub fn serialize<S: serde::Serializer>(
+		v: &MutationOutcomeResponse,
+		s: S,
+	) -> Result<S::Ok, S::Error> {
+		if v.refusal_cause.is_some() {
+			return Err(serde::ser::Error::custom(
+				"refusal requires the new mutation tag",
+			));
+		}
+		(
+			v.operation_query_id,
+			v.resolution,
+			v.write_status,
+			v.stop_reason,
+			v.commit_knowledge,
+			v.delete_counts,
+		)
+			.serialize(s)
+	}
+	pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+		d: D,
+	) -> Result<MutationOutcomeResponse, D::Error> {
+		let (
+			operation_query_id,
+			resolution,
+			write_status,
+			stop_reason,
+			commit_knowledge,
+			delete_counts,
+		) = Deserialize::deserialize(d)?;
+		Ok(MutationOutcomeResponse {
+			operation_query_id,
+			resolution,
+			write_status,
+			stop_reason,
+			commit_knowledge,
+			delete_counts,
+			refusal_cause: None,
+		})
+	}
 }
 
 /// ADR 574: routine status for a successful `materialize`. Every field is
@@ -305,7 +362,15 @@ pub enum MutationCommitKnowledge {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MutationRefusalCause {
+	NewerVersion,
+	RowChanged,
+	CutExpired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutationOutcomeResponse {
+	pub refusal_cause: Option<MutationRefusalCause>,
 	pub operation_query_id: QueryId,
 	pub resolution: MutationResolution,
 	/// Wendelon's typed write status, retained as its stable numeric code so a
@@ -473,6 +538,8 @@ pub enum SqlErrorCode {
 	NoLiveWorker,
 	ResourceExhausted,
 	Internal,
+	WriteConflict,
+	OperationRecorded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,6 +692,7 @@ mod tests {
 		let operation_query_id = QueryId::from_u128(5);
 		let request = SqlFrame::resolve_mutation(QueryId::from_u128(6), operation_query_id);
 		let response = SqlMessage::MutationOutcome(MutationOutcomeResponse {
+			refusal_cause: None,
 			operation_query_id,
 			resolution: MutationResolution::Present,
 			write_status: 19,
@@ -699,7 +767,16 @@ mod pd_ctas_outcome_boundary_tests {
 		ExecuteRune(ExecuteRuneRequest),
 		RuneError(RuneFailure),
 		ResolveMutation(ResolveMutationRequest),
-		MutationOutcome(MutationOutcomeResponse),
+		MutationOutcome(
+			(
+				QueryId,
+				MutationResolution,
+				u8,
+				MutationStopReason,
+				MutationCommitKnowledge,
+				Option<[u32; 3]>,
+			),
+		),
 		CtasOutcome(CtasOutcomeResponse),
 		MaterializeOutcome(MaterializeOutcomeResponse),
 	}
@@ -732,6 +809,7 @@ mod pd_ctas_outcome_boundary_tests {
 			span: None,
 		};
 		let mutation = MutationOutcomeResponse {
+			refusal_cause: None,
 			operation_query_id: id(),
 			resolution: MutationResolution::Expired,
 			write_status: 4,
@@ -805,7 +883,14 @@ mod pd_ctas_outcome_boundary_tests {
 			),
 			(
 				SqlMessage::MutationOutcome(mutation),
-				Old::MutationOutcome(mutation),
+				Old::MutationOutcome((
+					mutation.operation_query_id,
+					mutation.resolution,
+					mutation.write_status,
+					mutation.stop_reason,
+					mutation.commit_knowledge,
+					mutation.delete_counts,
+				)),
 			),
 			(SqlMessage::CtasOutcome(ctas), Old::CtasOutcome(ctas)),
 			(
@@ -863,6 +948,28 @@ mod pd_ctas_outcome_boundary_tests {
 		// Its bytes, pinned.
 		let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
 		assert_eq!(hex, PD_OUTCOME_GOLDEN, "the encoding of {message:?}");
+	}
+
+	#[test]
+	fn only_the_new_tag_carries_a_mutation_cause() {
+		use MutationRefusalCause::*;
+		for cause in [NewerVersion, RowChanged, CutExpired] {
+			let outcome = MutationOutcomeResponse {
+				operation_query_id: id(),
+				refusal_cause: Some(cause),
+				resolution: MutationResolution::Present,
+				write_status: 26,
+				stop_reason: MutationStopReason::None,
+				commit_knowledge: MutationCommitKnowledge::KnownNotCommitted,
+				delete_counts: None,
+			};
+			let message = SqlMessage::mutation_outcome(outcome);
+			let bytes = postcard::to_stdvec(&message).unwrap();
+			assert_eq!(bytes[0], 14);
+			assert_eq!(postcard::from_bytes::<SqlMessage>(&bytes).unwrap(), message);
+			assert!(postcard::from_bytes::<SqlMessageBefore0120>(&bytes).is_err());
+			assert!(postcard::to_stdvec(&SqlMessage::MutationOutcome(outcome)).is_err());
+		}
 	}
 
 	const PD_OUTCOME_GOLDEN: &str =

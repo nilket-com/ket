@@ -436,6 +436,8 @@ pub enum SqlErrorCodeClass {
 	NoLiveWorker,
 	ResourceExhausted,
 	Internal,
+	WriteConflict,
+	OperationRecorded,
 }
 
 impl SqlErrorCodeClass {
@@ -453,6 +455,8 @@ impl SqlErrorCodeClass {
 			Self::NoLiveWorker => "no_live_worker",
 			Self::ResourceExhausted => "resource_exhausted",
 			Self::Internal => "internal",
+			Self::WriteConflict => "write_conflict",
+			Self::OperationRecorded => "operation_recorded",
 		}
 	}
 }
@@ -471,6 +475,8 @@ impl From<SqlErrorCode> for SqlErrorCodeClass {
 			SqlErrorCode::CancellationUnsupported => Self::CancellationUnsupported,
 			SqlErrorCode::NoLiveWorker => Self::NoLiveWorker,
 			SqlErrorCode::ResourceExhausted => Self::ResourceExhausted,
+			SqlErrorCode::WriteConflict => Self::WriteConflict,
+			SqlErrorCode::OperationRecorded => Self::OperationRecorded,
 			SqlErrorCode::Internal => Self::Internal,
 		}
 	}

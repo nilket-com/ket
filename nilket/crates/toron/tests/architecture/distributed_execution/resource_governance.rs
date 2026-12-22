@@ -161,11 +161,12 @@ pub(crate) fn adr050_resource_exhausted_is_only_new_sql_error_code() {
 		.filter(|line| line.ends_with(','))
 		.collect::<Vec<_>>();
 
-	assert!(variants.contains(&"ResourceExhausted,"));
+	assert!(variants[..12].contains(&"ResourceExhausted,"));
+	assert_eq!(variants[12..], ["WriteConflict,", "OperationRecorded,"]);
 	assert_eq!(
 		variants.len(),
-		12,
-		"SqlErrorCode should be 11 baseline + ResourceExhausted"
+		14,
+		"11 baseline + ResourceExhausted + two ADR 0632 outcomes"
 	);
 	assert!(!wire.contains("TenantBudgetMessage"));
 	assert!(!wire.contains("ResourceQuota"));

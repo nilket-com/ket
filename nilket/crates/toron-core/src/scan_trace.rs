@@ -155,6 +155,7 @@ mod tests {
 		let fingerprint: PhysicalDescriptorFingerprint =
 			postcard::from_bytes(&[7; 32]).expect("fingerprint");
 		ScanRequest {
+			update_fence: None,
 			session_id: SessionId(1),
 			query_id: QueryId::from_u128(2),
 			tenant_id: TenantId(3),

@@ -484,24 +484,22 @@ fn scan_request(
 	physical_descriptor_fingerprint: wendelon::schema::PhysicalDescriptorFingerprint,
 	runtime_filter: Option<RuntimeFilterDescriptor>,
 ) -> ScanRequest {
-	ScanRequest {
-		session_id: SessionId(1),
-		query_id: QueryId::from_u128(1),
-		tenant_id: TenantId(1),
-		table_id,
-		table_object_id,
-		physical_descriptor_fingerprint,
-		read_bound: HlcBound(1),
-		projected_columns: None,
-		pbc_predicate: None,
-		runtime_filter,
-		row_identity: RowIdentityProjection::None,
-		profile_hint: Some(QueryProfileHint::Scan),
-		trace_context: None,
-		morsel: None,
-		row_limit: None,
-		downstream_cancellation: None,
-		deadline: None,
+	{
+		let mut request = ScanRequest::unfenced(
+			SessionId(1),
+			QueryId::from_u128(1),
+			TenantId(1),
+			table_id,
+			toron::storage::ScanTablePin {
+				table_object_id,
+				physical_descriptor_fingerprint,
+			},
+			HlcBound(1),
+			RowIdentityProjection::None,
+		);
+		request.runtime_filter = runtime_filter;
+		request.profile_hint = Some(QueryProfileHint::Scan);
+		request
 	}
 }
 

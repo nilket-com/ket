@@ -33,6 +33,18 @@ pub type BackendError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+	#[error(
+		"write_conflict ({0}). Nothing was written. The statement may be sent again with a new operation id."
+	)]
+	WriteConflict(crate::storage::WriteConflictCause),
+	#[error("operation_recorded: {0}")]
+	OperationRecorded(String),
+	#[error("the table changed while the statement ran")]
+	UpdateTableChanged,
+	#[error("statement timeout: mutation outcome unresolved. Resolve the original operation id.")]
+	MutationTimeout,
+	#[error("mutation outcome unknown. Resolve the original operation id.")]
+	MutationUnknown,
 	#[error("table not found: {table:?}")]
 	TableNotFound { table: TableId },
 	#[error("table was already dropped by a different durable operation: {table:?}")]
@@ -400,6 +412,11 @@ pub fn storage_error_class(error: &StorageError) -> &'static str {
 		StorageError::BackupHoldActive { .. } => "backup_hold_active",
 		StorageError::StorageTableMissing { .. } => "storage_table_missing",
 		StorageError::Arrow(_) => "arrow",
+		StorageError::WriteConflict(_) => "write_conflict",
+		StorageError::OperationRecorded(_) => "operation_recorded",
+		StorageError::UpdateTableChanged => "update_table_changed",
+		StorageError::MutationTimeout => "mutation_timeout",
+		StorageError::MutationUnknown => "mutation_unknown",
 		StorageError::Internal { .. } => "internal",
 	}
 }

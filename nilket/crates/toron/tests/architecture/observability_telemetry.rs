@@ -856,7 +856,8 @@ pub(crate) fn adr069_trace_context_set_once_on_shared_options() {
 			.into_iter()
 			.next()
 			.expect("WendelonStorageScan impl block");
-	let shared_options = "let options = wendelon_table_query_options(&request);";
+	let shared_options =
+		"let options = wendelon_table_query_options(&request, descriptor.schema_generation)?;";
 	let shared_pos = scan_block
 		.find(shared_options)
 		.expect("shared options build");

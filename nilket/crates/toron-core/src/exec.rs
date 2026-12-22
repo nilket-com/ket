@@ -158,6 +158,7 @@ pub struct Executor {
 
 #[derive(Clone)]
 pub struct ExecutionContext {
+	update_fence: Option<crate::storage::ScanFence>,
 	pub session_id: SessionId,
 	pub query_id: QueryId,
 	pub tenant_id: TenantId,
@@ -248,6 +249,7 @@ impl ExecutionContext {
 			query_id,
 			tenant_id,
 			read_bound,
+			update_fence: None,
 			statement_timestamp_nanos: StatementContext::capture(clock).timestamp_nanos,
 			profile_hint: None,
 			trace_context: None,
@@ -308,11 +310,6 @@ impl ExecutionContext {
 
 	pub fn with_join_runtime_observation_mode(mut self, mode: JoinRuntimeObservationMode) -> Self {
 		self.join_runtime_observation_mode = mode;
-		self
-	}
-
-	pub fn with_runtime_filter(mut self, runtime_filter: Option<RuntimeFilterDescriptor>) -> Self {
-		self.runtime_filter = runtime_filter;
 		self
 	}
 
@@ -407,6 +404,7 @@ impl Executor {
 			return None;
 		};
 		Some(ScanRequest {
+			update_fence: None,
 			session_id: self.context.session_id,
 			query_id: self.context.query_id,
 			tenant_id: self.context.tenant_id,
@@ -453,6 +451,7 @@ impl Executor {
 				} => {
 					let pin = self.legacy_scan_table_pin(*table)?;
 					let req = ScanRequest {
+						update_fence: None,
 						session_id: self.context.session_id,
 						query_id: self.context.query_id,
 						tenant_id: self.context.tenant_id,

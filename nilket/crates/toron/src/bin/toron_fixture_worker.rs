@@ -805,6 +805,11 @@ fn payload(rows: i64) -> Result<RecordBatch, arrow::error::ArrowError> {
 #[async_trait::async_trait]
 impl StorageScan for FixtureStorageScan {
 	async fn scan(&self, request: ScanRequest) -> Result<ScanStream, StorageError> {
+		if request.update_fence().is_some() {
+			return Err(StorageError::Internal {
+				message: "fixture scans cannot serve an update fence".into(),
+			});
+		}
 		let silence = match request.table_id.0 {
 			// ADR 626 Stage C: a scan that stays silent longer than the experiment's `H`, so the
 			// long-silence control shows `H` bounds establishment only.

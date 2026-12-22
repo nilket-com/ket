@@ -177,25 +177,18 @@ mod tests {
 
 		let row_key_ids = materialize_delete_row_key_ids(
 			&storage,
-			ScanRequest {
-				session_id: SessionId(1),
-				query_id: QueryId::from_u128(2),
-				tenant_id: TenantId(3),
-				table_id: TableId(4),
-				table_object_id: TableObjectId::new([5; 16]),
-				physical_descriptor_fingerprint: fingerprint([7; 32]),
-				read_bound: HlcBound(0),
-				projected_columns: None,
-				pbc_predicate: None,
-				runtime_filter: None,
-				row_identity: RowIdentityProjection::Append,
-				profile_hint: None,
-				trace_context: None,
-				morsel: None,
-				row_limit: None,
-				downstream_cancellation: None,
-				deadline: None,
-			},
+			ScanRequest::unfenced(
+				SessionId(1),
+				QueryId::from_u128(2),
+				TenantId(3),
+				TableId(4),
+				crate::storage::ScanTablePin {
+					table_object_id: TableObjectId::new([5; 16]),
+					physical_descriptor_fingerprint: fingerprint([7; 32]),
+				},
+				HlcBound(0),
+				RowIdentityProjection::Append,
+			),
 		)
 		.await
 		.expect("materialize row ids");

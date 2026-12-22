@@ -1596,7 +1596,17 @@ pub(crate) fn adr070_update_remains_coordinator_owned_source_bearing_write() {
 
 	assert!(update.contains("source: Box<ExecutionPlan>"));
 	assert!(update_arm.contains("source_executor.execute_read_plan(source).await?"));
-	assert!(update_arm.contains("write(WriteRequest"));
+	let lookup = update_arm
+		.find("writer.begin_update(target)")
+		.expect("UPDATE authority");
+	for call in [
+		"source_executor.execute_read_plan(source)",
+		"source_executor.execute_update_source(source, fence)",
+	] {
+		assert!(lookup < update_arm.find(call).expect("UPDATE source"));
+	}
+	assert!(update_arm.contains("UpdateAuthority::Today => writer.write(request)"));
+	assert!(update_arm.contains("writer.conditional_write(request, fence)"));
 	assert!(!update_arm.contains("delete_rows"));
 	assert!(!update_arm.contains("StorageDeleteRows"));
 }
@@ -1660,6 +1670,7 @@ pub(crate) fn adr070_no_transaction_lock_cas_retry_or_safety_knob() {
 	for forbidden in [
 		"CompareSwap",
 		"compare_swap",
+		// ADR 0632 adds a storage fence under PD, never a SQL retry knob.
 		"lost_update",
 		"transaction",
 		"rollback",

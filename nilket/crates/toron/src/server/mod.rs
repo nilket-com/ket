@@ -396,6 +396,9 @@ impl ToronWorker {
 				spec.context.quantile_execution_seed,
 				spec.context.quantile_state_allowance,
 			);
+			if let Some(fence) = spec.context.update_fence {
+				task_context = task_context.with_update_fence(fence);
+			}
 			task_context.trace_context = if crate::telemetry::enabled() {
 				crate::telemetry::task_trace_context(spec)
 			} else {
@@ -6778,25 +6781,27 @@ fn drive_streamable_plan<'a>(
 					return Ok(true);
 				}
 				let context = executor.context();
-				let req = ScanRequest {
-					session_id: context.session_id,
-					query_id: context.query_id,
-					tenant_id: context.tenant_id,
-					table_id: *local_table_id,
-					table_object_id: *table,
-					physical_descriptor_fingerprint: *fingerprint,
-					read_bound: context.read_bound,
-					projected_columns: projection.clone(),
-					pbc_predicate: pbc_program.as_ref().map(|program| program.0.clone()),
-					runtime_filter: context.runtime_filter.clone(),
-					row_identity: *row_identity,
-					profile_hint: Some(*profile_hint),
-					trace_context: context.trace_context,
-					morsel,
-					row_limit: *row_limit,
-					downstream_cancellation: context.downstream_cancellation.clone(),
-					deadline: context.deadline,
-				};
+				let mut req = ScanRequest::unfenced(
+					context.session_id,
+					context.query_id,
+					context.tenant_id,
+					*local_table_id,
+					crate::storage::ScanTablePin {
+						table_object_id: *table,
+						physical_descriptor_fingerprint: *fingerprint,
+					},
+					context.read_bound,
+					*row_identity,
+				);
+				req.projected_columns = projection.clone();
+				req.pbc_predicate = pbc_program.as_ref().map(|program| program.0.clone());
+				req.runtime_filter = context.runtime_filter.clone();
+				req.profile_hint = Some(*profile_hint);
+				req.trace_context = context.trace_context;
+				req.morsel = morsel;
+				req.row_limit = *row_limit;
+				req.downstream_cancellation = context.downstream_cancellation.clone();
+				req.deadline = context.deadline;
 				let stream = adapter_access::open_scan(executor, req).await?;
 				let mut stream = stream;
 				let mut rows = 0usize;

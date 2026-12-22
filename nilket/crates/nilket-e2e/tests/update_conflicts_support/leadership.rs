@@ -1,0 +1,241 @@
+use super::*;
+use parent_decisions_e2e::pki::NODES;
+
+fn agreed(cluster: &mut LiveCluster) -> u32 {
+	cluster.wait_agreed_leader(
+		&NODES,
+		None,
+		&[],
+		Instant::now() + Duration::from_secs(90),
+		"current leader",
+	)
+}
+
+fn failover(cluster: &mut LiveCluster, victim: u32) {
+	cluster.sigkill_wendelon_node(victim);
+	let others: Vec<_> = NODES.into_iter().filter(|n| *n != victim).collect();
+	let next = cluster.wait_agreed_leader(
+		&others,
+		Some(victim),
+		&[victim],
+		Instant::now() + Duration::from_secs(90),
+		"successor",
+	);
+	assert_ne!(next, victim);
+}
+
+fn rejoin(cluster: &mut LiveCluster, victim: u32) {
+	assert_eq!(cluster.check_unexpected_exit(&[victim]), None);
+	cluster.start_wendelon_node(victim);
+	cluster.wait_wendelon_ready(victim, Instant::now() + Duration::from_secs(90), "rejoin");
+	agreed(cluster);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "recorded P2 over real leader loss"]
+async fn refused_id_survives_leader_loss_and_is_never_a_new_conflict() {
+	let (mut cluster, [a, b, w]) = start("update-refusal", true);
+	setup(&a).await;
+	let sql = increment(1);
+	let mut found = None;
+	let mut commits = 0;
+	for _ in 0..50 {
+		let x = QueryId::new();
+		let y = QueryId::new();
+		let (left, right) = tokio::join!(dispatch(&a, x, &sql), dispatch(&b, y, &sql));
+		let before = commits;
+		for (id, answer) in [(x, left), (y, right)] {
+			match answer {
+				Ok(r) => {
+					assert_eq!(r.row_count, 1);
+					commits += 1;
+				}
+				Err(e) => match conflict(&e) {
+					Some(Cause::RowChanged) => found = Some(id),
+					Some(Cause::NewerVersion) => verify_conflict(&w, id, Cause::NewerVersion).await,
+					_ => panic!("unexpected answer {e}"),
+				},
+			}
+		}
+		assert!(commits > before);
+		if found.is_some() {
+			break;
+		}
+	}
+	let q = found.expect("the pair must exercise P2");
+	assert_eq!(value(&w, 1).await, commits);
+	let victim = agreed(&mut cluster);
+	failover(&mut cluster, victim);
+	verify_conflict(&w, q, Cause::RowChanged).await;
+	recorded(&a, q, &sql, "RowChanged").await;
+	assert_eq!(value(&w, 1).await, commits);
+	assert_eq!(values(&commit(&b, &sql).await), [commits + 1]);
+	assert_eq!(value(&w, 1).await, commits + 1);
+	rejoin(&mut cluster, victim);
+	finish(cluster, true);
+}
+
+#[derive(Default)]
+struct Ledger {
+	direct: HashSet<i64>,
+	uncertain: Vec<(QueryId, bool)>,
+	refused: Vec<(QueryId, Cause)>,
+}
+
+impl Ledger {
+	fn record(&mut self, q: QueryId, update: bool, answer: Result<QueryResult, ClientError>) {
+		match answer {
+			Ok(done) if update => {
+				assert_eq!(done.row_count, 1);
+				assert!(
+					self.direct.insert(values(&done)[0]),
+					"duplicate RETURNING n"
+				);
+			}
+			Ok(done) => assert_eq!(done.row_count, 1024),
+			Err(e) => match conflict(&e) {
+				Some(c @ (Cause::RowChanged | Cause::NewerVersion)) => self.refused.push((q, c)),
+				Some(Cause::CutExpired) => panic!("unexpected cut expiry"),
+				None => {
+					assert!(!matches!(
+						e,
+						ClientError::Remote {
+							code: SqlErrorCode::OperationRecorded,
+							..
+						}
+					));
+					self.uncertain.push((q, update));
+				}
+			},
+		}
+	}
+}
+
+// None is reserved for the documented silent-member response. Only those ids
+// may wait for the stopped member to return.
+async fn resolve(w: &Session, q: QueryId, down: Option<u32>) -> Option<bool> {
+	let end = Instant::now() + Duration::from_secs(180);
+	loop {
+		let answer = w.resolve_mutation(q).await;
+		eprintln!("RESOLVE {q:?} {answer:?}");
+		match answer {
+			Ok(ResolvedOperationOutcome::Mutation(row)) => {
+				assert_eq!(row.operation_query_id, q);
+				if row.resolution == MutationResolution::Unknown && down.is_none() {
+					return Some(false);
+				}
+				assert_eq!(row.resolution, MutationResolution::Present);
+				match row.commit_knowledge {
+					Knowledge::Committed => return Some(true),
+					Knowledge::KnownNotCommitted => {
+						assert!(row.refusal_cause.is_some());
+						return Some(false);
+					}
+					Knowledge::Indeterminate => {}
+					other => panic!("unresolved knowledge {other:?}"),
+				}
+			}
+			Err(ClientError::Remote {
+				code: SqlErrorCode::StorageError,
+				message,
+			}) if down.is_some_and(|id| {
+				message.contains(&format!(
+					"mutation outcome resolve exceeded its budget at node {id}"
+				))
+			}) =>
+			{
+				return None;
+			}
+			other => panic!("unexpected lookup {other:?}"),
+		}
+		assert!(Instant::now() < end, "unresolved {q:?}");
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "live proof traffic across a leader change"]
+async fn all_increments_are_conserved_during_failover() {
+	let (mut cluster, [a, b, w]) = start("update-failover", true);
+	setup(&a).await;
+	let mut ledger = Ledger::default();
+	let sql = increment(2);
+	let mut wide = 0;
+	let mut stopped = None;
+	let mut goal = None;
+	for turn in 0..100 {
+		let kill = stopped.is_none() && ledger.direct.len() >= 10 && wide >= 3;
+		let victim = kill.then(|| agreed(&mut cluster));
+		let write_wide = turn % 2 == 0;
+		let other = if write_wide {
+			insert_range(10000 + turn * 1024, 1024, 777)
+		} else {
+			sql.clone()
+		};
+		let x = QueryId::new();
+		let y = QueryId::new();
+		let (l, r) = if let Some(id) = victim {
+			// Independently scheduled clients keep making progress while the
+			// synchronous cluster harness waits for a new leader. Prove overlap
+			// at the caller boundary only, without assuming a particular Raft phase.
+			let ready = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+			let spawn = |c: Session, q, statement: String| {
+				let ready = ready.clone();
+				tokio::spawn(async move {
+					let mut call = std::pin::pin!(dispatch(&c, q, &statement));
+					tokio::select! {
+						biased;
+						r=&mut call=>panic!("returned before overlap: {r:?}"),
+						_=ready.wait()=>{}
+					}
+					call.await
+				})
+			};
+			let left = spawn(a.clone(), x, sql.clone());
+			let right = spawn(b.clone(), y, other);
+			tokio::time::timeout(Duration::from_secs(5), ready.wait())
+				.await
+				.expect("both calls outstanding");
+			assert!(!left.is_finished() && !right.is_finished());
+			failover(&mut cluster, id);
+			stopped = Some(id);
+			(left.await.unwrap(), right.await.unwrap())
+		} else {
+			tokio::join!(dispatch(&a, x, &sql), dispatch(&b, y, &other))
+		};
+		if write_wide && r.is_ok() {
+			wide += 1;
+		}
+		ledger.record(x, true, l);
+		ledger.record(y, !write_wide, r);
+		if kill {
+			goal = Some(ledger.direct.len() + 20);
+		}
+		if goal.is_some_and(|n| ledger.direct.len() >= n) {
+			break;
+		}
+	}
+	let victim = stopped.expect("no leader change");
+	assert!(ledger.direct.len() >= goal.unwrap());
+	let mut count = ledger.direct.len() as i64;
+	let mut deferred = Vec::new();
+	for (q, cause) in ledger.refused {
+		verify_conflict(&w, q, cause).await;
+	}
+	for (q, update) in ledger.uncertain {
+		match resolve(&w, q, Some(victim)).await {
+			Some(committed) => count += i64::from(committed && update),
+			None => deferred.push((q, update)),
+		}
+	}
+	rejoin(&mut cluster, victim);
+	for (q, update) in deferred {
+		count += i64::from(resolve(&w, q, None).await.unwrap() && update);
+	}
+	assert!(ledger.direct.iter().all(|n| (1..=count).contains(n)));
+	for client in [&a, &b, &w] {
+		client.health().await.expect("Toron healthy after rejoin");
+		assert_eq!(value(client, 2).await, count);
+	}
+	finish(cluster, true);
+}

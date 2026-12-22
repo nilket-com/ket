@@ -2851,15 +2851,21 @@ struct LiveWendelonFixture {
 
 impl LiveWendelonFixture {
 	async fn start(node_id: u32) -> Self {
+		Self::start_mode(node_id, false).await
+	}
+
+	async fn start_mode(node_id: u32, pd: bool) -> Self {
 		let data_dir = fresh_dir(&format!("wendelon-live-{node_id}"));
 		let address = format!("sim://node-{node_id}");
-		let node = WendelonNode::bootstrap_single_node(NodeBootstrapConfig::dev(
-			node_id,
-			data_dir.to_path_buf(),
-			address.clone(),
-		))
-		.await
-		.expect("bootstrap Wendelon node");
+		let mut cfg = NodeBootstrapConfig::dev(node_id, data_dir.to_path_buf(), address.clone());
+		if pd {
+			wendelon::node::provision_formation_intent(&data_dir).unwrap();
+			cfg = cfg.with_parent_decisions_for_disposable_store();
+			assert!(cfg.selects_parent_decisions());
+		}
+		let node = WendelonNode::bootstrap_single_node(cfg)
+			.await
+			.expect("bootstrap Wendelon node");
 		wait_for_single_node_leader(&node).await;
 		create_live_tenant(&node, LIVE_TENANT).await;
 		node.data_server
@@ -4279,5 +4285,164 @@ mod mutation_integrity_pins {
 		);
 		daemon.shutdown().await.unwrap();
 		fixture.shutdown();
+	}
+}
+
+// ADR 0632. Stop each statement after both its read and its arithmetic,
+// immediately before the real Wendelon writer. Release one to completion
+// before the other so neither scheduling nor a clock race chooses the winner.
+mod update_conflict {
+	use super::*;
+	use tokio::sync::Notify;
+	use toron::catalog::{WendelonCatalog, WendelonDescriptorRegistry};
+	use toron::coordinator::QueryCoordinator;
+	use toron::error::StorageError;
+	use toron::storage::{
+		HlcBound, StorageWrite, WendelonStorageScan, WendelonStorageWrite, WriteOutcome,
+		WriteRequest,
+	};
+
+	struct Gate {
+		writer: WendelonStorageWrite,
+		arrived: Notify,
+		release: Notify,
+		operation: QueryId,
+	}
+
+	#[async_trait::async_trait]
+	impl StorageWrite for Gate {
+		async fn begin_update(
+			&self,
+			target: toron::storage::UpdateTarget,
+		) -> Result<toron::storage::UpdateAuthority, StorageError> {
+			let answer = self.writer.begin_update(target).await?;
+			assert!(matches!(
+				answer,
+				toron::storage::UpdateAuthority::Conditional(_)
+			));
+			Ok(answer)
+		}
+		async fn write(&self, _: WriteRequest) -> Result<WriteOutcome, StorageError> {
+			panic!("PD UPDATE lost its fence")
+		}
+		async fn conditional_write(
+			&self,
+			request: WriteRequest,
+			fence: toron::storage::ScanFence,
+		) -> Result<WriteOutcome, StorageError> {
+			assert_eq!(
+				request.operation_id.unwrap().client_uuid,
+				*self.operation.get().as_bytes()
+			);
+			assert_eq!(request.payload.num_rows(), 1);
+			let amount = request
+				.payload
+				.column(1)
+				.as_any()
+				.downcast_ref::<Int32Array>()
+				.unwrap();
+			assert!(!amount.is_null(0));
+			assert_eq!(amount.value(0), 51, "each writer saw the original 50");
+			self.arrived.notify_one();
+			self.release.notified().await;
+			self.writer.conditional_write(request, fence).await
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn stale_increment_must_not_return_success_twice() {
+		use wendelon::metrics::observability::ReadinessReporter;
+		let fixture = LiveWendelonFixture::start_mode(6332, true).await;
+		let view = fixture.node.readiness_reporter();
+		tokio::time::timeout(Duration::from_secs(30), async {
+			while !view.snapshot().await.is_ready() {
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("ParentDecisions node ready");
+		let d = descriptor();
+		install_schema(&fixture.node, LIVE_TENANT, &d).await;
+		write_rows(&fixture.client, LIVE_TENANT, &d, batch().slice(0, 1)).await;
+		let tenant = ToronTenantId(LIVE_TENANT.get());
+		let registry =
+			Arc::new(WendelonDescriptorRegistry::from_descriptors_for_tenant(tenant, []).unwrap());
+		let catalog = Arc::new(WendelonCatalog::with_client_and_registry(
+			fixture.client.clone(),
+			tenant,
+			registry.clone(),
+		));
+		let coordinator = |session| {
+			let gate = Arc::new(Gate {
+				writer: WendelonStorageWrite::with_descriptor_registry(
+					fixture.client.clone(),
+					registry.clone(),
+				),
+				arrived: Notify::new(),
+				release: Notify::new(),
+				operation: QueryId::new(),
+			});
+			let scan = Arc::new(WendelonStorageScan::with_descriptor_registry(
+				fixture.client.clone(),
+				registry.clone(),
+			));
+			let context = toron::exec::ExecutionContext::new(
+				toron::ir::SessionId(session),
+				gate.operation,
+				tenant,
+				HlcBound(0),
+			);
+			let c = QueryCoordinator::with_writer(
+				catalog.clone(),
+				toron::exec::Executor::with_context(scan, context),
+				toron::binder::PlannerConfig::default(),
+				gate.clone(),
+			);
+			(c, gate)
+		};
+		let (left, a) = coordinator(1);
+		let (right, b) = coordinator(2);
+		assert_ne!(a.operation, b.operation);
+		let planner = toron::sql_planner::SqlPlanner::new();
+		let read = planner
+			.plan("SELECT id, amount, region FROM bench.storage_execution WHERE id = 1")
+			.unwrap();
+		let increment = planner.plan("UPDATE bench.storage_execution SET amount = amount + 1 WHERE id = 1 RETURNING id, amount, region").unwrap();
+		let before = projected_rows(&left.execute_query(&read, None).await.unwrap());
+		assert_eq!(before, vec![(1, Some(50), Some("north".into()))]);
+		let done = Notify::new();
+		let first = async {
+			let result = left
+				.execute_mutation_with_query_id(&increment, a.operation)
+				.await;
+			done.notify_one();
+			result
+		};
+		let second = right.execute_mutation_with_query_id(&increment, b.operation);
+		let order = async {
+			tokio::join!(a.arrived.notified(), b.arrived.notified());
+			a.release.notify_one();
+			done.notified().await;
+			b.release.notify_one();
+		};
+		let (winner, other, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+			tokio::join!(first, second, order)
+		})
+		.await
+		.expect("both writes reached the gate and completed in order");
+		let row = vec![(1, Some(51), Some("north".into()))];
+		assert_eq!(projected_rows(&winner.unwrap()), row);
+		let stored = projected_rows(&left.execute_query(&read, None).await.unwrap());
+		assert_eq!(stored, row);
+		fixture.shutdown();
+		assert!(
+			matches!(
+				other,
+				Err(toron::error::QueryError::Storage(
+					StorageError::WriteConflict(toron::storage::WriteConflictCause::RowChanged)
+				))
+			),
+			"{other:?}"
+		);
 	}
 }

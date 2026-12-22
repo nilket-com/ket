@@ -84,7 +84,7 @@ fn transport_io_error() -> std::io::Error {
 
 /// One representative of each variant: its name, whether it carries a `ClientError`,
 /// and its constructor.
-const VARIANTS: [(&str, bool, fn() -> StorageError); 18] = [
+const VARIANTS: [(&str, bool, fn() -> StorageError); 23] = [
 	("TableNotFound", false, || StorageError::TableNotFound {
 		table: TABLE,
 	}),
@@ -171,6 +171,17 @@ const VARIANTS: [(&str, bool, fn() -> StorageError); 18] = [
 	("Arrow", false, || {
 		StorageError::Arrow(ArrowError::ComputeError(ARROW_MESSAGE.to_string()))
 	}),
+	("WriteConflict", false, || {
+		StorageError::WriteConflict(toron::storage::WriteConflictCause::RowChanged)
+	}),
+	("OperationRecorded", false, || {
+		StorageError::OperationRecorded("applied".into())
+	}),
+	("UpdateTableChanged", false, || {
+		StorageError::UpdateTableChanged
+	}),
+	("MutationUnknown", false, || StorageError::MutationUnknown),
+	("MutationTimeout", false, || StorageError::MutationTimeout),
 	("Internal", false, || StorageError::Internal {
 		message: INTERNAL_MESSAGE.to_string(),
 	}),
@@ -235,6 +246,17 @@ fn inspect(error: &StorageError) -> &'static str {
 			assert_eq!(*table_id, TABLE);
 			"DescriptorEvolved"
 		}
+		StorageError::WriteConflict(cause) => {
+			assert_eq!(*cause, toron::storage::WriteConflictCause::RowChanged);
+			"WriteConflict"
+		}
+		StorageError::OperationRecorded(answer) => {
+			assert_eq!(answer, "applied");
+			"OperationRecorded"
+		}
+		StorageError::UpdateTableChanged => "UpdateTableChanged",
+		StorageError::MutationUnknown => "MutationUnknown",
+		StorageError::MutationTimeout => "MutationTimeout",
 		StorageError::Cancelled => "Cancelled",
 		StorageError::ReadBoundUnavailable { source } => {
 			assert!(

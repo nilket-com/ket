@@ -2004,6 +2004,7 @@ impl StorageWrite for KnownNotCommittedCtasWrite {
 		_operation_id: wendelon::schema::ClientWriteId,
 	) -> Result<ResolvedMutationOutcome, StorageError> {
 		Ok(ResolvedMutationOutcome {
+			refusal_cause: None,
 			resolution: MutationResolution::Present,
 			write_status: wendelon::schema::WriteStatus::INTERNAL_ERROR.0,
 			stop_reason: wendelon::schema::MutationStopReason::NONE.0,
@@ -2058,6 +2059,7 @@ impl StorageWrite for AmbiguousCommittedCtasWrite {
 			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		Ok(if call == 0 {
 			ResolvedMutationOutcome {
+				refusal_cause: None,
 				resolution: MutationResolution::Unknown,
 				write_status: 0,
 				stop_reason: 0,
@@ -2066,6 +2068,7 @@ impl StorageWrite for AmbiguousCommittedCtasWrite {
 			}
 		} else {
 			ResolvedMutationOutcome {
+				refusal_cause: None,
 				resolution: MutationResolution::Present,
 				write_status: wendelon::schema::WriteStatus::OK.0,
 				stop_reason: wendelon::schema::MutationStopReason::NONE.0,

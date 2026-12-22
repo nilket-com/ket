@@ -545,8 +545,8 @@ pub(crate) fn adr542_mutation_producer_census_keeps_ctas_visibly_excluded() {
 	);
 	assert_eq!(
 		rail.matches("deadline: context.deadline").count(),
-		6,
-		"INSERT, INSERT SELECT, UPDATE, CTAS row dispatch, DELETE and the ParentDecisions CTAS \
+		7,
+		"INSERT, INSERT SELECT, UPDATE fence and write, CTAS row dispatch, DELETE and the ParentDecisions CTAS \
 		 (wendelon ADR 0120) carry the original deadline"
 	);
 	let ctas_start = rail
@@ -661,11 +661,16 @@ pub(crate) fn adr0574_receipt_variant_is_appended_and_carries_its_version_bump()
 		"ADR 574's variant keeps its appended position"
 	);
 	assert_eq!(
-		declared.last().copied(),
+		declared.get(13).copied(),
 		Some("PdCtasOutcome(PdCtasOutcomeResponse),"),
+		"PD CTAS stays at tag 13"
+	);
+	assert_eq!(
+		declared.last().copied(),
+		Some("RefusedMutation(MutationOutcomeResponse),"),
 		"the latest variant is appended at the tail, not inserted"
 	);
-	assert_eq!(declared.len(), 14, "one variant appended since ADR 574");
+	assert_eq!(declared.len(), 15, "two variants appended since ADR 574");
 	assert_eq!(
 		declared[0], "Execute(ExecuteRequest),",
 		"the first variant's position is what every older peer's decode depends on"

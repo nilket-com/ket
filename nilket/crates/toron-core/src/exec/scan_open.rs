@@ -16,6 +16,25 @@ use crate::error::ExecutionError;
 use crate::storage::ScanRequest;
 use arrow::record_batch::RecordBatch;
 
+impl super::ExecutionContext {
+	pub fn with_update_fence(mut self, fence: crate::storage::ScanFence) -> Self {
+		self.update_fence = Some(fence);
+		self
+	}
+
+	pub fn update_fence(&self) -> Option<crate::storage::ScanFence> {
+		self.update_fence
+	}
+
+	pub fn with_runtime_filter(
+		mut self,
+		runtime_filter: Option<super::RuntimeFilterDescriptor>,
+	) -> Self {
+		self.runtime_filter = runtime_filter;
+		self
+	}
+}
+
 impl Executor {
 	/// ADR 551: the one way an execution path acquires rows — bare node, fused
 	/// aggregate and fused join alike — so `scan` means base-relation acquisition
@@ -24,6 +43,19 @@ impl Executor {
 		&self,
 		req: ScanRequest,
 	) -> Result<crate::scan_metering::MeteredScanStream, crate::error::StorageError> {
+		let mut req = req;
+		if let Some(fence) = self
+			.context
+			.update_fence()
+			.filter(|f| f.target() == req.table_object_id)
+		{
+			if req.read_bound.0 != 0 || self.context.read_bound.0 != 0 {
+				return Err(crate::error::StorageError::Internal {
+					message: "an update target cannot use a historical read bound".into(),
+				});
+			}
+			req.update_fence = Some(fence);
+		}
 		let span = crate::scan_trace::storage_scan_span(&req);
 		self.context
 			.scan_meter
@@ -467,4 +499,71 @@ pub(super) fn synthesize_range_batches(
 		start = end;
 	}
 	Ok(batches)
+}
+
+#[cfg(test)]
+mod update_fence_tests {
+	use crate::error::StorageError;
+	use crate::exec::{ExecutionContext, Executor};
+	use crate::ir::TableId;
+	use crate::storage::{
+		HlcBound, RowIdentityProjection, ScanFence, ScanRequest, ScanStream, ScanTablePin,
+		StorageScan,
+	};
+	use nilket_primitives::schema::TableObjectId;
+	use std::sync::{Arc, Mutex};
+
+	#[derive(Default)]
+	struct Observer(Mutex<Vec<Option<ScanFence>>>);
+	#[async_trait::async_trait]
+	impl StorageScan for Observer {
+		async fn scan(&self, request: ScanRequest) -> Result<ScanStream, StorageError> {
+			self.0.lock().unwrap().push(request.update_fence().copied());
+			Err(StorageError::Cancelled)
+		}
+	}
+
+	#[tokio::test]
+	async fn every_target_alias_gets_the_fence_and_a_historical_target_never_opens() {
+		let target = TableObjectId::new([7; 16]);
+		let other = TableObjectId::new([9; 16]);
+		let fence = ScanFence::new(target, &[3, 4, 5]).unwrap();
+		let mut ctx = ExecutionContext::local_test().with_update_fence(fence);
+		ctx.read_bound = HlcBound(0);
+		let seen = Arc::new(Observer::default());
+		let executor = Executor::with_context(seen.clone(), ctx);
+		let request = |table, object, bound| {
+			let ctx = executor.context();
+			ScanRequest::unfenced(
+				ctx.session_id,
+				ctx.query_id,
+				ctx.tenant_id,
+				TableId(table),
+				ScanTablePin {
+					table_object_id: object,
+					physical_descriptor_fingerprint: postcard::from_bytes(&[8; 32]).unwrap(),
+				},
+				HlcBound(bound),
+				RowIdentityProjection::None,
+			)
+		};
+		for req in [
+			request(1, target, 0),
+			request(2, target, 0),
+			request(1, other, 42),
+		] {
+			assert!(matches!(
+				executor.open_scan(req).await,
+				Err(StorageError::Cancelled)
+			));
+		}
+		assert!(matches!(
+			executor.open_scan(request(3, target, 42)).await,
+			Err(StorageError::Internal { .. })
+		));
+		assert_eq!(
+			*seen.0.lock().unwrap(),
+			vec![Some(fence), Some(fence), None]
+		);
+	}
 }

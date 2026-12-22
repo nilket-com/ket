@@ -19,6 +19,15 @@ Internal.display	ok	internal storage error: fixed internal failure
 InvalidPbcProgram.chain	ok	StorageError: invalid PBC program: fixed invalid program
 InvalidPbcProgram.class	ok	invalid_pbc_program
 InvalidPbcProgram.display	ok	invalid PBC program: fixed invalid program
+MutationTimeout.chain	ok	StorageError: statement timeout: mutation outcome unresolved. Resolve the original operation id.
+MutationTimeout.class	ok	mutation_timeout
+MutationTimeout.display	ok	statement timeout: mutation outcome unresolved. Resolve the original operation id.
+MutationUnknown.chain	ok	StorageError: mutation outcome unknown. Resolve the original operation id.
+MutationUnknown.class	ok	mutation_unknown
+MutationUnknown.display	ok	mutation outcome unknown. Resolve the original operation id.
+OperationRecorded.chain	ok	StorageError: operation_recorded: applied
+OperationRecorded.class	ok	operation_recorded
+OperationRecorded.display	ok	operation_recorded: applied
 PermissionDenied.chain	ok	StorageError: storage permission denied -> ClientError: authorization failed
 PermissionDenied.class	ok	permission_denied
 PermissionDenied.display	ok	storage permission denied
@@ -52,6 +61,12 @@ Unavailable.display	ok	storage unavailable
 UnsupportedUnderParentDecisions.chain	ok	StorageError: unsupported under the ParentDecisions decision authority -> ClientError: admin operation rejected: UnsupportedUnderParentDecisions
 UnsupportedUnderParentDecisions.class	ok	unsupported_under_parent_decisions
 UnsupportedUnderParentDecisions.display	ok	unsupported under the ParentDecisions decision authority
+UpdateTableChanged.chain	ok	StorageError: the table changed while the statement ran
+UpdateTableChanged.class	ok	update_table_changed
+UpdateTableChanged.display	ok	the table changed while the statement ran
+WriteConflict.chain	ok	StorageError: write_conflict (P2: a row changed since the read). Nothing was written. The statement may be sent again with a new operation id.
+WriteConflict.class	ok	write_conflict
+WriteConflict.display	ok	write_conflict (P2: a row changed since the read). Nothing was written. The statement may be sent again with a new operation id.
 question_mark.admin_backup_hold_active	refused	Client | storage client error | StorageError: storage client error -> ClientError: admin operation rejected: BackupHoldActive { progress: Fenced }
 question_mark.admin_unsupported_under_parent_decisions	refused	Client | storage client error | StorageError: storage client error -> ClientError: admin operation rejected: UnsupportedUnderParentDecisions
 question_mark.authorization_failed	refused	PermissionDenied | storage permission denied | StorageError: storage permission denied -> ClientError: authorization failed

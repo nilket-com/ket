@@ -516,7 +516,20 @@ where
 		)));
 	}
 	match frame.message {
-		SqlMessage::MutationOutcome(outcome)
+		SqlMessage::RefusedMutation(outcome)
+			if outcome.refusal_cause.is_none()
+                || outcome.write_status != 26 // WRITE_REFUSED
+                || outcome.stop_reason != crate::MutationStopReason::None
+				|| outcome.resolution != crate::MutationResolution::Present
+				|| outcome.commit_knowledge
+					!= crate::MutationCommitKnowledge::KnownNotCommitted
+				|| outcome.delete_counts.is_some() =>
+		{
+			Err(ClientError::Protocol(
+				"inconsistent mutation refusal".into(),
+			))
+		}
+		SqlMessage::MutationOutcome(outcome) | SqlMessage::RefusedMutation(outcome)
 			if outcome.operation_query_id == operation_query_id =>
 		{
 			Ok(ResolvedOperationOutcome::Mutation(outcome))
@@ -527,11 +540,13 @@ where
 		SqlMessage::PdCtasOutcome(outcome) if outcome.operation_query_id == operation_query_id => {
 			Ok(ResolvedOperationOutcome::PdCtas(outcome))
 		}
-		SqlMessage::MutationOutcome(outcome) => Err(ClientError::Protocol(format!(
-			"mutation outcome id {} did not match requested operation {}",
-			outcome.operation_query_id.get(),
-			operation_query_id.get()
-		))),
+		SqlMessage::MutationOutcome(outcome) | SqlMessage::RefusedMutation(outcome) => {
+			Err(ClientError::Protocol(format!(
+				"mutation outcome id {} did not match requested operation {}",
+				outcome.operation_query_id.get(),
+				operation_query_id.get()
+			)))
+		}
 		SqlMessage::CtasOutcome(outcome) => Err(ClientError::Protocol(format!(
 			"CTAS outcome id {} did not match requested operation {}",
 			outcome.operation_query_id.get(),
@@ -752,10 +767,72 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn typed_refusal_requires_one_certain_present_record_without_counts() {
+		let request_id = QueryId::from_u128(10);
+		let operation_id = QueryId::from_u128(11);
+		let valid = MutationOutcomeResponse {
+			refusal_cause: Some(crate::MutationRefusalCause::RowChanged),
+			operation_query_id: operation_id,
+			resolution: MutationResolution::Present,
+			write_status: 26,
+			stop_reason: MutationStopReason::None,
+			commit_knowledge: MutationCommitKnowledge::KnownNotCommitted,
+			delete_counts: None,
+		};
+		for outcome in [
+			valid,
+			MutationOutcomeResponse {
+				refusal_cause: None,
+				..valid
+			},
+			MutationOutcomeResponse {
+				resolution: MutationResolution::Unknown,
+				..valid
+			},
+			MutationOutcomeResponse {
+				write_status: 0,
+				..valid
+			},
+			MutationOutcomeResponse {
+				stop_reason: MutationStopReason::Deadline,
+				..valid
+			},
+			MutationOutcomeResponse {
+				commit_knowledge: MutationCommitKnowledge::Committed,
+				..valid
+			},
+			MutationOutcomeResponse {
+				delete_counts: Some([1, 0, 0]),
+				..valid
+			},
+			MutationOutcomeResponse {
+				operation_query_id: request_id,
+				..valid
+			},
+		] {
+			let mut reader = framed_bytes(&[SqlFrame::response(
+				request_id,
+				SqlMessage::RefusedMutation(outcome),
+			)])
+			.await;
+			let answer = collect_mutation_outcome(&mut reader, request_id, operation_id).await;
+			if outcome == valid {
+				assert_eq!(answer, Ok(ResolvedOperationOutcome::Mutation(valid)));
+			} else {
+				assert!(
+					matches!(answer, Err(ClientError::Protocol(_))),
+					"{answer:?}"
+				);
+			}
+		}
+	}
+
+	#[tokio::test]
 	async fn mutation_collector_preserves_both_outcome_axes_and_checks_identity() {
 		let request_id = QueryId::from_u128(10);
 		let operation_id = QueryId::from_u128(11);
 		let outcome = MutationOutcomeResponse {
+			refusal_cause: None,
 			operation_query_id: operation_id,
 			resolution: MutationResolution::Present,
 			write_status: 19,

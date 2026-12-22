@@ -21,6 +21,16 @@ struct CandidateGate<'a> {
 
 #[async_trait::async_trait]
 impl MutationSourceExecutor for CandidateGate<'_> {
+	async fn execute_update_source(
+		&self,
+		p: &ExecutionPlan,
+		fence: crate::storage::ScanFence,
+	) -> Result<Vec<RecordBatch>, QueryError> {
+		let result = self.inner.execute_update_source(p, fence).await?;
+		self.arrived.notify_one();
+		self.release.acquire().await.unwrap().forget();
+		Ok(result)
+	}
 	async fn execute_read_plan(&self, p: &ExecutionPlan) -> Result<Vec<RecordBatch>, QueryError> {
 		let result = self.inner.execute_read_plan(p).await?;
 		self.arrived.notify_one();
@@ -45,6 +55,12 @@ struct CaptureMutations {
 
 #[async_trait::async_trait]
 impl StorageWrite for CaptureMutations {
+	async fn begin_update(
+		&self,
+		_target: crate::storage::UpdateTarget,
+	) -> Result<crate::storage::UpdateAuthority, crate::error::StorageError> {
+		Ok(crate::storage::UpdateAuthority::Today)
+	}
 	async fn write(&self, r: WriteRequest) -> Result<WriteOutcome, StorageError> {
 		let amount = r
 			.payload

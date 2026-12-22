@@ -42,6 +42,7 @@ pub enum RowIdentityProjection {
 
 #[derive(Debug, Clone)]
 pub struct ScanRequest {
+	pub(crate) update_fence: Option<ScanFence>,
 	pub session_id: SessionId,
 	pub query_id: QueryId,
 	pub tenant_id: TenantId,
@@ -61,6 +62,119 @@ pub struct ScanRequest {
 	/// ADR 541: the caller's absolute end-to-end deadline. Propagated to Wendelon as a
 	/// remaining duration per attempt; None means the caller imposed no total cap.
 	pub deadline: Option<std::time::Instant>,
+}
+
+/// Statement-local update fence. The adapter owns the encoding. Keeping
+/// the payload inline bounds its size in a task and permits copying a task context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScanFence {
+	target: TableObjectId,
+	len: u8,
+	payload: [u8; 96],
+}
+
+impl std::fmt::Debug for ScanFence {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("ScanFence")
+			.field("target", &self.target)
+			.finish_non_exhaustive()
+	}
+}
+
+impl ScanFence {
+	pub fn new(target: TableObjectId, bytes: &[u8]) -> Result<Self, StorageError> {
+		let mut payload = [0; 96];
+		if bytes.is_empty() || bytes.len() > payload.len() {
+			return Err(StorageError::Internal {
+				message: "invalid update fence length".into(),
+			});
+		}
+		payload[..bytes.len()].copy_from_slice(bytes);
+		Ok(Self {
+			target,
+			len: bytes.len() as u8,
+			payload,
+		})
+	}
+	pub fn target(&self) -> TableObjectId {
+		self.target
+	}
+	pub fn bytes(&self) -> &[u8] {
+		&self.payload[..usize::from(self.len)]
+	}
+}
+
+impl ScanRequest {
+	/// Base request before the executor attaches any statement fence.
+	pub fn unfenced(
+		session_id: SessionId,
+		query_id: QueryId,
+		tenant_id: TenantId,
+		table_id: TableId,
+		pin: ScanTablePin,
+		read_bound: HlcBound,
+		row_identity: RowIdentityProjection,
+	) -> Self {
+		Self {
+			session_id,
+			query_id,
+			tenant_id,
+			table_id,
+			table_object_id: pin.table_object_id,
+			physical_descriptor_fingerprint: pin.physical_descriptor_fingerprint,
+			read_bound,
+			row_identity,
+			projected_columns: None,
+			pbc_predicate: None,
+			runtime_filter: None,
+			profile_hint: None,
+			trace_context: None,
+			morsel: None,
+			row_limit: None,
+			downstream_cancellation: None,
+			deadline: None,
+			update_fence: None,
+		}
+	}
+
+	pub fn update_fence(&self) -> Option<&ScanFence> {
+		self.update_fence.as_ref()
+	}
+}
+
+/// Immutable binding of a single statement. Reuse it for the post-scan
+/// zero-row barrier, never to acquire a replacement cut for materialized rows.
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateTarget {
+	pub tenant_id: TenantId,
+	pub table_id: TableId,
+	pub table_object_id: TableObjectId,
+	pub physical_descriptor_fingerprint: PhysicalDescriptorFingerprint,
+	pub operation_id: nilket_primitives::schema::ClientWriteId,
+	pub deadline: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateAuthority {
+	Today,
+	Conditional(ScanFence),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteConflictCause {
+	NewerVersion,
+	RowChanged,
+	CutExpired,
+}
+
+impl std::fmt::Display for WriteConflictCause {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::NewerVersion => "P1: a newer version came first",
+			Self::RowChanged => "P2: a row changed since the read",
+			Self::CutExpired => "expired cut: the read is too old",
+		})
+	}
 }
 
 #[derive(Debug)]
@@ -112,6 +226,7 @@ pub enum MutationResolution {
 /// from a stop status or loses a newer Wendelon code it does not yet name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedMutationOutcome {
+	pub refusal_cause: Option<WriteConflictCause>,
 	pub resolution: MutationResolution,
 	pub write_status: u8,
 	pub stop_reason: u8,
@@ -278,6 +393,36 @@ pub trait StorageScan: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait StorageWrite: Send + Sync {
+	/// A backend must explicitly identify its authority before any UPDATE scan.
+	async fn begin_update(&self, _target: UpdateTarget) -> Result<UpdateAuthority, StorageError> {
+		Err(StorageError::Internal {
+			message: "UPDATE authority unavailable".into(),
+		})
+	}
+
+	/// Only the authority that minted a token can compare two different cuts.
+	/// An opaque token by itself proves continuity only if it is unchanged.
+	fn validate_empty_update(
+		&self,
+		before: ScanFence,
+		after: ScanFence,
+	) -> Result<(), StorageError> {
+		if before != after {
+			return Err(StorageError::MutationUnknown);
+		}
+		Ok(())
+	}
+
+	async fn conditional_write(
+		&self,
+		_request: WriteRequest,
+		_fence: ScanFence,
+	) -> Result<WriteOutcome, StorageError> {
+		Err(StorageError::Internal {
+			message: "conditional UPDATE unavailable".into(),
+		})
+	}
+
 	async fn write(&self, request: WriteRequest) -> Result<WriteOutcome, StorageError>;
 
 	/// Pin row-mutation evidence for a cross-ring CTAS saga. Non-Wendelon test
@@ -383,6 +528,12 @@ impl Default for InMemoryTableStorage {
 
 #[async_trait::async_trait]
 impl StorageWrite for InMemoryTableStorage {
+	async fn begin_update(
+		&self,
+		_target: UpdateTarget,
+	) -> Result<UpdateAuthority, crate::error::StorageError> {
+		Ok(UpdateAuthority::Today)
+	}
 	async fn write(&self, request: WriteRequest) -> Result<WriteOutcome, StorageError> {
 		let mut tables = self
 			.tables
@@ -568,6 +719,11 @@ fn scan_in_memory_batch(
 	mut identity_context: Option<InMemoryIdentityContext>,
 	request: ScanRequest,
 ) -> Result<ScanStream, StorageError> {
+	if request.update_fence().is_some() {
+		return Err(StorageError::Internal {
+			message: "in-memory scans cannot serve an update fence".into(),
+		});
+	}
 	if request.row_identity == RowIdentityProjection::Append && request.projected_columns.is_some()
 	{
 		return Err(StorageError::Internal {
@@ -1124,25 +1280,18 @@ mod tests {
 	}
 
 	fn table_scan_request(row_identity: RowIdentityProjection) -> ScanRequest {
-		ScanRequest {
-			session_id: SessionId(1),
-			query_id: QueryId::from_u128(2),
-			tenant_id: TenantId(3),
-			table_id: TableId(4),
-			table_object_id: TableObjectId::new([5; 16]),
-			physical_descriptor_fingerprint: fingerprint([7; 32]),
-			read_bound: HlcBound(0),
-			projected_columns: None,
-			pbc_predicate: None,
-			runtime_filter: None,
+		ScanRequest::unfenced(
+			SessionId(1),
+			QueryId::from_u128(2),
+			TenantId(3),
+			TableId(4),
+			crate::storage::ScanTablePin {
+				table_object_id: TableObjectId::new([5; 16]),
+				physical_descriptor_fingerprint: fingerprint([7; 32]),
+			},
+			HlcBound(0),
 			row_identity,
-			profile_hint: None,
-			trace_context: None,
-			morsel: None,
-			row_limit: None,
-			downstream_cancellation: None,
-			deadline: None,
-		}
+		)
 	}
 
 	async fn delete_identity_rows(
@@ -1173,24 +1322,23 @@ mod tests {
 	}
 
 	fn test_request(runtime_filter: Option<RuntimeFilterDescriptor>) -> ScanRequest {
-		ScanRequest {
-			session_id: SessionId(1),
-			query_id: QueryId::from_u128(2),
-			tenant_id: TenantId(3),
-			table_id: TableId(4),
-			table_object_id: TableObjectId::new([5; 16]),
-			physical_descriptor_fingerprint: fingerprint([7; 32]),
-			read_bound: HlcBound(0),
-			projected_columns: Some(vec![ColumnOrdinal(1)]),
-			pbc_predicate: None,
-			runtime_filter,
-			row_identity: RowIdentityProjection::None,
-			profile_hint: None,
-			trace_context: None,
-			morsel: Some((MorselId(1), 2)),
-			row_limit: None,
-			downstream_cancellation: None,
-			deadline: None,
+		{
+			let mut request = ScanRequest::unfenced(
+				SessionId(1),
+				QueryId::from_u128(2),
+				TenantId(3),
+				TableId(4),
+				crate::storage::ScanTablePin {
+					table_object_id: TableObjectId::new([5; 16]),
+					physical_descriptor_fingerprint: fingerprint([7; 32]),
+				},
+				HlcBound(0),
+				RowIdentityProjection::None,
+			);
+			request.projected_columns = Some(vec![ColumnOrdinal(1)]);
+			request.runtime_filter = runtime_filter;
+			request.morsel = Some((MorselId(1), 2));
+			request
 		}
 	}
 
