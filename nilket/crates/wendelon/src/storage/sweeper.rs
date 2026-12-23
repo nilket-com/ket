@@ -327,10 +327,21 @@ fn op_anomaly(message: String) -> std::io::Error {
 /// Run work that decodes a whole slab without holding a runtime worker: everything queued behind
 /// that worker would wait, writes included. A current-thread runtime has no other worker to hand
 /// its tasks to, so there it just runs.
+#[track_caller]
 pub(crate) fn cpu_bound_off_the_runtime_worker<T>(work: impl FnOnce() -> T) -> T {
+	#[cfg(test)]
+	let caller = std::panic::Location::caller();
 	match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
-		Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
-		_ => work(),
+		Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| {
+			#[cfg(test)]
+			cpu_worker_observations::record(caller, true);
+			work()
+		}),
+		_ => {
+			#[cfg(test)]
+			cpu_worker_observations::record(caller, false);
+			work()
+		}
 	}
 }
 
@@ -8983,5 +8994,166 @@ mod tests {
 			"cancelled mirror update keeps a conservative fence"
 		);
 		b2_assert_resolver_clears(&manager, &store, &old).await;
+	}
+}
+
+/// Test-only per-call-site evidence. Captures are independent, so concurrent
+/// tests neither clear nor consume each other's records. No record is retained
+/// unless a live capture asks for that exact marker location.
+#[cfg(test)]
+pub(crate) mod cpu_worker_observations {
+	use std::collections::BTreeMap;
+	use std::sync::{Arc, Mutex, Weak};
+	struct Point {
+		id: &'static str,
+		file: &'static str,
+		line: u32,
+	}
+	struct Observation {
+		runtime: tokio::runtime::Id,
+		points: Vec<Point>,
+		seen: Mutex<BTreeMap<&'static str, (usize, bool)>>,
+	}
+	static CAPTURES: Mutex<Vec<Weak<Observation>>> = Mutex::new(Vec::new());
+	pub(crate) struct Capture(Arc<Observation>);
+	impl Capture {
+		pub(crate) fn new(ids: &[&'static str]) -> Self {
+			let sources = [
+				(
+					"src/network/data_server/certification.rs",
+					include_str!("../network/data_server/certification.rs"),
+				),
+				(
+					"src/storage/index/certified_base/paged_stage.rs",
+					include_str!("index/certified_base/paged_stage.rs"),
+				),
+			];
+			let points = ids
+				.iter()
+				.map(|&id| {
+					let marker = format!("/* ADR0170:{id} */");
+					let matches: Vec<_> = sources
+						.iter()
+						.filter_map(|(file, source)| {
+							let at = source.find(&marker)? + marker.len();
+							let next =
+								source[at..].find(|c: char| !c.is_whitespace()).unwrap() + at;
+							Some(Point {
+								id,
+								file,
+								line: source[..next].bytes().filter(|&c| c == b'\n').count() as u32
+									+ 1,
+							})
+						})
+						.collect();
+					assert_eq!(matches.len(), 1, "ADR0170_WORKER_SITE marker {id}");
+					matches.into_iter().next().unwrap()
+				})
+				.collect();
+			let observation = Arc::new(Observation {
+				runtime: tokio::runtime::Handle::current().id(),
+				points,
+				seen: Mutex::new(BTreeMap::new()),
+			});
+			let mut captures = CAPTURES.lock().unwrap();
+			captures.retain(|p| p.strong_count() > 0);
+			captures.push(Arc::downgrade(&observation));
+			Self(observation)
+		}
+		pub(crate) fn assert_handoffs(&self) {
+			let seen = self.0.seen.lock().unwrap().clone();
+			for point in &self.0.points {
+				let (calls, off_worker) = seen.get(point.id).copied().unwrap_or_default();
+				assert!(
+					calls > 0 && off_worker,
+					"ADR0170_WORKER_SITE {} file={} line={} runtime={:?} calls={calls} multi_thread_helper={off_worker}",
+					point.id,
+					point.file,
+					point.line,
+					self.0.runtime
+				);
+				eprintln!(
+					"ADR0170_WORKER_SITE {} calls={calls} multi_thread_helper={off_worker}",
+					point.id
+				);
+			}
+		}
+	}
+	pub(super) fn record(caller: &'static std::panic::Location<'static>, off_worker: bool) {
+		let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+			return;
+		};
+		let runtime = runtime.id();
+		let mut captures = CAPTURES.lock().unwrap();
+		captures.retain(|p| p.strong_count() > 0);
+		for capture in captures.iter().filter_map(Weak::upgrade) {
+			if capture.runtime != runtime {
+				continue;
+			}
+			if let Some(point) = capture
+				.points
+				.iter()
+				.find(|p| caller.file().ends_with(p.file) && caller.line() == p.line)
+			{
+				let mut seen = capture.seen.lock().unwrap();
+				let entry = seen.entry(point.id).or_insert((0, true));
+				entry.0 += 1;
+				entry.1 &= off_worker;
+			}
+		}
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+		fn capture(
+			runtime: tokio::runtime::Id,
+			point: &'static std::panic::Location<'static>,
+		) -> Capture {
+			let observation = Arc::new(Observation {
+				runtime,
+				points: vec![Point {
+					id: "unit-test",
+					file: point.file(),
+					line: point.line(),
+				}],
+				seen: Mutex::new(BTreeMap::new()),
+			});
+			CAPTURES.lock().unwrap().push(Arc::downgrade(&observation));
+			Capture(observation)
+		}
+		#[test]
+		fn observations_do_not_accept_another_tests_runtime() {
+			let first = tokio::runtime::Builder::new_current_thread()
+				.build()
+				.unwrap();
+			let second = tokio::runtime::Builder::new_current_thread()
+				.build()
+				.unwrap();
+			let point = std::panic::Location::caller();
+			let capture = capture(first.handle().id(), point);
+			{
+				let _entered = second.enter();
+				record(point, false);
+			}
+			assert!(capture.0.seen.lock().unwrap().is_empty());
+			{
+				let _entered = first.enter();
+				record(point, true);
+			}
+			capture.assert_handoffs();
+		}
+		#[test]
+		#[should_panic(expected = "ADR0170_WORKER_SITE unit-test")]
+		fn observations_reject_the_inline_branch_in_their_runtime() {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.build()
+				.unwrap();
+			let point = std::panic::Location::caller();
+			let capture = capture(runtime.handle().id(), point);
+			let _entered = runtime.enter();
+			record(point, false);
+			capture.assert_handoffs();
+		}
 	}
 }

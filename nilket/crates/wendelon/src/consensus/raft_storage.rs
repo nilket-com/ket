@@ -5555,6 +5555,10 @@ impl WendelonStateMachine {
 		Box::new(self.inner.clone().write_owned().await)
 	}
 
+	#[cfg(test)]
+	pub(crate) fn dc347_lock_id(&self) -> usize {
+		Arc::as_ptr(&self.inner) as usize
+	}
 	/// A read of the applied state under its lock, without cloning it.
 	pub(crate) async fn read_state<R>(&self, read: impl FnOnce(&SmState) -> R) -> R {
 		read(&self.inner.read().await.state)
@@ -5807,8 +5811,44 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 				crate::network::data_server::row_work_pause::Event::Attempt(*index),
 			);
 		}
+		#[cfg(test)]
+		let dc347_entries = entries.len();
+		#[cfg(test)]
+		let dc347_index = entries.first().map_or(0, |entry| entry.log_id.index);
 		let pending_checkpoint = {
+			#[cfg(test)]
+			crate::network::data_server::certification::dc347_probe::apply(
+				"attempt",
+				self.dc347_lock_id(),
+				dc347_index,
+				dc347_entries,
+			);
+			#[cfg(test)]
+			let mut guard = {
+				let write = self.inner.write();
+				tokio::pin!(write);
+				std::future::poll_fn(|cx| {
+					let poll = std::future::Future::poll(write.as_mut(), cx);
+					if poll.is_pending() && self.inner.try_read().is_err() {
+						crate::network::data_server::certification::dc347_probe::queued(
+							self.dc347_lock_id(),
+							dc347_index,
+							dc347_entries,
+						);
+					}
+					poll
+				})
+				.await
+			};
+			#[cfg(not(test))]
 			let mut guard = self.inner.write().await;
+			#[cfg(test)]
+			crate::network::data_server::certification::dc347_probe::apply(
+				"acquired",
+				self.dc347_lock_id(),
+				dc347_index,
+				dc347_entries,
+			);
 			#[cfg(test)]
 			if let Some((observation, index)) = &observed {
 				observation

@@ -482,6 +482,17 @@ async fn assert_generation_excludes_drop(observe_finalize: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_candidate_rebuilt_after_settlement_reproduces_the_one_staged_before() {
+	let adr0170_workers = crate::storage::sweeper::cpu_worker_observations::Capture::new(&[
+		"helper-08",
+		"helper-09",
+		"helper-10",
+		"helper-11",
+		"helper-12",
+		"helper-13",
+		"helper-15",
+	]);
+	tokio::spawn(async move {
+
 	let Certified {
 		mut cluster,
 		table_t,
@@ -709,6 +720,10 @@ async fn a_candidate_rebuilt_after_settlement_reproduces_the_one_staged_before()
 	for node in cluster.nodes {
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
 	}
+
+
+        }).await.expect("ADR0170 real path worker task");
+	adr0170_workers.assert_handoffs();
 }
 
 /// Lets `node` run `steps` more certification steps: each pause reached marks

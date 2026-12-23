@@ -4893,51 +4893,58 @@ mod tests {
 
 	/// Wendelon ADR 0122 D3: staging a newer gid replaces a superseded one's aged evidence
 	/// atomically, an empty set included; a restage must reproduce the staged evidence.
-	#[tokio::test]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 	async fn staging_replaces_aged_evidence_and_a_restage_must_reproduce_it() {
-		let (_dir, index) = open("aged-restage").await;
-		let inherited = entry(3, 1, 0);
-		let kept = entry(6, 9, 0);
-		activate(&index, 1, 0, 0, vec![inherited, kept]).await;
-		let staged = stage_aged(&index, vec![kept], vec![inherited]).await;
-		// A rebuild whose omission differs is refused, and changes nothing.
-		assert_eq!(
+		let adr0170_workers =
+			crate::storage::sweeper::cpu_worker_observations::Capture::new(&["helper-16"]);
+		tokio::spawn(async move {
+			let (_dir, index) = open("aged-restage").await;
+			let inherited = entry(3, 1, 0);
+			let kept = entry(6, 9, 0);
+			activate(&index, 1, 0, 0, vec![inherited, kept]).await;
+			let staged = stage_aged(&index, vec![kept], vec![inherited]).await;
+			// A rebuild whose omission differs is refused, and changes nothing.
+			assert_eq!(
+				index
+					.restage_base(staged.clone(), vec![kept], Vec::new())
+					.await
+					.unwrap(),
+				Err(StageRefusal::Conflicting)
+			);
+			assert_eq!(index.aged_staged_for_test().await.unwrap(), vec![inherited]);
+			// The same rebuild restores it.
 			index
-				.restage_base(staged.clone(), vec![kept], Vec::new())
+				.restage_base(staged.clone(), vec![kept], vec![inherited])
 				.await
-				.unwrap(),
-			Err(StageRefusal::Conflicting)
-		);
-		assert_eq!(index.aged_staged_for_test().await.unwrap(), vec![inherited]);
-		// The same rebuild restores it.
-		index
-			.restage_base(staged.clone(), vec![kept], vec![inherited])
-			.await
-			.unwrap()
-			.unwrap();
-		// A newer gid with no aged omission replaces the evidence: empty.
-		let newer = StagedCandidate {
-			aged: Some(aged_evidence(&[])),
-			..candidate(3, 1, &[inherited, kept])
-		};
-		index
-			.stage_base(newer, vec![inherited, kept], Vec::new())
-			.await
-			.unwrap()
-			.unwrap();
-		assert!(index.aged_staged_for_test().await.unwrap().is_empty());
-		// Evidence that does not match its metadata is never staged.
-		let lying = StagedCandidate {
-			aged: Some(aged_evidence(&[])),
-			..candidate(4, 1, &[kept])
-		};
-		assert_eq!(
+				.unwrap()
+				.unwrap();
+			// A newer gid with no aged omission replaces the evidence: empty.
+			let newer = StagedCandidate {
+				aged: Some(aged_evidence(&[])),
+				..candidate(3, 1, &[inherited, kept])
+			};
 			index
-				.stage_base(lying, vec![kept], vec![inherited])
+				.stage_base(newer, vec![inherited, kept], Vec::new())
 				.await
-				.unwrap(),
-			Err(StageRefusal::Conflicting)
-		);
+				.unwrap()
+				.unwrap();
+			assert!(index.aged_staged_for_test().await.unwrap().is_empty());
+			// Evidence that does not match its metadata is never staged.
+			let lying = StagedCandidate {
+				aged: Some(aged_evidence(&[])),
+				..candidate(4, 1, &[kept])
+			};
+			assert_eq!(
+				index
+					.stage_base(lying, vec![kept], vec![inherited])
+					.await
+					.unwrap(),
+				Err(StageRefusal::Conflicting)
+			);
+		})
+		.await
+		.expect("ADR0170 real path worker task");
+		adr0170_workers.assert_handoffs();
 	}
 
 	#[test]

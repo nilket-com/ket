@@ -15,7 +15,241 @@ use crate::network::decision_proposals::MaintenanceProposals;
 use crate::storage::index::certified_base::{
 	ActivateRefusal, Activation, BaseEntry, StageRefusal, StagedCandidate, chunk_sums,
 };
+use crate::storage::sweeper::cpu_bound_off_the_runtime_worker;
 use std::collections::{BTreeMap, BTreeSet};
+
+// DC-347: one named overlap pause, shared by the real maintenance test and apply trace.
+#[cfg(test)]
+pub(crate) mod dc347_probe {
+	use std::{
+		future::Future,
+		sync::{Arc, Condvar, Mutex, OnceLock},
+		time::Instant,
+	};
+	tokio::task_local! { static OVERLAP: (u32, u64); }
+	static START: OnceLock<Instant> = OnceLock::new();
+	pub(crate) fn at_us() -> u128 {
+		START.get_or_init(Instant::now).elapsed().as_micros()
+	}
+	#[derive(Default)]
+	struct State {
+		entered: bool,
+		released: bool,
+		machine: usize,
+		rt: String,
+		queued: Option<(u64, usize, u128, String)>,
+		attempt: Option<(u64, usize, u128, String)>,
+		acquired: Option<(u64, usize, u128, String)>,
+		hash_begin: Option<u128>,
+		hash_end: Option<u128>,
+		read_released: bool,
+		read_release_at: Option<u128>,
+		zero_site: u8,
+	}
+	struct Pause {
+		node: u32,
+		gid: u64,
+		setup_only: bool,
+		state: Mutex<State>,
+		changed: Condvar,
+	}
+	static ARMED: Mutex<Option<Arc<Pause>>> = Mutex::new(None);
+	pub(crate) struct PauseHandle(Arc<Pause>);
+	pub(crate) fn arm(node: u32, gid: u64, setup_only: bool) -> PauseHandle {
+		let pause = Arc::new(Pause {
+			node,
+			gid,
+			setup_only,
+			state: Mutex::default(),
+			changed: Condvar::new(),
+		});
+		let mut armed = ARMED.lock().unwrap();
+		assert!(armed.is_none(), "DC347 one pause at a time");
+		*armed = Some(pause.clone());
+		PauseHandle(pause)
+	}
+	pub(crate) fn arm_zero(node: u32, gid: u64, serial: bool) -> PauseHandle {
+		let handle = arm(node, gid, false);
+		// Set the mode before the fixture submits its successor.
+		handle.0.state.lock().unwrap().zero_site = if serial { 2 } else { 1 };
+		handle
+	}
+	pub(crate) fn zero_site(kind: u8) -> bool {
+		OVERLAP
+			.try_with(|key| {
+				ARMED.lock().unwrap().as_ref().is_some_and(|p| {
+					(p.node, p.gid) == *key && p.state.lock().unwrap().zero_site == kind
+				})
+			})
+			.unwrap_or(false)
+	}
+
+	impl PauseHandle {
+		pub(crate) fn entered(&self) -> bool {
+			self.0.state.lock().unwrap().entered
+		}
+		pub(crate) fn identity(&self) -> Option<(usize, String)> {
+			let state = self.0.state.lock().unwrap();
+			state.entered.then(|| (state.machine, state.rt.clone()))
+		}
+		pub(crate) fn queued(&self) -> Option<(u64, usize, u128, String)> {
+			self.0.state.lock().unwrap().queued.clone()
+		}
+		pub(crate) fn read_released(&self) -> bool {
+			self.0.state.lock().unwrap().read_released
+		}
+		pub(crate) fn read_release_at(&self) -> Option<u128> {
+			self.0.state.lock().unwrap().read_release_at
+		}
+		pub(crate) fn times(&self) -> (Option<u128>, Option<u128>, Option<u128>, Option<u128>) {
+			let s = self.0.state.lock().unwrap();
+			(
+				s.attempt.as_ref().map(|r| r.2),
+				s.acquired.as_ref().map(|r| r.2),
+				s.hash_begin,
+				s.hash_end,
+			)
+		}
+		pub(crate) fn release(&self) {
+			let mut state = self.0.state.lock().unwrap();
+			state.released = true;
+			self.0.changed.notify_all();
+		}
+	}
+	impl Drop for PauseHandle {
+		fn drop(&mut self) {
+			self.release();
+			let mut armed = ARMED.lock().unwrap();
+			if armed.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.0)) {
+				*armed = None;
+			}
+		}
+	}
+	pub(crate) async fn scope<F: Future>(node: u32, gid: u64, future: F) -> F::Output {
+		OVERLAP.scope((node, gid), future).await
+	}
+	pub(crate) fn reached(machine: usize) {
+		let pause = OVERLAP
+			.try_with(|key| {
+				ARMED
+					.lock()
+					.unwrap()
+					.as_ref()
+					.filter(|p| (p.node, p.gid) == *key)
+					.cloned()
+			})
+			.ok()
+			.flatten();
+		let Some(pause) = pause else { return };
+		let mut state = pause.state.lock().unwrap();
+		if state.released || state.entered {
+			return;
+		}
+		state.entered = true;
+		state.machine = machine;
+		state.rt = format!("{:?}", tokio::runtime::Handle::current().id());
+		eprintln!(
+			"DC347_TRACE phase=read_held at_us={} machine={machine:x} rt={}",
+			at_us(),
+			state.rt
+		);
+		pause.changed.notify_all();
+		while !state.released {
+			state = pause.changed.wait(state).unwrap();
+		}
+		eprintln!(
+			"DC347_TRACE phase=read_unblocked at_us={} machine={machine:x} rt={}",
+			at_us(),
+			state.rt
+		);
+	}
+	pub(crate) fn queued(machine: usize, index: u64, entries: usize) {
+		let pause = ARMED.lock().unwrap().clone();
+		let Some(pause) = pause else { return };
+		let mut state = pause.state.lock().unwrap();
+		if !state.entered
+			|| state.released
+			|| state.machine != machine
+			|| state.queued.is_some()
+			|| !state
+				.attempt
+				.as_ref()
+				.is_some_and(|r| r.0 == index && r.1 == entries)
+		{
+			return;
+		}
+		let rt = format!("{:?}", tokio::runtime::Handle::current().id());
+		let at = at_us();
+		state.queued = Some((index, entries, at, rt.clone()));
+		eprintln!(
+			"DC347_QUEUE queued=true at_us={at} machine={machine:x} rt={rt} index={index} entries={entries}"
+		);
+		pause.changed.notify_all();
+	}
+	pub(crate) fn trace(phase: &'static str, rows: usize, machine: usize) {
+		let pause = ARMED.lock().unwrap().clone();
+		let Some(pause) = pause else { return };
+		if pause.setup_only {
+			return;
+		}
+		if phase == "read_release"
+			&& !OVERLAP
+				.try_with(|key| (pause.node, pause.gid) == *key)
+				.unwrap_or(false)
+		{
+			return;
+		}
+		let mut state = pause.state.lock().unwrap();
+		if state.machine != machine || !state.entered {
+			return;
+		}
+		let at = at_us();
+		match phase {
+			"hash_begin" => state.hash_begin = Some(at),
+			"hash_end" => state.hash_end = Some(at),
+			"read_release" => {
+				state.read_released = true;
+				state.read_release_at = Some(at);
+			}
+			_ => {}
+		}
+		eprintln!(
+			"DC347_TRACE phase={phase} at_us={at} rows={rows} machine={machine:x} rt={:?}",
+			tokio::runtime::Handle::current().id()
+		);
+	}
+	pub(crate) fn apply(phase: &'static str, machine: usize, index: u64, entries: usize) {
+		let pause = ARMED.lock().unwrap().clone();
+		let Some(pause) = pause else { return };
+		let mut state = pause.state.lock().unwrap();
+		if state.machine != machine || !state.entered {
+			return;
+		}
+		let at = at_us();
+		let rt = format!("{:?}", tokio::runtime::Handle::current().id());
+		match phase {
+			"attempt" if !state.released && state.attempt.is_none() => {
+				state.attempt = Some((index, entries, at, rt.clone()))
+			}
+			"acquired"
+				if state
+					.attempt
+					.as_ref()
+					.is_some_and(|r| r.0 == index && r.1 == entries)
+					&& state
+						.queued
+						.as_ref()
+						.is_some_and(|r| r.0 == index && r.1 == entries) =>
+			{
+				state.acquired = Some((index, entries, at, rt.clone()))
+			}
+			_ => return,
+		}
+		eprintln!(
+			"DC347_APPLY phase={phase} at_us={at} machine={machine:x} rt={rt} index={index} entries={entries}"
+		);
+	}
+}
 
 #[cfg(test)]
 fn overlap_phase(tuple: &OverlapTuple, phase: &'static str) {
@@ -306,9 +540,15 @@ impl WendelonDataServer {
 		let target = tuple.target.clone();
 		let digest = tuple.digest;
 		let configured_window = self.decisions.retention_window_ms;
-		Ok(self
+		#[cfg(test)]
+		let dc347_machine = self.state_machine.dc347_lock_id();
+		let current = self
 			.state_machine
 			.read_state(move |state| {
+				#[cfg(test)]
+				if dc347_probe::zero_site(1) {
+					dc347_probe::reached(dc347_machine);
+				}
 				let Some(decisions) = state.decisions.as_ref() else {
 					return false;
 				};
@@ -326,7 +566,21 @@ impl WendelonDataServer {
 							pending.target.retention.floor_ms,
 						)
 			})
-			.await)
+			.await;
+		#[cfg(test)]
+		if dc347_probe::zero_site(1) {
+			dc347_probe::trace(
+				"read_release",
+				tuple
+					.base
+					.active_chunks
+					.iter()
+					.map(|c| c.count as usize)
+					.sum(),
+				dc347_machine,
+			);
+		}
+		Ok(current)
 	}
 
 	/// Only the serial data owner may stage and sign a read-only result. The
@@ -338,8 +592,21 @@ impl WendelonDataServer {
 	) -> std::io::Result<Option<crate::consensus::decisions::Signed<ReportBody>>> {
 		if *maintenance.stop_signal().borrow()
 			|| self.base_reclaim_pending().await?
-			|| !self.overlap_tuple_current(&ready.tuple).await?
-		{
+			|| !{
+				#[cfg(test)]
+				{
+					dc347_probe::scope(
+						ready.tuple.signer.node,
+						ready.tuple.target.gid,
+						self.overlap_tuple_current(&ready.tuple),
+					)
+					.await?
+				}
+				#[cfg(not(test))]
+				{
+					self.overlap_tuple_current(&ready.tuple).await?
+				}
+			} {
 			return Ok(None);
 		}
 		let Some(index) = self.slab.persistent_index() else {
@@ -349,22 +616,53 @@ impl WendelonDataServer {
 			return Ok(None);
 		};
 		let tuple = &ready.tuple;
+		#[cfg(test)]
+		let oldest_visible = {
+			let progress = self.certification_progress();
+			let certification = StoreCertification {
+				slab: &self.slab,
+				state_machine: &self.state_machine,
+				progress: &progress,
+				build: None,
+				locks: &self.decisions.locks,
+				hold_activation: false,
+			};
+			let future = certification.oldest_visible(&tuple.target.retention, &ready.entries);
+			dc347_probe::scope(tuple.signer.node, tuple.target.gid, future).await
+		};
+		#[cfg(not(test))]
 		let oldest_visible = StoreCertification {
 			slab: &self.slab,
 			state_machine: &self.state_machine,
 			progress: &self.certification_progress(),
 			build: None,
 			locks: &self.decisions.locks,
-			#[cfg(test)]
-			hold_activation: false,
 		}
 		.oldest_visible(&tuple.target.retention, &ready.entries)
 		.await;
-		let chunks = chunk_sums(&ready.entries);
+		#[cfg(test)]
+		dc347_probe::trace(
+			"hash_begin",
+			ready.entries.len(),
+			self.state_machine.dc347_lock_id(),
+		);
+		// ADR 0170: overlap_hash
+		let chunks = /* ADR0170:helper-01 */ cpu_bound_off_the_runtime_worker(|| chunk_sums(&ready.entries));
+		#[cfg(test)]
+		dc347_probe::trace(
+			"hash_end",
+			ready.entries.len(),
+			self.state_machine.dc347_lock_id(),
+		);
 		let aged = crate::consensus::decisions::generations::policy_omits_aged(
 			tuple.target.survivor_policy,
 		)
-		.then(|| crate::storage::index::certified_base::aged_evidence(&ready.aged));
+		.then(|| {
+			/* ADR0170:helper-02 */
+			cpu_bound_off_the_runtime_worker(|| {
+				crate::storage::index::certified_base::aged_evidence(&ready.aged)
+			})
+		});
 		let candidate = StagedCandidate {
 			gid: tuple.target.gid,
 			target_digest: tuple.digest,
@@ -537,7 +835,9 @@ impl WendelonDataServer {
 			.base_entries(false)
 			.await
 			.map_err(|error| error.to_string())?;
-		if chunk_sums(&entries) != meta.active_chunks {
+		if
+		/* ADR0170:helper-03 */
+		cpu_bound_off_the_runtime_worker(|| chunk_sums(&entries)) != meta.active_chunks {
 			return Err("the active base does not hash to its recorded chunks".into());
 		}
 		let current = self
@@ -1442,8 +1742,12 @@ impl StoreCertification<'_> {
 					};
 					// Wendelon ADR 0122 D3: the omission is signed evidence too; rebuilt,
 					// it must reproduce the staged aged evidence exactly.
-					let rebuilt_aged = aged_floor
-						.map(|_| crate::storage::index::certified_base::aged_evidence(&aged));
+					let rebuilt_aged = aged_floor.map(|_| {
+						/* ADR0170:helper-04 */
+						cpu_bound_off_the_runtime_worker(|| {
+							crate::storage::index::certified_base::aged_evidence(&aged)
+						})
+					});
 					if rebuilt_aged != staged.aged {
 						tracing::warn!(
 							gid,
@@ -1574,10 +1878,24 @@ impl StoreCertification<'_> {
 						matches!(&ungrouped, Ok((other, other_aged)) if *other == entries && *other_aged == aged),
 					);
 				}
+				#[cfg(test)]
+				let oldest_visible = dc347_probe::scope(
+					local.node,
+					gid,
+					self.oldest_visible(&pending.target.retention, &entries),
+				)
+				.await;
+				#[cfg(not(test))]
 				let oldest_visible = self
 					.oldest_visible(&pending.target.retention, &entries)
 					.await;
-				let candidate = StagedCandidate {
+				#[cfg(test)]
+				dc347_probe::trace(
+					"hash_begin",
+					entries.len(),
+					self.state_machine.dc347_lock_id(),
+				);
+				let candidate = /* ADR0170:helper-05 */ cpu_bound_off_the_runtime_worker(|| StagedCandidate {
 					gid,
 					target_digest: pending.digest,
 					predecessor_gid: meta.active_gid,
@@ -1585,7 +1903,13 @@ impl StoreCertification<'_> {
 					oldest_visible,
 					aged: aged_floor
 						.map(|_| crate::storage::index::certified_base::aged_evidence(&aged)),
-				};
+				});
+				#[cfg(test)]
+				dc347_probe::trace(
+					"hash_end",
+					entries.len(),
+					self.state_machine.dc347_lock_id(),
+				);
 				#[cfg(test)]
 				if let Some(twin) = &twin {
 					twin.proved();
@@ -1712,31 +2036,55 @@ impl StoreCertification<'_> {
 		entries: &[BaseEntry],
 	) -> Option<crate::schema::HybridTimestamp> {
 		if cut.window_ms == 0 {
+			// The zero-window serial control isolates this hash from earlier
+			// candidate-build handoffs. This read barrier exists only while
+			// that specific test pause is armed; ordinary zero-window reads stay absent.
+			#[cfg(test)]
+			if dc347_probe::zero_site(2) {
+				tokio::task::yield_now().await;
+				let machine = self.state_machine.dc347_lock_id();
+				self.state_machine
+					.read_state(move |_| dc347_probe::reached(machine))
+					.await;
+				dc347_probe::trace("read_release", entries.len(), machine);
+			}
+
 			return None;
 		}
 		let floor = cut.floor_hlc();
-		let tables: BTreeSet<(TenantId, TableObjectId)> = entries
-			.iter()
-			.map(|entry| (entry.tenant, entry.table))
-			.collect();
+		let tables: BTreeSet<(TenantId, TableObjectId)> = /* ADR0170:helper-06 */ cpu_bound_off_the_runtime_worker(|| {
+			entries
+				.iter()
+				.map(|entry| (entry.tenant, entry.table))
+				.collect()
+		});
+		#[cfg(test)]
+		let dc347_machine = self.state_machine.dc347_lock_id();
 		let governed: BTreeSet<(TenantId, TableObjectId)> = self
 			.state_machine
 			.read_state(move |state| {
+				#[cfg(test)]
+				dc347_probe::reached(dc347_machine);
 				tables
 					.into_iter()
 					.filter(|(tenant, table)| state.retention_governed(*tenant, *table))
 					.collect()
 			})
 			.await;
-		entries
-			.iter()
-			.filter(|entry| {
-				!entry.tombstone
-					&& governed.contains(&(entry.tenant, entry.table))
-					&& floor.is_none_or(|floor| entry.hlc >= floor)
-			})
-			.map(|entry| entry.hlc)
-			.min()
+		#[cfg(test)]
+		dc347_probe::trace("read_release", entries.len(), dc347_machine);
+		/* ADR0170:helper-07 */
+		cpu_bound_off_the_runtime_worker(|| {
+			entries
+				.iter()
+				.filter(|entry| {
+					!entry.tombstone
+						&& governed.contains(&(entry.tenant, entry.table))
+						&& floor.is_none_or(|floor| entry.hlc >= floor)
+				})
+				.map(|entry| entry.hlc)
+				.min()
+		})
 	}
 
 	/// The candidate base: the active base, superseded per key by the newest
@@ -1776,10 +2124,13 @@ impl StoreCertification<'_> {
 		// (tenant, table) whose drop was finalized at or before its cut: one keyed
 		// outcome lookup per distinct table in the base, never an enumeration.
 		if let Some(t) = exclusion {
-			let tables: BTreeSet<(TenantId, TableObjectId)> = inherited
-				.iter()
-				.map(|entry| (entry.tenant, entry.table))
-				.collect();
+			let tables: BTreeSet<(TenantId, TableObjectId)> =
+				/* ADR0170:helper-08 */ cpu_bound_off_the_runtime_worker(|| {
+					inherited
+						.iter()
+						.map(|entry| (entry.tenant, entry.table))
+						.collect()
+				});
 			let excluded: BTreeSet<(TenantId, TableObjectId)> = self
 				.state_machine
 				.read_state(move |state| {
@@ -1789,18 +2140,24 @@ impl StoreCertification<'_> {
 						.collect()
 				})
 				.await;
-			inherited.retain(|entry| !excluded.contains(&(entry.tenant, entry.table)));
+			/* ADR0170:helper-09 */
+			cpu_bound_off_the_runtime_worker(|| {
+				inherited.retain(|entry| !excluded.contains(&(entry.tenant, entry.table)))
+			});
 		}
 		// Per key: the entry, and the child it comes from (None: the base).
-		let mut winners: BTreeMap<Slot, (BaseEntry, Option<usize>)> = inherited
-			.into_iter()
-			.map(|entry| {
-				(
-					(entry.tenant, entry.table, entry.key_identity),
-					(entry, None),
-				)
-			})
-			.collect();
+		let mut winners: BTreeMap<Slot, (BaseEntry, Option<usize>)> =
+			/* ADR0170:helper-10 */ cpu_bound_off_the_runtime_worker(|| {
+				inherited
+					.into_iter()
+					.map(|entry| {
+						(
+							(entry.tenant, entry.table, entry.key_identity),
+							(entry, None),
+						)
+					})
+					.collect()
+			});
 		let mut descriptors = BTreeMap::new();
 		for (at, child) in children.iter().enumerate() {
 			// Test-only: a pause at the boundary between two children's proofs.
@@ -1829,33 +2186,37 @@ impl StoreCertification<'_> {
 			let manifest = self
 				.proved_manifest(build, index, table, tenant, generation, &child.recorded)
 				.await?;
-			for version in &manifest {
-				let tombstone = generations.is_tombstone(version);
-				let candidate = BaseEntry {
-					tenant,
-					table,
-					key_identity: version.key_identity,
-					hlc: version.hlc,
-					row_digest: version.row_digest,
-					tombstone,
-					// Set once the survivor is proved below.
-					position: 0,
-				};
-				let slot = (tenant, table, version.key_identity);
-				match winners.get(&slot) {
-					Some((current, _)) if current.hlc > candidate.hlc => {}
-					Some((current, _)) if current.hlc == candidate.hlc => {
-						if current.row_digest != candidate.row_digest
-							|| current.tombstone != candidate.tombstone
-						{
-							return Err(BuildRefusal::Conflict);
+			/* ADR0170:helper-11 */
+			cpu_bound_off_the_runtime_worker(|| -> Result<(), BuildRefusal> {
+				for version in &manifest {
+					let tombstone = generations.is_tombstone(version);
+					let candidate = BaseEntry {
+						tenant,
+						table,
+						key_identity: version.key_identity,
+						hlc: version.hlc,
+						row_digest: version.row_digest,
+						tombstone,
+						// Set once the survivor is proved below.
+						position: 0,
+					};
+					let slot = (tenant, table, version.key_identity);
+					match winners.get(&slot) {
+						Some((current, _)) if current.hlc > candidate.hlc => {}
+						Some((current, _)) if current.hlc == candidate.hlc => {
+							if current.row_digest != candidate.row_digest
+								|| current.tombstone != candidate.tombstone
+							{
+								return Err(BuildRefusal::Conflict);
+							}
+						}
+						_ => {
+							winners.insert(slot, (candidate, Some(at)));
 						}
 					}
-					_ => {
-						winners.insert(slot, (candidate, Some(at)));
-					}
 				}
-			}
+				Ok(())
+			})?;
 			descriptors.insert((tenant, table), generations);
 		}
 		let captured = CapturedChildProofs {
@@ -1871,35 +2232,38 @@ impl StoreCertification<'_> {
 		} = captured;
 		// The frozen policy holds for every table in the candidate.
 		let state = self.state_machine.state_snapshot().await;
-		let tables: std::collections::BTreeSet<(TenantId, TableObjectId)> = winners
-			.keys()
-			.map(|(tenant, table, _)| (*tenant, *table))
-			.collect();
-		for (tenant, table) in tables {
-			if crate::storage::retention::effective_table_retention(
-				build.retention(),
-				state.table_lifecycle.retention_policy(tenant, table),
-				build.now_ms(),
-			)
-			.floor
-			.is_some()
-			{
-				return Err(BuildRefusal::Policy);
-			}
-		}
-		// Wendelon ADR 0122 D1: only now, after every ordinary rule (exclusions, newest
-		// per key, the equal-HLC refusal), every governed winner strictly below the
-		// signed floor leaves the candidate, inherited or from a child, data or
-		// tombstone. Those omitted are the staged aged evidence (D3).
-		let mut aged = Vec::new();
-		if let Some(floor) = aged_floor {
-			let governed: BTreeSet<(TenantId, TableObjectId)> = winners
+		let aged = /* ADR0170:helper-12 */ cpu_bound_off_the_runtime_worker(|| -> Result<Vec<BaseEntry>, BuildRefusal> {
+			let tables: std::collections::BTreeSet<(TenantId, TableObjectId)> = winners
 				.keys()
 				.map(|(tenant, table, _)| (*tenant, *table))
-				.filter(|(tenant, table)| state.retention_governed(*tenant, *table))
 				.collect();
-			aged = omit_aged(&mut winners, &governed, floor);
-		}
+			for (tenant, table) in tables {
+				if crate::storage::retention::effective_table_retention(
+					build.retention(),
+					state.table_lifecycle.retention_policy(tenant, table),
+					build.now_ms(),
+				)
+				.floor
+				.is_some()
+				{
+					return Err(BuildRefusal::Policy);
+				}
+			}
+			// Wendelon ADR 0122 D1: only now, after every ordinary rule (exclusions, newest
+			// per key, the equal-HLC refusal), every governed winner strictly below the
+			// signed floor leaves the candidate, inherited or from a child, data or
+			// tombstone. Those omitted are the staged aged evidence (D3).
+			let mut aged = Vec::new();
+			if let Some(floor) = aged_floor {
+				let governed: BTreeSet<(TenantId, TableObjectId)> = winners
+					.keys()
+					.map(|(tenant, table, _)| (*tenant, *table))
+					.filter(|(tenant, table)| state.retention_governed(*tenant, *table))
+					.collect();
+				aged = omit_aged(&mut winners, &governed, floor);
+			}
+			Ok(aged)
+		})?;
 		// Prove every survivor that comes from a child; repair a child once.
 		//
 		// Wendelon ADR 0130: with early proof reads the candidate is taken a window of its
@@ -1919,7 +2283,8 @@ impl StoreCertification<'_> {
 		if let Some(twin) = twin {
 			twin.begin().await;
 		}
-		let mut early = early_proof_reads.then(|| ProofWindow::reserved(winners.len()));
+		let mut early = early_proof_reads
+			.then(|| /* ADR0170:helper-13 */ cpu_bound_off_the_runtime_worker(|| ProofWindow::reserved(winners.len())));
 		#[cfg(test)]
 		if let (Some(window), Some(peer)) = (early.as_mut(), build.peer()) {
 			window.report_to(peer.proof_reads.clone());
@@ -1944,10 +2309,38 @@ impl StoreCertification<'_> {
 				}
 			}
 			let mut visited = 0usize;
-			for (slot, (entry, source)) in winners
+			let mut remaining = winners
 				.range_mut::<Slot, _>((from, std::ops::Bound::Unbounded))
 				.take(window_rows)
-			{
+				.peekable();
+			loop {
+				// Borrow and visit a contiguous inherited run synchronously. Async
+				// reproof and child-proof actions remain in the original loop below.
+				if !build.reprove_inherited()
+					&& remaining
+						.peek()
+						.is_some_and(|(_, (_, source))| source.is_none())
+				{
+					/* ADR0170:helper-14 */
+					cpu_bound_off_the_runtime_worker(|| -> Result<(), BuildRefusal> {
+						while remaining
+							.peek()
+							.is_some_and(|(_, (_, source))| source.is_none())
+						{
+							let (slot, _) = remaining.next().unwrap();
+							let _saved = early.as_mut().and_then(|window| window.take(visited));
+							visited += 1;
+							after = Some(*slot);
+							if build.stopping() {
+								return Err(BuildRefusal::Stopped);
+							}
+						}
+						Ok(())
+					})?;
+				}
+				let Some((slot, (entry, source))) = remaining.next() else {
+					break;
+				};
 				let saved = early.as_mut().and_then(|window| window.take(visited));
 				visited += 1;
 				after = Some(*slot);
@@ -2055,7 +2448,10 @@ impl StoreCertification<'_> {
 			}
 		}
 		Ok((
-			winners.into_values().map(|(entry, _)| entry).collect(),
+			/* ADR0170:helper-15 */
+			cpu_bound_off_the_runtime_worker(|| {
+				winners.into_values().map(|(entry, _)| entry).collect()
+			}),
 			aged,
 		))
 	}

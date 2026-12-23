@@ -3289,60 +3289,68 @@ async fn staged_and_reported(
 /// serves exactly from the activated base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_recovered_staged_candidate_is_reproved_and_restored_before_commit() {
-	let (mut cluster, leader, descriptor) = ready().await;
-	let (reporter, absent, expected) = staged_and_reported(&mut cluster, leader, &descriptor).await;
-	let index = cluster.node(reporter).slab.persistent_index().unwrap();
-	let survivor = complete_intents(&index).await[0].manifest[0];
-	cluster.node(reporter).slab.forget_version_for_test(
-		TenantId::ZERO,
-		crate::schema::Identity::new(survivor.key_identity),
-		survivor.hlc,
-	);
-	drop(index);
-	cluster.stop(reporter, true).await;
-	cluster.damage_staged(reporter).await;
-	cluster.reopen(reporter).await;
-	assert!(cluster.node(reporter).recovered_after_unclean_shutdown());
-	let index = cluster.node(reporter).slab.persistent_index().unwrap();
-	let deadline = tokio::time::Instant::now() + BOUND;
-	while !index.staged_rows_match().await.unwrap() {
+	let adr0170_workers =
+		crate::storage::sweeper::cpu_worker_observations::Capture::new(&["helper-03"]);
+	tokio::spawn(async move {
+		let (mut cluster, leader, descriptor) = ready().await;
+		let (reporter, absent, expected) =
+			staged_and_reported(&mut cluster, leader, &descriptor).await;
+		let index = cluster.node(reporter).slab.persistent_index().unwrap();
+		let survivor = complete_intents(&index).await[0].manifest[0];
+		cluster.node(reporter).slab.forget_version_for_test(
+			TenantId::ZERO,
+			crate::schema::Identity::new(survivor.key_identity),
+			survivor.hlc,
+		);
+		drop(index);
+		cluster.stop(reporter, true).await;
+		cluster.damage_staged(reporter).await;
+		cluster.reopen(reporter).await;
+		assert!(cluster.node(reporter).recovered_after_unclean_shutdown());
+		let index = cluster.node(reporter).slab.persistent_index().unwrap();
+		let deadline = tokio::time::Instant::now() + BOUND;
+		while !index.staged_rows_match().await.unwrap() {
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"the recovered candidate was never re-proved"
+			);
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
 		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the recovered candidate was never re-proved"
+			!cluster
+				.node(reporter)
+				.slab
+				.version_locations(
+					TenantId::ZERO,
+					crate::schema::Identity::new(survivor.key_identity),
+					survivor.hlc
+				)
+				.unwrap()
+				.is_empty(),
+			"the lost copy was repaired before reuse"
 		);
-		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	}
-	assert!(
-		!cluster
-			.node(reporter)
-			.slab
-			.version_locations(
-				TenantId::ZERO,
-				crate::schema::Identity::new(survivor.key_identity),
-				survivor.hlc
-			)
-			.unwrap()
-			.is_empty(),
-		"the lost copy was repaired before reuse"
-	);
-	cluster.reopen(absent).await;
-	until_settled(&cluster, &descriptor).await;
-	until_active(&cluster, 1).await;
-	assert_eq!(index.base_entries(false).await.unwrap().len(), 2);
-	for node in NODES {
-		assert_eq!(
-			cluster.read_once_validated(node, &descriptor).await,
-			expected,
-			"at {node}"
+		cluster.reopen(absent).await;
+		until_settled(&cluster, &descriptor).await;
+		until_active(&cluster, 1).await;
+		assert_eq!(index.base_entries(false).await.unwrap().len(), 2);
+		for node in NODES {
+			assert_eq!(
+				cluster.read_once_validated(node, &descriptor).await,
+				expected,
+				"at {node}"
+			);
+		}
+		assert!(
+			cluster.close(reporter).await,
+			"a proved generation closes clean"
 		);
-	}
-	assert!(
-		cluster.close(reporter).await,
-		"a proved generation closes clean"
-	);
-	for node in cluster.nodes {
-		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
-	}
+		for node in cluster.nodes {
+			let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
+		}
+	})
+	.await
+	.expect("ADR0170 real path worker task");
+	adr0170_workers.assert_handoffs();
 }
 
 /// CODEX-4, CONTROLLED CLOCK: the recorded-report arm. A member reported,

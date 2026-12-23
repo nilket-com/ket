@@ -976,7 +976,18 @@ async fn reopened_with_its_staged_minimum(tampered: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_reopened_member_reports_its_rebuilt_staged_minimum() {
-	reopened_with_its_staged_minimum(false).await;
+	let adr0170_workers = crate::storage::sweeper::cpu_worker_observations::Capture::new(&[
+		"helper-04",
+		"helper-05",
+		"helper-06",
+		"helper-07",
+	]);
+	tokio::spawn(async move {
+		reopened_with_its_staged_minimum(false).await;
+	})
+	.await
+	.expect("ADR0170 real path worker task");
+	adr0170_workers.assert_handoffs();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -2782,140 +2793,148 @@ async fn a_certified_lsm_job_counts_its_aged_elisions_only() {
 /// the dropped table's entries leave the base as ordinary debt, and the aged row as aged debt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn one_generation_excludes_a_dropped_table_and_omits_an_aged_row() {
-	use crate::consensus::decisions::generations::{
-		SURVIVOR_POLICY_EXCLUDING_AGED, compose_survivor_policy,
-	};
-	let time = TestTime::new();
-	let (cluster, leader, pk, append) = windowed(&time).await;
-	let a = write_one(
-		&cluster,
-		leader,
-		&append,
-		(1, "a"),
-		uuid_v7_at(time.clock.now_ms()),
-	)
-	.await;
-	let p = write_meta(&pk, 1, uuid_v7_at(time.clock.now_ms()));
-	assert_committed(
-		&write_through(&cluster, leader, p, named_rows(&pk, &[(1, "p")])).await,
-		"p",
-	);
-	let floor1 = time.clock.now_ms() + 60_000;
-	jump_floor(&cluster, floor1).await;
-	until_active(&cluster, 1).await;
-	let dropped = pk.table_object_id;
-	for node in NODES {
-		let base = cluster
-			.node(node)
-			.slab
-			.persistent_index()
-			.unwrap()
-			.base_entries(false)
-			.await
-			.unwrap();
-		assert!(
-			base.iter().any(|entry| entry.table == dropped),
-			"p certified at {node}"
-		);
-		assert!(
-			base.iter()
-				.any(|entry| entry.key_identity == *identity_of(&a, 0).as_bytes()),
-			"a certified at {node}"
-		);
-	}
-	pause_generations(&cluster, true);
-	let step = crate::consensus::decisions::generations::retention_step_ms(WINDOW_MS);
-	advance(
-		&cluster,
-		&time,
-		time.clock.now_ms() + WINDOW_MS + step + 1_000,
-	)
-	.await;
-	let (_, finalized) = super::drop_exclusion::drop_logically(&cluster, &pk).await;
-	// A later entry, so the next target's cut can close past the finalize.
-	write_one(
-		&cluster,
-		cluster.leader().await,
-		&append,
-		(2, "z"),
-		// Above the jumped decision floor, or it expires.
-		uuid_v7_at(floor1 + 1),
-	)
-	.await;
-	pause_generations(&cluster, false);
-	let gid = until_covered(&cluster, finalized).await;
-	let (t, floor_ms, policy) = cluster
-		.node(cluster.leader().await)
-		.state_machine
-		.read_state(|state| {
-			let certificate = state
-				.decisions
-				.as_ref()
-				.unwrap()
-				.generations()
-				.current
-				.clone()
-				.expect("g2");
-			(
-				certificate.t,
-				certificate.retention.floor_ms,
-				compose_survivor_policy(
-					state.pd_survivor_policy_at(certificate.t),
-					certificate.retention.floor_ms,
-				),
-			)
-		})
+	let adr0170_workers =
+		crate::storage::sweeper::cpu_worker_observations::Capture::new(&["helper-12"]);
+	tokio::spawn(async move {
+		use crate::consensus::decisions::generations::{
+			SURVIVOR_POLICY_EXCLUDING_AGED, compose_survivor_policy,
+		};
+		let time = TestTime::new();
+		let (cluster, leader, pk, append) = windowed(&time).await;
+		let a = write_one(
+			&cluster,
+			leader,
+			&append,
+			(1, "a"),
+			uuid_v7_at(time.clock.now_ms()),
+		)
 		.await;
-	assert!(
-		t >= finalized,
-		"g2's cut {t} is past the drop at {finalized}"
-	);
-	assert_eq!(
-		policy, SURVIVOR_POLICY_EXCLUDING_AGED,
-		"exclusion and age together"
-	);
-	let a_hlc = omitted_as_aged(&cluster, append.table_object_id, identity_of(&a, 0), "a").await;
-	assert!(a_hlc.physical_ms < floor_ms, "a is below g2's floor");
-	for node in NODES {
-		let index = cluster.node(node).slab.persistent_index().unwrap();
-		let base = index.base_entries(false).await.unwrap();
-		assert!(
-			!base.iter().any(|entry| entry.table == dropped),
-			"the dropped table left the base at {node}"
+		let p = write_meta(&pk, 1, uuid_v7_at(time.clock.now_ms()));
+		assert_committed(
+			&write_through(&cluster, leader, p, named_rows(&pk, &[(1, "p")])).await,
+			"p",
 		);
-		until_base_reclaimed(&index).await;
-		let owed: Vec<_> = index
-			.debt_page(None, usize::MAX)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|(key, _)| key.table == dropped)
-			.collect();
+		let floor1 = time.clock.now_ms() + 60_000;
+		jump_floor(&cluster, floor1).await;
+		until_active(&cluster, 1).await;
+		let dropped = pk.table_object_id;
+		for node in NODES {
+			let base = cluster
+				.node(node)
+				.slab
+				.persistent_index()
+				.unwrap()
+				.base_entries(false)
+				.await
+				.unwrap();
+			assert!(
+				base.iter().any(|entry| entry.table == dropped),
+				"p certified at {node}"
+			);
+			assert!(
+				base.iter()
+					.any(|entry| entry.key_identity == *identity_of(&a, 0).as_bytes()),
+				"a certified at {node}"
+			);
+		}
+		pause_generations(&cluster, true);
+		let step = crate::consensus::decisions::generations::retention_step_ms(WINDOW_MS);
+		advance(
+			&cluster,
+			&time,
+			time.clock.now_ms() + WINDOW_MS + step + 1_000,
+		)
+		.await;
+		let (_, finalized) = super::drop_exclusion::drop_logically(&cluster, &pk).await;
+		// A later entry, so the next target's cut can close past the finalize.
+		write_one(
+			&cluster,
+			cluster.leader().await,
+			&append,
+			(2, "z"),
+			// Above the jumped decision floor, or it expires.
+			uuid_v7_at(floor1 + 1),
+		)
+		.await;
+		pause_generations(&cluster, false);
+		let gid = until_covered(&cluster, finalized).await;
+		let (t, floor_ms, policy) = cluster
+			.node(cluster.leader().await)
+			.state_machine
+			.read_state(|state| {
+				let certificate = state
+					.decisions
+					.as_ref()
+					.unwrap()
+					.generations()
+					.current
+					.clone()
+					.expect("g2");
+				(
+					certificate.t,
+					certificate.retention.floor_ms,
+					compose_survivor_policy(
+						state.pd_survivor_policy_at(certificate.t),
+						certificate.retention.floor_ms,
+					),
+				)
+			})
+			.await;
 		assert!(
-			!owed.is_empty(),
-			"the dropped table's entries are owed at {node}"
+			t >= finalized,
+			"g2's cut {t} is past the drop at {finalized}"
 		);
-		assert!(
-			owed.iter().all(|(_, record)| !record.aged),
-			"excluded, not aged, at {node}: {owed:?}"
+		assert_eq!(
+			policy, SURVIVOR_POLICY_EXCLUDING_AGED,
+			"exclusion and age together"
 		);
-		// One build did both: the exclusion and the age omission are the same generation's debt.
-		let a_debt: Vec<_> = index
-			.debt_page(None, usize::MAX)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|(key, _)| key.key_identity == *identity_of(&a, 0).as_bytes())
-			.collect();
-		assert!(
-			owed.iter()
-				.chain(&a_debt)
-				.all(|(_, record)| record.gid == gid),
-			"both by generation {gid} at {node}: {owed:?} {a_debt:?}"
-		);
-	}
-	append_rows_everywhere(&cluster, &append, &[(2, "z")], "a is not served").await;
-	shut_down(cluster, &time).await;
+		let a_hlc =
+			omitted_as_aged(&cluster, append.table_object_id, identity_of(&a, 0), "a").await;
+		assert!(a_hlc.physical_ms < floor_ms, "a is below g2's floor");
+		for node in NODES {
+			let index = cluster.node(node).slab.persistent_index().unwrap();
+			let base = index.base_entries(false).await.unwrap();
+			assert!(
+				!base.iter().any(|entry| entry.table == dropped),
+				"the dropped table left the base at {node}"
+			);
+			until_base_reclaimed(&index).await;
+			let owed: Vec<_> = index
+				.debt_page(None, usize::MAX)
+				.await
+				.unwrap()
+				.into_iter()
+				.filter(|(key, _)| key.table == dropped)
+				.collect();
+			assert!(
+				!owed.is_empty(),
+				"the dropped table's entries are owed at {node}"
+			);
+			assert!(
+				owed.iter().all(|(_, record)| !record.aged),
+				"excluded, not aged, at {node}: {owed:?}"
+			);
+			// One build did both: the exclusion and the age omission are the same generation's debt.
+			let a_debt: Vec<_> = index
+				.debt_page(None, usize::MAX)
+				.await
+				.unwrap()
+				.into_iter()
+				.filter(|(key, _)| key.key_identity == *identity_of(&a, 0).as_bytes())
+				.collect();
+			assert!(
+				owed.iter()
+					.chain(&a_debt)
+					.all(|(_, record)| record.gid == gid),
+				"both by generation {gid} at {node}: {owed:?} {a_debt:?}"
+			);
+		}
+		append_rows_everywhere(&cluster, &append, &[(2, "z")], "a is not served").await;
+		shut_down(cluster, &time).await;
+	})
+	.await
+	.expect("ADR0170 real path worker task");
+	adr0170_workers.assert_handoffs();
 }
 
 // --- The product-semantics discriminator (Codex 01a20253) ---------------------------------------

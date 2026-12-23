@@ -47,9 +47,1083 @@ async fn successor(node: &WendelonNode, id: u32) -> Option<[u8; 32]> {
 		.await
 }
 
+// DC-347 RED. Each invocation is one fresh process and one fixed trial.
+// The controller is this test body. The maintenance overlap and Raft apply run on
+// the same eight-worker runtime. This test is ignored by ordinary full-lib runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "DC-347 real overlap/hash/apply RED trial"]
+async fn dc347_a_queued_apply_waits_for_the_real_overlap_hash() {
+	dc347_overlap_fixture(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "DC-347 setup only, no measured outcome"]
+async fn dc347_overlap_setup_reaches_a_known_queued_apply() {
+	dc347_overlap_fixture(true).await;
+}
+
+async fn dc347_overlap_fixture(setup_only: bool) {
+	use crate::network::data_server::certification::dc347_probe;
+	const ROWS: usize = 100_000;
+	let stage_start = std::time::Instant::now();
+	let stage_gid = std::cell::Cell::new(0u64);
+	let stage = |name: &str| {
+		if setup_only {
+			eprintln!(
+				"DC347_SETUP stage={name} base_gid={} elapsed_ms={}",
+				stage_gid.get(),
+				stage_start.elapsed().as_millis()
+			);
+		}
+	};
+	stage("start");
+	let time = TestTime::new();
+	let cluster = {
+		let time = time.clone();
+		Cluster::start_with(move |_, cfg| {
+			cfg.test_time = Some(time.clone());
+			cfg.parent_decisions_retention_window = Duration::from_secs(604_800);
+			None
+		})
+		.await
+	};
+	let descriptor = TableSchemaDescriptor::new_with_layout(
+		TableObjectId::new([0x51; 16]),
+		1,
+		"analytics",
+		"events",
+		&Schema::new(vec![
+			Field::new("id", DataType::Int64, false),
+			Field::new("v", DataType::Utf8, true),
+		]),
+		RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+		crate::schema::LocalityPolicy::TableSpreadProjection(
+			crate::schema::TableSpreadLocalityDescriptor {
+				spread_factor: 1,
+				prefix_bits: 16,
+			},
+		),
+		RecordLayoutPolicy::MultiRow(crate::schema::MultiRowLayoutDescriptor::default()),
+		SchemaEvolutionPolicy::AdditiveOnly,
+	)
+	.unwrap();
+	let leader = super::super::setup_leadership::create_table(
+		&cluster,
+		&descriptor,
+		tokio::time::Instant::now() + BOUND,
+	)
+	.await;
+	let id = *NODES.iter().find(|&&n| n != leader).unwrap();
+	let node = cluster.node(id);
+	assert_eq!(
+		cluster.configs[&id].parent_decisions_retention_window_ms(),
+		604_800_000
+	);
+	let index = node.slab.persistent_index().unwrap();
+	index.set_base_reclaim_limits_for_test(BaseReclaimLimits {
+		rows_per_page: 2048,
+		pages_per_burst: 1,
+	});
+	for (batch_number, start) in (1..=ROWS).step_by(1024).enumerate() {
+		let end = (start + 1024).min(ROWS + 1);
+		let rows: Vec<_> = (start..end).map(|key| (key as i64, "a")).collect();
+		assert_committed(
+			&write_through(
+				&cluster,
+				leader,
+				write_meta(&descriptor, rows.len(), uuid_v7()),
+				named_rows(&descriptor, &rows),
+			)
+			.await,
+			"DC347 base batch",
+		);
+		if (batch_number + 1) % 25 == 0 {
+			stage(&format!("seed_writes_{}", batch_number + 1));
+		}
+	}
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	let floor = now + 60_000;
+	stage("base_seeded");
+	jump_floor(&cluster, floor).await;
+	let base_gid = tokio::time::timeout(Duration::from_secs(300), async {
+		loop {
+			let mut agreed = None;
+			let mut ready = true;
+			for member in NODES {
+				let member_node = cluster.node(member);
+				let member_index = member_node.slab.persistent_index().unwrap();
+				let before = member_index.base_meta().await.unwrap();
+				if member_index.base_entries(false).await.unwrap().len() != ROWS
+					|| member_index.pending_base_work().await.unwrap()
+				{
+					ready = false;
+					break;
+				}
+				let expected = before.active_gid;
+				let settled = member_node
+					.state_machine
+					.read_state(move |state| {
+						state.decisions.as_ref().is_some_and(|decisions| {
+							decisions.generations().pending.is_none()
+								&& decisions.generations().current_gid() == expected
+						})
+					})
+					.await;
+				let after = member_index.base_meta().await.unwrap();
+				if !settled
+					|| after.active_gid != expected
+					|| agreed.is_some_and(|gid| gid != expected)
+				{
+					ready = false;
+					break;
+				}
+				agreed = Some(expected);
+			}
+			if ready {
+				if let Some(gid) = agreed {
+					break gid;
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("DC347 full settled base not reached in 300s");
+	stage_gid.set(base_gid);
+	stage("base_settled");
+	let reclaim_gid = base_gid.checked_add(1).unwrap();
+	let overlap_gid = base_gid.checked_add(2).unwrap();
+	if setup_only {
+		let base = index.base_entries(false).await.unwrap();
+		let hash_us = tokio::task::spawn_blocking(move || {
+			let began = std::time::Instant::now();
+			let sums = crate::storage::index::certified_base::chunk_sums(&base);
+			std::hint::black_box(sums);
+			began.elapsed().as_micros()
+		})
+		.await
+		.unwrap();
+		eprintln!(
+			"DC347_SETUP stage=hash_premise base_gid={base_gid} hash_us={hash_us} elapsed_ms={}",
+			stage_start.elapsed().as_millis()
+		);
+		assert!(hash_us >= 750_000, "DC347_SETUP_HASH_TOO_SHORT");
+	}
+	let (reached, arrived) = std::sync::mpsc::channel();
+	let (release, resume) = std::sync::mpsc::channel();
+	*index.reclaim_page_hold.lock().unwrap() = Some(BasePagePause {
+		reached,
+		release: resume,
+	});
+	assert_committed(
+		&write_through(
+			&cluster,
+			cluster.leader().await,
+			write_meta(&descriptor, 1, uuid_v7_at(floor + 1)),
+			named_rows(&descriptor, &[(1, "b")]),
+		)
+		.await,
+		"DC347 generation 2",
+	);
+	jump_floor(&cluster, floor + 120_000).await;
+	tokio::task::spawn_blocking(move || arrived.recv_timeout(BOUND))
+		.await
+		.unwrap()
+		.expect("DC347 reclaim page parked");
+	until_active(&cluster, reclaim_gid).await;
+	assert_eq!(
+		index.base_meta().await.unwrap().active_gid,
+		reclaim_gid,
+		"DC347 exact reclaim gid at arm"
+	);
+	assert!(
+		index.pending_base_work().await.unwrap(),
+		"DC347 reclaim premise"
+	);
+	stage("generation2_active");
+	let pause = dc347_probe::arm(id, overlap_gid, setup_only);
+	assert_committed(
+		&write_through(
+			&cluster,
+			cluster.leader().await,
+			write_meta(&descriptor, 1, uuid_v7_at(floor + 120_001)),
+			named_rows(&descriptor, &[(1, "c")]),
+		)
+		.await,
+		"DC347 successor",
+	);
+	jump_floor(&cluster, floor + 240_000).await;
+	tokio::time::timeout(BOUND, async {
+		while !node
+			.state_machine
+			.read_state(move |state| {
+				state.decisions.as_ref().is_some_and(|decisions| {
+					let gens = decisions.generations();
+					gens.current_gid() == reclaim_gid
+						&& gens.pending.as_ref().is_some_and(|pending| {
+							pending.target.predecessor_gid == reclaim_gid
+								&& pending.target.gid == overlap_gid
+								&& !pending.reports.contains_key(&id)
+						})
+				})
+			})
+			.await
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("DC347 successor target missing");
+	assert!(
+		index.pending_base_work().await.unwrap(),
+		"DC347 overlap admission premise"
+	);
+	stage("successor_pending");
+	release.send(()).expect("DC347 release reclaim");
+
+	let step = node.handles.decision_maintenance_step_for_test().unwrap();
+	step.record_for_test();
+	tokio::time::timeout(BOUND, async {
+		while !pause.entered() {
+			tokio::time::sleep(Duration::from_millis(2)).await;
+		}
+	})
+	.await
+	.expect("DC347 overlap read not reached");
+	stage("overlap_read_held");
+	let (machine, rt) = pause.identity().expect("DC347 held identity");
+	assert_eq!(machine, node.state_machine.dc347_lock_id());
+	// The one-entry SchemaUpdate is submitted through the real Raft leader.
+	let raft = cluster.node(cluster.leader().await).raft.clone();
+	let schema = schema_update(&descriptor);
+	let applied = tokio::spawn(async move {
+		raft.client_write(crate::consensus::WendelonRequest::SchemaUpdate(schema))
+			.await
+	});
+	tokio::time::timeout(BOUND, async {
+		while pause.queued().is_none() {
+			tokio::time::sleep(Duration::from_millis(2)).await;
+		}
+	})
+	.await
+	.expect("DC347 apply never queued");
+	let (queued_index, queued_entries, _, queued_rt) = pause.queued().unwrap();
+	assert_eq!(queued_entries, 1, "DC347 one-entry apply premise");
+	assert_eq!(queued_rt, rt, "DC347 apply and overlap runtime differ");
+	if setup_only {
+		// Disarm before releasing the worker. Hash and wait rows are suppressed.
+		drop(pause);
+		let response = tokio::time::timeout(BOUND, applied)
+			.await
+			.expect("DC347 setup answer timeout")
+			.expect("DC347 setup task")
+			.expect("DC347 setup answer");
+		assert_eq!(
+			response.log_id.index, queued_index,
+			"DC347 queued a different entry"
+		);
+		stage("known_apply_validated");
+		for node in cluster.nodes {
+			tokio::time::timeout(BOUND, node.shutdown())
+				.await
+				.expect("DC347 setup shutdown timeout")
+				.expect("DC347 setup shutdown");
+		}
+		stage("complete");
+		return;
+	}
+	pause.release();
+	tokio::time::timeout(BOUND, async {
+		while !pause.read_released() {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("DC347 read never released");
+	let read_machine = node.state_machine.clone();
+	let following = tokio::spawn(async move {
+		let begin = dc347_probe::at_us();
+		let runtime = format!("{:?}", tokio::runtime::Handle::current().id());
+		eprintln!(
+			"DC347_READER phase=start at_us={begin} machine={:x} rt={runtime}",
+			read_machine.dc347_lock_id()
+		);
+		read_machine.read_state(|_| ()).await;
+		let end = dc347_probe::at_us();
+		eprintln!(
+			"DC347_READER phase=end at_us={end} machine={:x} rt={runtime}",
+			read_machine.dc347_lock_id()
+		);
+		(begin, end, runtime)
+	});
+	let response = tokio::time::timeout(BOUND, applied)
+		.await
+		.expect("DC347 apply timeout")
+		.expect("DC347 apply task")
+		.expect("DC347 apply answer");
+	eprintln!(
+		"DC347_APPLY phase=answered at_us={} machine={machine:x} rt={rt} index={} entries={queued_entries}",
+		dc347_probe::at_us(),
+		response.log_id.index
+	);
+	assert_eq!(
+		response.log_id.index, queued_index,
+		"DC347 queued a different entry"
+	);
+	let (reader_start, reader_end, reader_rt) = tokio::time::timeout(BOUND, following)
+		.await
+		.expect("DC347 reader timeout")
+		.expect("DC347 reader task");
+	assert_eq!(reader_rt, rt, "DC347 following reader runtime differs");
+	tokio::time::timeout(BOUND, async {
+		while pause.times().3.is_none() {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("DC347 hash never ended");
+	let (attempt, acquired, hash_begin, hash_end) = pause.times();
+	let (attempt, acquired, hash_begin, hash_end) = (
+		attempt.expect("DC347 attempt"),
+		acquired.expect("DC347 acquired"),
+		hash_begin.expect("DC347 hash begin"),
+		hash_end.expect("DC347 hash end"),
+	);
+	let release_at = pause.read_release_at().expect("DC347 read release");
+	assert!(
+		attempt < release_at && release_at <= hash_begin && hash_begin < hash_end,
+		"DC347 timing premise"
+	);
+	assert!(
+		reader_start >= release_at && reader_start < hash_end && reader_end >= acquired,
+		"DC347 following reader premise"
+	);
+	let hash = hash_end - hash_begin;
+	let wait = acquired - release_at;
+	eprintln!(
+		"DC347_TRIAL machine={machine:x} rt={rt} gid={overlap_gid} index={queued_index} entries=1 hash_us={hash} apply_wait_us={wait} reader_start_us={reader_start} reader_end_us={reader_end}"
+	);
+	drop(release);
+	drop(pause);
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(BOUND, node.shutdown()).await;
+	}
+	assert!(hash >= 500_000, "DC347_INCONCLUSIVE_SHORT_HASH");
+	if wait * 100 >= hash * 80 {
+		panic!("DC347_RED_APPLY_WAIT");
+	}
+	if wait * 100 < hash * 20 {
+		eprintln!("DC347_REFUTED");
+		return;
+	}
+	panic!("DC347_INCONCLUSIVE_MIXED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "ADR 0170 zero-window overlap hash isolation"]
+async fn dc347_zero_window_overlap_hash_releases_the_worker() {
+	let adr0170_workers =
+		crate::storage::sweeper::cpu_worker_observations::Capture::new(&["helper-01"]);
+
+	let setup_only = false;
+	use crate::network::data_server::certification::dc347_probe;
+	const ROWS: usize = 100_000;
+	let stage_start = std::time::Instant::now();
+	let stage_gid = std::cell::Cell::new(0u64);
+	let stage = |name: &str| {
+		if setup_only {
+			eprintln!(
+				"DC347_SETUP stage={name} base_gid={} elapsed_ms={}",
+				stage_gid.get(),
+				stage_start.elapsed().as_millis()
+			);
+		}
+	};
+	stage("start");
+	let time = TestTime::new();
+	let cluster = {
+		let time = time.clone();
+		Cluster::start_with(move |_, cfg| {
+			cfg.test_time = Some(time.clone());
+			cfg.parent_decisions_retention_window = Duration::ZERO;
+			None
+		})
+		.await
+	};
+	let descriptor = TableSchemaDescriptor::new_with_layout(
+		TableObjectId::new([0x51; 16]),
+		1,
+		"analytics",
+		"events",
+		&Schema::new(vec![
+			Field::new("id", DataType::Int64, false),
+			Field::new("v", DataType::Utf8, true),
+		]),
+		RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+		crate::schema::LocalityPolicy::TableSpreadProjection(
+			crate::schema::TableSpreadLocalityDescriptor {
+				spread_factor: 1,
+				prefix_bits: 16,
+			},
+		),
+		RecordLayoutPolicy::MultiRow(crate::schema::MultiRowLayoutDescriptor::default()),
+		SchemaEvolutionPolicy::AdditiveOnly,
+	)
+	.unwrap();
+	let leader = super::super::setup_leadership::create_table(
+		&cluster,
+		&descriptor,
+		tokio::time::Instant::now() + BOUND,
+	)
+	.await;
+	let id = *NODES.iter().find(|&&n| n != leader).unwrap();
+	let node = cluster.node(id);
+	assert_eq!(
+		cluster.configs[&id].parent_decisions_retention_window_ms(),
+		0
+	);
+	let index = node.slab.persistent_index().unwrap();
+	index.set_base_reclaim_limits_for_test(BaseReclaimLimits {
+		rows_per_page: 2048,
+		pages_per_burst: 1,
+	});
+	for (batch_number, start) in (1..=ROWS).step_by(1024).enumerate() {
+		let end = (start + 1024).min(ROWS + 1);
+		let rows: Vec<_> = (start..end).map(|key| (key as i64, "a")).collect();
+		assert_committed(
+			&write_through(
+				&cluster,
+				leader,
+				write_meta(&descriptor, rows.len(), uuid_v7()),
+				named_rows(&descriptor, &rows),
+			)
+			.await,
+			"DC347 base batch",
+		);
+		if (batch_number + 1) % 25 == 0 {
+			stage(&format!("seed_writes_{}", batch_number + 1));
+		}
+	}
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	let floor = now + 60_000;
+	stage("base_seeded");
+	jump_floor(&cluster, floor).await;
+	let base_gid = tokio::time::timeout(Duration::from_secs(300), async {
+		loop {
+			let mut agreed = None;
+			let mut ready = true;
+			for member in NODES {
+				let member_node = cluster.node(member);
+				let member_index = member_node.slab.persistent_index().unwrap();
+				let before = member_index.base_meta().await.unwrap();
+				if member_index.base_entries(false).await.unwrap().len() != ROWS
+					|| member_index.pending_base_work().await.unwrap()
+				{
+					ready = false;
+					break;
+				}
+				let expected = before.active_gid;
+				let settled = member_node
+					.state_machine
+					.read_state(move |state| {
+						state.decisions.as_ref().is_some_and(|decisions| {
+							decisions.generations().pending.is_none()
+								&& decisions.generations().current_gid() == expected
+						})
+					})
+					.await;
+				let after = member_index.base_meta().await.unwrap();
+				if !settled
+					|| after.active_gid != expected
+					|| agreed.is_some_and(|gid| gid != expected)
+				{
+					ready = false;
+					break;
+				}
+				agreed = Some(expected);
+			}
+			if ready {
+				if let Some(gid) = agreed {
+					break gid;
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("DC347 full settled base not reached in 300s");
+	stage_gid.set(base_gid);
+	stage("base_settled");
+	let reclaim_gid = base_gid.checked_add(1).unwrap();
+	let overlap_gid = base_gid.checked_add(2).unwrap();
+	if setup_only {
+		let base = index.base_entries(false).await.unwrap();
+		let hash_us = tokio::task::spawn_blocking(move || {
+			let began = std::time::Instant::now();
+			let sums = crate::storage::index::certified_base::chunk_sums(&base);
+			std::hint::black_box(sums);
+			began.elapsed().as_micros()
+		})
+		.await
+		.unwrap();
+		eprintln!(
+			"DC347_SETUP stage=hash_premise base_gid={base_gid} hash_us={hash_us} elapsed_ms={}",
+			stage_start.elapsed().as_millis()
+		);
+		assert!(hash_us >= 750_000, "DC347_SETUP_HASH_TOO_SHORT");
+	}
+	let (reached, arrived) = std::sync::mpsc::channel();
+	let (release, resume) = std::sync::mpsc::channel();
+	*index.reclaim_page_hold.lock().unwrap() = Some(BasePagePause {
+		reached,
+		release: resume,
+	});
+	assert_committed(
+		&write_through(
+			&cluster,
+			cluster.leader().await,
+			write_meta(&descriptor, 1, uuid_v7_at(floor + 1)),
+			named_rows(&descriptor, &[(1, "b")]),
+		)
+		.await,
+		"DC347 generation 2",
+	);
+	jump_floor(&cluster, floor + 120_000).await;
+	tokio::task::spawn_blocking(move || arrived.recv_timeout(BOUND))
+		.await
+		.unwrap()
+		.expect("DC347 reclaim page parked");
+	until_active(&cluster, reclaim_gid).await;
+	assert_eq!(
+		index.base_meta().await.unwrap().active_gid,
+		reclaim_gid,
+		"DC347 exact reclaim gid at arm"
+	);
+	assert!(
+		index.pending_base_work().await.unwrap(),
+		"DC347 reclaim premise"
+	);
+	stage("generation2_active");
+	let pause = dc347_probe::arm_zero(id, overlap_gid, false);
+	assert_committed(
+		&write_through(
+			&cluster,
+			cluster.leader().await,
+			write_meta(&descriptor, 1, uuid_v7_at(floor + 120_001)),
+			named_rows(&descriptor, &[(1, "c")]),
+		)
+		.await,
+		"DC347 successor",
+	);
+	jump_floor(&cluster, floor + 240_000).await;
+	tokio::time::timeout(BOUND, async {
+		while !node
+			.state_machine
+			.read_state(move |state| {
+				state.decisions.as_ref().is_some_and(|decisions| {
+					let gens = decisions.generations();
+					gens.current_gid() == reclaim_gid
+						&& gens.pending.as_ref().is_some_and(|pending| {
+							pending.target.predecessor_gid == reclaim_gid
+								&& pending.target.gid == overlap_gid
+								&& !pending.reports.contains_key(&id)
+						})
+				})
+			})
+			.await
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("DC347 successor target missing");
+	assert!(
+		index.pending_base_work().await.unwrap(),
+		"DC347 overlap admission premise"
+	);
+	stage("successor_pending");
+	release.send(()).expect("DC347 release reclaim");
+
+	let step = node.handles.decision_maintenance_step_for_test().unwrap();
+	step.record_for_test();
+	tokio::time::timeout(BOUND, async {
+		while !pause.entered() {
+			tokio::time::sleep(Duration::from_millis(2)).await;
+		}
+	})
+	.await
+	.expect("DC347 overlap read not reached");
+	stage("overlap_read_held");
+	let (machine, rt) = pause.identity().expect("DC347 held identity");
+	assert_eq!(machine, node.state_machine.dc347_lock_id());
+	// The one-entry SchemaUpdate is submitted through the real Raft leader.
+	let raft = cluster.node(cluster.leader().await).raft.clone();
+	let schema = schema_update(&descriptor);
+	let applied = tokio::spawn(async move {
+		raft.client_write(crate::consensus::WendelonRequest::SchemaUpdate(schema))
+			.await
+	});
+	tokio::time::timeout(BOUND, async {
+		while pause.queued().is_none() {
+			tokio::time::sleep(Duration::from_millis(2)).await;
+		}
+	})
+	.await
+	.expect("DC347 apply never queued");
+	let (queued_index, queued_entries, _, queued_rt) = pause.queued().unwrap();
+	assert_eq!(queued_entries, 1, "DC347 one-entry apply premise");
+	assert_eq!(queued_rt, rt, "DC347 apply and overlap runtime differ");
+	if setup_only {
+		// Disarm before releasing the worker. Hash and wait rows are suppressed.
+		drop(pause);
+		let response = tokio::time::timeout(BOUND, applied)
+			.await
+			.expect("DC347 setup answer timeout")
+			.expect("DC347 setup task")
+			.expect("DC347 setup answer");
+		assert_eq!(
+			response.log_id.index, queued_index,
+			"DC347 queued a different entry"
+		);
+		stage("known_apply_validated");
+		for node in cluster.nodes {
+			tokio::time::timeout(BOUND, node.shutdown())
+				.await
+				.expect("DC347 setup shutdown timeout")
+				.expect("DC347 setup shutdown");
+		}
+		stage("complete");
+		return;
+	}
+	pause.release();
+	tokio::time::timeout(BOUND, async {
+		while !pause.read_released() {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("DC347 read never released");
+	let read_machine = node.state_machine.clone();
+	let following = tokio::spawn(async move {
+		let begin = dc347_probe::at_us();
+		let runtime = format!("{:?}", tokio::runtime::Handle::current().id());
+		eprintln!(
+			"DC347_READER phase=start at_us={begin} machine={:x} rt={runtime}",
+			read_machine.dc347_lock_id()
+		);
+		read_machine.read_state(|_| ()).await;
+		let end = dc347_probe::at_us();
+		eprintln!(
+			"DC347_READER phase=end at_us={end} machine={:x} rt={runtime}",
+			read_machine.dc347_lock_id()
+		);
+		(begin, end, runtime)
+	});
+	let response = tokio::time::timeout(BOUND, applied)
+		.await
+		.expect("DC347 apply timeout")
+		.expect("DC347 apply task")
+		.expect("DC347 apply answer");
+	eprintln!(
+		"DC347_APPLY phase=answered at_us={} machine={machine:x} rt={rt} index={} entries={queued_entries}",
+		dc347_probe::at_us(),
+		response.log_id.index
+	);
+	assert_eq!(
+		response.log_id.index, queued_index,
+		"DC347 queued a different entry"
+	);
+	let (reader_start, reader_end, reader_rt) = tokio::time::timeout(BOUND, following)
+		.await
+		.expect("DC347 reader timeout")
+		.expect("DC347 reader task");
+	assert_eq!(reader_rt, rt, "DC347 following reader runtime differs");
+	tokio::time::timeout(BOUND, async {
+		while pause.times().3.is_none() {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("DC347 hash never ended");
+	let (attempt, acquired, hash_begin, hash_end) = pause.times();
+	let (attempt, acquired, hash_begin, hash_end) = (
+		attempt.expect("DC347 attempt"),
+		acquired.expect("DC347 acquired"),
+		hash_begin.expect("DC347 hash begin"),
+		hash_end.expect("DC347 hash end"),
+	);
+	let release_at = pause.read_release_at().expect("DC347 read release");
+	assert!(
+		attempt < release_at && release_at <= hash_begin && hash_begin < hash_end,
+		"DC347 timing premise"
+	);
+	assert!(
+		reader_start >= release_at && reader_start < hash_end && reader_end >= acquired,
+		"DC347 following reader premise"
+	);
+	let hash = hash_end - hash_begin;
+	let wait = acquired - release_at;
+	eprintln!(
+		"DC347_TRIAL machine={machine:x} rt={rt} gid={overlap_gid} index={queued_index} entries=1 hash_us={hash} apply_wait_us={wait} reader_start_us={reader_start} reader_end_us={reader_end}"
+	);
+	drop(release);
+	drop(pause);
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(BOUND, node.shutdown()).await;
+	}
+	assert!(hash >= 500_000, "DC347_INCONCLUSIVE_SHORT_HASH");
+	if wait * 100 >= hash * 80 {
+		panic!("DC347_RED_APPLY_WAIT");
+	}
+	if wait * 100 < hash * 20 {
+		adr0170_workers.assert_handoffs();
+		eprintln!("DC347_REFUTED");
+		return;
+	}
+	panic!("DC347_INCONCLUSIVE_MIXED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "ADR 0170 real serial hash/apply worker-progress control"]
+async fn dc347_a_queued_apply_progresses_during_the_serial_hash() {
+	dc347_serial_fixture(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "ADR 0170 zero-window serial hash isolation"]
+async fn dc347_zero_window_serial_hash_releases_the_worker() {
+	dc347_serial_fixture(true).await;
+}
+async fn dc347_serial_fixture(zero_window: bool) {
+	let setup_only = false;
+	let site_progress = zero_window
+		.then(|| crate::storage::sweeper::cpu_worker_observations::Capture::new(&["helper-05"]));
+	use crate::network::data_server::certification::dc347_probe;
+	const ROWS: usize = 100_000;
+	let stage_start = std::time::Instant::now();
+	let stage_gid = std::cell::Cell::new(0u64);
+	let stage = |name: &str| {
+		if setup_only {
+			eprintln!(
+				"DC347_SETUP stage={name} base_gid={} elapsed_ms={}",
+				stage_gid.get(),
+				stage_start.elapsed().as_millis()
+			);
+		}
+	};
+	stage("start");
+	let time = TestTime::new();
+	let cluster = {
+		let time = time.clone();
+		Cluster::start_with(move |_, cfg| {
+			cfg.test_time = Some(time.clone());
+			cfg.parent_decisions_retention_window = if zero_window {
+				Duration::ZERO
+			} else {
+				Duration::from_secs(604_800)
+			};
+			None
+		})
+		.await
+	};
+	let descriptor = TableSchemaDescriptor::new_with_layout(
+		TableObjectId::new([0x51; 16]),
+		1,
+		"analytics",
+		"events",
+		&Schema::new(vec![
+			Field::new("id", DataType::Int64, false),
+			Field::new("v", DataType::Utf8, true),
+		]),
+		RowIdentityPolicy::PrimaryKey(PrimaryKeyDescriptor::single("id")),
+		crate::schema::LocalityPolicy::TableSpreadProjection(
+			crate::schema::TableSpreadLocalityDescriptor {
+				spread_factor: 1,
+				prefix_bits: 16,
+			},
+		),
+		RecordLayoutPolicy::MultiRow(crate::schema::MultiRowLayoutDescriptor::default()),
+		SchemaEvolutionPolicy::AdditiveOnly,
+	)
+	.unwrap();
+	let leader = super::super::setup_leadership::create_table(
+		&cluster,
+		&descriptor,
+		tokio::time::Instant::now() + BOUND,
+	)
+	.await;
+	let id = *NODES.iter().find(|&&n| n != leader).unwrap();
+	let node = cluster.node(id);
+	assert_eq!(
+		cluster.configs[&id].parent_decisions_retention_window_ms(),
+		if zero_window { 0 } else { 604_800_000 }
+	);
+	let index = node.slab.persistent_index().unwrap();
+	index.set_base_reclaim_limits_for_test(BaseReclaimLimits {
+		rows_per_page: 2048,
+		pages_per_burst: 1,
+	});
+	for (batch_number, start) in (1..=ROWS).step_by(1024).enumerate() {
+		let end = (start + 1024).min(ROWS + 1);
+		let rows: Vec<_> = (start..end).map(|key| (key as i64, "a")).collect();
+		assert_committed(
+			&write_through(
+				&cluster,
+				leader,
+				write_meta(&descriptor, rows.len(), uuid_v7()),
+				named_rows(&descriptor, &rows),
+			)
+			.await,
+			"DC347 base batch",
+		);
+		if (batch_number + 1) % 25 == 0 {
+			stage(&format!("seed_writes_{}", batch_number + 1));
+		}
+	}
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	let floor = now + 60_000;
+	stage("base_seeded");
+	jump_floor(&cluster, floor).await;
+	let base_gid = tokio::time::timeout(Duration::from_secs(300), async {
+		loop {
+			let mut agreed = None;
+			let mut ready = true;
+			for member in NODES {
+				let member_node = cluster.node(member);
+				let member_index = member_node.slab.persistent_index().unwrap();
+				let before = member_index.base_meta().await.unwrap();
+				if member_index.base_entries(false).await.unwrap().len() != ROWS
+					|| member_index.pending_base_work().await.unwrap()
+				{
+					ready = false;
+					break;
+				}
+				let expected = before.active_gid;
+				let settled = member_node
+					.state_machine
+					.read_state(move |state| {
+						state.decisions.as_ref().is_some_and(|decisions| {
+							decisions.generations().pending.is_none()
+								&& decisions.generations().current_gid() == expected
+						})
+					})
+					.await;
+				let after = member_index.base_meta().await.unwrap();
+				if !settled
+					|| after.active_gid != expected
+					|| agreed.is_some_and(|gid| gid != expected)
+				{
+					ready = false;
+					break;
+				}
+				agreed = Some(expected);
+			}
+			if ready {
+				if let Some(gid) = agreed {
+					break gid;
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("DC347 full settled base not reached in 300s");
+	stage_gid.set(base_gid);
+	stage("base_settled");
+	let reclaim_gid = base_gid.checked_add(1).unwrap();
+	let overlap_gid = reclaim_gid;
+	if setup_only {
+		let base = index.base_entries(false).await.unwrap();
+		let hash_us = tokio::task::spawn_blocking(move || {
+			let began = std::time::Instant::now();
+			let sums = crate::storage::index::certified_base::chunk_sums(&base);
+			std::hint::black_box(sums);
+			began.elapsed().as_micros()
+		})
+		.await
+		.unwrap();
+		eprintln!(
+			"DC347_SETUP stage=hash_premise base_gid={base_gid} hash_us={hash_us} elapsed_ms={}",
+			stage_start.elapsed().as_millis()
+		);
+		assert!(hash_us >= 750_000, "DC347_SETUP_HASH_TOO_SHORT");
+	}
+	assert_eq!(index.base_meta().await.unwrap().active_gid, base_gid);
+	let pause = if zero_window {
+		dc347_probe::arm_zero(id, reclaim_gid, true)
+	} else {
+		dc347_probe::arm(id, reclaim_gid, false)
+	};
+	assert_committed(
+		&write_through(
+			&cluster,
+			cluster.leader().await,
+			write_meta(&descriptor, 1, uuid_v7_at(floor + 1)),
+			named_rows(&descriptor, &[(1, "b")]),
+		)
+		.await,
+		"DC347 serial successor",
+	);
+	jump_floor(&cluster, floor + 120_000).await;
+
+	let step = node.handles.decision_maintenance_step_for_test().unwrap();
+	step.record_for_test();
+	tokio::time::timeout(BOUND, async {
+		while !pause.entered() {
+			tokio::time::sleep(Duration::from_millis(2)).await;
+		}
+	})
+	.await
+	.expect("DC347 overlap read not reached");
+	stage("overlap_read_held");
+	let (machine, rt) = pause.identity().expect("DC347 held identity");
+	assert_eq!(machine, node.state_machine.dc347_lock_id());
+	// The one-entry SchemaUpdate is submitted through the real Raft leader.
+	let raft = cluster.node(cluster.leader().await).raft.clone();
+	let schema = schema_update(&descriptor);
+	let applied = tokio::spawn(async move {
+		raft.client_write(crate::consensus::WendelonRequest::SchemaUpdate(schema))
+			.await
+	});
+	tokio::time::timeout(BOUND, async {
+		while pause.queued().is_none() {
+			tokio::time::sleep(Duration::from_millis(2)).await;
+		}
+	})
+	.await
+	.expect("DC347 apply never queued");
+	let (queued_index, queued_entries, _, queued_rt) = pause.queued().unwrap();
+	assert_eq!(queued_entries, 1, "DC347 one-entry apply premise");
+	assert_eq!(queued_rt, rt, "DC347 apply and overlap runtime differ");
+	if setup_only {
+		// Disarm before releasing the worker. Hash and wait rows are suppressed.
+		drop(pause);
+		let response = tokio::time::timeout(BOUND, applied)
+			.await
+			.expect("DC347 setup answer timeout")
+			.expect("DC347 setup task")
+			.expect("DC347 setup answer");
+		assert_eq!(
+			response.log_id.index, queued_index,
+			"DC347 queued a different entry"
+		);
+		stage("known_apply_validated");
+		for node in cluster.nodes {
+			tokio::time::timeout(BOUND, node.shutdown())
+				.await
+				.expect("DC347 setup shutdown timeout")
+				.expect("DC347 setup shutdown");
+		}
+		stage("complete");
+		return;
+	}
+	pause.release();
+	tokio::time::timeout(BOUND, async {
+		while !pause.read_released() {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("DC347 read never released");
+	let read_machine = node.state_machine.clone();
+	let following = tokio::spawn(async move {
+		let begin = dc347_probe::at_us();
+		let runtime = format!("{:?}", tokio::runtime::Handle::current().id());
+		eprintln!(
+			"DC347_READER phase=start at_us={begin} machine={:x} rt={runtime}",
+			read_machine.dc347_lock_id()
+		);
+		read_machine.read_state(|_| ()).await;
+		let end = dc347_probe::at_us();
+		eprintln!(
+			"DC347_READER phase=end at_us={end} machine={:x} rt={runtime}",
+			read_machine.dc347_lock_id()
+		);
+		(begin, end, runtime)
+	});
+	let response = tokio::time::timeout(BOUND, applied)
+		.await
+		.expect("DC347 apply timeout")
+		.expect("DC347 apply task")
+		.expect("DC347 apply answer");
+	eprintln!(
+		"DC347_APPLY phase=answered at_us={} machine={machine:x} rt={rt} index={} entries={queued_entries}",
+		dc347_probe::at_us(),
+		response.log_id.index
+	);
+	assert_eq!(
+		response.log_id.index, queued_index,
+		"DC347 queued a different entry"
+	);
+	let (reader_start, reader_end, reader_rt) = tokio::time::timeout(BOUND, following)
+		.await
+		.expect("DC347 reader timeout")
+		.expect("DC347 reader task");
+	assert_eq!(reader_rt, rt, "DC347 following reader runtime differs");
+	tokio::time::timeout(BOUND, async {
+		while pause.times().3.is_none() {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("DC347 hash never ended");
+	let (attempt, acquired, hash_begin, hash_end) = pause.times();
+	let (attempt, acquired, hash_begin, hash_end) = (
+		attempt.expect("DC347 attempt"),
+		acquired.expect("DC347 acquired"),
+		hash_begin.expect("DC347 hash begin"),
+		hash_end.expect("DC347 hash end"),
+	);
+	let release_at = pause.read_release_at().expect("DC347 read release");
+	assert!(
+		attempt < release_at && release_at <= hash_begin && hash_begin < hash_end,
+		"DC347 timing premise"
+	);
+	assert!(
+		reader_start >= release_at && reader_start < hash_end && reader_end >= acquired,
+		"DC347 following reader premise"
+	);
+	let hash = hash_end - hash_begin;
+	let wait = acquired - release_at;
+	eprintln!(
+		"DC347_TRIAL machine={machine:x} rt={rt} gid={overlap_gid} index={queued_index} entries=1 hash_us={hash} apply_wait_us={wait} reader_start_us={reader_start} reader_end_us={reader_end}"
+	);
+	drop(pause);
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(BOUND, node.shutdown()).await;
+	}
+	assert!(hash >= 500_000, "DC347_INCONCLUSIVE_SHORT_HASH");
+	if wait * 100 >= hash * 80 {
+		panic!("DC347_SERIAL_APPLY_WAIT");
+	}
+	if wait * 100 < hash * 20 {
+		if let Some(workers) = site_progress {
+			workers.assert_handoffs();
+		}
+		eprintln!("DC347_REFUTED");
+		return;
+	}
+	panic!("DC347_INCONCLUSIVE_MIXED");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_pending_successor_builds_read_only_during_reclaim_and_stages_after_drain() {
-	run_pending_successor(Scenario::Normal).await;
+	let adr0170_workers =
+		crate::storage::sweeper::cpu_worker_observations::Capture::new(&["helper-14"]);
+	tokio::spawn(async move {
+		run_pending_successor(Scenario::Normal).await;
+	})
+	.await
+	.expect("ADR0170 real path worker task");
+	adr0170_workers.assert_handoffs();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1184,8 +2258,9 @@ async fn run_pending_successor(scenario: Scenario) {
 			BOUND,
 			build_started.wait_for(|count| *count > builds_before),
 		)
-		.await;
-		assert!(started.is_ok(), "DC341_OVERLAP_BUILD_PENDING");
+		.await
+		.is_ok();
+		assert!(started, "DC341_OVERLAP_BUILD_PENDING");
 		let builds_after = node.data_server.certification_work_for_test()[0];
 		eprintln!(
 			"DC341_OVERLAP node={id} active=2 target=3 cursor={cursor:?} builds_before={builds_before} builds_after={builds_after} staged=none"
@@ -1366,4 +2441,12 @@ async fn run_pending_successor(scenario: Scenario) {
 			.unwrap()
 			.unwrap();
 	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "ADR 0170 positive-window overlap evidence site coverage"]
+async fn adr0170_overlap_evidence_records_its_worker_handoff() {
+	let workers = crate::storage::sweeper::cpu_worker_observations::Capture::new(&["helper-02"]);
+	dc347_overlap_fixture(false).await;
+	workers.assert_handoffs();
 }

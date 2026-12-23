@@ -1,6 +1,7 @@
 //! Bounded, resumable staging for the next certified base.
 
 use super::*;
+use crate::storage::sweeper::cpu_bound_off_the_runtime_worker;
 use redb::ReadableTableMetadata;
 
 const STAGE_OBSOLETE_TABLE: TableDefinition<&[u8], &[u8]> =
@@ -104,25 +105,31 @@ impl PersistentLocalIndex {
 		if stage_stopped(stop) {
 			return Ok(Err(StageRefusal::Stopped));
 		}
-		entries.sort_unstable_by_key(BaseEntry::key);
-		if entries
-			.windows(2)
-			.any(|pair| pair[0].key() == pair[1].key())
-		{
-			return Ok(Err(StageRefusal::DuplicateKey));
-		}
-		aged.sort_unstable_by_key(aged_key);
-		if aged
-			.windows(2)
-			.any(|pair| aged_key(&pair[0]) == aged_key(&pair[1]))
-			|| match candidate.aged {
-				None => !aged.is_empty(),
-				Some(expected) => aged_evidence(&aged) != expected,
-			} {
-			return Ok(Err(StageRefusal::Conflicting));
-		}
-		if restage && chunk_sums(&entries) != candidate.chunks {
-			return Ok(Err(StageRefusal::Conflicting));
+		if let Err(refusal) = /* ADR0170:helper-16 */
+			cpu_bound_off_the_runtime_worker(|| {
+				entries.sort_unstable_by_key(BaseEntry::key);
+				if entries
+					.windows(2)
+					.any(|pair| pair[0].key() == pair[1].key())
+				{
+					return Err(StageRefusal::DuplicateKey);
+				}
+				aged.sort_unstable_by_key(aged_key);
+				if aged
+					.windows(2)
+					.any(|pair| aged_key(&pair[0]) == aged_key(&pair[1]))
+					|| match candidate.aged {
+						None => !aged.is_empty(),
+						Some(expected) => aged_evidence(&aged) != expected,
+					} {
+					return Err(StageRefusal::Conflicting);
+				}
+				if restage && chunk_sums(&entries) != candidate.chunks {
+					return Err(StageRefusal::Conflicting);
+				}
+				Ok(())
+			}) {
+			return Ok(Err(refusal));
 		}
 		let meta = self.base_meta().await?;
 		if restage {

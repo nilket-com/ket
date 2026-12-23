@@ -14347,3 +14347,163 @@ fn adr0169_stage_proof_writers_revoke_under_exclusion() {
 		],
 	);
 }
+
+/// ADR 0170: certification hashes/evidence and staging preparation must release
+/// the runtime worker. Parse Rust token groups so an unrelated helper call
+/// elsewhere in the method cannot satisfy the check.
+#[test]
+fn adr0170_certification_cpu_regions_use_the_existing_worker_helper() {
+	fn method(stream: TokenStream, name: &str) -> Option<TokenStream> {
+		let tokens: Vec<_> = stream.into_iter().collect();
+		for (i, token) in tokens.iter().enumerate() {
+			if matches!(token, TokenTree::Ident(id) if id == "fn")
+				&& matches!(tokens.get(i + 1), Some(TokenTree::Ident(id)) if id == name)
+				&& let Some(group) = tokens[i + 2..].iter().find_map(|t| match t {
+					TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace => {
+						Some(g)
+					}
+					_ => None,
+				}) {
+				return Some(group.stream());
+			}
+			if let TokenTree::Group(group) = token
+				&& let Some(found) = method(group.stream(), name)
+			{
+				return Some(found);
+			}
+		}
+		None
+	}
+	fn audit(
+		stream: TokenStream,
+		inside: bool,
+		under_read: bool,
+		operations: &[&str],
+		calls: &mut usize,
+	) {
+		let tokens: Vec<_> = stream.into_iter().collect();
+		for (i, token) in tokens.iter().enumerate() {
+			if let TokenTree::Ident(id) = token {
+				if (id == "while"
+					&& matches!(tokens.get(i + 1), Some(TokenTree::Ident(next)) if next == "remaining"))
+					|| (id == "for"
+						&& matches!(tokens.get(i + 1), Some(TokenTree::Ident(next)) if next == "version"))
+				{
+					assert!(inside, "the {id} traversal must execute inside the helper");
+				}
+				if operations.iter().any(|name| id == name)
+					&& matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+				{
+					assert!(
+						inside || (under_read && id == "collect"),
+						"{id} must run inside cpu_bound_off_the_runtime_worker"
+					);
+					*calls += 1;
+				}
+			}
+			if let TokenTree::Group(group) = token {
+				let helper = i > 0
+					&& matches!(&tokens[i - 1], TokenTree::Ident(id) if id == "cpu_bound_off_the_runtime_worker");
+				let read =
+					i > 0 && matches!(&tokens[i - 1], TokenTree::Ident(id) if id == "read_state");
+				audit(
+					group.stream(),
+					inside || helper,
+					under_read || read,
+					operations,
+					calls,
+				);
+			}
+		}
+	}
+	fn loop_counts(stream: TokenStream) -> [usize; 2] {
+		let mut counts = [0, 0];
+		let tokens: Vec<_> = stream.into_iter().collect();
+		for (i, token) in tokens.iter().enumerate() {
+			if matches!(token, TokenTree::Ident(id) if id == "while")
+				&& matches!(tokens.get(i+1), Some(TokenTree::Ident(id)) if id == "remaining")
+			{
+				counts[0] += 1;
+			}
+			if matches!(token, TokenTree::Ident(id) if id == "for")
+				&& matches!(tokens.get(i+1), Some(TokenTree::Ident(id)) if id == "version")
+			{
+				counts[1] += 1;
+			}
+			if let TokenTree::Group(group) = token {
+				let child = loop_counts(group.stream());
+				counts[0] += child[0];
+				counts[1] += child[1];
+			}
+		}
+		counts
+	}
+
+	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+	let cert: TokenStream =
+		fs::read_to_string(root.join("src/network/data_server/certification.rs"))
+			.unwrap()
+			.parse()
+			.unwrap();
+	for name in [
+		"publish_overlap",
+		"validate_certified_base",
+		"prepare_report",
+	] {
+		let body = method(cert.clone(), name).unwrap();
+		let mut calls = 0;
+		audit(
+			body,
+			false,
+			false,
+			&["chunk_sums", "aged_evidence"],
+			&mut calls,
+		);
+		assert!(calls > 0, "missing evidence calls in {name}");
+	}
+	let stage: TokenStream =
+		fs::read_to_string(root.join("src/storage/index/certified_base/paged_stage.rs"))
+			.unwrap()
+			.parse()
+			.unwrap();
+	let mut calls = 0;
+	audit(
+		method(stage, "stage_candidate_pages").unwrap(),
+		false,
+		false,
+		&[
+			"chunk_sums",
+			"aged_evidence",
+			"sort_unstable_by_key",
+			"windows",
+		],
+		&mut calls,
+	);
+	assert_eq!(
+		calls, 6,
+		"two sorts, two duplicate scans and two evidence checks"
+	);
+	for name in ["oldest_visible", "build_candidate"] {
+		let mut calls = 0;
+		audit(
+			method(cert.clone(), name).unwrap(),
+			false,
+			false,
+			&["collect", "retain", "min", "reserved"],
+			&mut calls,
+		);
+		assert!(calls > 0);
+	}
+	let build_tokens = method(cert, "build_candidate").unwrap();
+	assert_eq!(
+		loop_counts(build_tokens.clone()),
+		[1, 1],
+		"one inherited traversal and one manifest merge"
+	);
+	let build = build_tokens.to_string();
+	assert!(build.contains("cpu_bound_off_the_runtime_worker"));
+	assert!(
+		build.contains("remaining . peek"),
+		"the inherited run must be split from async proof actions"
+	);
+}
