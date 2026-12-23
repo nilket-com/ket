@@ -24,10 +24,26 @@ async fn written_cluster() -> (TestTime, Cluster, u32, BTreeSet<u32>) {
 
 /// Moves leadership from slot `from` to slot `to` with the real OpenRaft election there, and
 /// returns the new leadership once every member follows it.
+///
+/// A stand inside the voters' lease on the old leader is lost, yet deposes it, so `to` stands
+/// again. The others may not stand meanwhile: each node draws its election timeout once, so one
+/// that drew a short one could win every round. A member whose log is ahead of `to`'s refuses
+/// it, so after `STANDS` lost ones the others are let stand, for one of them to lead and bring
+/// `to` there.
 async fn transfer_to(cluster: &Cluster, from: u32, to: u32) -> Leadership {
-	let raft = &cluster.node(to).raft;
+	const STANDS: u32 = 8;
+	let node = cluster.node(to);
+	let raft = &node.raft;
 	let instance = raft.metrics().borrow().id;
+	let lease = Duration::from_millis(node.consensus_timing.election_max_millis);
 	let bound = Instant::now() + Duration::from_secs(30);
+	let bar = || async {
+		setup_leadership::guard_members(cluster, Some(to))
+			.await
+			.unwrap()
+	};
+	let mut barred = Some(bar().await);
+	let mut stands = 0;
 	let mut elected: Option<Instant> = None;
 	loop {
 		if let Some(now) = leadership(cluster, to)
@@ -45,7 +61,15 @@ async fn transfer_to(cluster: &Cluster, from: u32, to: u32) -> Leadership {
 		if raft.metrics().borrow().current_leader != Some(instance)
 			&& elected.is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
 		{
+			if stands == STANDS {
+				drop(barred.take());
+				tokio::time::sleep(lease * 4).await;
+				barred = Some(bar().await);
+				stands = 0;
+				continue;
+			}
 			raft.trigger().elect().await.unwrap();
+			stands += 1;
 			elected = Some(Instant::now());
 		}
 		tokio::time::sleep(Duration::from_millis(25)).await;
