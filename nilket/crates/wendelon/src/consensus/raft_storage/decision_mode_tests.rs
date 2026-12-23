@@ -119,14 +119,14 @@ fn a_new_mode_snapshot_is_refused_by_today_before_its_body_is_trusted() {
 }
 
 /// Wendelon ADR 0119 D6, then ADR 0120 D9, ADR 0121 D1, ADR 0122 D2 and ADR 0123 D6: a ParentDecisions build
-/// refuses a ParentDecisions snapshot of the previous format (wendelon ADR 0157: 37) and of a later one before
+/// refuses a ParentDecisions snapshot of the previous format (wendelon ADR 0171: 38) and of a later one before
 /// its body is trusted; snapshot install decodes through this same reader
 /// (`decode_snapshot_file`), so an install of either is refused before anything
 /// is published.
 #[test]
 fn a_parent_decisions_snapshot_of_another_format_is_refused_before_its_body_is_trusted() {
 	let new = DecisionMode::ParentDecisions;
-	assert_eq!(new.snapshot_format(), 38);
+	assert_eq!(new.snapshot_format(), 39);
 	let state = SmState {
 		decisions: Some(Default::default()),
 		..SmState::default()
@@ -247,6 +247,8 @@ async fn a_new_mode_store_writes_its_own_format_and_reopens() {
 
 use crate::consensus::decisions::tests as fixture;
 
+const PARENT_DECISIONS_V39_MANIFEST: &str =
+	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v39.txt");
 const PARENT_DECISIONS_V38_MANIFEST: &str =
 	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v38.txt");
 /// Wendelon ADR 0739 to ADR 0156's format-37 bodies, retained. Wendelon ADR 0157 moved only the
@@ -358,7 +360,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn manifest() -> BTreeMap<String, String> {
-	parse(PARENT_DECISIONS_V38_MANIFEST)
+	parse(PARENT_DECISIONS_V39_MANIFEST)
 }
 
 /// ADR 0725: the three owner-signed operation kinds pinned in the format-18
@@ -527,7 +529,7 @@ fn entry(index: u64, request: WendelonRequest) -> Entry<WendelonTypeConfig> {
 }
 
 #[test]
-fn the_format_38_bodies_match_their_goldens_and_round_trip() {
+fn the_format_39_bodies_match_their_goldens_and_round_trip() {
 	let stored = manifest();
 	let state = golden_state();
 	let body = encode_state_body(DecisionMode::ParentDecisions, &state).unwrap();
@@ -811,7 +813,7 @@ fn the_format_38_bodies_match_their_goldens_and_round_trip() {
 		.collect();
 	assert!(
 		moved.is_empty(),
-		"format-38 bodies moved or are missing; expected lines:\n{}",
+		"format-39 bodies moved or are missing; expected lines:\n{}",
 		moved.join("\n")
 	);
 	assert_eq!(stored.len(), actual.len());
@@ -830,7 +832,10 @@ fn the_format_38_bodies_match_their_goldens_and_round_trip() {
 	// Disabled window: `Some(0)`); the bind command and the cut's shapes were added.
 	assert_eq!(
 		decisions.retention(),
-		Some(crate::consensus::decisions::RetentionBinding { window_ms: 0 })
+		Some(crate::consensus::decisions::RetentionBinding {
+			cluster: crate::consensus::decisions::tests::FIXTURE_CLUSTER,
+			window_ms: 0
+		})
 	);
 	const ADDED_0121: [&str; 4] = [
 		"bind_retention",
@@ -843,11 +848,30 @@ fn the_format_38_bodies_match_their_goldens_and_round_trip() {
 	// record against the format-36 record shape, and in total length); the settlement
 	// command and a parent refused by an elapsed grace were added.
 	const ADDED_0739: [&str; 2] = ["settle_reserved", "parent_refused_grace_elapsed"];
+	// ADR 0171 changes only these existing bodies. Retain the entire old corpus.
+	let retained_v38 = parse(PARENT_DECISIONS_V38_MANIFEST);
+	assert!(stored.keys().eq(retained_v38.keys()));
+	let changed = stored
+		.iter()
+		.filter_map(|(key, body)| (retained_v38[key] != *body).then_some(key.as_str()))
+		.collect::<Vec<_>>();
+	assert_eq!(
+		changed,
+		[
+			"bind_retention",
+			"decision_0",
+			"decision_1",
+			"decision_2",
+			"decisions_golden_history",
+			"delete_statement_claim"
+		]
+	);
 	// Wendelon ADR 0157: against the format-37 corpus only the decision state moved, by exactly
 	// its appended commit high-water; the absent lookup answer was added.
 	const ADDED_0157: [&str; 1] = ["lookup_absent"];
+
 	let retained_v37 = parse(PARENT_DECISIONS_V37_MANIFEST);
-	assert_eq!(stored.len(), retained_v37.len() + ADDED_0157.len());
+	assert_eq!(retained_v38.len(), retained_v37.len() + ADDED_0157.len());
 	assert_eq!(commit_high, decisions.commit_high());
 	assert_eq!(
 		commit_high.physical_ms,
@@ -861,13 +885,13 @@ fn the_format_38_bodies_match_their_goldens_and_round_trip() {
 			String::new()
 		};
 		assert_eq!(
-			stored.get(name),
+			retained_v38.get(name),
 			Some(&format!("{body}{appended}")),
 			"{name}"
 		);
 	}
 	for name in ADDED_0157 {
-		assert!(stored.contains_key(name), "{name}");
+		assert!(retained_v38.contains_key(name), "{name}");
 	}
 	let retained_v36 = parse(PARENT_DECISIONS_V36_MANIFEST);
 	assert_eq!(retained_v37.len(), retained_v36.len() + ADDED_0739.len());
@@ -1357,6 +1381,7 @@ fn recovery_keeps_the_reserve_and_first_decision_log_indices() {
 	let claim = body.claim.clone();
 	for command in [
 		crate::consensus::decisions::DecisionCommand::Finalize {
+			verdicts: Vec::new(),
 			key: claim.key,
 			request_digest: claim.request_digest,
 			acks: fixture::quorum_acks(&claim, rsv),
@@ -2122,6 +2147,7 @@ fn golden_delete_statement() -> [(&'static str, Vec<u8>); 2] {
 		],
 	};
 	let child = |start: u64, holder: u32| ChildClaim {
+		buckets: Default::default(),
 		range_start: start,
 		range_end: start,
 		lineage: LineageRef {
@@ -2138,6 +2164,7 @@ fn golden_delete_statement() -> [(&'static str, Vec<u8>); 2] {
 		content: [holder as u8; 32],
 	};
 	let claim = Claim {
+		read_cut: None,
 		key,
 		request_digest: [0x0c; 32],
 		commit_hlc: hlc(1_700_000_000_112),
@@ -3084,6 +3111,7 @@ fn golden_retention_shapes() -> Vec<(&'static str, Vec<u8>)> {
 		(
 			"bind_retention",
 			postcard::to_stdvec(&WendelonRequest::Decision(DecisionCommand::BindRetention {
+				cluster: crate::consensus::decisions::tests::FIXTURE_CLUSTER,
 				window_ms: 15_000,
 			}))
 			.unwrap(),
@@ -3361,12 +3389,12 @@ fn a_snapshot_restores_the_admission_facts_and_rebuilds_the_settleable_index() {
 	assert_eq!(decisions, state.decisions.as_ref().unwrap());
 }
 
-/// Wendelon ADR 0739 control 16, then ADR 0157 D5: a previous-format (37) ParentDecisions control log is
+/// Wendelon ADR 0739 control 16, then ADR 0171: a previous-format (38) ParentDecisions control log is
 /// refused by this build's open, and no file changes.
 #[tokio::test]
 async fn a_previous_format_parent_decisions_log_refuses_to_open_without_mutation() {
 	let new = DecisionMode::ParentDecisions;
-	assert_eq!(new.wal_format(), 38);
+	assert_eq!(new.wal_format(), 39);
 	let dir = crate::test_support::TestDir::new("adr0739-previous-format-log");
 	let page = serialize_entry_page_as(&blank(1), new.wal_format() - 1).unwrap();
 	write_segment(&dir, &[page]);
@@ -3491,7 +3519,9 @@ fn one_reservation_tells_a_settlement_from_an_abort_after_a_format_round_trip() 
 use crate::consensus::decisions::tests::commit_high as high_water;
 
 /// A whole snapshot artifact of `state`, as this build writes one, applied through index 1.
-fn snapshot_artifact(mut state: SmState) -> (Vec<u8>, SnapshotMeta<u32, openraft::BasicNode>) {
+pub(crate) fn snapshot_artifact(
+	mut state: SmState,
+) -> (Vec<u8>, SnapshotMeta<u32, openraft::BasicNode>) {
 	let new = DecisionMode::ParentDecisions;
 	state.last_applied_log_id = Some(blank(1).log_id);
 	let body = encode_state_body(new, &state).unwrap();
@@ -3511,11 +3541,11 @@ fn snapshot_artifact(mut state: SmState) -> (Vec<u8>, SnapshotMeta<u32, openraft
 
 /// What the one snapshot reader makes of `state`'s own snapshot.
 pub(crate) fn read_back(state: &SmState) -> Result<SmState, String> {
-	decode_snapshot_reader_as(
-		DecisionMode::ParentDecisions,
-		snapshot_artifact(state.clone()).0.as_slice(),
-	)
-	.map(|(_, state, _, _)| state)
+	read_snapshot_bytes(&snapshot_artifact(state.clone()).0)
+}
+
+pub(crate) fn read_snapshot_bytes(bytes: &[u8]) -> Result<SmState, String> {
+	decode_snapshot_reader_as(DecisionMode::ParentDecisions, bytes).map(|(_, state, _, _)| state)
 }
 
 /// `bytes` offered by the leader to a fresh machine: the answer, and what the machine then
@@ -3727,12 +3757,12 @@ async fn the_previous_builds_log_is_refused_without_a_marker_or_a_snapshot() {
 	let theirs = previous_builds(&format!("store_log/{SEGMENT}"));
 	assert_eq!(header(&theirs).format_version, 37);
 	let ours = serialize_entry_page_as(&blank(0), new.wal_format()).unwrap();
-	assert_eq!(header(ours.as_slice()).format_version, 38);
+	assert_eq!(header(ours.as_slice()).format_version, 39);
 }
 
 /// Whether a refusal names the previous build's format and this build's.
 fn names_both_formats(error: &str) -> bool {
-	error.contains("37") && error.contains("38")
+	error.contains("37") && error.contains("39")
 }
 
 /// D5: the previous build's snapshot, opened in a store that is otherwise this build's, and
@@ -3763,5 +3793,5 @@ async fn the_previous_builds_snapshot_is_refused_opened_and_installed() {
 		(version(&theirs), version(&ours)),
 		(37, new.snapshot_format())
 	);
-	assert_eq!(new.snapshot_format(), 38);
+	assert_eq!(new.snapshot_format(), 39);
 }

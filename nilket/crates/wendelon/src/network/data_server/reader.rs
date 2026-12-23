@@ -343,7 +343,7 @@ impl ReadAuthority {
 	/// readiness, admitted incarnation, serving membership, the applied cut, K_min,
 	/// the certified boundary, validation, then the generation (committed read in
 	/// the state above, the locally active one after it).
-	async fn check_typed(&self) -> Result<(), AuthorityRefusal> {
+	pub(super) async fn check_typed(&self) -> Result<(), AuthorityRefusal> {
 		let result = self.check_typed_inner().await;
 		// Test-only (wendelon ADR 0123 M1): each refusal's reason, by node and read cut,
 		// which the public answer (`BACKPRESSURED`) does not carry.
@@ -1274,6 +1274,7 @@ impl WendelonDataServer {
 		runtime_filter: DecodedRuntimeFilter,
 		cancellation_token: &CancellationToken,
 		stream_writer: Option<&mut TableQueryResponseStreamWriter<'_>>,
+		fence: Option<crate::network::update_fence::UpdateFence>,
 	) -> std::io::Result<QueryExecutionPlan> {
 		let range_meta = table_query_as_range_query(meta);
 		let local = self.local_node;
@@ -1429,6 +1430,18 @@ impl WendelonDataServer {
 		let checked = self
 			.state_machine
 			.read_state(move |state| {
+				// ADR 0171: compare the actual proof cut, not the (possibly later)
+				// applied index. A different cluster cannot cover the bound at any cut.
+				if let Some(fence) = fence {
+					let cluster = state
+						.decisions
+						.as_ref()
+						.and_then(|d| d.retention())
+						.map(|r| r.cluster);
+					if k < fence.applied_index() || cluster != Some(fence.cluster_id()) {
+						return Err(ReadStatus::QUERY_INVALID_PROGRAM);
+					}
+				}
 				if state.table_drop_blocks_admission(tenant, table) {
 					return Err(ReadStatus::QUERY_INVALID_PROGRAM);
 				}
@@ -2404,6 +2417,28 @@ impl WendelonDataServer {
 			.await
 			.unwrap();
 		(position, holder)
+	}
+}
+
+impl WendelonDataServer {
+	pub(super) fn proof_authority(&self, k: u64, holder: Signer) -> ReadAuthority {
+		ReadAuthority {
+			slab: self.slab.clone(),
+			state_machine: self.state_machine.clone(),
+			distrust: self.local_persistence_distrust_reason.clone(),
+			signer: holder,
+			k,
+			index: self.slab.persistent_index(),
+			behind: self.decisions.behind_boundary.clone(),
+			validated: self.decisions.base_validated.clone(),
+			retention_window_ms: self.decisions.retention_window_ms,
+			#[cfg(test)]
+			checks_left: self.decisions.read_checks_left.clone(),
+			#[cfg(test)]
+			hold_checks: self.decisions.hold_read_checks.clone(),
+			#[cfg(test)]
+			hold_reached: self.decisions.held_read_checks_reached.clone(),
+		}
 	}
 }
 

@@ -249,9 +249,73 @@ async fn read(clients: &Clients, descriptor: &TableSchemaDescriptor) -> Expected
 	rows
 }
 
+/// The target is far enough along to admit this numeric K. Only the cluster
+/// differs. Observe the actual Reserve decision, then prove the same id and
+/// rows are admissible with that K on this cluster.
+async fn assert_foreign_cut_refused(
+	target: &Cluster,
+	clients: &Clients,
+	expected: &Expected,
+	descriptor: &TableSchemaDescriptor,
+	cut: crate::consensus::decisions::conflicts::ReadCut,
+) {
+	use crate::consensus::decisions::{DecisionRefusal, reserve_witness};
+	let leader = target.leader().await;
+	let local = bound_cluster(target, leader).await;
+	assert_ne!(cut.cluster, local);
+	until_applied(target, leader, cut.k).await;
+	let batch = named_rows(descriptor, &[(22, "local")]);
+	let primary = target
+		.node(leader)
+		.data_server
+		.primary_for_test(TENANT, descriptor, &batch)
+		.await
+		.unwrap();
+	let server = &target.node(primary).data_server;
+	let mut meta = write_meta(descriptor, 1, uuid_v7());
+	meta.tenant_id = TENANT;
+	let key = ParentKey {
+		tenant: TENANT,
+		..key_of(descriptor, &meta)
+	};
+	let watch = reserve_witness::watch(key);
+	let reply = server
+		.conditional_until_for_test(meta, batch.clone(), std::time::Instant::now() + BOUND, cut)
+		.await;
+	assert_ne!(reply.write.status, WriteStatus::OK);
+	let seen = watch.evidence();
+	assert!(!seen.conflicting);
+	assert_eq!(
+		seen.lowest.unwrap().refusal,
+		DecisionRefusal::MalformedClaim
+	);
+	assert!(record_of(target, key).await.is_none());
+	drop(watch);
+	assert_eq!(&read(clients, descriptor).await, expected);
+	let local_cut = crate::consensus::decisions::conflicts::ReadCut {
+		cluster: local,
+		..cut
+	};
+	let accepted = server
+		.conditional_until_for_test(meta, batch, std::time::Instant::now() + BOUND, local_cut)
+		.await;
+	assert_eq!(accepted.write.status, WriteStatus::OK, "{accepted:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_backup_restores_into_a_fresh_cluster_that_then_takes_new_writes() {
 	let (source, clients, descriptor) = source_with_table().await;
+	let leader = source.leader().await;
+	let source_cut = crate::consensus::decisions::conflicts::ReadCut {
+		cluster: bound_cluster(&source, leader).await,
+		k: source
+			.node(leader)
+			.data_server
+			.fence_for_test()
+			.await
+			.unwrap(),
+		schema_generation: descriptor.schema_generation,
+	};
 	let mut expected = Expected::new();
 	for id in 1..=20i64 {
 		write(&clients, &descriptor, &[(id, "a")]).await;
@@ -295,6 +359,18 @@ async fn a_backup_restores_into_a_fresh_cluster_that_then_takes_new_writes() {
 	let verified = restore::verify(&dir, PASSPHRASE).unwrap();
 	assert_eq!(verified.manifest.tables[0].rows, 20);
 	assert_eq!(verified.manifest.roster.tables[0].descriptor, descriptor);
+	assert_eq!(verified.manifest.roster.cluster, source_cut.cluster);
+
+	// A pre-existing hold would block even the first Begin. Identity must win
+	// before that command, with the original token and rows unchanged.
+	let held = begin_hold_through_raft(&source, 0x164).await;
+	assert!(matches!(
+		restore::restore(&clients, &dir, &verified).await,
+		Err(RestoreError::Refused(RestoreRefusal::SameCluster))
+	));
+	assert_eq!(hold_of(&source).await, Some(held));
+	release_hold_through_raft(&source, held).await;
+	assert_eq!(read(&clients, &descriptor).await, expected);
 
 	// A fresh cluster on its own network.
 	let target = Cluster::start().await;
@@ -317,6 +393,10 @@ async fn a_backup_restores_into_a_fresh_cluster_that_then_takes_new_writes() {
 		Err(RestoreError::Refused(RestoreRefusal::TargetNotFresh { .. }))
 	));
 	assert_eq!(hold_of(&target).await, None);
+
+	assert_foreign_cut_refused(&target, &target_clients, &expected, &descriptor, source_cut).await;
+	expected.insert(22, "local".into());
+	assert_eq!(read(&target_clients, &descriptor).await, expected);
 
 	// The restored cluster takes a new write.
 	write(&target_clients, &descriptor, &[(21, "new")]).await;

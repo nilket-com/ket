@@ -1029,6 +1029,7 @@ mod table_error_mapping_tests {
 					status: WriteStatus::INTERNAL_ERROR,
 					reason: MutationStopReason::DEADLINE,
 					knowledge: MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
+					refusal: None,
 				},
 			),
 			(
@@ -1038,6 +1039,7 @@ mod table_error_mapping_tests {
 					status: WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE,
 					reason: MutationStopReason::NONE,
 					knowledge: MutationCommitKnowledge::INDETERMINATE,
+					refusal: None,
 				},
 			),
 			(
@@ -1172,6 +1174,7 @@ mod table_error_mapping_tests {
 			status: WriteStatus::WRITE_TABLE_SCHEMA_UNSERVABLE,
 			reason: MutationStopReason::NONE,
 			knowledge: MutationCommitKnowledge::INDETERMINATE,
+			refusal: None,
 		};
 		assert_eq!(
 			refused.storage_status_kind(),

@@ -9784,7 +9784,7 @@ fn adr075_prior_wendelon_guards_continue_to_pass() {
 /// The production source-scan surface is the root plus exactly the carved
 /// domain submodules (sorted), `tests.rs` excluded. Pins the file manifest so a
 /// new module is a deliberate edit here, and proves the concatenation actually
-/// spans modules (symbols from three different domain files are all present).
+/// spans modules (symbols from four different domain files are all present).
 #[test]
 fn adr077_data_server_source_concatenates_submodules() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -9838,6 +9838,8 @@ fn adr077_data_server_source_concatenates_submodules() {
 			// reconciler's sweep, the duplicate replay, the late import) and the checks
 			// they share, carved out of the bounded root.
 			"pending_reconcile.rs",
+			// Wendelon ADR 0171: conditional writes and their holder proofs.
+			"proof.rs",
 			// Wendelon ADR 0156 D2: a ParentDecisions read's proved rows and their
 			// projection from the generation each was stored at, out of the bounded root.
 			"proved_rows.rs",
@@ -9886,6 +9888,7 @@ fn adr077_data_server_source_concatenates_submodules() {
 		"struct CounterParticipantFactory", // counter.rs
 		"struct DurableQuorumTracker",      // write_replication.rs
 		"enum QueryProjectedExecution",     // table_query.rs
+		"async fn holder_proof(",           // proof.rs
 	] {
 		assert!(
 			source.contains(symbol),
@@ -10033,14 +10036,15 @@ fn adr077_dispatch_and_struct_stay_in_root() {
 /// Wendelon ADR 0160 added the end of the reads at a node's stop to the registry of the
 /// running table queries and carved that registry into `active_queries.rs`; the cap
 /// ratchets down to the size that left (15_745).
+/// ADR 0171 keeps the UPDATE wire helpers separate and lowers the ceiling again.
 #[test]
 fn adr077_root_is_bounded() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let root = fs::read_to_string(manifest_dir.join("src/network/data_server.rs")).unwrap();
 	let lines = root.lines().count();
 	assert!(
-		lines <= 15_745,
-		"data_server.rs root is {lines} lines (cap 15_745); carve more or justify a deliberate cap bump"
+		lines <= 15_732,
+		"data_server.rs root is {lines} lines (cap 15_732); carve more or justify a deliberate cap bump"
 	);
 }
 
@@ -13868,11 +13872,11 @@ fn a_mutation_receipt_is_built_only_from_a_committed_answer() {
 	let src = manifest.join("src");
 	let coordinator = fs::read_to_string(src.join("network/data_server/coordinator.rs")).unwrap();
 	assert!(coordinator.contains(
-		"Settled::KnownNotCommitted => (\n\t\t\t\tWriteStatus::WRITE_REFUSED,\n\t\t\t\tMutationCommitKnowledge::KNOWN_NOT_COMMITTED,"
+		"Settled::KnownNotCommitted(_) => (\n\t\t\t\tWriteStatus::WRITE_REFUSED,\n\t\t\t\tMutationCommitKnowledge::KNOWN_NOT_COMMITTED,"
 	));
 	let deletes = fs::read_to_string(src.join("network/data_server/deletes.rs")).unwrap();
 	assert!(deletes.contains(
-		"DeleteSettled::KnownNotCommitted => (\n\t\t\t\tWriteStatus::WRITE_REFUSED,\n\t\t\t\tMutationCommitKnowledge::KNOWN_NOT_COMMITTED,"
+		"DeleteSettled::KnownNotCommitted(_) => (\n\t\t\t\tWriteStatus::WRITE_REFUSED,\n\t\t\t\tMutationCommitKnowledge::KNOWN_NOT_COMMITTED,"
 	));
 	let protocol =
 		fs::read_to_string(src.join("network/data_server/mutation_protocol.rs")).unwrap();
@@ -13973,8 +13977,12 @@ fn only_ring_apply_writes_a_committed_tier_or_terminal_set() {
 #[test]
 fn adr0156_the_aggregate_path_is_unreachable_under_parent_decisions() {
 	let data_server = data_server_workspace_source();
-	let served = source_region(&data_server, "const SERVED: [MsgType; 13] = [", "];");
+	let served = source_region(&data_server, "const SERVED: [MsgType; 17] = [", "];");
+	assert!(served.contains("MsgType::UPDATE_FENCE_REQ,"));
+	assert!(served.contains("MsgType::CONDITIONAL_TABLE_WRITE_REQ,"));
+	assert!(served.contains("MsgType::FENCED_TABLE_QUERY_REQ,"));
 	assert!(served.contains("MsgType::TABLE_QUERY_REQ,"));
+	assert!(served.contains("MsgType::TABLE_CHILD_PROOF_REQ,"));
 	assert!(!served.contains("AGG_REQ"), "{served}");
 	for entry in [
 		"async fn handle_data_frame(",
@@ -14198,7 +14206,8 @@ fn adr0169_stage_proof_writers_revoke_under_exclusion() {
 		(".rename_table(", 1),
 		(".insert(BASE_META_KEY,", 3),
 		(".open_table(other)", 2),
-		(".open_table(BASE_ACTIVE_TABLE)", 7),
+		// Seven from ADR 0169 and the holder's conflict lookup, pinned below as a read.
+		(".open_table(BASE_ACTIVE_TABLE)", 8),
 		(".begin_write()", 23),
 	] {
 		assert_eq!(
@@ -14214,6 +14223,11 @@ fn adr0169_stage_proof_writers_revoke_under_exclusion() {
 	] {
 		assert!(all.contains(token), "DC345_WRITER_GUARD {token}");
 	}
+	ordered(
+		&core,
+		"proof_base_clear",
+		&["db.begin_read()", "tx.open_table(BASE_ACTIVE_TABLE)"],
+	);
 	ordered(
 		&core,
 		"staged_mutation_guard_for_test",

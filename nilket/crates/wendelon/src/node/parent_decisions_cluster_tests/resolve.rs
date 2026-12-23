@@ -256,6 +256,12 @@ async fn every_outcome_resolves_alike_from_every_node() {
 	let _ = pending.await;
 	let answer = alike_everywhere(&cluster, &NODES, pending_meta.parent_write_id, "refused").await;
 	assert_eq!(
+		answer.write.write_refusal().unwrap(),
+		Some(crate::client::WriteRefusal::Recorded(
+			crate::consensus::decisions::RefusalCause::Aborted
+		))
+	);
+	assert_eq!(
 		shape(&answer),
 		(
 			present,
@@ -712,6 +718,12 @@ async fn a_pending_or_refused_delete_resolves_without_counts() {
 	release.notify_one();
 	let _ = pending.await;
 	let answer = alike_everywhere(&cluster, &NODES, meta.parent_write_id, "a refused delete").await;
+	assert_eq!(
+		answer.write.write_refusal().unwrap(),
+		Some(crate::client::WriteRefusal::Recorded(
+			crate::consensus::decisions::RefusalCause::Aborted
+		))
+	);
 	assert_eq!(answer.write.status, WriteStatus::WRITE_REFUSED);
 	assert_eq!(
 		answer.write.mutation_commit_knowledge(),
@@ -721,6 +733,20 @@ async fn a_pending_or_refused_delete_resolves_without_counts() {
 		answer.delete_counts(),
 		None,
 		"a refused delete deleted nothing: {answer:?}"
+	);
+
+	let replay = delete_through(&cluster, coordinator, meta, rows.clone()).await;
+	assert_eq!(
+		replay.write.write_refusal().unwrap(),
+		answer.write.write_refusal().unwrap()
+	);
+	assert_eq!(
+		[
+			replay.deleted_count,
+			replay.already_deleted_count,
+			replay.not_found_count
+		],
+		[0; 3]
 	);
 
 	// Positive controls: a committed delete and a committed noop keep their counts.

@@ -367,6 +367,7 @@ impl Coverage {
 fn initial(fixture: Fixture) -> SmState {
 	let mut state = fixture::base(3);
 	state.decisions.as_mut().unwrap().retention = Some(RetentionBinding {
+		cluster: crate::consensus::decisions::tests::FIXTURE_CLUSTER,
 		window_ms: fixture.window_ms(),
 	});
 	state
@@ -474,6 +475,15 @@ impl History<'_> {
 					fixture::children(&self.state, n),
 					coordinator,
 				);
+				// This model exercises settlement, including reverse finalization.
+				// Give each parent its own bucket so it never needs a holder proof.
+				const { assert!(MAX_PARENTS <= crate::consensus::decisions::conflicts::N) };
+				for child in &mut claim.children {
+					child.buckets =
+						crate::consensus::decisions::conflicts::Buckets::from_ids([model
+							.parents
+							.len()]);
+				}
 				// A coordinator's HLC may lead the leader's stamp by the gate lead.
 				claim.commit_hlc.physical_ms =
 					stamp_ms + crate::consensus::decisions::DECISION_COMMIT_HLC_LEAD_MS;
@@ -570,6 +580,7 @@ impl History<'_> {
 			Action::Finalize { parent } => {
 				let p = parent_of(parent)?;
 				let request = decision(DecisionCommand::Finalize {
+					verdicts: Vec::new(),
 					key: p.claim.key,
 					request_digest: p.claim.request_digest,
 					acks: fixture::quorum_acks(&p.claim, p.rsv),

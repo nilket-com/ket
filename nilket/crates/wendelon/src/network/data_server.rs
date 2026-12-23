@@ -156,15 +156,12 @@ use crate::storage::stats::{
 };
 use crate::storage::{
 	CatchupSnapshot, CdcLiveEntry, CdcLiveTailRing, CdcLocalityFrontiers,
-	CdcLocalityHeartbeatWorker, DEFAULT_MAX_CDC_LIVE_TAIL_BYTES_PER_LOCALITY,
-	cdc_locality_heartbeat_finalization,
-};
-use crate::storage::{
-	EffectiveRetention, MvccRetentionPolicy, SecondaryIndexAccessPlan, SecondaryIndexLookupRow,
-	TableLookupByIndexRequest, aggregate_record_batches, check_read_against_retention,
-	cluster_retention_floor, effective_table_retention, merge_aggregate_responses,
-	secondary_index_access_plan_from_program, secondary_index_entry_from_materialized_row,
-	validate_expression_types,
+	CdcLocalityHeartbeatWorker, DEFAULT_MAX_CDC_LIVE_TAIL_BYTES_PER_LOCALITY, EffectiveRetention,
+	MvccRetentionPolicy, SecondaryIndexAccessPlan, SecondaryIndexLookupRow,
+	TableLookupByIndexRequest, aggregate_record_batches, cdc_locality_heartbeat_finalization,
+	check_read_against_retention, cluster_retention_floor, effective_table_retention,
+	merge_aggregate_responses, secondary_index_access_plan_from_program,
+	secondary_index_entry_from_materialized_row, validate_expression_types,
 };
 use arrow::array::{
 	Array, ArrayRef, FixedSizeBinaryArray, FixedSizeBinaryBuilder, LargeBinaryArray,
@@ -230,6 +227,7 @@ pub(crate) mod child_writes;
 pub(crate) mod coordinator;
 pub(crate) mod lease_evidence;
 mod observation;
+pub(crate) mod proof;
 // Wendelon ADR 0149: a pause in a dense write's row work, numbered with a lease apply.
 #[cfg(test)]
 pub(crate) mod row_work_pause;
@@ -5098,6 +5096,7 @@ impl WendelonDataServer {
 			runtime_filter,
 			cancellation_token,
 			None,
+			None,
 		)
 		.await
 	}
@@ -5109,6 +5108,7 @@ impl WendelonDataServer {
 		runtime_filter: DecodedRuntimeFilter,
 		cancellation_token: &CancellationToken,
 		mut stream_writer: Option<&mut TableQueryResponseStreamWriter<'_>>,
+		fence: Option<crate::network::update_fence::UpdateFence>,
 	) -> std::io::Result<QueryExecutionPlan> {
 		if self.parent_decisions() {
 			return self
@@ -5118,8 +5118,16 @@ impl WendelonDataServer {
 					runtime_filter,
 					cancellation_token,
 					stream_writer,
+					fence,
 				)
 				.await;
+		}
+		if fence.is_some() {
+			return Ok(query_plan_error(
+				&table_query_as_range_query(meta),
+				ReadStatus::QUERY_INVALID_PROGRAM,
+				self.local_node,
+			));
 		}
 		let mut range_meta = table_query_as_range_query(meta);
 		if matches!(
@@ -6255,7 +6263,7 @@ impl DataRingServer for WendelonDataServer {
 				};
 				self.handle_write(&context.actor, frame).await.map(Some)
 			}
-			MsgType::TABLE_WRITE_REQ => self
+			MsgType::TABLE_WRITE_REQ | MsgType::CONDITIONAL_TABLE_WRITE_REQ => self
 				.serve_table_write(&context, frame, None)
 				.await
 				.map(Some),
@@ -6312,33 +6320,9 @@ impl DataRingServer for WendelonDataServer {
 					.await
 					.map(Some)
 			}
+			MsgType::UPDATE_FENCE_REQ => self.handle_update_fence(&context.actor, &frame).await,
 			MsgType::MUTATION_OUTCOME_REQ => {
-				if frame.meta.len() != std::mem::size_of::<MutationOutcomeRequestMeta>() {
-					return Err(Error::new(
-						ErrorKind::InvalidData,
-						"MUTATION_OUTCOME_REQ meta width mismatch",
-					));
-				}
-				let meta: MutationOutcomeRequestMeta = *bytemuck::from_bytes(&frame.meta);
-				self.authorize_actor_for_data(
-					&context.actor,
-					Some(meta.tenant_id),
-					DataOperation::Read,
-				)?;
-				let _admission = self
-					.try_admit_data_request(
-						&context.actor,
-						Some(meta.tenant_id),
-						DataOperation::Read,
-					)?
-					.map_err(|_| {
-						Error::new(ErrorKind::WouldBlock, "mutation resolution backpressured")
-					})?;
-				let response = self.resolve_mutation_outcome(meta).await?;
-				Ok(Some(self.build_mutation_outcome_response_frame(
-					frame.header.stream_id,
-					response,
-				)))
+				self.handle_outcome_request(&context.actor, &frame).await
 			}
 			MsgType::MUTATION_OUTCOME_PIN_REQ => {
 				self.handle_mutation_outcome_pin_request(&context.actor, &frame)
@@ -6347,6 +6331,7 @@ impl DataRingServer for WendelonDataServer {
 			// ADR 0699 S3b: refused above while this mode refuses service.
 			MsgType::TABLE_CHILD_WRITE_REQ
 			| MsgType::TABLE_CHILD_REPLICATE_REQ
+			| MsgType::TABLE_CHILD_PROOF_REQ
 			| MsgType::TABLE_CHILD_FETCH_REQ => self.dispatch_child_frame(&context, frame).await.map(Some),
 			// ADR 0106 (wendelon): a recovering replacement's base page.
 			MsgType::TABLE_BASE_FETCH_REQ => {
@@ -6982,7 +6967,7 @@ impl DataRingServer for WendelonDataServer {
 				self.handle_query_stream(&context.actor, frame, stream)
 					.await
 			}
-			MsgType::TABLE_QUERY_REQ => {
+			MsgType::TABLE_QUERY_REQ | MsgType::FENCED_TABLE_QUERY_REQ => {
 				if frame.meta.len() < std::mem::size_of::<TableQueryRequestMeta>() {
 					return Err(Error::new(
 						ErrorKind::InvalidData,
@@ -7133,7 +7118,7 @@ impl DataRingServer for WendelonDataServer {
 				};
 				self.handle_stream_finalization_stream(frame, stream).await
 			}
-			MsgType::TABLE_WRITE_REQ => {
+			MsgType::TABLE_WRITE_REQ | MsgType::CONDITIONAL_TABLE_WRITE_REQ => {
 				// ADR 0727: held on the heap, so this dispatch frame does not
 				// hold the whole table-write future by value.
 				Box::pin(self.serve_table_write_stream(&context, frame, stream)).await
@@ -8674,7 +8659,7 @@ impl WendelonDataServer {
 		meta: TableWriteRequestMeta,
 		payload: RecordBatch,
 	) -> std::io::Result<(TableWriteResponseMeta, Option<FinalizationMarker>)> {
-		self.table_write_answering(meta, payload, None).await
+		self.table_write_answering(meta, payload, None, None).await
 	}
 
 	/// `table_write`, with somewhere to give the answer if it is ready before
@@ -8686,12 +8671,14 @@ impl WendelonDataServer {
 		meta: TableWriteRequestMeta,
 		payload: RecordBatch,
 		early: Option<write_deadline::EarlyAnswer>,
+		cut: Option<crate::consensus::decisions::conflicts::ReadCut>,
 	) -> std::io::Result<(TableWriteResponseMeta, Option<FinalizationMarker>)> {
 		self.observe_table_write(&meta, async {
 			metrics().data_ring_write_requests_total.inc();
 			if self.decision_mode != crate::consensus::decision_mode::DecisionMode::Today {
 				// ADR 0727: on the heap, inside the same observed work.
-				return Box::pin(self.coordinate_table_write(meta, payload, early, None)).await;
+				return Box::pin(self.coordinate_table_write(meta, payload, early, None, cut))
+					.await;
 			}
 			if meta.proxy_hop >= 2 {
 				return Ok((

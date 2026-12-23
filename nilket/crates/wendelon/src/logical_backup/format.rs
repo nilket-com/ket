@@ -23,7 +23,7 @@ pub const KEY_FILE: &str = "KEY";
 pub const MANIFEST_FILE: &str = "MANIFEST";
 pub const CHUNK_DIR: &str = "chunks";
 pub const MANIFEST_MAGIC: &[u8; 8] = b"KETBKMAN";
-pub const FORMAT_VERSION: u16 = 1;
+pub const FORMAT_VERSION: u16 = 2;
 pub const MANIFEST_HEADER_BYTES: usize = 8 + 2 + 16;
 pub const CHUNK_HEADER_BYTES: usize = 16 + 8 + 16 + 8 + 8;
 
@@ -154,12 +154,26 @@ pub fn manifest_backup_id(file: &[u8]) -> std::io::Result<u128> {
 	if file.len() < MANIFEST_HEADER_BYTES
 		|| file.len() > MANIFEST_HEADER_BYTES + MAX_MANIFEST_BYTES
 		|| &file[..8] != MANIFEST_MAGIC
-		|| file[8..10] != FORMAT_VERSION.to_be_bytes()
 	{
 		return Err(Error::new(
 			ErrorKind::InvalidData,
 			"not a backup manifest of this format",
 		));
+	}
+	match u16::from_be_bytes([file[8], file[9]]) {
+		FORMAT_VERSION => {}
+		1 => {
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"backup format 1 has no source cluster identity",
+			));
+		}
+		_ => {
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"unsupported backup format",
+			));
+		}
 	}
 	Ok(u128::from_be_bytes(
 		file[10..MANIFEST_HEADER_BYTES].try_into().expect("width"),
@@ -217,6 +231,20 @@ mod tests {
 	use arrow::array::Int64Array;
 	use arrow::datatypes::{DataType, Field, Schema};
 	use std::sync::Arc;
+
+	#[test]
+	fn manifest_v1_is_refused_by_header_before_opening_the_body() {
+		let mut file = manifest_header(17);
+		assert_eq!(manifest_backup_id(&file).unwrap(), 17);
+		assert_eq!(FORMAT_VERSION, 2);
+		file[8..10].copy_from_slice(&1u16.to_be_bytes());
+		assert_eq!(
+			manifest_backup_id(&file).unwrap_err().to_string(),
+			"backup format 1 has no source cluster identity"
+		);
+		file[8..10].copy_from_slice(&3u16.to_be_bytes());
+		assert!(manifest_backup_id(&file).is_err());
+	}
 
 	/// An authenticated chunk whose IPC message claims a length beyond its own
 	/// bytes is refused before Arrow allocates for that length.

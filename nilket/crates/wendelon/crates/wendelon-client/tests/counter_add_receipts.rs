@@ -234,6 +234,7 @@ async fn expired_write_id_stops_indeterminate_and_invalid_identity_fails() {
 		status,
 		reason,
 		knowledge,
+		..
 	} = &error
 	else {
 		panic!("22 must be MutationStopped: {error:?}");

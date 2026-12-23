@@ -130,6 +130,10 @@ fn chunk(state: &SmState, op: [u8; 16], object: TableObjectId, at: u64, digest: 
 		fixture::children(state, 2),
 		0,
 	);
+	// Provisional CTAS chunks have no conflict filter.
+	for child in &mut claim.children {
+		child.buckets = Default::default();
+	}
 	claim.request_digest = digest;
 	claim
 }
@@ -321,7 +325,10 @@ fn the_first_begin_owns_the_operation_and_a_retry_replays_it() {
 fn a_positive_retention_window_refuses_a_fresh_begin() {
 	let mut state = granted();
 	state.decisions.as_mut().unwrap().retention =
-		Some(crate::consensus::decisions::RetentionBinding { window_ms: 15_000 });
+		Some(crate::consensus::decisions::RetentionBinding {
+			cluster: crate::consensus::decisions::tests::FIXTURE_CLUSTER,
+			window_ms: 15_000,
+		});
 	let before = state.clone();
 	assert_eq!(
 		fixture::decide(&mut state, begin(op(1), object(1), &[D0])),
@@ -365,7 +372,10 @@ fn a_fresh_begin_needs_the_explicit_disabled_binding() {
 	assert!(matches!(
 		fixture::decide(
 			&mut state,
-			DecisionCommand::BindRetention { window_ms: 15_000 }
+			DecisionCommand::BindRetention {
+				cluster: crate::consensus::decisions::tests::FIXTURE_CLUSTER,
+				window_ms: 15_000
+			}
 		),
 		DecisionResult::RetentionBound { window_ms: 15_000 }
 	));
@@ -990,7 +1000,7 @@ fn ctas_commands_refuse_on_a_today_store() {
 /// A fresh ordinary write (another operation id) on `object`.
 /// [`fresh_write`] with its operation issued at `ms`.
 fn fresh_write_at(state: &SmState, object: TableObjectId, n: u8, ms: u64) -> Claim {
-	fixture::claim(
+	let mut claim = fixture::claim(
 		ParentKey {
 			tenant: TENANT,
 			namespace: ParentNamespace::Table(object),
@@ -999,20 +1009,16 @@ fn fresh_write_at(state: &SmState, object: TableObjectId, n: u8, ms: u64) -> Cla
 		},
 		fixture::children(state, 2),
 		0,
-	)
+	);
+	// The CTAS descriptor and the live control table are append-only.
+	for child in &mut claim.children {
+		child.buckets = Default::default();
+	}
+	claim
 }
 
 fn fresh_write(state: &SmState, object: TableObjectId, n: u8) -> Claim {
-	fixture::claim(
-		ParentKey {
-			tenant: TENANT,
-			namespace: ParentNamespace::Table(object),
-			client_uuid: fixture::uuid_v7(T0, n),
-			sequence_no: 1,
-		},
-		fixture::children(state, 2),
-		0,
-	)
+	fresh_write_at(state, object, n, T0)
 }
 
 /// Codex 01a1fa67 §1: a successful Publish (by the owner, and by recovery's

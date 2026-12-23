@@ -163,6 +163,7 @@ fn only_reserve_and_record_noop_bear_time_and_both_need_the_gate() {
 		(
 			coordinator,
 			ForwardedDecision::Finalize {
+				verdicts: Vec::new(),
 				key: claim.key,
 				request_digest: claim.request_digest,
 				acks: Vec::new(),
@@ -1010,7 +1011,10 @@ fn a_previous_version_lookup_answer_is_refused_before_its_body() {
 		"this build cannot read the previous record as one of its own"
 	);
 	let envelope = DecisionMode::ParentDecisions.raft_frame_version();
-	assert_eq!(envelope, 31);
+	assert_eq!(
+		envelope,
+		crate::consensus::decision_mode::RAFT_FRAME_VERSION_PARENT_DECISIONS
+	);
 	let header = FrameHeader {
 		magic: HRFT_MAGIC,
 		version: 29,
@@ -1025,6 +1029,12 @@ fn a_previous_version_lookup_answer_is_refused_before_its_body() {
 		check_response_frame(&header, MsgType::DECISION_LOOKUP_RESP, envelope).is_err(),
 		"the previous version's answer is refused before its body"
 	);
+	// Keep the historical version-29 check above and exercise the adjacent
+	// envelopes too, independently of the actual contents of the body.
+	for version in [envelope - 1, envelope + 1] {
+		let adjacent = FrameHeader { version, ..header };
+		assert!(check_response_frame(&adjacent, MsgType::DECISION_LOOKUP_RESP, envelope).is_err());
+	}
 	// A Raft or forwarded-proposal frame of the previous version is refused the same way.
 	assert!(DecisionMode::ParentDecisions.check_raft_frame(29).is_err());
 }

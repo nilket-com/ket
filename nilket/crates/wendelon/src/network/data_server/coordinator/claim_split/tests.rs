@@ -112,6 +112,9 @@ fn old_build_claim(
 			coordinator = Some(children.len() as u16);
 		}
 		children.push(ChildClaim {
+			buckets: crate::consensus::decisions::conflicts::Buckets::for_manifest(
+				descriptor, &manifest,
+			),
 			range_start: low,
 			range_end: high,
 			lineage: LineageRef {
@@ -128,6 +131,7 @@ fn old_build_claim(
 		});
 	}
 	Ok(Claim {
+		read_cut: None,
 		key,
 		request_digest,
 		commit_hlc,

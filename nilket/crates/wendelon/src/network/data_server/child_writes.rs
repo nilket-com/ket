@@ -840,7 +840,11 @@ pub(crate) fn plan_child_rows(
 					.map_err(ChildRefusal::Rows)?;
 			(row_versions, manifest, None)
 		};
-	if manifest.len() != child.rows as usize || manifest_content(&manifest) != child.content {
+	if manifest.len() != child.rows as usize
+		|| manifest_content(&manifest) != child.content
+		|| child.buckets
+			!= crate::consensus::decisions::conflicts::Buckets::for_manifest(&descriptor, &manifest)
+	{
 		return Err(ChildRefusal::ContentMismatch);
 	}
 	Ok(ChildPlan {
@@ -2366,6 +2370,8 @@ pub(crate) fn faulted_cut(
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PauseStage {
+	StampedBeforeReserve,
+	AfterProofPass,
 	/// After the lookup found the key absent and eligible.
 	AfterAbsent,
 	/// Wendelon ADR 0120: a CTAS chunk after its coordinator saw the chain
@@ -2611,7 +2617,10 @@ impl DecisionPeer {
 	/// answers a typed unsupported. The cancellation of an in-flight table query is
 	/// served by its existing authorized handler and registry.
 	pub(crate) fn opens(&self, msg_type: u8) -> bool {
-		const SERVED: [MsgType; 13] = [
+		const SERVED: [MsgType; 17] = [
+			MsgType::CONDITIONAL_TABLE_WRITE_REQ,
+			MsgType::FENCED_TABLE_QUERY_REQ,
+			MsgType::UPDATE_FENCE_REQ,
 			MsgType::TABLE_QUERY_CANCEL_REQ,
 			MsgType::MUTATION_OUTCOME_REQ,
 			MsgType::MUTATION_OUTCOME_PIN_REQ,
@@ -2619,6 +2628,7 @@ impl DecisionPeer {
 			MsgType::TABLE_WRITE_REQ,
 			MsgType::TABLE_CHILD_WRITE_REQ,
 			MsgType::TABLE_CHILD_REPLICATE_REQ,
+			MsgType::TABLE_CHILD_PROOF_REQ,
 			MsgType::TABLE_CHILD_FETCH_REQ,
 			MsgType::TABLE_QUERY_REQ,
 			MsgType::WRITE_REQ,
@@ -2649,6 +2659,7 @@ const CATCH_UP: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) enum ChildWriteResponse {
 	Acked(Vec<crate::consensus::decisions::Signed<crate::consensus::decisions::ChildAckBody>>),
 	Refused(String),
+	Proof(Box<super::proof::Proof>),
 }
 
 /// Decodes a child write frame, bounding both parts before decoding them.
@@ -3125,6 +3136,22 @@ impl WendelonDataServer {
 	) -> std::io::Result<HrftFrame> {
 		// Wendelon ADR 0119 D6: the exact envelope version, before any decoding.
 		crate::consensus::decision_mode::check_peer_exchange_version(frame.header.version)?;
+		if frame.header.msg_type == MsgType::TABLE_CHILD_PROOF_REQ.0 {
+			let sender = context.require_authenticated_node("TABLE_CHILD_PROOF_REQ")?;
+			let response = if frame.meta.len() <= 128
+				&& frame.arrow_payload.as_ref().is_none_or(|p| p.is_empty())
+				&& frame.trailing.as_ref().is_none_or(|p| p.is_empty())
+			{
+				self.proof_reply(sender.id, frame.meta.as_ref()).await
+			} else {
+				ChildWriteResponse::Refused("invalid child proof frame".into())
+			};
+			return self.child_response(
+				frame.header.stream_id,
+				MsgType::TABLE_CHILD_PROOF_RESP,
+				response,
+			);
+		}
 		if frame.header.msg_type == MsgType::TABLE_CHILD_FETCH_REQ.0 {
 			let sender = context.require_authenticated_node("TABLE_CHILD_FETCH_REQ")?;
 			return self.handle_child_fetch(sender.id, frame).await;
@@ -3502,6 +3529,14 @@ impl WendelonDataServer {
 			ChildRole::Replica => MsgType::TABLE_CHILD_REPLICATE_RESP,
 			ChildRole::Repair => MsgType::TABLE_CHILD_FETCH_RESP,
 		};
+		self.child_response(frame.header.stream_id, msg_type, response)
+	}
+	fn child_response(
+		&self,
+		stream_id: u32,
+		msg_type: MsgType,
+		response: ChildWriteResponse,
+	) -> std::io::Result<HrftFrame> {
 		let bytes = postcard::to_stdvec(&response).map_err(Error::other)?;
 		let mut meta = self.pool.acquire();
 		meta.as_mut_vec().extend_from_slice(&bytes);
@@ -3511,7 +3546,7 @@ impl WendelonDataServer {
 				version: crate::consensus::decision_mode::RAFT_FRAME_VERSION_PARENT_DECISIONS,
 				msg_type: msg_type.0,
 				flags: 0,
-				stream_id: frame.header.stream_id,
+				stream_id,
 				meta_len: meta.len() as u32,
 				arrow_len: 0,
 				trailing_len: 0,
@@ -3549,6 +3584,8 @@ pub(crate) enum ChildRpc {
 	Write,
 	/// A holder's replicate of its child to one plan member.
 	Replicate,
+	/// Request only a conflict verdict, never a row append.
+	Proof,
 }
 
 impl ChildRpc {
@@ -3556,6 +3593,7 @@ impl ChildRpc {
 		match self {
 			Self::Write => MsgType::TABLE_CHILD_WRITE_REQ,
 			Self::Replicate => MsgType::TABLE_CHILD_REPLICATE_REQ,
+			Self::Proof => MsgType::TABLE_CHILD_PROOF_REQ,
 		}
 	}
 
@@ -3563,6 +3601,7 @@ impl ChildRpc {
 		match self {
 			Self::Write => MsgType::TABLE_CHILD_WRITE_RESP,
 			Self::Replicate => MsgType::TABLE_CHILD_REPLICATE_RESP,
+			Self::Proof => MsgType::TABLE_CHILD_PROOF_RESP,
 		}
 	}
 
@@ -3570,7 +3609,7 @@ impl ChildRpc {
 	/// [`CHILD_REPLICATE_DEADLINE`].
 	pub(crate) fn budget(self) -> std::time::Duration {
 		match self {
-			Self::Write => CHILD_WRITE_DEADLINE,
+			Self::Write | Self::Proof => CHILD_WRITE_DEADLINE,
 			Self::Replicate => CHILD_REPLICATE_DEADLINE,
 		}
 	}

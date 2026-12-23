@@ -1338,6 +1338,7 @@ fn the_takeover_stage_offers_its_operation_again_only_for_an_unavailable_range()
 		status,
 		reason,
 		knowledge,
+		refusal: None,
 	};
 	let io = |kind: ErrorKind| ClientError::Io(Error::new(kind, "test"));
 	let unknown = MutationCommitKnowledge::INDETERMINATE;
@@ -2675,6 +2676,7 @@ fn pause_disposition(
 			status,
 			reason,
 			knowledge,
+			..
 		})) if operation_id.client_uuid == identity.client_uuid
 			&& operation_id.sequence_no == identity.sequence_no =>
 		{
@@ -2723,6 +2725,7 @@ fn is_deadline_notice(
 			status,
 			reason,
 			knowledge,
+			..
 		})) => {
 			operation_id.client_uuid == identity.client_uuid
 				&& operation_id.sequence_no == identity.sequence_no
@@ -2783,6 +2786,7 @@ fn the_pause_workflow_reads_an_answer_by_status_knowledge_and_time() {
 			status,
 			reason,
 			knowledge,
+			refusal: None,
 		}))
 	};
 	let read = |answer| pause_disposition(&answer, identity);
@@ -2885,6 +2889,7 @@ fn the_pause_workflow_reads_an_answer_by_status_knowledge_and_time() {
 			status: WriteStatus::WRITE_REFUSED,
 			reason: none,
 			knowledge: Knowledge::KNOWN_NOT_COMMITTED,
+			refusal: None,
 		})))
 		.is_err()
 	);
@@ -2969,6 +2974,7 @@ fn the_pause_workflow_reads_an_answer_by_status_knowledge_and_time() {
 				status: WriteStatus::WRITE_DEADLINE_EXCEEDED,
 				reason: MutationStopReason::DEADLINE,
 				knowledge: Knowledge::INDETERMINATE,
+				refusal: None,
 			})),
 			deadline + ms(1)
 		)

@@ -230,6 +230,7 @@ pub struct LineageRef {
 /// one replica plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildClaim {
+	pub buckets: conflicts::Buckets,
 	pub range_start: u64,
 	pub range_end: u64,
 	pub lineage: LineageRef,
@@ -246,6 +247,7 @@ pub struct ChildClaim {
 /// caller routes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claim {
+	pub read_cut: Option<conflicts::ReadCut>,
 	pub key: ParentKey,
 	pub request_digest: [u8; 32],
 	pub commit_hlc: HybridTimestamp,
@@ -556,6 +558,7 @@ pub enum DecisionCommand {
 		key: ParentKey,
 		request_digest: [u8; 32],
 		acks: Vec<Signed<ChildAckBody>>,
+		verdicts: Vec<Signed<conflicts::Verdict>>,
 	},
 	/// Refuses a reserved parent whose bound lineage closed; needs no signature.
 	Resolve {
@@ -704,6 +707,7 @@ pub enum DecisionCommand {
 	/// window of 0 is the Disabled binding. Appended.
 	BindRetention {
 		window_ms: u64,
+		cluster: [u8; 16],
 	},
 	/// Wendelon ADR 0739 D4: the recorded coordinator's settlement of an ordinary
 	/// Reserved parent whose grace elapsed on the ring clock, signed in its own
@@ -729,6 +733,12 @@ pub enum RefusalCause {
 	/// coordinator once the ring clock reached its reservation's clock plus `G`,
 	/// every bound lineage still open. Appended.
 	GraceElapsed,
+	/// The generation frontier passed the read cut before Finalize.
+	CutExpired,
+	/// P1 failed. A key already has a version at or above the proposed stamp.
+	NewerVersion,
+	/// P2 failed. A targeted key changed after the read cut.
+	RowChanged,
 }
 
 /// Wendelon ADR 0739 D2: the branch a parent's first Reserve took at admission,
@@ -917,6 +927,10 @@ pub enum DecisionRefusal {
 	/// stamp is below the parent's reservation clock plus `G`; nothing changed.
 	/// Appended.
 	NotYetSettleable,
+	/// The cut predates the generation frontier at Reserve. No reservation.
+	CutExpired,
+	/// The write refers to a schema preceding the current one. No reservation.
+	StaleSchemaCut,
 }
 
 /// Wendelon ADR 0121 D1: whether a store configured with `configured_ms` may
@@ -1196,6 +1210,10 @@ pub enum DecisionResult {
 	RetentionBound {
 		window_ms: u64,
 	},
+	/// Bit i asks the coordinator for a fresh verdict for child i.
+	MissingProof {
+		children: u64,
+	},
 }
 
 /// Wendelon ADR 0121 D1: the store's retention window, bound once by
@@ -1203,6 +1221,8 @@ pub enum DecisionResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionBinding {
 	pub window_ms: u64,
+	/// Identity proposed by the first leader to commit the window, even when disabled.
+	pub cluster: [u8; 16],
 }
 
 /// What a retry of `key` with `request_digest` learns. Pure over state.
@@ -1380,6 +1400,7 @@ pub const KEY_RECORD_CHARGE: u64 = 175;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionState {
+	conflicts: conflicts::Filters,
 	lineages: BTreeMap<u64, Lineage>,
 	next_generation: u64,
 	/// Bodies by `rsv`, the Reserve's Raft log index.
@@ -1460,6 +1481,7 @@ const NO_COMMIT_HLC: HybridTimestamp = HybridTimestamp {
 impl Default for DecisionState {
 	fn default() -> Self {
 		Self {
+			conflicts: Default::default(),
 			lineages: BTreeMap::new(),
 			next_generation: 1,
 			bodies: BTreeMap::new(),
@@ -2121,7 +2143,8 @@ impl DecisionState {
 		if settlement::derive_settleable(&self.bodies) != self.settleable {
 			return Err("decisions: the settleable index does not match the bodies".into());
 		}
-		self.validate_commit_high()
+		self.validate_commit_high()?;
+		self.conflicts.validate(self)
 	}
 
 	/// Wendelon ADR 0157 D1: what this state alone can show of the commit high-water. It is not
@@ -3296,7 +3319,16 @@ fn reduce(
 			key,
 			request_digest,
 			acks,
-		} => finalize(state, decisions, key, request_digest, &acks, log_index),
+			verdicts,
+		} => finalize(
+			state,
+			decisions,
+			key,
+			request_digest,
+			&acks,
+			&verdicts,
+			log_index,
+		),
 		DecisionCommand::Resolve {
 			key,
 			request_digest,
@@ -3370,7 +3402,9 @@ fn reduce(
 			decisions, tenant, op, epoch, &owner, cause, stamp_ms, log_index,
 		),
 		DecisionCommand::CtasPrune { tenant, op } => ctas::prune(decisions, tenant, op),
-		DecisionCommand::BindRetention { window_ms } => bind_retention(decisions, window_ms),
+		DecisionCommand::BindRetention { window_ms, cluster } => {
+			bind_retention(decisions, window_ms, cluster)
+		}
 		DecisionCommand::SettleReserved {
 			settlement,
 			stamp_ms,
@@ -3510,6 +3544,7 @@ fn reserve(
 	commit_hlc_not_ahead(claim, stamp_ms)?;
 	// Wendelon ADR 0739 D2: the branch admission takes is recorded, never re-derived.
 	let admission = validate_claim(state, decisions, claim)?;
+	conflicts::admit(state, decisions, claim, admission, log_index)?;
 	if let Operation::Delete { selection, .. } = &claim.operation {
 		if selection.cut >= log_index {
 			return Err(DecisionRefusal::MalformedClaim);
@@ -4072,6 +4107,9 @@ fn conclude(
 		.expect("a reserved parent has a body");
 	debug_assert!(!body.status.is_terminal());
 	body.status = status;
+	if outcome.is_none() {
+		decisions.conflicts.accept(&body.claim, log_index);
+	}
 	decisions.live -= 1;
 	// Wendelon ADR 0120 D5: a CTAS chunk's decision is its chain's evidence,
 	// recorded in this same transition.
@@ -4096,6 +4134,7 @@ fn finalize(
 	key: ParentKey,
 	request_digest: [u8; 32],
 	acks: &[Signed<ChildAckBody>],
+	verdicts: &[Signed<conflicts::Verdict>],
 	log_index: u64,
 ) -> Result<DecisionResult, DecisionRefusal> {
 	let (reservation, status) =
@@ -4120,7 +4159,13 @@ fn finalize(
 	if !acks_reach_quorum(state, &key, reservation, body, &verified)? {
 		return Ok(DecisionResult::PendingEvidence);
 	}
-	conclude(decisions, reservation, None, log_index)
+	match conflicts::judge(decisions, body, verdicts, log_index)? {
+		conflicts::Outcome::Need(children) => Ok(DecisionResult::MissingProof { children }),
+		conflicts::Outcome::Refuse(cause) => {
+			conclude(decisions, reservation, Some(cause), log_index)
+		}
+		conflicts::Outcome::Accept => conclude(decisions, reservation, None, log_index),
+	}
 }
 
 /// Whether verified acknowledgements bind this reservation's claim and reach,
@@ -4243,15 +4288,17 @@ fn abort_parent(
 }
 
 /// Wendelon ADR 0121 D1: binds the store's retention window once. The same
-/// window again is a no-op success; another is refused and changes nothing.
+/// window again keeps the first cluster ID, even across competing proposals.
+/// A different window is refused and changes nothing.
 fn bind_retention(
 	decisions: &mut DecisionState,
 	window_ms: u64,
+	cluster: [u8; 16],
 ) -> Result<DecisionResult, DecisionRefusal> {
 	match decisions.retention {
 		Some(bound) if bound.window_ms == window_ms => {}
 		Some(_) => return Err(DecisionRefusal::RetentionRebind),
-		None => decisions.retention = Some(RetentionBinding { window_ms }),
+		None => decisions.retention = Some(RetentionBinding { window_ms, cluster }),
 	}
 	Ok(DecisionResult::RetentionBound { window_ms })
 }
@@ -4483,6 +4530,7 @@ pub(crate) struct DecisionSnapshot {
 #[path = "decisions_tests.rs"]
 pub(crate) mod tests;
 
+pub mod conflicts;
 pub mod ctas;
 pub mod generations;
 pub mod instances;
@@ -4500,7 +4548,7 @@ pub use generations::{Certificate, ChunkSum, Generations, ReportBody, Target};
 /// identity, from the identity alone (no namespace, no request): the public
 /// resolve. Key presence comes first; the replicated retirement cutoff decides
 /// only for an identity with no retained key. A KV key never answers here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableResolution {
 	/// Committed. A delete carries its frozen counts.
 	Accepted {
@@ -4512,7 +4560,7 @@ pub enum TableResolution {
 	/// A noop carries no commit HLC.
 	Noop { dec: u64, counts: [u32; 3] },
 	/// Durably refused. Its selection, if any, had no effect.
-	Refused { delete: bool },
+	Refused { delete: bool, cause: RefusalCause },
 	/// Recorded and not yet decided: pending, whatever the cutoff.
 	Reserved { delete: bool },
 	/// No retained key, and the identity can still be presented.
@@ -4555,7 +4603,8 @@ pub fn resolve_table_operation(
 							AcceptedEffect::Write | AcceptedEffect::Kv => None,
 						},
 					},
-					Settlement::Refused { kind, .. } => TableResolution::Refused {
+					Settlement::Refused { kind, cause, .. } => TableResolution::Refused {
+						cause,
 						delete: kind == OperationKind::Delete,
 					},
 					Settlement::Noop { counts } => TableResolution::Noop {
@@ -4583,7 +4632,9 @@ pub fn resolve_table_operation(
 						commit_hlc: body.claim.commit_hlc,
 						delete_counts: selection.map(DeleteSelection::counts),
 					},
-					ParentStatus::Refused { .. } => TableResolution::Refused { delete },
+					ParentStatus::Refused { cause, .. } => {
+						TableResolution::Refused { delete, cause }
+					}
 					ParentStatus::Reserved | ParentStatus::Noop { .. } => {
 						TableResolution::Reserved { delete }
 					}

@@ -198,6 +198,7 @@ async fn no_attempt_is_sent_past_the_attempt_horizon() {
 		status,
 		reason,
 		knowledge,
+		..
 	}) = add(&client, 1).await
 	else {
 		panic!("the add must stop at its horizon");

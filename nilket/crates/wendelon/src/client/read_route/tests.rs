@@ -148,6 +148,7 @@ enum Status {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Got {
+	Fenced(crate::client::UpdateFence),
 	Read,
 	Status,
 	Cancel(TableQueryRequestId),
@@ -318,10 +319,20 @@ impl HrftService for Node {
 				None,
 			)));
 		}
-		let request = Request::ALL
-			.into_iter()
-			.find(|request| request.types().0 == msg_type)
-			.expect("a scripted request");
+		let request = if msg_type == MsgType::FENCED_TABLE_QUERY_REQ {
+			let meta = bytemuck::pod_read_unaligned(
+				&received.meta[..std::mem::size_of::<crate::schema::TableQueryRequestMeta>()],
+			);
+			let f = crate::network::update_fence::query_fence(&received, &meta)?
+				.expect("missing fence");
+			note(Got::Fenced(f));
+			Request::Table
+		} else {
+			Request::ALL
+				.into_iter()
+				.find(|request| request.types().0 == msg_type)
+				.expect("a scripted request")
+		};
 		note(Got::Read);
 		let read = self
 			.script
@@ -1673,4 +1684,32 @@ fn a_late_probe_starts_no_custom_refresh() {
 		fixture.expect_nothing_more().await;
 		assert_eq!(fixture.seen().len(), 2);
 	});
+}
+
+#[tokio::test(start_paused = true)]
+async fn fenced_table_query_never_reacquires_or_drops_the_fence_on_a_move_or_redirect() {
+	let mut setup = Setup::silent_first(Some(2));
+	setup.reads.push((2, vec![Read::Redirect(3)]));
+	let fixture = start(setup);
+	let request = table_request(0);
+	let fence = crate::client::UpdateFence::for_query_test(&request.meta, [8; 16], 431);
+	let mut bad = request.clone();
+	bad.meta.as_of_hlc.physical_ms = 9;
+	let rejected = fixture.client.fenced_table_query(bad, fence).await;
+	assert!(matches!(rejected, Err(e) if e.kind() == ErrorKind::InvalidInput));
+	assert!(fixture.nodes(Got::Read).is_empty());
+	let mut ids = Vec::new();
+	let result = fixture
+		.client
+		.fenced_table_query_with_attempt_hook(request, fence, |attempt| {
+			assert!(!ids.contains(&attempt.request_id));
+			ids.push(attempt.request_id);
+			Ok(Box::new(()) as TableQueryAttemptGuard)
+		})
+		.await
+		.unwrap();
+	drop(result);
+	assert_eq!(ids.len(), 3);
+	assert_eq!(fixture.nodes(Got::Read), [1, 2, 3]);
+	assert_eq!(fixture.nodes(Got::Fenced(fence)), [1, 2, 3]);
 }

@@ -25,6 +25,28 @@ impl From<std::io::Error> for TableAdmissionError {
 pub(crate) const PD_RESOLVE_READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl WendelonDataServer {
+	pub(super) async fn handle_outcome_request(
+		&self,
+		actor: &ActorIdentity,
+		frame: &HrftFrame,
+	) -> std::io::Result<Option<HrftFrame>> {
+		if frame.meta.len() != std::mem::size_of::<MutationOutcomeRequestMeta>() {
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"MUTATION_OUTCOME_REQ meta width mismatch",
+			));
+		}
+		let meta: MutationOutcomeRequestMeta = *bytemuck::from_bytes(&frame.meta);
+		self.authorize_actor_for_data(actor, Some(meta.tenant_id), DataOperation::Read)?;
+		let _admission = self
+			.try_admit_data_request(actor, Some(meta.tenant_id), DataOperation::Read)?
+			.map_err(|_| Error::new(ErrorKind::WouldBlock, "mutation resolution backpressured"))?;
+		let response = self.resolve_mutation_outcome(meta).await?;
+		Ok(Some(self.build_mutation_outcome_response_frame(
+			frame.header.stream_id,
+			response,
+		)))
+	}
 	pub(super) async fn handle_mutation_outcome_pin_request(
 		&self,
 		actor: &ActorIdentity,
@@ -660,8 +682,9 @@ impl WendelonDataServer {
 				counts,
 			),
 			// A refused or pending selection had no effect: no counts.
-			TableResolution::Refused { delete } => uncounted(answer(
+			TableResolution::Refused { delete, cause } => uncounted(answer(
 				self.mutation_resolution_response(id, WriteStatus::WRITE_REFUSED)
+					.with_write_refusal(crate::network::update_fence::WriteRefusal::Recorded(cause))
 					.with_mutation_outcome(
 						MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 						MutationStopReason::NONE,
@@ -1081,4 +1104,57 @@ fn stored_delete_replay(
 		),
 		trailing,
 	))
+}
+
+impl WendelonDataServer {
+	pub(super) async fn handle_update_fence(
+		&self,
+		actor: &ActorIdentity,
+		frame: &HrftFrame,
+	) -> std::io::Result<Option<HrftFrame>> {
+		use crate::consensus::decision_mode::DecisionMode;
+		use crate::network::update_fence as fence;
+		let request: fence::Request = fence::decode(frame, MsgType::UPDATE_FENCE_REQ)?;
+		self.authorize_actor_for_data(actor, Some(request.tenant()), DataOperation::Write)?;
+		let _permit = self
+			.try_admit_table_write_request(actor, Some(request.tenant()))?
+			.map_err(|_| Error::new(ErrorKind::WouldBlock, "UPDATE fence backpressured"))?;
+		let answer = match self.decision_mode {
+			DecisionMode::Today => Some(fence::UpdateFenceOutcome::Today),
+			DecisionMode::ParentDecisions => {
+				let read = async {
+					let proposals = self.decisions.proposals.clone()?;
+					let crate::network::decision_proposals::CutResponse::Cut(k) =
+						proposals.cut().await
+					else {
+						return None;
+					};
+					proposals
+						.wait_applied(k, PD_RESOLVE_READ_BUDGET)
+						.await
+						.ok()?;
+					self.state_machine
+						.read_state(move |state| request.at(state, k))
+						.await
+				};
+				tokio::time::timeout(PD_RESOLVE_READ_BUDGET, read)
+					.await
+					.ok()
+					.flatten()
+			}
+		};
+		let mut meta = self.pool.acquire();
+		meta.as_mut_vec()
+			.extend_from_slice(&fence::encode((request, answer))?);
+		Ok(Some(HrftFrame {
+			header: fence::header(
+				MsgType::UPDATE_FENCE_RESP,
+				frame.header.stream_id,
+				meta.len(),
+			),
+			meta,
+			arrow_payload: None,
+			trailing: None,
+		}))
+	}
 }

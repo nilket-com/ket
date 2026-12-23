@@ -1142,6 +1142,10 @@ async fn a_control_only_member_refuses_each_data_request_in_its_own_answer() {
 			MsgType::TABLE_CHILD_WRITE_REQ,
 			MsgType::TABLE_CHILD_WRITE_RESP,
 		),
+		(
+			MsgType::TABLE_CHILD_PROOF_REQ,
+			MsgType::TABLE_CHILD_PROOF_RESP,
+		),
 	] {
 		let answer = exchange_with(&cluster, survivor, lost, request, b"child")
 			.await

@@ -47,6 +47,8 @@ pub struct BackupRoster {
 	pub logical_types: Vec<(TenantId, LogicalTypeDefinition)>,
 	pub tables: Vec<RosterTable>,
 	pub indexes: Vec<(TenantId, SecondaryIndexDescriptor)>,
+	/// ADR 0171 D8. Appended so a short, pre-identity roster cannot decode.
+	pub cluster: [u8; 16],
 }
 
 /// Why no roster is given at this cut.
@@ -96,6 +98,12 @@ pub(crate) fn roster_at(
 	if current != Some(token) {
 		return Err(RosterRefusal::HoldMismatch { current });
 	}
+	let cluster = decisions
+		.retention()
+		.ok_or_else(|| RosterRefusal::Unsettled {
+			why: "the cluster identity is not bound yet".into(),
+		})?
+		.cluster;
 	let cut = state.last_applied_log_id.map_or(0, |id| id.index);
 
 	// Decision bodies: no KV parent at all; no parent still Reserved (its
@@ -299,6 +307,7 @@ pub(crate) fn roster_at(
 		return Err(RosterRefusal::Unsettled { why });
 	}
 	Ok(BackupRoster {
+		cluster,
 		hold: token,
 		cut,
 		tenants,

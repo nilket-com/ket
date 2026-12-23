@@ -158,6 +158,7 @@ impl HrftService for MsgRouter {
 			x if x == MsgType::PENDING_WITNESS_REQ.0
 				|| x == MsgType::PENDING_WITNESS_RESP.0
 				|| x == MsgType::TABLE_WRITE_REQ.0
+				|| x == MsgType::CONDITIONAL_TABLE_WRITE_REQ.0
 				|| x == MsgType::TABLE_WRITE_RESP.0
 				|| x == MsgType::TABLE_REPLICATE_REQ.0
 				|| x == MsgType::TABLE_REPLICATE_RESP.0
@@ -167,6 +168,7 @@ impl HrftService for MsgRouter {
 				|| x == MsgType::TABLE_QUERY_CANCEL_RESP.0
 				|| x == MsgType::TABLE_DELETE_REQ.0
 				|| x == MsgType::TABLE_DELETE_RESP.0
+				|| x == MsgType::UPDATE_FENCE_REQ.0
 				|| x == MsgType::MUTATION_OUTCOME_REQ.0
 				|| x == MsgType::MUTATION_OUTCOME_RESP.0
 				|| x == MsgType::MUTATION_OUTCOME_PIN_REQ.0
@@ -187,6 +189,8 @@ impl HrftService for MsgRouter {
 				|| x == MsgType::TABLE_CHILD_WRITE_RESP.0
 				|| x == MsgType::TABLE_CHILD_REPLICATE_REQ.0
 				|| x == MsgType::TABLE_CHILD_REPLICATE_RESP.0
+				|| x == MsgType::TABLE_CHILD_PROOF_REQ.0
+				|| x == MsgType::TABLE_CHILD_PROOF_RESP.0
 				|| x == MsgType::TABLE_CHILD_FETCH_REQ.0
 				|| x == MsgType::TABLE_CHILD_FETCH_RESP.0
 				|| x == MsgType::TABLE_BASE_FETCH_REQ.0
@@ -238,9 +242,11 @@ impl HrftService for MsgRouter {
 			|| header.msg_type == MsgType::STREAM_FIN_REQ.0
 			|| header.msg_type == MsgType::QUERY_REQ.0
 			|| header.msg_type == MsgType::TABLE_QUERY_REQ.0
+			|| header.msg_type == MsgType::FENCED_TABLE_QUERY_REQ.0
 			// A table write owns its stream so that its handler can write the
 			// response while it goes on polling the same write to its end.
 			|| header.msg_type == MsgType::TABLE_WRITE_REQ.0
+			|| header.msg_type == MsgType::CONDITIONAL_TABLE_WRITE_REQ.0
 			// Wendelon ADR 0120: so does a CTAS chunk write.
 			|| header.msg_type == MsgType::TABLE_CTAS_CHUNK_WRITE_REQ.0
 		{

@@ -11,8 +11,8 @@
 //! |---|---|
 //! | `TABLE_WRITE_REQ` | `TABLE_WRITE_RESP`: `NOT_LEADER`, outcome `INDETERMINATE`, no hint, the request's write id echoed, no log position, commit clock or finalization |
 //! | `TABLE_DELETE_REQ` | `TABLE_DELETE_RESP`: the same, with zero counts |
-//! | `TABLE_QUERY_REQ` | `TABLE_QUERY_RESP` (stream end): `NOT_LEADER`, no hint, no rows |
-//! | `TABLE_CHILD_WRITE_REQ`, `TABLE_CHILD_REPLICATE_REQ` | their response: `ChildWriteResponse::Refused`, no acknowledgement |
+//! | `TABLE_QUERY_REQ`, `FENCED_TABLE_QUERY_REQ` | `TABLE_QUERY_RESP` (stream end): `NOT_LEADER`, no hint, no rows |
+//! | `TABLE_CHILD_WRITE_REQ`, `TABLE_CHILD_REPLICATE_REQ`, `TABLE_CHILD_PROOF_REQ` | their response: `ChildWriteResponse::Refused`, no acknowledgement |
 //! | `TABLE_CHILD_FETCH_REQ` | `TABLE_CHILD_FETCH_RESP`: `ChildFetchResponse::Refused`, no rows |
 //! | `TABLE_BASE_FETCH_REQ` | `TABLE_BASE_FETCH_RESP`: `Refused(NotReady)`, no entries or rows (ADR 0106) |
 //! | `PENDING_WITNESS_REQ` | `PENDING_WITNESS_RESP`: `INTERNAL_ERROR`, no witnesses (never `OK` with none: it holds no inventory to establish absence) |
@@ -46,7 +46,7 @@ impl NotServing {
 	) -> std::io::Result<HrftFrame> {
 		let stream_id = frame.header.stream_id;
 		match MsgType(frame.header.msg_type) {
-			MsgType::TABLE_WRITE_REQ => {
+			MsgType::TABLE_WRITE_REQ | MsgType::CONDITIONAL_TABLE_WRITE_REQ => {
 				let meta: TableWriteRequestMeta = fixed(frame, "TABLE_WRITE_REQ")?;
 				let response = TableWriteResponseMeta {
 					write: not_leader(meta.expected_epoch, meta.parent_write_id),
@@ -77,7 +77,7 @@ impl NotServing {
 					0,
 				))
 			}
-			MsgType::TABLE_QUERY_REQ => {
+			MsgType::TABLE_QUERY_REQ | MsgType::FENCED_TABLE_QUERY_REQ => {
 				let meta: TableQueryRequestMeta = fixed(frame, "TABLE_QUERY_REQ")?;
 				let response = query_error_meta(
 					&table_query_as_range_query(&meta),
@@ -91,18 +91,22 @@ impl NotServing {
 					FRAME_FLAG_STREAM_END,
 				))
 			}
-			MsgType::TABLE_CHILD_WRITE_REQ | MsgType::TABLE_CHILD_REPLICATE_REQ => {
-				let name = if frame.header.msg_type == MsgType::TABLE_CHILD_WRITE_REQ.0 {
-					"TABLE_CHILD_WRITE_REQ"
-				} else {
-					"TABLE_CHILD_REPLICATE_REQ"
+			kind @ (MsgType::TABLE_CHILD_WRITE_REQ
+			| MsgType::TABLE_CHILD_REPLICATE_REQ
+			| MsgType::TABLE_CHILD_PROOF_REQ) => {
+				let (name, response_type) = match kind {
+					MsgType::TABLE_CHILD_WRITE_REQ => {
+						("TABLE_CHILD_WRITE_REQ", MsgType::TABLE_CHILD_WRITE_RESP)
+					}
+					MsgType::TABLE_CHILD_PROOF_REQ => {
+						("TABLE_CHILD_PROOF_REQ", MsgType::TABLE_CHILD_PROOF_RESP)
+					}
+					_ => (
+						"TABLE_CHILD_REPLICATE_REQ",
+						MsgType::TABLE_CHILD_REPLICATE_RESP,
+					),
 				};
 				context.require_authenticated_node(name)?;
-				let response_type = if frame.header.msg_type == MsgType::TABLE_CHILD_WRITE_REQ.0 {
-					MsgType::TABLE_CHILD_WRITE_RESP
-				} else {
-					MsgType::TABLE_CHILD_REPLICATE_RESP
-				};
 				let body = postcard::to_stdvec(&ChildWriteResponse::Refused(NOT_SERVING.into()))
 					.map_err(Error::other)?;
 				Ok(self.frame(response_type, stream_id, &body, 0))

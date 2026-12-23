@@ -40,6 +40,7 @@ pub type RoutedResponder = Arc<
 #[derive(Clone, Default)]
 pub struct MutationWire {
 	pub requests: Arc<Mutex<Vec<Message>>>,
+	pub conditional_rows: Arc<Mutex<Vec<Vec<u8>>>>,
 	responder: Option<Responder>,
 	routed: Option<RoutedResponder>,
 }
@@ -48,6 +49,7 @@ impl MutationWire {
 	pub fn answering(responder: Responder) -> Self {
 		Self {
 			requests: Arc::default(),
+			conditional_rows: Arc::default(),
 			responder: Some(responder),
 			routed: None,
 		}
@@ -116,6 +118,13 @@ impl TransportStream for WireStream {
 			let pool = BufPool::new(4, 64 * 1024);
 			let frame = read_frame(&mut bytes.as_slice(), &pool).await?;
 			let request = (frame.header.msg_type, frame.meta.to_vec());
+			if request.0 == wendelon::schema::MsgType::CONDITIONAL_TABLE_WRITE_REQ.0 {
+				self.wire
+					.conditional_rows
+					.lock()
+					.unwrap()
+					.push(frame.arrow_payload.as_ref().unwrap().to_vec());
+			}
 			self.wire.requests.lock().unwrap().push(request.clone());
 			let answer = if let Some(route) = &self.wire.routed {
 				route(self.remote, request.0, request.1).await?

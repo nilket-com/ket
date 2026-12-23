@@ -22,6 +22,7 @@ pub mod tls;
 pub mod traits;
 pub mod transfer_signing;
 pub mod transport;
+pub(crate) mod update_fence;
 pub mod wire;
 
 pub use cdc::*;

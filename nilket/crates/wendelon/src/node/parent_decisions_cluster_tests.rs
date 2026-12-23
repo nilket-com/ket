@@ -352,6 +352,14 @@ fn rows(descriptor: &TableSchemaDescriptor, ids: &[i64]) -> RecordBatch {
 	.unwrap()
 }
 
+async fn bound_cluster(cluster: &Cluster, leader: u32) -> [u8; 16] {
+	cluster
+		.node(leader)
+		.state_machine
+		.read_state(|s| s.decisions.as_ref().unwrap().retention().unwrap().cluster)
+		.await
+}
+
 /// A started cluster with every signer bound, every node leasing and the
 /// table created; returns it, the leader and the descriptor.
 async fn ready() -> (Cluster, u32, TableSchemaDescriptor) {
@@ -2046,8 +2054,8 @@ async fn a_single_row_delete_selects_at_its_cut_and_records_a_noop_when_nothing_
 	)
 	.await;
 
-	// A concurrent insert accepted between the cut and the delete's decision is
-	// visible exactly when its HLC is above the tombstone's.
+	// P1 also covers matched deletes. The insert stamped after the held
+	// reservation wins. The lower-clock tombstone must fail even on retry.
 	assert_committed(
 		&write_through(
 			&cluster,
@@ -2086,13 +2094,41 @@ async fn a_single_row_delete_selects_at_its_cut_and_records_a_noop_when_nothing_
 	assert_committed(&insert, "the concurrent insert");
 	release.notify_one();
 	let finished = pending.await.unwrap();
-	assert_eq!(counts(&finished), [1, 0, 0], "the frozen selection");
-	if insert.write.commit_hlc > finished.write.commit_hlc {
-		expected.insert(10, "b".into());
-	} else {
-		expected.remove(&10);
-	}
-	expect_everywhere(&cluster, &descriptor, &expected, "HLC order decides").await;
+	let key = ParentKey {
+		tenant: delete10.tenant_id,
+		namespace: ParentNamespace::Table(descriptor.table_object_id),
+		client_uuid: delete10.parent_write_id.client_uuid,
+		sequence_no: delete10.parent_write_id.sequence_no,
+	};
+	let refused = record_of(&cluster, key).await.unwrap();
+	assert!(insert.write.commit_hlc > refused.claim.commit_hlc);
+	let assert_refused = |answer: &crate::schema::TableDeleteRowsResponseMeta| {
+		assert_eq!(
+			answer.write.status,
+			WriteStatus::WRITE_REFUSED,
+			"{answer:?}"
+		);
+		assert_eq!(
+			answer.write.mutation_commit_knowledge(),
+			MutationCommitKnowledge::KNOWN_NOT_COMMITTED
+		);
+		assert_eq!(counts(answer), [0, 0, 0]);
+	};
+	assert_refused(&finished);
+	assert!(matches!(
+		refused.status,
+		ParentStatus::Refused {
+			cause: crate::consensus::decisions::RefusalCause::NewerVersion,
+			..
+		}
+	));
+	let retry = delete_through(&cluster, leader, delete10, vec![row10]).await;
+	assert_refused(&retry);
+	let replay = record_of(&cluster, key).await.unwrap();
+	assert_eq!(replay.rsv, refused.rsv);
+	assert_eq!(replay.status, refused.status);
+	expected.insert(10, "b".into());
+	expect_everywhere(&cluster, &descriptor, &expected, "the newer insert wins").await;
 
 	// Wendelon ADR 0112: a statement of several ids is one delete (see
 	// multi_row_delete); a declared count that does not match its ids is refused
@@ -8726,3 +8762,225 @@ mod owner_election;
 
 #[path = "parent_decisions_cluster_tests/setup_leadership/tests.rs"]
 mod setup_leadership;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn conditional_renewal_requires_a_complete_stable_view_and_keeps_the_deadline() {
+	use crate::consensus::decisions::{RefusalCause, conflicts::ReadCut};
+	use crate::network::data_server::proof::{proof_fault, proof_passes};
+	use std::time::{Duration, Instant};
+	let (cluster, leader, d) = ready().await;
+	let (id, primary) = row_off_the_leader(&cluster, leader, &d, 123).await;
+	let server = &cluster.node(primary).data_server;
+	let k = server.fence_for_test().await.unwrap();
+	let cut = ReadCut {
+		cluster: bound_cluster(&cluster, leader).await,
+		schema_generation: d.schema_generation,
+		k,
+	};
+	assert_committed(
+		&write_through(
+			&cluster,
+			primary,
+			write_meta(&d, 1, uuid_v7()),
+			rows(&d, &[id]),
+		)
+		.await,
+		"committed after fence",
+	);
+	for stage in [1, 2, 8] {
+		let meta = write_meta(&d, 1, uuid_v7());
+		let uuid = meta.parent_write_id.client_uuid;
+		proof_fault(uuid, stage);
+		let deadline = Instant::now()
+			+ if stage == 8 {
+				Duration::from_secs(3)
+			} else {
+				BOUND
+			};
+		let answer = tokio::time::timeout(
+			Duration::from_secs(12),
+			server.conditional_until_for_test(
+				meta,
+				named_rows(&d, &[(id, "conditional")]),
+				deadline,
+				cut,
+			),
+		)
+		.await
+		.expect("original deadline bounds renewal");
+		let record = record_of(&cluster, key_of(&d, &meta)).await.unwrap();
+		if stage != 8 {
+			assert_eq!(
+				proof_passes(uuid),
+				2,
+				"fault {stage} must discard exactly one proof pass"
+			);
+			assert_eq!(answer.write.status, WriteStatus::WRITE_REFUSED);
+			assert!(matches!(
+				record.status,
+				ParentStatus::Refused {
+					cause: RefusalCause::RowChanged,
+					..
+				}
+			));
+			let plain = server
+				.coordinate_until_for_test(meta, named_rows(&d, &[(id, "conditional")]), deadline)
+				.await;
+			assert_eq!(plain.write.status, WriteStatus::WRITE_KEY_CONFLICT);
+		} else {
+			assert_eq!(proof_passes(uuid), 1);
+			assert!(Instant::now() >= deadline);
+			assert_eq!(answer.write.status, WriteStatus::WRITE_DEADLINE_EXCEEDED);
+			assert_eq!(
+				answer.write.mutation_commit_knowledge(),
+				MutationCommitKnowledge::INDETERMINATE
+			);
+			assert_eq!(record.status, ParentStatus::Reserved);
+			let retry = server
+				.conditional_until_for_test(
+					meta,
+					named_rows(&d, &[(id, "conditional")]),
+					Instant::now() + BOUND,
+					cut,
+				)
+				.await;
+			assert_eq!(retry.write.status, WriteStatus::WRITE_REFUSED);
+			assert_eq!(
+				record_of(&cluster, key_of(&d, &meta)).await.unwrap().rsv,
+				record.rsv
+			);
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn conditional_remote_holder_finds_overlap_in_a_different_child() {
+	use crate::consensus::decisions::{RefusalCause, conflicts::ReadCut};
+	let (cluster, leader, d) = ready().await;
+	let (first, primary) = row_off_the_leader(&cluster, leader, &d, 1).await;
+	let (second, other) = row_off_the_leader(&cluster, primary, &d, 250).await;
+	assert_ne!(primary, other);
+	let server = &cluster.node(primary).data_server;
+	let k = server.fence_for_test().await.unwrap();
+	let cut = ReadCut {
+		cluster: bound_cluster(&cluster, leader).await,
+		schema_generation: d.schema_generation,
+		k,
+	};
+	assert_committed(
+		&write_through(
+			&cluster,
+			other,
+			write_meta(&d, 1, uuid_v7()),
+			rows(&d, &[second]),
+		)
+		.await,
+		"accepted at second holder",
+	);
+	let meta = write_meta(&d, 2, uuid_v7());
+	let batch = named_rows(&d, &[(first, "a"), (second, "b")]);
+	let response = tokio::time::timeout(
+		std::time::Duration::from_secs(15),
+		server.conditional_until_for_test(
+			meta,
+			batch.clone(),
+			std::time::Instant::now() + BOUND,
+			cut,
+		),
+	)
+	.await
+	.unwrap();
+	assert_eq!(response.write.status, WriteStatus::WRITE_REFUSED);
+	let record = record_of(&cluster, key_of(&d, &meta)).await.unwrap();
+	assert_eq!(record.claim.children.len(), 2);
+	assert!(matches!(
+		record.status,
+		ParentStatus::Refused {
+			cause: RefusalCause::RowChanged,
+			..
+		}
+	));
+	let fresh = ReadCut {
+		k: server.fence_for_test().await.unwrap(),
+		..cut
+	};
+	let retry = server
+		.conditional_until_for_test(
+			write_meta(&d, 2, uuid_v7()),
+			batch,
+			std::time::Instant::now() + BOUND,
+			fresh,
+		)
+		.await;
+	assert_committed(&retry, "fresh fence covers the competing write");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn conditional_plain_tail_checks_the_key_and_not_just_its_bucket() {
+	use crate::consensus::decisions::{RefusalCause, conflicts::bucket};
+	use crate::network::data_server::child_writes::PauseStage;
+	let (cluster, leader, d) = ready().await;
+	let (id, primary) = row_off_the_leader(&cluster, leader, &d, 123).await;
+	let bucket_of = |row: i64| {
+		let identity = crate::schema::table::table_row_identity(
+			TenantId::ZERO,
+			d.table_object_id,
+			&row.to_le_bytes(),
+		);
+		bucket(identity.as_bytes())
+	};
+	let target = bucket_of(id);
+	let collision = (id + 1..id + 100_000)
+		.find(|&row| bucket_of(row) == target)
+		.unwrap();
+	let server = &cluster.node(primary).data_server;
+	for other in [collision, id] {
+		let meta = write_meta(&d, 1, uuid_v7());
+		let (reached, release) = server.pause_coordinator_for_test(PauseStage::BeforeFinalize);
+		let pending = spawn_write(&cluster, primary, meta, rows(&d, &[id]));
+		tokio::time::timeout(BOUND, reached.notified())
+			.await
+			.expect("plain write reached Finalize");
+		let first = record_of(&cluster, key_of(&d, &meta)).await.unwrap();
+		assert_eq!(first.status, ParentStatus::Reserved);
+		assert!(first.claim.read_cut.is_none());
+		let later = write_meta(&d, 1, uuid_v7());
+		let winner = write_through(
+			&cluster,
+			leader,
+			later,
+			named_rows(&d, &[(other, "winner")]),
+		)
+		.await;
+		assert_committed(&winner, "higher HLC commits first");
+		let second = record_of(&cluster, key_of(&d, &later)).await.unwrap();
+		assert!(second.claim.commit_hlc > first.claim.commit_hlc);
+		for record in [&first, &second] {
+			assert!(record.claim.children[0].buckets.ids().eq([target]));
+		}
+		release.notify_one();
+		let answer = tokio::time::timeout(BOUND, pending).await.unwrap().unwrap();
+		if other == id {
+			assert_eq!(answer.write.status, WriteStatus::WRITE_REFUSED);
+			let refused = record_of(&cluster, key_of(&d, &meta)).await.unwrap();
+			assert!(matches!(
+				refused.status,
+				ParentStatus::Refused {
+					cause: RefusalCause::NewerVersion,
+					..
+				}
+			));
+		} else {
+			assert_committed(&answer, "same bucket but a different key");
+		}
+	}
+}
+
+#[path = "parent_decisions_cluster_tests/continued_proofs.rs"]
+mod continued_proofs;
+
+#[path = "parent_decisions_cluster_tests/holder_controls.rs"]
+mod holder_controls;
+
+#[path = "parent_decisions_cluster_tests/update_fence.rs"]
+mod update_fence;

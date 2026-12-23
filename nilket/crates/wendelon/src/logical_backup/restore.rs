@@ -5,14 +5,14 @@
 //! its chunks, and every chunk's length, hash, tag, associated data, rows and
 //! schema match the pinned manifest; each table's canonical digest is recomputed
 //! and equal. [`restore`] takes a [`Verified`] backup, so nothing reaches the
-//! target before R1 has passed; it checks that the target is fresh (only
-//! the formation's default tenant, nothing in the catalog, no KV, settled),
-//! establishes the roster through the public routes, imports every chunk as one
-//! table write under a freshly minted operation id (re-offered with the SAME id
-//! only while its outcome is unknown, within the id's lifetime), and finally,
-//! under a hold on the target, requires the target's roster to equal the
-//! backup's and every table's count and digest to equal the manifest's. A
-//! failed restore is reported and discarded; it is never resumed.
+//! target before R1 has passed. The target must have its own cluster ID
+//! and be fresh, with only the default tenant, an empty catalog and no KV.
+//! Restore establishes the roster through the public routes and imports each
+//! chunk as one table write under a fresh operation id. Only an unknown
+//! outcome permits a retry with the same id within its lifetime. Finally,
+//! under a hold, restore checks the target identity again and compares the
+//! catalog, row counts and table digests to the backup. Discard a failed
+//! restore. It cannot resume.
 
 use super::artifact::{DataKey, MAX_MANIFEST_BYTES, WRAP_BYTES};
 use super::digest::{TableDigest, canonical_schema};
@@ -93,6 +93,10 @@ pub enum RestoreRefusal {
 		tenant_id: TenantId,
 		table_object_id: TableObjectId,
 	},
+	/// ADR 0171 D8. A source cut would still name this cluster.
+	SameCluster,
+	/// The target changed since the initial leader read.
+	TargetChanged,
 }
 
 #[derive(Debug)]
@@ -301,8 +305,14 @@ pub async fn restore_bounded(
 		RestoreError::Refused(RestoreRefusal::NoDataCredential { tenant_id })
 	})?;
 	let client = clients.admin.as_ref();
+	// Even BeginBackupHold is a write. First read the target identity without a hold.
+	let cluster = target_cluster(bounds, || client.restore_cluster()).await?;
+	if cluster == roster.cluster {
+		return Err(RestoreError::Refused(RestoreRefusal::SameCluster));
+	}
 	let target = under_target_hold(client, bounds, |token| async move {
 		let target = target_roster(client, token, bounds).await?;
+		check_identity(cluster, target.cluster)?;
 		check_fresh(&target)?;
 		Ok(target)
 	})
@@ -338,6 +348,7 @@ pub async fn restore_bounded(
 	let manifest = &verified.manifest;
 	let verified_cut = under_target_hold(client, bounds, |token| async move {
 		let restored = target_roster(client, token, bounds).await?;
+		check_identity(cluster, restored.cluster)?;
 		check_restored(roster, &restored)?;
 		verify_tables(clients, manifest, bounds).await?;
 		Ok(restored.cut)
@@ -378,6 +389,43 @@ where
 			release,
 		}),
 	}
+}
+
+/// The target may still be forming. Wait for its first BindRetention within
+/// one settle budget. A bare answer proves nothing, even for an empty backup.
+async fn target_cluster<F>(
+	bounds: Bounds,
+	mut read: impl FnMut() -> F,
+) -> Result<[u8; 16], RestoreError>
+where
+	F: Future<Output = std::io::Result<Option<[u8; 16]>>>,
+{
+	use tokio::time::{Instant, sleep, timeout_at};
+	let deadline = Instant::now() + bounds.settle;
+	loop {
+		match timeout_at(deadline, read()).await {
+			Ok(Ok(Some(cluster))) => return Ok(cluster),
+			Ok(Err(error)) => return Err(error.into()),
+			Ok(Ok(None)) if Instant::now() + super::export::SETTLE_POLL < deadline => {
+				sleep(super::export::SETTLE_POLL).await;
+			}
+			_ => {
+				return Err(RestoreError::Refused(RestoreRefusal::Target(
+					BackupRefusal::Roster(super::roster::RosterRefusal::Unsettled {
+						why: "no bound target cluster identity within the settle budget".into(),
+					}),
+				)));
+			}
+		}
+	}
+}
+
+/// Both held reads must prove the same distinct target as the preflight.
+fn check_identity(expected: [u8; 16], observed: [u8; 16]) -> Result<(), RestoreError> {
+	if expected != observed {
+		return Err(RestoreError::Refused(RestoreRefusal::TargetChanged));
+	}
+	Ok(())
 }
 
 /// The target's settled roster under `token`.
@@ -491,7 +539,7 @@ fn check_fresh(target: &BackupRoster) -> Result<(), RestoreError> {
 	Ok(())
 }
 
-/// R5: the restored roster is the backup's (its hold and cut aside).
+/// R5 compares content only. Cluster identity, hold and cut belong to each store.
 fn check_restored(backup: &BackupRoster, restored: &BackupRoster) -> Result<(), RestoreError> {
 	let mismatch = |what: &str| {
 		Err(RestoreError::Refused(RestoreRefusal::RosterMismatch {
@@ -849,11 +897,44 @@ mod retention_admission_tests {
 		));
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn restore_waits_for_a_bound_target_with_one_budget() {
+		use crate::network::control_server::decode_restore_cluster_answer;
+		let bare = crate::network::wire::encode(&response(true)).unwrap();
+		let missing = decode_restore_cluster_answer(&bare).unwrap().1;
+		assert_eq!(missing, None);
+		let bounds = Bounds {
+			settle: Duration::from_secs(1),
+			..Bounds::DEFAULT
+		};
+		let mut reads = 0;
+		let target = target_cluster(bounds, || {
+			reads += 1;
+			std::future::ready(Ok(if reads == 1 { missing } else { Some([2; 16]) }))
+		})
+		.await
+		.unwrap();
+		assert_eq!(reads, 2);
+		assert_eq!(target, [2; 16]);
+		assert!(matches!(
+			target_cluster(bounds, || std::future::ready(Ok(None))).await,
+			Err(RestoreError::Refused(RestoreRefusal::Target(
+				BackupRefusal::Roster(super::super::roster::RosterRefusal::Unsettled { .. })
+			)))
+		));
+		assert!(matches!(
+			check_identity(target, [3; 16]),
+			Err(RestoreError::Refused(RestoreRefusal::TargetChanged))
+		));
+		assert!(check_identity(target, target).is_ok());
+	}
+
 	/// Only an incoming AppendOnly table that inherits the cluster's window is governed; a
 	/// backup without one never asks.
 	#[test]
 	fn only_an_inheriting_append_only_table_is_governed_on_restore() {
 		let mut roster = BackupRoster {
+			cluster: [4; 16],
 			hold: (1, 1),
 			cut: 1,
 			tenants: Vec::new(),

@@ -78,7 +78,7 @@ pub(crate) enum Settled {
 		dec: u64,
 		commit_hlc: HybridTimestamp,
 	},
-	KnownNotCommitted,
+	KnownNotCommitted(Option<crate::network::update_fence::WriteRefusal>),
 	Redirect(NodeId),
 	/// Not decided here; the same identity may be retried.
 	Indeterminate(WriteStatus),
@@ -406,6 +406,9 @@ pub(super) fn build_claim_rows(
 			coordinator = Some(children.len() as u16);
 		}
 		children.push(ChildClaim {
+			buckets: crate::consensus::decisions::conflicts::Buckets::for_manifest(
+				descriptor, &manifest,
+			),
 			range_start: group.low,
 			range_end: group.high,
 			lineage: group.lineage,
@@ -419,6 +422,7 @@ pub(super) fn build_claim_rows(
 		return Err(stop);
 	}
 	Ok(Claim {
+		read_cut: None,
 		key,
 		request_digest,
 		commit_hlc,
@@ -542,7 +546,7 @@ impl WendelonDataServer {
 				commit_hlc,
 				self.local_node,
 			),
-			Settled::KnownNotCommitted => (
+			Settled::KnownNotCommitted(_) => (
 				WriteStatus::WRITE_REFUSED,
 				MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 				0,
@@ -571,7 +575,7 @@ impl WendelonDataServer {
 				self.local_node,
 			),
 		};
-		table_write_response(
+		let mut response = table_write_response(
 			self.counted_write_response(
 				WriteResponseMeta {
 					status,
@@ -588,7 +592,11 @@ impl WendelonDataServer {
 				.with_mutation_outcome(knowledge, stop),
 			),
 			PbcRejectCode::NONE,
-		)
+		);
+		if let Settled::KnownNotCommitted(Some(why)) = settled {
+			response.write = response.write.with_write_refusal(why);
+		}
+		response
 	}
 
 	/// The table write of a ParentDecisions node.
@@ -611,6 +619,7 @@ impl WendelonDataServer {
 		batch: RecordBatch,
 		early: Option<EarlyAnswer>,
 		dispatch: Option<&CtasDispatch>,
+		cut: Option<crate::consensus::decisions::conflicts::ReadCut>,
 	) -> std::io::Result<(TableWriteResponseMeta, Option<FinalizationMarker>)> {
 		let namespace = ParentNamespace::Table(meta.table_object_id);
 		if meta.table_object_id == crate::schema::TableObjectId::DEFAULT_KV {
@@ -631,7 +640,41 @@ impl WendelonDataServer {
 		let settled = answer_by_deadline(
 			&gate,
 			// ADR 0727: on the heap; the deadline wrapper polls the same future.
-			Box::pin(self.coordinate(namespace, &meta, &batch, &gate, dispatch, &attempt)),
+			Box::pin(async {
+				// A fence issued on another member may outrun this member's catalog.
+				// Check the cluster here and again at Reserve in the reducer.
+				if let Some(bound) = cut {
+					let Some(proposals) = self.decisions.proposals.as_ref() else {
+						return Settled::Indeterminate(WriteStatus::WRITE_STALLED);
+					};
+					// A joining member may not have applied the binding yet.
+					// Reject a known foreign cluster without waiting on its K.
+					let binding = || {
+						self.state_machine.read_state(|state| {
+							state
+								.decisions
+								.as_ref()
+								.and_then(|d| d.retention())
+								.map(|r| r.cluster)
+						})
+					};
+					if dispatch.is_some() || binding().await.is_some_and(|id| id != bound.cluster) {
+						return Settled::Refused(WriteStatus::INTERNAL_ERROR);
+					}
+					if proposals
+						.wait_applied(bound.k, CTAS_CATCH_UP)
+						.await
+						.is_err()
+					{
+						return Settled::Indeterminate(WriteStatus::WRITE_STALLED);
+					}
+					if binding().await != Some(bound.cluster) {
+						return Settled::Refused(WriteStatus::INTERNAL_ERROR);
+					}
+				}
+				self.coordinate(namespace, &meta, &batch, &gate, dispatch, &attempt, cut)
+					.await
+			}),
 			|| {
 				let response = self.settled_response(&meta, Settled::Deadline);
 				if let Some(early) = early {
@@ -717,6 +760,7 @@ impl WendelonDataServer {
 				None,
 				// A KV write's table metadata is synthesized here, not a wire attempt: untraced.
 				&AttemptTrace::untraced(&table_meta),
+				None,
 			)
 			.await;
 		self.settled_response(&table_meta, settled).write
@@ -736,7 +780,10 @@ impl WendelonDataServer {
 		gate: &AttemptGate,
 		dispatch: Option<&CtasDispatch>,
 		attempt: &AttemptTrace<'_>,
+		cut: Option<crate::consensus::decisions::conflicts::ReadCut>,
 	) -> Settled {
+		use crate::consensus::decisions::DecisionRefusal;
+		use crate::network::update_fence::WriteRefusal;
 		let stalled = Settled::Indeterminate(WriteStatus::WRITE_STALLED);
 		let (Some(proposals), Some(signer)) = (
 			self.decisions.proposals.clone(),
@@ -787,6 +834,9 @@ impl WendelonDataServer {
 				WriteStatus::INTERNAL_ERROR
 			});
 		};
+		if cut.is_some() && !crate::consensus::decisions::conflicts::eligible(&descriptor) {
+			return Settled::Refused(WriteStatus::INTERNAL_ERROR);
+		}
 		let key = ParentKey {
 			tenant,
 			namespace,
@@ -812,7 +862,10 @@ impl WendelonDataServer {
 		) else {
 			return Settled::Refused(WriteStatus::INTERNAL_ERROR);
 		};
-		let digest = request_digest(tenant, &descriptor, &manifest);
+		let digest = crate::consensus::decisions::conflicts::request_digest(
+			request_digest(tenant, &descriptor, &manifest),
+			cut,
+		);
 		// Wendelon ADR 0120 D4: a chunk is bound to its immutable declaration
 		// before any Reserve. An undeclared sequence can never be admitted; a
 		// declared one with other rows conflicts with the key's declared content.
@@ -821,7 +874,7 @@ impl WendelonDataServer {
 				.iter()
 				.find(|chunk| chunk.sequence_no == key.sequence_no)
 			{
-				None => return Settled::KnownNotCommitted,
+				None => return Settled::KnownNotCommitted(None),
 				Some(chunk)
 					if chunk.request_digest != digest
 						|| chunk.rows as usize != batch.num_rows() =>
@@ -875,7 +928,9 @@ impl WendelonDataServer {
 							commit_hlc: record.claim.commit_hlc,
 						};
 					}
-					ParentStatus::Refused { .. } => return Settled::KnownNotCommitted,
+					ParentStatus::Refused { cause, .. } => {
+						return Settled::KnownNotCommitted(Some(WriteRefusal::Recorded(cause)));
+					}
 					// A body never carries a noop status.
 					ParentStatus::Noop { .. } => {
 						return attempt.stall(Site::ResumeNoop, || StallAnswer::RECORDED);
@@ -997,7 +1052,7 @@ impl WendelonDataServer {
 							// through the arms above. Absent again, after the one-way
 							// fence, is a definitive refusal: nothing is proposed.
 							if phase_closed {
-								return Settled::KnownNotCommitted;
+								return Settled::KnownNotCommitted(None);
 							}
 							phase_closed = true;
 							continue;
@@ -1038,7 +1093,11 @@ impl WendelonDataServer {
 							&claim_descriptor,
 							batch,
 							commit_hlc,
-						);
+						)
+						.map(|mut c| {
+							c.read_cut = cut;
+							c
+						});
 						#[cfg(test)]
 						crate::consensus::decisions::verifier_reserve_witness::selected(
 							&seen,
@@ -1110,6 +1169,10 @@ impl WendelonDataServer {
 							.pause_at(super::child_writes::PauseStage::VerifierBeforeReserve)
 							.await;
 					}
+					#[cfg(test)]
+					self.decisions
+						.pause_at(super::child_writes::PauseStage::StampedBeforeReserve)
+						.await;
 					// The Reserve boundary: nothing is awaited between this claim
 					// and the proposal's first poll.
 					let Some(claimed) = gate.claim() else {
@@ -1134,6 +1197,27 @@ impl WendelonDataServer {
 					crate::consensus::decisions::verifier_reserve_witness::answered(&reserved);
 					owned = Some(claimed);
 					match reserved {
+						ProposalResponse::Applied {
+							outcome: ProposalOutcome::Decision(DecisionResult::Refused(why)),
+							..
+						} if cut.is_some()
+							&& matches!(
+								why,
+								DecisionRefusal::CutExpired
+									| DecisionRefusal::StaleSchemaCut
+									| DecisionRefusal::Conflict
+							) =>
+						{
+							return match why {
+								DecisionRefusal::CutExpired => Settled::KnownNotCommitted(Some(
+									WriteRefusal::ReserveCutExpired,
+								)),
+								DecisionRefusal::StaleSchemaCut => Settled::KnownNotCommitted(
+									Some(WriteRefusal::ReserveTableChanged),
+								),
+								_ => Settled::Refused(WriteStatus::WRITE_KEY_CONFLICT),
+							};
+						}
 						// A fresh reservation, a duplicate of a racing one, or one already
 						// terminal: in every case the record, read again, decides.
 						ProposalResponse::Applied {
@@ -1162,7 +1246,7 @@ impl WendelonDataServer {
 							..
 						} => {
 							diag!("reserve: CTAS refusal {refusal:?}");
-							return Settled::KnownNotCommitted;
+							return Settled::KnownNotCommitted(None);
 						}
 						other => {
 							diag!("reserve: {other:?}");
@@ -1184,7 +1268,9 @@ impl WendelonDataServer {
 						Receipt::Accepted {
 							dec, commit_hlc, ..
 						} => Settled::Committed { dec, commit_hlc },
-						Receipt::Refused { .. } => Settled::KnownNotCommitted,
+						Receipt::Refused { cause, .. } => {
+							Settled::KnownNotCommitted(Some(WriteRefusal::Recorded(cause)))
+						}
 						// A write's digest never matches a delete's: a settled noop
 						// under this key is another request.
 						Receipt::Noop { .. } => Settled::Refused(WriteStatus::WRITE_KEY_CONFLICT),
@@ -1240,16 +1326,26 @@ impl WendelonDataServer {
 		self.decisions
 			.pause_at(super::child_writes::PauseStage::BeforeFinalize)
 			.await;
-		let finalized = propose_owned(
+		// The gate already belongs to this attempt. Even if the caller has
+		// received its deadline answer, send the first Finalize as before.
+		let end = super::proof::proof_end(gate.deadline());
+		let first = propose_owned(
 			&proposals,
 			&owned,
 			ForwardedDecision::Finalize {
 				key: claim.key,
 				request_digest: claim.request_digest,
-				acks,
+				acks: acks.clone(),
+				verdicts: Vec::new(),
 			},
 		)
 		.await;
+		let Some(finalized) = self
+			.continue_finalize(&proposals, &claim, rsv, acks, end, first)
+			.await
+		else {
+			return Settled::Deadline;
+		};
 		match finalized {
 			ProposalResponse::Applied {
 				outcome:
@@ -1265,11 +1361,11 @@ impl WendelonDataServer {
 			ProposalResponse::Applied {
 				outcome:
 					ProposalOutcome::Decision(DecisionResult::Terminal {
-						status: ParentStatus::Refused { .. },
+						status: ParentStatus::Refused { cause, .. },
 						..
 					}),
 				..
-			} => Settled::KnownNotCommitted,
+			} => Settled::KnownNotCommitted(Some(WriteRefusal::Recorded(cause))),
 			other => {
 				diag!("finalize: {other:?} with {} acks", claim.children.len());
 				attempt.stall_finalize(|| StallAnswer::of_proposal(&other), holder, carried, lease)
@@ -1397,7 +1493,7 @@ impl WendelonDataServer {
 				"a CTAS chunk write needs the ParentDecisions authority",
 			));
 		}
-		self.coordinate_table_write(meta, batch, early, Some(dispatch))
+		self.coordinate_table_write(meta, batch, early, Some(dispatch), None)
 			.await
 			.map(|(response, _)| response)
 	}
@@ -1524,11 +1620,39 @@ impl WendelonDataServer {
 				&AttemptGate::until(Some(deadline)),
 				None,
 				&AttemptTrace::untraced(&meta),
+				None,
 			)
 			.await;
 		self.settled_response(&meta, settled)
 	}
 
+	pub(crate) async fn conditional_until_for_test(
+		&self,
+		meta: TableWriteRequestMeta,
+		batch: RecordBatch,
+		deadline: std::time::Instant,
+		cut: crate::consensus::decisions::conflicts::ReadCut,
+	) -> TableWriteResponseMeta {
+		let settled = self
+			.coordinate(
+				ParentNamespace::Table(meta.table_object_id),
+				&meta,
+				&batch,
+				&AttemptGate::until(Some(deadline)),
+				None,
+				&AttemptTrace::untraced(&meta),
+				Some(cut),
+			)
+			.await;
+		self.settled_response(&meta, settled)
+	}
+
+	pub(crate) async fn fence_for_test(&self) -> Option<u64> {
+		let CutResponse::Cut(k) = self.decisions.proposals.as_ref()?.cut().await else {
+			return None;
+		};
+		Some(k)
+	}
 	/// The node's table write, for in-crate cluster controls.
 	pub(crate) async fn table_write_for_test(
 		&self,

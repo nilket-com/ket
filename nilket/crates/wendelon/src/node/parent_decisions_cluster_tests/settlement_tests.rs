@@ -442,6 +442,11 @@ async fn a_stranded_write_is_settled_after_its_grace_and_the_cut_passes_it() {
 		"{outcome:?}"
 	);
 	// No row of `k` is visible.
+	let why = Some(crate::client::WriteRefusal::Recorded(
+		RefusalCause::GraceElapsed,
+	));
+	assert_eq!(retry.write_refusal().unwrap(), why);
+	assert_eq!(outcome.response.write.write_refusal().unwrap(), why);
 	let visible = answered(&read_at(&cluster, node, &descriptor).await);
 	assert!(
 		ids.iter().all(|id| !visible.contains_key(id)),
@@ -1681,5 +1686,139 @@ async fn split_tasks_settle_and_advance_floor_during_build_then_refuse_on_next_p
 		MutationCommitKnowledge::KNOWN_NOT_COMMITTED
 	);
 	drop(server);
+	shut_down_on(cluster, &time).await;
+}
+
+// ADR 0171. The first Finalize belongs to an owned write even if the
+// caller has already been answered. A proof round has no such exemption.
+async fn held_before_finalize(rival: bool) {
+	use super::write_deadline::{ReleaseOnDrop, StreamedWrite, handler_end, until_reached};
+	use crate::network::data_server::{
+		child_writes::PauseStage,
+		proof::{proof_fault, proof_round_counts},
+	};
+	let time = TestTime::new();
+	let (cluster, leader, d) = three_voters_on(&time).await;
+	let (id, primary) = row_off_the_leader(&cluster, leader, &d, 7310).await;
+	let mut meta = write_meta(&d, 1, uuid_v7_at(time.clock.now_ms()));
+	meta.deadline_remaining_millis = 1000;
+	let key = key_of(&d, &meta);
+	let (held, release) = cluster
+		.node(primary)
+		.data_server
+		.pause_coordinator_for_test(PauseStage::BeforeFinalize);
+	let release = ReleaseOnDrop(release);
+	let mut stream = StreamedWrite::send(&cluster, primary, meta, rows(&d, &[id]), false).await;
+	until_reached("before Finalize", &held).await;
+	let answer = tokio::time::timeout(BOUND, stream.response(&cluster.node(primary).pool))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(answer.write.status, WriteStatus::WRITE_DEADLINE_EXCEEDED);
+	assert_eq!(
+		answer.write.mutation_commit_knowledge(),
+		MutationCommitKnowledge::INDETERMINATE
+	);
+	assert!(!stream.handler.is_finished());
+	let parent = record_of(&cluster, key).await.unwrap();
+	assert_eq!(parent.status, ParentStatus::Reserved);
+	if rival {
+		let newer = write_meta(&d, 1, uuid_v7_at(time.clock.now_ms()));
+		let inserted =
+			write_through(&cluster, primary, newer, named_rows(&d, &[(id, "winner")])).await;
+		assert_committed(&inserted, "newer version");
+		assert!(inserted.write.commit_hlc > parent.claim.commit_hlc);
+	}
+	proof_fault(key.client_uuid, 0);
+	drop(release);
+	handler_end("released Finalize", &mut stream).await.unwrap();
+	let after = record_of(&cluster, key).await.unwrap();
+	assert_eq!(after.rsv, parent.rsv);
+	assert_eq!(
+		proof_round_counts(key.client_uuid),
+		(usize::from(rival), 0),
+		"MissingProof replies and spawned requests"
+	);
+	if rival {
+		assert_eq!(after.status, ParentStatus::Reserved);
+		advance(
+			&cluster,
+			&time,
+			&NODES.into(),
+			parent.reserved_ms + PARENT_SETTLEMENT_GRACE_MS + 2_000,
+		)
+		.await;
+		let status = until_terminal(&cluster, primary, key, BOUND).await;
+		assert!(
+			matches!(
+				status,
+				ParentStatus::Refused {
+					cause: RefusalCause::GraceElapsed,
+					..
+				}
+			),
+			"{status:?}"
+		);
+	} else {
+		assert!(
+			matches!(after.status, ParentStatus::Accepted { .. }),
+			"{:?}",
+			after.status
+		);
+	}
+	shut_down_on(cluster, &time).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_owned_write_still_finalizes_after_answering_the_deadline() {
+	held_before_finalize(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_expired_write_needing_proof_sends_nothing_and_settles_after_grace() {
+	held_before_finalize(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_expired_delete_cannot_start_its_first_finalize() {
+	use super::write_deadline::ReleaseOnDrop;
+	use crate::network::data_server::child_writes::PauseStage;
+	let time = TestTime::new();
+	let (cluster, node, d) = one_voter_on(&time).await;
+	let seed = write_meta(&d, 1, uuid_v7_at(time.clock.now_ms()));
+	let batch = rows(&d, &[7311]);
+	let server = cluster.node(node).data_server.clone();
+	let row = server
+		.row_identity_and_locality_for_test(TenantId::ZERO, &d, &batch)
+		.0;
+	assert_committed(&write_through(&cluster, node, seed, batch).await, "seed");
+	let mut delete = delete_meta(&d);
+	delete.parent_write_id.client_uuid = uuid_v7_at(time.clock.now_ms());
+	delete.deadline_remaining_millis = 1000;
+	let key = ParentKey {
+		tenant: delete.tenant_id,
+		namespace: ParentNamespace::Table(d.table_object_id),
+		client_uuid: delete.parent_write_id.client_uuid,
+		sequence_no: delete.parent_write_id.sequence_no,
+	};
+	let (held, release) = server.pause_coordinator_for_test(PauseStage::BeforeFinalize);
+	let release = ReleaseOnDrop(release);
+	let pending =
+		tokio::spawn(async move { server.table_delete_for_test(delete, vec![row]).await });
+	reached("delete before Finalize", &held).await;
+	let parent = record_of(&cluster, key).await.unwrap();
+	assert_eq!(parent.status, ParentStatus::Reserved);
+	tokio::time::sleep(Duration::from_millis(delete.deadline_remaining_millis + 1)).await;
+	drop(release);
+	let answer = tokio::time::timeout(BOUND, pending).await.unwrap().unwrap();
+	assert_eq!(answer.write.status, WriteStatus::WRITE_DEADLINE_EXCEEDED);
+	assert_eq!(
+		answer.write.mutation_commit_knowledge(),
+		MutationCommitKnowledge::INDETERMINATE
+	);
+	assert_eq!(super::counts(&answer), [0, 0, 0]);
+	let after = record_of(&cluster, key).await.unwrap();
+	assert_eq!(after.rsv, parent.rsv);
+	assert_eq!(after.status, ParentStatus::Reserved);
 	shut_down_on(cluster, &time).await;
 }

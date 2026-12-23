@@ -318,8 +318,8 @@ fn a_page_of_every_generation_is_kept_with_each_row_at_its_own() {
 }
 
 /// A page's schema moved inside an unchanged frame, so only the exchange version tells the
-/// builds apart (Landing). The frame reader refuses the request and the page of a version-30
-/// peer, and of a later one, from the header alone: no byte of the body has arrived. The other
+/// builds apart (Landing). The frame reader refuses the request and the page of the preceding
+/// and following versions, from the header alone: no byte of the body has arrived. The other
 /// direction is `decision_mode`'s `the_previous_builds_receiver_rule_refuses_this_builds_frames`.
 #[tokio::test]
 async fn a_page_at_another_exchange_version_is_refused_before_its_body() {
@@ -368,7 +368,8 @@ async fn a_page_at_another_exchange_version_is_refused_before_its_body() {
 			meta,
 			"premise: the frame is well formed"
 		);
-		for version in [30_u8, 32] {
+		let current = RAFT_FRAME_VERSION_PARENT_DECISIONS;
+		for version in [current - 1, current + 1] {
 			header.version = version;
 			let refused = read_frame(&mut bytemuck::bytes_of(&header), &pool)
 				.await

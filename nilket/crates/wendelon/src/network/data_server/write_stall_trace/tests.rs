@@ -87,7 +87,7 @@ fn a_stall_that_is_not_the_answer_is_not_published() {
 	for answer in [
 		None,
 		Some(Settled::Deadline),
-		Some(Settled::KnownNotCommitted),
+		Some(Settled::KnownNotCommitted(None)),
 	] {
 		let attempt = AttemptTrace::enter(Some(&trace), &meta);
 		stall(&attempt);

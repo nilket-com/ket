@@ -737,6 +737,8 @@ pub enum TenantAdminRequestWire {
 	/// Wendelon ADR 0121 D4: the store's bound ParentDecisions retention window,
 	/// read linearizably. Appended.
 	GetRetentionBinding,
+	/// ADR 0171 D8. Read the bound cluster identity before any restore write.
+	GetRestoreCluster,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -854,6 +856,12 @@ pub fn decode_replacement_admin_answer(
 pub fn decode_retention_admin_answer(
 	bytes: &[u8],
 ) -> std::io::Result<(TenantAdminResponseWire, RetentionAdminExtensionWire)> {
+	decode_extended_admin_answer(bytes)
+}
+
+pub(crate) fn decode_restore_cluster_answer(
+	bytes: &[u8],
+) -> std::io::Result<(TenantAdminResponseWire, Option<[u8; 16]>)> {
 	decode_extended_admin_answer(bytes)
 }
 
@@ -4520,7 +4528,8 @@ impl WendelonControlServer {
 					&ReplacementAdminExtensionWire { replacement },
 				)
 			}
-			TenantAdminRequestWire::GetRetentionBinding => {
+			TenantAdminRequestWire::GetRetentionBinding
+			| TenantAdminRequestWire::GetRestoreCluster => {
 				if let Err(error) =
 					require_administrative_action(&context.actor, AdministrativeAction::BackupHold)
 				{
@@ -4540,27 +4549,36 @@ impl WendelonControlServer {
 						None,
 					);
 				}
-				let window_ms = self
+				let binding = self
 					.state_machine
 					.read_state(|state| {
 						state
 							.decisions
 							.as_ref()
 							.and_then(|decisions| decisions.retention())
-							.map(|binding| binding.window_ms)
 					})
 					.await;
+				let response = TenantAdminResponseWire {
+					accepted: true,
+					reason_code: CONTROL_REASON_GRANTED,
+					leader_hint: Some(self.local_node.id),
+					tenant: None,
+					tenants: Vec::new(),
+					message: None,
+				};
+				if matches!(request, TenantAdminRequestWire::GetRestoreCluster) {
+					return self.build_backup_admin_frame(
+						frame.header.stream_id,
+						&response,
+						&binding.map(|b| b.cluster),
+					);
+				}
 				self.build_backup_admin_frame(
 					frame.header.stream_id,
-					&TenantAdminResponseWire {
-						accepted: true,
-						reason_code: CONTROL_REASON_GRANTED,
-						leader_hint: Some(self.local_node.id),
-						tenant: None,
-						tenants: Vec::new(),
-						message: None,
+					&response,
+					&RetentionAdminExtensionWire {
+						window_ms: binding.map(|b| b.window_ms),
 					},
-					&RetentionAdminExtensionWire { window_ms },
 				)
 			}
 			TenantAdminRequestWire::GetBackupHold => {

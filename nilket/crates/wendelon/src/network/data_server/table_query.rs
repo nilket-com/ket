@@ -468,6 +468,7 @@ impl WendelonDataServer {
 	) -> std::io::Result<()> {
 		metrics().data_ring_query_requests_total.inc();
 		let (meta, bytecode, runtime_filter) = self.decode_table_query_request_frame(&frame)?;
+		let fence = crate::network::update_fence::query_fence(&frame, &meta)?;
 		if let Some(failure) = self
 			.slab
 			.table_integrity_failure(meta.tenant_id, meta.table_object_id)
@@ -561,6 +562,7 @@ impl WendelonDataServer {
 				runtime_filter,
 				&cancellation_token,
 				Some(&mut writer),
+				fence,
 			)
 			.instrument(span)
 			.await

@@ -126,7 +126,7 @@ fn an_attempt_whose_children_never_returned_keeps_that_time_in_the_children() {
 	let attempt = AttemptTrace::enter(Some(&trace), &meta);
 	attempt.children_start(1);
 	nap(15);
-	attempt.publish_if_answered(Some(Settled::KnownNotCommitted));
+	attempt.publish_if_answered(Some(Settled::KnownNotCommitted(None)));
 	let record = trace.snapshot().attempts.records[0];
 	assert_eq!(record.outcome, 2);
 	assert!(record.children_span >= Duration::from_millis(15));
@@ -168,7 +168,7 @@ fn the_ring_keeps_the_last_capacity_attempts_and_counts_the_rest() {
 fn every_outcome_has_its_own_code() {
 	let codes: Vec<(u8, u8)> = [
 		COMMITTED,
-		Settled::KnownNotCommitted,
+		Settled::KnownNotCommitted(None),
 		Settled::Redirect(crate::schema::NodeId {
 			id: 2,
 			_reserved: 0,

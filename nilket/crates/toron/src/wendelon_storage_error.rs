@@ -614,6 +614,7 @@ mod client_error_conversion_tests {
 					status: WriteStatus::INTERNAL_ERROR,
 					reason: MutationStopReason::DEADLINE,
 					knowledge: MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
+					refusal: None,
 				},
 			),
 			(

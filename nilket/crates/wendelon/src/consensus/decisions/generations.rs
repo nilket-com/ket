@@ -438,6 +438,7 @@ pub(super) fn commit_generation(
 	if stamp_ms > 0 {
 		decisions.generations.settled_ms = decisions.generations.settled_ms.max(stamp_ms);
 	}
+	decisions.conflicts.fold(state, t);
 	decisions.generations.current = Some(certificate);
 	decisions.generations.pending = None;
 	Ok(DecisionResult::GenerationCommitted { gid })

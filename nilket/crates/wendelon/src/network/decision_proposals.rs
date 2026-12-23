@@ -46,6 +46,7 @@ pub enum ForwardedDecision {
 		key: ParentKey,
 		request_digest: [u8; 32],
 		acks: Vec<Signed<ChildAckBody>>,
+		verdicts: Vec<Signed<crate::consensus::decisions::conflicts::Verdict>>,
 	},
 	Resolve {
 		key: ParentKey,
@@ -612,10 +613,12 @@ pub(crate) fn admission(
 			key,
 			request_digest,
 			acks,
+			verdicts,
 		} => DecisionCommand::Finalize {
 			key,
 			request_digest,
 			acks,
+			verdicts,
 		},
 		ForwardedDecision::Resolve {
 			key,
@@ -2245,8 +2248,17 @@ impl<'a> MaintenanceProposals<'a> {
 		if !unbound {
 			return None;
 		}
+		// Generate only on the proposing node. A later proposal for the
+		// same window cannot replace the identity that Raft chose first.
+		use rand::TryRng;
+		let mut cluster = [0; 16];
+		if let Err(error) = rand::rngs::SysRng.try_fill_bytes(&mut cluster) {
+			tracing::error!(%error, "cannot propose the cluster identity without OS randomness");
+			return None;
+		}
 		Some(
 			self.commit(WendelonRequest::Decision(DecisionCommand::BindRetention {
+				cluster,
 				window_ms: proposals.retention_window_ms,
 			}))
 			.await,

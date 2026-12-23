@@ -41,6 +41,7 @@ pub(crate) fn fixture_table() -> crate::schema::TableSchemaDescriptor {
 	.unwrap()
 }
 pub(crate) const EPOCH: u64 = 1;
+pub(crate) const FIXTURE_CLUSTER: [u8; 16] = [0x4c; 16];
 /// A plausible wall-clock time, so the expiry arithmetic never saturates.
 pub(crate) const T0: u64 = 1_800_000_000_000;
 
@@ -147,7 +148,10 @@ pub(crate) fn base(rf: u32) -> SmState {
 	};
 	// Wendelon ADR 0121 D1: a formed store binds its window before any write; the
 	// fixture binds the Disabled window, today's behaviour.
-	state.decisions.as_mut().unwrap().retention = Some(RetentionBinding { window_ms: 0 });
+	state.decisions.as_mut().unwrap().retention = Some(RetentionBinding {
+		cluster: FIXTURE_CLUSTER,
+		window_ms: 0,
+	});
 	state.epoch_history.insert(EPOCH, epoch_config(EPOCH));
 	// ADR 0720: a formed cluster: the voters are the epoch's peers.
 	state.last_membership = formed_membership(&[1, 2, 3]);
@@ -371,6 +375,7 @@ pub(crate) fn golden_history() -> Vec<(u64, WendelonRequest)> {
 	run(&mut scratch, &mut entries, request);
 	let commands = [
 		DecisionCommand::Finalize {
+			verdicts: Vec::new(),
 			key: accepted.key,
 			request_digest: accepted.request_digest,
 			acks: quorum_acks(&accepted, rsv),
@@ -453,6 +458,7 @@ fn segment_child(state: &SmState, segment: &ReplicaSegment, content: u8) -> Chil
 	let holder = lineage.holder.id;
 	assert!(segment.end <= lineage.range_end);
 	ChildClaim {
+		buckets: conflicts::Buckets::from_ids([usize::from(content)]),
 		range_start: segment.start,
 		range_end: segment.end,
 		lineage: LineageRef {
@@ -484,9 +490,15 @@ pub(crate) fn children(state: &SmState, n: usize) -> Vec<ChildClaim> {
 	out
 }
 
-pub(crate) fn claim(key: ParentKey, children: Vec<ChildClaim>, coordinator: u16) -> Claim {
+pub(crate) fn claim(key: ParentKey, mut children: Vec<ChildClaim>, coordinator: u16) -> Claim {
+	if key.namespace == ParentNamespace::Kv {
+		for child in &mut children {
+			child.buckets = Default::default();
+		}
+	}
 	let first_row_position = children[usize::from(coordinator)].range_start;
 	Claim {
+		read_cut: None,
 		key,
 		request_digest: [9; 32],
 		commit_hlc: hts(T0),
@@ -551,6 +563,7 @@ pub(crate) fn finalize(
 	decide(
 		state,
 		DecisionCommand::Finalize {
+			verdicts: Vec::new(),
 			key: claim.key,
 			request_digest: claim.request_digest,
 			acks,
@@ -1042,7 +1055,8 @@ fn the_floor_retires_terminal_keys_and_keeps_every_body() {
 		panic!()
 	};
 	abort(&mut state, &refused_claim, refused_rsv);
-	let live = claim(key(T0, 3), children(&state, 1), 0);
+	let mut live = claim(key(T0, 3), children(&state, 1), 0);
+	live.commit_hlc.logical = 1;
 	let DecisionResult::Reserved {
 		reservation: live_rsv,
 	} = reserve(&mut state, &live, T0)
@@ -1441,6 +1455,7 @@ fn malformed_claims_and_wrong_placement_are_refused_without_effect() {
 	let before = decisions(&state).clone();
 	for (n, (label, children, expected)) in cases.into_iter().enumerate() {
 		let mut claim = Claim {
+			read_cut: None,
 			key: key(T0, n as u64 + 10),
 			request_digest: [9; 32],
 			commit_hlc: hts(T0),
@@ -1590,7 +1605,8 @@ fn more_parents_than_the_old_lifetime_cap_are_admitted() {
 	grant_all(&mut state);
 	let one = children(&state, 1);
 	for sequence_no in 0..32_769u64 {
-		let c = claim(key(T0, sequence_no), one.clone(), 0);
+		let mut c = claim(key(T0, sequence_no), one.clone(), 0);
+		c.commit_hlc.logical = u32::try_from(sequence_no).unwrap();
 		let DecisionResult::Reserved { reservation } = reserve(&mut state, &c, T0) else {
 			panic!("parent {sequence_no} was not admitted");
 		};
@@ -2009,6 +2025,7 @@ fn point_child(state: &SmState, position: u64) -> ChildClaim {
 		.map(|(start, lineage)| (*start, *lineage))
 		.unwrap();
 	ChildClaim {
+		buckets: conflicts::Buckets::from_ids([position as usize % conflicts::N]),
 		range_start: position,
 		range_end: position,
 		lineage: LineageRef {
@@ -2046,6 +2063,7 @@ pub(crate) fn delete_claim(state: &SmState, sequence_no: u64, n: u8, winner_ms: 
 	let request = delete_request(n);
 	let position = position_of(n);
 	Claim {
+		read_cut: None,
 		key: key(T0, sequence_no),
 		request_digest: delete_request_digest(TENANT, &request),
 		commit_hlc: hts(T0),
@@ -2466,7 +2484,10 @@ fn report_of(state: &SmState, member: Signer, chunk: u8) -> DecisionCommand {
 const WINDOW_MS: u64 = 15_000;
 
 fn bind_window(state: &mut SmState, window_ms: u64) {
-	state.decisions.as_mut().unwrap().retention = Some(RetentionBinding { window_ms });
+	state.decisions.as_mut().unwrap().retention = Some(RetentionBinding {
+		cluster: FIXTURE_CLUSTER,
+		window_ms,
+	});
 }
 
 fn cut(window_ms: u64, stamp_ms: u64, floor_ms: u64) -> generations::RetentionCut {
@@ -2563,6 +2584,7 @@ fn the_retention_window_binds_once_before_the_first_write() {
 		decide(
 			&mut state,
 			DecisionCommand::BindRetention {
+				cluster: FIXTURE_CLUSTER,
 				window_ms: WINDOW_MS
 			}
 		),
@@ -2574,6 +2596,7 @@ fn the_retention_window_binds_once_before_the_first_write() {
 		decide(
 			&mut state,
 			DecisionCommand::BindRetention {
+				cluster: FIXTURE_CLUSTER,
 				window_ms: WINDOW_MS
 			}
 		),
@@ -2584,7 +2607,13 @@ fn the_retention_window_binds_once_before_the_first_write() {
 	);
 	let before = state.decisions.clone();
 	assert_eq!(
-		decide(&mut state, DecisionCommand::BindRetention { window_ms: 0 }),
+		decide(
+			&mut state,
+			DecisionCommand::BindRetention {
+				cluster: FIXTURE_CLUSTER,
+				window_ms: 0
+			}
+		),
 		refused(DecisionRefusal::RetentionRebind)
 	);
 	assert_eq!(state.decisions, before, "a rebind changes nothing");
@@ -2906,7 +2935,10 @@ fn a_disabled_window_progresses_as_today_without_a_clock_sample() {
 	let (mut state, _rsv, dec) = accepted_retired();
 	assert_eq!(
 		decisions(&state).retention(),
-		Some(RetentionBinding { window_ms: 0 })
+		Some(RetentionBinding {
+			cluster: FIXTURE_CLUSTER,
+			window_ms: 0
+		})
 	);
 	let target = generations::next_target(&state, peek_index(), None)
 		.expect("an ordinary target with no clock sample");
@@ -3804,6 +3836,7 @@ fn the_seal_outlives_every_record_and_a_snapshot_cannot_drop_it() {
 	// Every record retired: the seal is all that says writes began.
 	let mut pruned = golden.clone();
 	pruned.bodies.clear();
+	pruned.conflicts = Default::default();
 	pruned.keys.clear();
 	pruned.noops.clear();
 	pruned.live = 0;
@@ -4646,6 +4679,30 @@ fn roster(
 ) -> Result<crate::logical_backup::roster::BackupRoster, crate::logical_backup::roster::RosterRefusal>
 {
 	crate::logical_backup::roster::roster_at(state, token)
+}
+
+#[test]
+fn backup_roster_waits_for_the_first_cluster_binding() {
+	use crate::logical_backup::roster::RosterRefusal;
+	let mut state = base(3);
+	with_fixture_table(&mut state);
+	state.decisions.as_mut().unwrap().retention = None;
+	let held = token(begin_hold(&mut state, 9));
+	assert!(matches!(
+		roster(&state, held),
+		Err(RosterRefusal::Unsettled { .. })
+	));
+	assert_eq!(
+		decide(
+			&mut state,
+			DecisionCommand::BindRetention {
+				window_ms: 0,
+				cluster: FIXTURE_CLUSTER,
+			}
+		),
+		DecisionResult::RetentionBound { window_ms: 0 }
+	);
+	assert_eq!(roster(&state, held).unwrap().cluster, FIXTURE_CLUSTER);
 }
 
 /// No roster without the exact hold; a reserved parent is waited for (its
@@ -5977,7 +6034,10 @@ pub(crate) fn retention_state(
 	let mut state = base(3);
 	let members = generations::current_members(&state).unwrap();
 	let decisions = state.decisions.as_mut().unwrap();
-	decisions.retention = binding.map(|window_ms| RetentionBinding { window_ms });
+	decisions.retention = binding.map(|window_ms| RetentionBinding {
+		cluster: FIXTURE_CLUSTER,
+		window_ms,
+	});
 	decisions.clock_ms = clock_ms;
 	if let Some(retention) = cut {
 		decisions.generations.current = Some(generations::Certificate {
@@ -6762,7 +6822,8 @@ fn a_parent_reserved_before_the_cut_and_accepted_after_it_is_owed_as_delta() {
 	use crate::node::replacement_recovery::owed_children;
 	let mut state = base(3);
 	grant_all(&mut state);
-	let early = claim(key(T0, 1), children(&state, 2), 0);
+	let mut early = claim(key(T0, 1), children(&state, 2), 0);
+	early.commit_hlc.logical = 1;
 	let DecisionResult::Reserved {
 		reservation: rsv_early,
 	} = reserve(&mut state, &early, T0)
@@ -6916,6 +6977,7 @@ fn statement_claim(
 	matched.sort_unstable();
 	let children: Vec<ChildClaim> = matched.iter().map(|p| point_child(state, *p)).collect();
 	Claim {
+		read_cut: None,
 		key: key(T0, sequence_no),
 		request_digest: delete_request_digest(TENANT, &request),
 		commit_hlc: hts(T0),
@@ -7145,6 +7207,7 @@ fn the_largest_delete_statement_fits_the_claim_bound() {
 		outcomes: vec![widest; MAX_DELETE_ROWS],
 	};
 	let child = ChildClaim {
+		buckets: Default::default(),
 		range_start: u64::MAX,
 		range_end: u64::MAX,
 		lineage: LineageRef {
@@ -7157,6 +7220,7 @@ fn the_largest_delete_statement_fits_the_claim_bound() {
 		content: [0xff; 32],
 	};
 	let claim = Claim {
+		read_cut: None,
 		key: ParentKey {
 			tenant: TENANT,
 			namespace: ParentNamespace::Table(TABLE),
@@ -7426,7 +7490,10 @@ fn the_table_resolve_reads_key_presence_then_the_cutoff() {
 	));
 	assert_eq!(
 		table_resolution(&state, &refused_claim.key),
-		TableResolution::Refused { delete: false }
+		TableResolution::Refused {
+			delete: false,
+			cause: RefusalCause::Aborted
+		}
 	);
 
 	let fresh = key(T0, 3);
@@ -8922,7 +8989,8 @@ fn a_settled_key_retires_with_its_receipt_and_its_charge_once() {
 #[test]
 fn a_reserved_record_blocks_the_cut_until_it_concludes() {
 	let mut state = windowed_base();
-	let first = claim(key(T0, 1), children(&state, 2), 0);
+	let mut first = claim(key(T0, 1), children(&state, 2), 0);
+	first.commit_hlc.logical = 1;
 	let DecisionResult::Reserved {
 		reservation: first_rsv,
 	} = reserve(&mut state, &first, T0)
@@ -8997,7 +9065,8 @@ fn an_independent_trigger_covers_and_settles_a_live_key_record() {
 			..
 		}
 	));
-	let fresh = claim(key(T0 + 20_000, 2), children(&state, 2), 0);
+	let mut fresh = claim(key(T0 + 20_000, 2), children(&state, 2), 0);
+	fresh.commit_hlc.logical = 1;
 	let (_, fresh_dec) = accept_claim(&mut state, &fresh, T0 + DECISION_EXPIRY_MS + 10);
 	let target = generations::next_target(&state, peek_index(), None).expect("T0: a retired key");
 	assert!(target.t >= fresh_dec, "the cut covers the fresh record too");
@@ -9092,7 +9161,10 @@ fn abort_answers_by_origin_before_and_after_settlement() {
 			aborted.key.client_uuid,
 			aborted.key.sequence_no
 		),
-		TableResolution::Refused { delete: false }
+		TableResolution::Refused {
+			delete: false,
+			cause: RefusalCause::Aborted
+		}
 	);
 	assert!(matches!(
 		resolve_table_operation(
@@ -9157,7 +9229,8 @@ fn validate_refuses_a_wrong_charge_and_impossible_settled_keys() {
 	let a = claim(key(T0, 1), children(&state, 2), 0);
 	let (_, a_dec) = accept_claim(&mut state, &a, T0);
 	settle_through(&mut state, a_dec);
-	let b = claim(key(T0, 2), children(&state, 2), 0);
+	let mut b = claim(key(T0, 2), children(&state, 2), 0);
+	b.commit_hlc.logical = 1;
 	let (b_rsv, _) = accept_claim(&mut state, &b, T0);
 	decisions(&state).validate().unwrap();
 	let settled = decisions(&state).keys[&a.key];
@@ -9184,7 +9257,10 @@ fn validate_refuses_a_wrong_charge_and_impossible_settled_keys() {
 	let _ = b_rsv;
 
 	let mut zero = decisions(&state).clone();
-	zero.retention = Some(RetentionBinding { window_ms: 0 });
+	zero.retention = Some(RetentionBinding {
+		cluster: FIXTURE_CLUSTER,
+		window_ms: 0,
+	});
 	zero.retained_key_bytes = 0;
 	assert!(zero.validate().is_err(), "a settled key at window 0");
 }
@@ -9287,7 +9363,8 @@ fn a_settlement_is_proposed_at_s_with_its_sample_and_the_watermark_spaces_the_ne
 	assert_eq!(decisions(&state).generations.settled_ms, T0 + S);
 
 	// A later record: due S after its issue AND S after the watermark.
-	let second = claim(key(T0 + S, 2), children(&state, 2), 0);
+	let mut second = claim(key(T0 + S, 2), children(&state, 2), 0);
+	second.commit_hlc.logical = 1;
 	accept_claim(&mut state, &second, T0 + S);
 	assert!(next_target_with_reason(&state, peek_index(), Some(T0 + 2 * S - 1)).is_none());
 	let (target, reason) =
@@ -9300,7 +9377,8 @@ fn a_settlement_is_proposed_at_s_with_its_sample_and_the_watermark_spaces_the_ne
 		floor(&mut state, T0 + S, T0 + S + DECISION_EXPIRY_MS + 10),
 		DecisionResult::FloorAdvanced { .. }
 	));
-	let third = claim(key(T0 + S + DECISION_EXPIRY_MS, 3), children(&state, 2), 0);
+	let mut third = claim(key(T0 + S + DECISION_EXPIRY_MS, 3), children(&state, 2), 0);
+	third.commit_hlc.logical = 2;
 	accept_claim(&mut state, &third, T0 + S + DECISION_EXPIRY_MS + 10);
 	let (target, reason) =
 		next_target_with_reason(&state, peek_index(), None).expect("T0: retired keys");
@@ -9397,7 +9475,8 @@ fn a_replaced_target_leaves_the_watermark_and_a_sampled_age_commit_moves_it() {
 	// Past the window and a step from that row: the age trigger, sampled, not T4.
 	let step = generations::retention_step_ms(WINDOW_MS);
 	let now = T0 + S + WINDOW_MS + 2 * step;
-	let second = claim(key(T0 + S, 2), children(&state, 2), 0);
+	let mut second = claim(key(T0 + S, 2), children(&state, 2), 0);
+	second.commit_hlc.logical = 1;
 	accept_claim(&mut state, &second, T0 + S);
 	let (target, reason) = next_target_with_reason(&state, peek_index(), Some(now)).expect("T2");
 	assert_eq!(reason, TargetReason::Age, "age precedes settlement");
@@ -9414,7 +9493,8 @@ fn a_replaced_target_leaves_the_watermark_and_a_sampled_age_commit_moves_it() {
 		"a sampled non-settlement commit moves the watermark to its stamp"
 	);
 	// The next settlement is due only S past that stamp.
-	let third = claim(key(now, 3), children(&state, 2), 0);
+	let mut third = claim(key(now, 3), children(&state, 2), 0);
+	third.commit_hlc.logical = 2;
 	accept_claim(&mut state, &third, now);
 	assert!(next_target_with_reason(&state, peek_index(), Some(now + S - 1)).is_none());
 	let (_, reason) =
@@ -9507,3 +9587,102 @@ fn dc334_late_apply_of_a_timely_request_renews() {
 	let (before, after) = dc334_apply_after_expiry(T0 + 2999);
 	assert_eq!(after, before);
 }
+
+#[path = "decisions/conflict_tests.rs"]
+mod conflict_tests;
+
+#[test]
+fn update_fence_requires_applied_binding_and_an_eligible_published_table() {
+	use crate::network::update_fence::{Request, UpdateFenceOutcome::*};
+	use crate::schema::{
+		ClientWriteId, LocalityPolicy, RowIdentityPolicy, SchemaEvolutionPolicy,
+		TableSchemaDescriptor,
+	};
+	let mut state = base(3);
+	let id = key(T0, 1);
+	let op = ClientWriteId {
+		client_uuid: id.client_uuid,
+		sequence_no: id.sequence_no,
+		..bytemuck::Zeroable::zeroed()
+	};
+	let r = Request::new(TENANT, TABLE, 1, op);
+	at_cut(&mut state, 12);
+	assert!(
+		matches!(r.at(&state, 10), Some(Fresh(f)) if f.applied_index() == 12 && f.cluster_id() == FIXTURE_CLUSTER)
+	);
+	assert_eq!(r.at(&state, 13), None);
+	state.decisions.as_mut().unwrap().retention = None;
+	assert_eq!(r.at(&state, 12), None);
+	bind_window(&mut state, 0);
+	state.table_schemas = Default::default();
+	state
+		.table_schemas
+		.insert_provisional(TENANT, fixture_table())
+		.unwrap();
+	assert_eq!(r.at(&state, 12), Some(TableChanged));
+	state.table_schemas = Default::default();
+	let append = TableSchemaDescriptor::new_with_layout(
+		TABLE,
+		1,
+		"fixture",
+		"rows",
+		&arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new(
+			"id",
+			arrow::datatypes::DataType::Int64,
+			false,
+		)]),
+		RowIdentityPolicy::AppendOnly,
+		LocalityPolicy::default_table_spread(),
+		crate::schema::RecordLayoutPolicy::MultiRow(
+			crate::schema::MultiRowLayoutDescriptor::default(),
+		),
+		SchemaEvolutionPolicy::AdditiveOnly,
+	)
+	.unwrap();
+	state.table_schemas.upsert(TENANT, append).unwrap();
+	assert_eq!(r.at(&state, 12), Some(UnsupportedTable));
+}
+
+#[test]
+fn update_fence_returns_the_refusal_even_after_drop() {
+	use crate::network::update_fence::{Request, UpdateFenceOutcome::*};
+	let mut state = base(3);
+	grant_all(&mut state);
+	let id = key(T0, 1);
+	let c = claim(id, children(&state, 1), 0);
+	let DecisionResult::Reserved { reservation } = reserve(&mut state, &c, T0) else {
+		panic!("reserve")
+	};
+	assert!(matches!(
+		abort(&mut state, &c, reservation),
+		DecisionResult::Terminal { .. }
+	));
+	let op = crate::schema::ClientWriteId {
+		client_uuid: id.client_uuid,
+		sequence_no: id.sequence_no,
+		..bytemuck::Zeroable::zeroed()
+	};
+	let lookup = Request::new(TENANT, TABLE, 1, op);
+	let refused = Some(Recorded(TableResolution::Refused {
+		delete: false,
+		cause: RefusalCause::Aborted,
+	}));
+	at_cut(&mut state, peek_index() - 1);
+	assert_eq!(lookup.at(&state, reservation), refused);
+	let index = finalize_fixture_drop(&mut state);
+	at_cut(&mut state, index);
+	assert_eq!(lookup.at(&state, index), refused);
+	let fresh = Request::new(
+		TENANT,
+		TABLE,
+		1,
+		crate::schema::ClientWriteId {
+			sequence_no: 2,
+			..op
+		},
+	);
+	assert_eq!(fresh.at(&state, index), Some(TableChanged));
+}
+
+#[path = "decisions/plain_write_proof_tests.rs"]
+mod plain_write_proof_tests;

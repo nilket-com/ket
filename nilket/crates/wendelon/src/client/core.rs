@@ -658,6 +658,13 @@ pub struct TableWriteRequest {
 }
 
 pub use crate::network::data_server::coordinator::ctas_chunk_request_digest;
+pub use crate::network::update_fence::{UpdateFence, UpdateFenceOutcome, WriteRefusal};
+
+enum WriteEnvelope {
+	Plain,
+	Chunk(CtasChunkCredential),
+	Conditional(Vec<u8>),
+}
 
 /// Wendelon ADR 0120 D6: a CTAS chunk's dispatch credential, the operation and
 /// its owner's secret. Its `Debug` never prints the secret.
@@ -918,7 +925,7 @@ impl WendelonClient {
 		&self,
 		request: TableWriteRequest,
 	) -> std::io::Result<TableWriteResult> {
-		self.table_write_with(request, None).await
+		self.table_write_with(request, WriteEnvelope::Plain).await
 	}
 
 	/// Wendelon ADR 0120 D6: one CTAS chunk, as `TABLE_CTAS_CHUNK_WRITE_REQ` with
@@ -928,13 +935,33 @@ impl WendelonClient {
 		request: TableWriteRequest,
 		credential: CtasChunkCredential,
 	) -> std::io::Result<TableWriteResult> {
-		self.table_write_with(request, Some(credential)).await
+		self.table_write_with(request, WriteEnvelope::Chunk(credential))
+			.await
+	}
+
+	/// Submit one materialized UPDATE. Only attempt and deadline metadata
+	/// may change across retries. A transport error requires id resolution.
+	pub async fn conditional_table_write(
+		&self,
+		request: TableWriteRequest,
+		fence: UpdateFence,
+	) -> std::io::Result<TableWriteResult> {
+		if !crate::consensus::decisions::conflicts::eligible(&request.descriptor)
+			|| fence.write_cut(&request.meta).is_err()
+		{
+			return Err(Error::new(
+				ErrorKind::InvalidInput,
+				"UPDATE fence does not cover this table write",
+			));
+		}
+		let envelope = WriteEnvelope::Conditional(crate::network::update_fence::encode(fence)?);
+		self.table_write_with(request, envelope).await
 	}
 
 	async fn table_write_with(
 		&self,
 		mut request: TableWriteRequest,
-		credential: Option<CtasChunkCredential>,
+		envelope: WriteEnvelope,
 	) -> std::io::Result<TableWriteResult> {
 		// Client-side preview admission: used to pick a routing
 		// target via the first row's locality. Pass `client_hlc` as
@@ -978,6 +1005,9 @@ impl WendelonClient {
 			},
 			finalization: None,
 		};
+		// Encode on the first send, within the caller deadline. Every retry
+		// carries the same Arrow bytes through the same section-size check.
+		let mut encoded = None;
 		let mut route = MutationRoute::default();
 		for attempt in 0..DATA_RETRY_BUDGET {
 			let last = attempt + 1 == DATA_RETRY_BUDGET;
@@ -1013,7 +1043,7 @@ impl WendelonClient {
 			let mut result = match bounded(
 				deadline,
 				None,
-				self.table_write_send(stream, &request, credential.as_ref()),
+				self.table_write_send(stream, &request, &envelope, &mut encoded),
 			)
 			.await
 			{
@@ -1021,6 +1051,19 @@ impl WendelonClient {
 				Err(_) => return Ok(stopped(route.deadline_stop(write_id, true))),
 			};
 			self.observe_write_response(&result.response.write);
+			// A refusal before Reserve only rules out this attempt. If a
+			// previous one may have reached storage, resolve the id first.
+			if route.unresolved
+				&& matches!(
+					result.response.write.write_refusal()?,
+					Some(WriteRefusal::ReserveCutExpired | WriteRefusal::ReserveTableChanged)
+				) {
+				return Ok(stopped(local_mutation_stop(
+					write_id,
+					WriteStatus::WRITE_STALLED,
+					crate::schema::MutationStopReason::NONE,
+				)));
+			}
 			if result.response.reject_code != PbcRejectCode::NONE.0 {
 				return Ok(result);
 			}
@@ -1125,6 +1168,70 @@ impl WendelonClient {
 			}
 		}
 		unreachable!("bounded retry loop must return within budget")
+	}
+
+	/// Acquire a single-execution UPDATE bound before any target scan.
+	/// No write is submitted. Only a positive Today answer allows the plain path.
+	pub async fn update_fence(
+		&self,
+		tenant: TenantId,
+		table: crate::schema::TableObjectId,
+		generation: u64,
+		operation_id: crate::schema::ClientWriteId,
+	) -> std::io::Result<UpdateFenceOutcome> {
+		use crate::network::update_fence as fence;
+		let deadline = tokio::time::Instant::now() + MUTATION_RESOLVE_BUDGET;
+		let request = fence::Request::new(tenant, table, generation, operation_id);
+		let meta = fence::encode(request)?;
+		let targets = self.mutation_resolution_targets();
+		let mut failure = Error::new(ErrorKind::NotConnected, "no Data node for UPDATE fence");
+		for (target, left) in targets
+			.iter()
+			.copied()
+			.zip((1..=targets.len() as u32).rev())
+		{
+			let now = tokio::time::Instant::now();
+			let share = deadline.saturating_duration_since(now) / left;
+			if share.is_zero() {
+				break;
+			}
+			let receive = async {
+				let conn = self.factory.get_connection(target).await?;
+				let mut stream = conn.open_bi().await?;
+				let header = fence::header(MsgType::UPDATE_FENCE_REQ, 0, meta.len());
+				write_frame(&mut *stream, &header, &meta, None, None).await?;
+				stream
+					.finish()
+					.await
+					.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
+				read_frame(&mut *stream, &self.pool).await
+			};
+			match tokio::time::timeout_at(now + share, receive).await {
+				Ok(Ok(frame)) => {
+					if frame.header.stream_id != 0 {
+						return Err(Error::new(
+							ErrorKind::InvalidData,
+							"wrong UPDATE fence stream",
+						));
+					}
+					if let Some(answer) = request.answer(&frame)? {
+						return Ok(answer);
+					}
+					failure = Error::new(ErrorKind::WouldBlock, "UPDATE fence unavailable");
+				}
+				Ok(Err(e))
+					if matches!(
+						e.kind(),
+						ErrorKind::PermissionDenied | ErrorKind::InvalidData
+					) =>
+				{
+					return Err(e);
+				}
+				Ok(Err(e)) => failure = e,
+				Err(_) => failure = Error::new(ErrorKind::TimedOut, "UPDATE fence deadline"),
+			}
+		}
+		Err(failure)
 	}
 
 	/// Resolve a table mutation by its caller-minted operation identity without
@@ -1316,7 +1423,7 @@ impl WendelonClient {
 				.table_query_with_attempt_hook(request, move |attempt| observer(attempt))
 				.await;
 		}
-		self.table_query_with_attempt_hook_internal(request, None)
+		self.table_query_with_attempt_hook_internal(request, None, None)
 			.await
 	}
 
@@ -1328,7 +1435,30 @@ impl WendelonClient {
 	where
 		F: FnMut(TableQueryAttempt) -> std::io::Result<TableQueryAttemptGuard> + Send,
 	{
-		self.table_query_with_attempt_hook_internal(request, Some(&mut hook))
+		self.table_query_with_attempt_hook_internal(request, Some(&mut hook), None)
+			.await
+	}
+
+	/// One bound is reused verbatim for every destination and attempt.
+	pub async fn fenced_table_query_with_attempt_hook<F>(
+		&self,
+		request: TableQueryRequest,
+		fence: UpdateFence,
+		mut hook: F,
+	) -> std::io::Result<StreamingQueryResult>
+	where
+		F: FnMut(TableQueryAttempt) -> std::io::Result<TableQueryAttemptGuard> + Send,
+	{
+		self.table_query_with_attempt_hook_internal(request, Some(&mut hook), Some(fence))
+			.await
+	}
+
+	pub async fn fenced_table_query(
+		&self,
+		request: TableQueryRequest,
+		fence: UpdateFence,
+	) -> std::io::Result<StreamingQueryResult> {
+		self.table_query_with_attempt_hook_internal(request, None, Some(fence))
 			.await
 	}
 
@@ -1336,6 +1466,7 @@ impl WendelonClient {
 		&self,
 		request: TableQueryRequest,
 		mut hook: Option<&mut TableQueryAttemptHook<'_>>,
+		fence: Option<UpdateFence>,
 	) -> std::io::Result<StreamingQueryResult> {
 		// DC-281 (Codex 01a1fced R2, 01a1fd19, 01a1fd66): a finite caller deadline is one
 		// budget across the whole call, from its entry: local preparation, every attempt
@@ -1351,6 +1482,17 @@ impl WendelonClient {
 			validation_request.meta.request_id = TableQueryRequestId::random();
 		}
 		validate_table_query_request(&validation_request)?;
+		let fence_bytes = if let Some(f) = fence {
+			if !f.covers_query(&request.meta) {
+				return Err(Error::new(
+					ErrorKind::InvalidInput,
+					"UPDATE fence needs a current linearizable scan of its own table and generation",
+				));
+			}
+			Some(crate::network::update_fence::encode(f)?)
+		} else {
+			None
+		};
 		let route_locality =
 			table_query_route_locality(request.meta.tenant_id, &request.descriptor)?;
 		let requested_stats_pruning =
@@ -1395,7 +1537,13 @@ impl WendelonClient {
 						&mut call,
 						target,
 						last,
-						self.table_query_once(target, &attempt_request, attempt_guard, deadline),
+						self.table_query_once(
+							target,
+							&attempt_request,
+							attempt_guard,
+							deadline,
+							fence_bytes.as_deref(),
+						),
 					)
 					.await;
 				match asked {
@@ -2277,14 +2425,22 @@ impl WendelonClient {
 		&self,
 		mut stream: Box<dyn TransportStream>,
 		request: &TableWriteRequest,
-		credential: Option<&CtasChunkCredential>,
+		envelope: &WriteEnvelope,
+		encoded: &mut Option<Vec<u8>>,
 	) -> std::io::Result<TableWriteResult> {
-		let arrow =
-			encode_table_write_arrow_section(&request.payload).map_err(std::io::Error::from)?;
+		let arrow = match encoded {
+			Some(bytes) => bytes,
+			None => encoded
+				.insert(encode_table_write_arrow_section(&request.payload).map_err(Error::from)?),
+		};
 		let mut meta = bytemuck::bytes_of(&request.meta).to_vec();
-		let msg_type = match credential {
-			None => MsgType::TABLE_WRITE_REQ,
-			Some(credential) => {
+		let msg_type = match envelope {
+			WriteEnvelope::Plain => MsgType::TABLE_WRITE_REQ,
+			WriteEnvelope::Conditional(fence) => {
+				meta.extend_from_slice(fence);
+				MsgType::CONDITIONAL_TABLE_WRITE_REQ
+			}
+			WriteEnvelope::Chunk(credential) => {
 				meta.extend_from_slice(&credential.op);
 				meta.extend_from_slice(&credential.secret);
 				MsgType::TABLE_CTAS_CHUNK_WRITE_REQ
@@ -2300,13 +2456,27 @@ impl WendelonClient {
 			arrow_len: arrow.len() as u32,
 			trailing_len: 0,
 		};
-		write_frame(&mut *stream, &header, &meta, Some(&arrow), None).await?;
+		write_frame(&mut *stream, &header, &meta, Some(arrow), None).await?;
 		stream
 			.finish()
 			.await
 			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
 		let frame = read_frame(&mut *stream, &self.pool).await?;
-		decode_table_write_response_frame(frame)
+		let result = decode_table_write_response_frame(frame)?;
+		let write = result.response.write;
+		if write.echoed_write_id.canonical_idempotency_bytes()
+			!= request.meta.parent_write_id.canonical_idempotency_bytes()
+			|| (matches!(
+				write.write_refusal()?,
+				Some(WriteRefusal::ReserveCutExpired | WriteRefusal::ReserveTableChanged)
+			) && !matches!(envelope, WriteEnvelope::Conditional(_)))
+		{
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"unrelated table write response",
+			));
+		}
+		Ok(result)
 	}
 
 	async fn table_delete_send(
@@ -2339,7 +2509,18 @@ impl WendelonClient {
 			.await
 			.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
 		let frame = read_frame(&mut *stream, &self.pool).await?;
-		decode_table_delete_response_frame(frame)
+		let result = decode_table_delete_response_frame(frame)?;
+		let write = result.response.write;
+		if write.write_refusal()?.is_some()
+			&& write.echoed_write_id.canonical_idempotency_bytes()
+				!= request.meta.parent_write_id.canonical_idempotency_bytes()
+		{
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"unrelated table delete refusal",
+			));
+		}
+		Ok(result)
 	}
 
 	async fn resolve_mutation_outcome_once(
@@ -2543,6 +2724,16 @@ impl WendelonClient {
 			crate::network::control_server::decode_retention_admin_answer,
 		)
 		.await
+	}
+
+	/// ADR 0171 D8. No hold is required or acquired by this leader read.
+	pub(crate) async fn restore_cluster(&self) -> std::io::Result<Option<[u8; 16]>> {
+		self.extended_admin_exchange(
+			&TenantAdminRequestWire::GetRestoreCluster,
+			crate::network::control_server::decode_restore_cluster_answer,
+		)
+		.await
+		.map(|(_, cluster)| cluster)
 	}
 
 	async fn tenant_admin_exchange(
@@ -2881,7 +3072,10 @@ impl WendelonClient {
 			request.meta.request_id = TableQueryRequestId::random();
 		}
 		validate_table_query_request(&request)?;
-		match self.table_query_once(target, &request, None, None).await? {
+		match self
+			.table_query_once(target, &request, None, None, None)
+			.await?
+		{
 			QueryOutcome::Ok(_) => Ok(true),
 			QueryOutcome::Redirect(_) => Ok(false),
 		}
@@ -2901,7 +3095,10 @@ impl WendelonClient {
 			request.meta.request_id = TableQueryRequestId::random();
 		}
 		validate_table_query_request(&request)?;
-		match self.table_query_once(target, &request, None, None).await? {
+		match self
+			.table_query_once(target, &request, None, None, None)
+			.await?
+		{
 			QueryOutcome::Ok(mut result) => {
 				let mut batches = Vec::new();
 				while let Some(batch) = result.next_batch().await? {
@@ -2919,6 +3116,7 @@ impl WendelonClient {
 		request: &TableQueryRequest,
 		attempt_guard: Option<TableQueryAttemptGuard>,
 		deadline: Option<Instant>,
+		fence_bytes: Option<&[u8]>,
 	) -> Result<QueryOutcome, AttemptError> {
 		let conn = self
 			.factory
@@ -2953,13 +3151,24 @@ impl WendelonClient {
 		} else {
 			Some(trailing_bytes.as_slice())
 		};
+		let width = std::mem::size_of::<TableQueryRequestMeta>();
+		let mut extended = fence_bytes.map(|bytes| {
+			let mut buf = Vec::with_capacity(width + bytes.len());
+			buf.resize(width, 0);
+			buf.extend_from_slice(bytes);
+			buf
+		});
 		let header = FrameHeader {
 			magic: HRFT_MAGIC,
 			version: 1,
-			msg_type: MsgType::TABLE_QUERY_REQ.0,
+			msg_type: if extended.is_some() {
+				MsgType::FENCED_TABLE_QUERY_REQ.0
+			} else {
+				MsgType::TABLE_QUERY_REQ.0
+			},
 			flags: 0,
 			stream_id: 0,
-			meta_len: std::mem::size_of::<crate::schema::TableQueryRequestMeta>() as u32,
+			meta_len: extended.as_ref().map_or(width, Vec::len) as u32,
 			arrow_len: 0,
 			trailing_len: trailing.map(|t| t.len() as u32).unwrap_or(0),
 		};
@@ -2981,7 +3190,13 @@ impl WendelonClient {
 			}
 			meta.deadline_remaining_millis = remaining_duration_millis(deadline);
 		}
-		let meta_bytes = bytemuck::bytes_of(&meta);
+		let fixed = bytemuck::bytes_of(&meta);
+		let meta_bytes = if let Some(buf) = &mut extended {
+			buf[..width].copy_from_slice(fixed);
+			buf.as_slice()
+		} else {
+			fixed
+		};
 		write_frame(&mut *stream, &header, meta_bytes, None, trailing)
 			.await
 			.map_err(AttemptError::of_exchange)?;
@@ -4182,6 +4397,9 @@ fn decode_table_write_response_frame(
 	}
 	let response: TableWriteResponseMeta =
 		*bytemuck::from_bytes(&frame.meta[..std::mem::size_of::<TableWriteResponseMeta>()]);
+	if response.write.write_refusal()?.is_some() && response.reject_code != PbcRejectCode::NONE.0 {
+		return Err(Error::new(ErrorKind::InvalidData, "invalid table refusal"));
+	}
 	let finalization = match response.write.has_finalization {
 		0 => {
 			if frame.trailing.is_some() {
@@ -4248,6 +4466,21 @@ fn decode_table_delete_response_frame(
 	}
 	let response: TableDeleteRowsResponseMeta =
 		*bytemuck::from_bytes(&frame.meta[..std::mem::size_of::<TableDeleteRowsResponseMeta>()]);
+	if let Some(detail) = response.write.write_refusal()? {
+		if response.reject_code != PbcRejectCode::NONE.0
+			|| !matches!(detail, WriteRefusal::Recorded(_))
+			|| [
+				response.deleted_count,
+				response.already_deleted_count,
+				response.not_found_count,
+			] != [0; 3]
+		{
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"invalid mutation refusal",
+			));
+		}
+	}
 	let finalization = match response.write.has_finalization {
 		0 => {
 			if frame.trailing.is_some() {
@@ -4309,9 +4542,27 @@ fn decode_mutation_outcome_response_frame(
 			"invalid MUTATION_OUTCOME_RESP frame",
 		));
 	}
-	Ok(MutationOutcomeResult {
-		response: *bytemuck::from_bytes(&frame.meta),
-	})
+	let response: MutationOutcomeResponseMeta = *bytemuck::from_bytes(&frame.meta);
+	if let Some(detail) = response.write.write_refusal()? {
+		if !matches!(detail, WriteRefusal::Recorded(_))
+			|| response.resolution != crate::schema::MutationResolutionStatus::PRESENT
+			|| !matches!(
+				response.operation_kind,
+				crate::schema::MutationOperationKind::WRITE
+					| crate::schema::MutationOperationKind::DELETE_UNCOUNTED
+			) || [
+			response.deleted_count,
+			response.already_deleted_count,
+			response.not_found_count,
+		] != [0; 3]
+		{
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"invalid recorded refusal",
+			));
+		}
+	}
+	Ok(MutationOutcomeResult { response })
 }
 
 fn decode_read_response_frame(

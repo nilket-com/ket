@@ -264,6 +264,10 @@ fn reserved(rows: &[(i64, &str)], sequence_no: u64) -> Reserved {
 		.unwrap();
 	let (_, manifest) = child_versions(&request, &batch, &descriptor, commit_hlc).unwrap();
 	let child = ChildClaim {
+		buckets: crate::consensus::decisions::conflicts::Buckets::for_manifest(
+			&descriptor,
+			&manifest,
+		),
 		range_start: position,
 		range_end: position,
 		lineage: LineageRef {
@@ -1558,6 +1562,7 @@ fn the_mode_opens_exactly_the_surfaces_it_serves() {
 		MsgType::TABLE_WRITE_REQ,
 		MsgType::TABLE_CHILD_WRITE_REQ,
 		MsgType::TABLE_CHILD_REPLICATE_REQ,
+		MsgType::TABLE_CHILD_PROOF_REQ,
 		MsgType::TABLE_CHILD_FETCH_REQ,
 		MsgType::TABLE_QUERY_REQ,
 		MsgType::WRITE_REQ,
@@ -2311,6 +2316,7 @@ fn reserved_append_only(rows: &[(i64, &str)], sequence_no: u64) -> Reserved {
 		.map(|(start, lineage)| (*start, *lineage))
 		.unwrap();
 	let child = ChildClaim {
+		buckets: Default::default(),
 		range_start: position,
 		range_end: position,
 		lineage: LineageRef {

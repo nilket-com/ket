@@ -27,7 +27,7 @@ pub(crate) const CAPACITY: usize = 32;
 pub(crate) fn outcome_of(settled: &Settled) -> (u8, u8) {
 	match settled {
 		Settled::Committed { .. } => (1, 0),
-		Settled::KnownNotCommitted => (2, 0),
+		Settled::KnownNotCommitted(_) => (2, 0),
 		Settled::Redirect(_) => (3, 0),
 		Settled::Indeterminate(status) => (4, status.0),
 		Settled::Refused(status) => (5, status.0),

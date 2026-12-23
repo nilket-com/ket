@@ -23,11 +23,13 @@ use wendelon::client::{
 };
 /// Wendelon ADR 0120: the ParentDecisions CTAS decision chain's types.
 pub use wendelon::client::{CtasChunkCredential, ctas_chunk_request_digest};
+pub use wendelon::client::{UpdateFence, UpdateFenceOutcome, WriteRefusal};
 pub use wendelon::consensus::decisions::ctas::{
 	ChunkDecl, CtasAbandonCause, CtasChain, CtasDeclarationBytes, CtasPhase, CtasRefusal,
 	ctas_owner_commitment, encode_declaration,
 };
 pub use wendelon::consensus::decisions::{DecisionRefusal, DecisionResult};
+pub use wendelon::consensus::decisions::{RefusalCause, TableResolution};
 pub use wendelon::network::control_server::CtasDecisionResponseWire;
 use wendelon::network::control_server::{
 	CONTROL_REASON_NOT_LEADER, CtasSagaRequestWire, CtasSagaResponseWire, SchemaUpdateResponseWire,
@@ -240,6 +242,8 @@ impl Default for QueryOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableQueryOptions {
+	/// ADR 0171. Set for every target scan of a conditional UPDATE, including retries.
+	pub update_fence: Option<UpdateFence>,
 	pub consistency: ReadConsistency,
 	pub min_hlc: Option<HybridTimestamp>,
 	pub as_of_hlc: Option<HybridTimestamp>,
@@ -265,9 +269,22 @@ pub enum TableQueryTraceContext {
 	},
 }
 
+impl TableQueryOptions {
+	fn current_fence(&self) -> std::io::Result<Option<UpdateFence>> {
+		if self.update_fence.is_some() && (self.min_hlc.is_some() || self.as_of_hlc.is_some()) {
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::InvalidInput,
+				"fenced UPDATE scans cannot specify an HLC bound",
+			));
+		}
+		Ok(self.update_fence)
+	}
+}
+
 impl Default for TableQueryOptions {
 	fn default() -> Self {
 		Self {
+			update_fence: None,
 			consistency: ReadConsistency::LINEARIZABLE,
 			min_hlc: None,
 			as_of_hlc: None,
@@ -338,6 +355,8 @@ pub struct TableDeleteRowsReceipt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedMutationOutcome {
 	Present {
+		/// Only recorded refusals can be returned by resolution.
+		refusal: Option<WriteRefusal>,
 		operation_id: ClientWriteId,
 		status: WriteStatus,
 		reason: MutationStopReason,
@@ -547,6 +566,8 @@ pub enum ClientError {
 		"mutation {operation_id:?} stopped with status {status:?}, reason {reason:?}, durable knowledge {knowledge:?}"
 	)]
 	MutationStopped {
+		/// None when the outcome is unresolved or the node supplied no reason.
+		refusal: Option<WriteRefusal>,
 		operation_id: ClientWriteId,
 		status: WriteStatus,
 		reason: wendelon::schema::MutationStopReason,
@@ -634,11 +655,13 @@ fn committed_answer(
 	status: WriteStatus,
 	reason: wendelon::schema::MutationStopReason,
 	knowledge: wendelon::schema::MutationCommitKnowledge,
+	refusal: Option<WriteRefusal>,
 ) -> Result<Option<bool>, ClientError> {
 	use wendelon::schema::MutationAnswer;
 	match wendelon::schema::mutation_answer(status, knowledge) {
 		MutationAnswer::Committed { duplicate } => Ok(Some(duplicate)),
 		MutationAnswer::Refused => Err(ClientError::MutationStopped {
+			refusal,
 			operation_id,
 			status: WriteStatus::WRITE_REFUSED,
 			reason,
@@ -1593,6 +1616,7 @@ impl Client {
 			result.response.status,
 			result.response.mutation_stop_reason(),
 			result.response.mutation_commit_knowledge(),
+			None,
 		)?;
 		match result.response.status {
 			_ if committed.is_some() => Ok(WriteReceipt {
@@ -1674,6 +1698,7 @@ impl Client {
 						status: WriteStatus::WRITE_DEADLINE_EXCEEDED,
 						reason: MutationStopReason::DEADLINE,
 						knowledge: stopped.knowledge,
+						refusal: None,
 					},
 					None => ClientError::Io(error),
 				});
@@ -1684,6 +1709,7 @@ impl Client {
 			result.response.status,
 			result.response.mutation_stop_reason(),
 			result.response.mutation_commit_knowledge(),
+			None,
 		)?;
 		match result.response.status {
 			// Defence in depth: a receipt must describe this add's own delta.
@@ -1720,6 +1746,7 @@ impl Client {
 				status: s,
 				reason: result.response.mutation_stop_reason(),
 				knowledge: result.response.mutation_commit_knowledge(),
+				refusal: None,
 			}),
 			// Counter rejects (COUNTER_ZERO_DELTA / COUNTER_OVERFLOW, D5,
 			// WRITE_KEY_CONFLICT and WRITE_IDENTITY_INVALID) surface via the carried
@@ -1763,7 +1790,7 @@ impl Client {
 		payload: RecordBatch,
 		options: WriteOptions,
 	) -> Result<TableWriteReceipt, ClientError> {
-		self.table_write_with(tenant_id, descriptor, payload, options, None)
+		self.table_write_with(tenant_id, descriptor, payload, options, None, None)
 			.await
 	}
 
@@ -1778,7 +1805,39 @@ impl Client {
 		options: WriteOptions,
 		credential: CtasChunkCredential,
 	) -> Result<TableWriteReceipt, ClientError> {
-		self.table_write_with(tenant_id, descriptor, payload, options, Some(credential))
+		self.table_write_with(
+			tenant_id,
+			descriptor,
+			payload,
+			options,
+			Some(credential),
+			None,
+		)
+		.await
+	}
+
+	/// Submit the nonempty materialized rows of one UPDATE using the
+	/// original operation id, fence and deadline. Resolve an uncertain
+	/// delivery under that id. Never re-read or mint a new id on timeout.
+	pub async fn conditional_table_write(
+		&self,
+		tenant_id: TenantId,
+		descriptor: &TableSchemaDescriptor,
+		payload: RecordBatch,
+		options: WriteOptions,
+		fence: UpdateFence,
+	) -> Result<TableWriteReceipt, ClientError> {
+		if !options
+			.operation_id
+			.is_some_and(|id| fence.matches_operation(id))
+		{
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::InvalidInput,
+				"conditional write requires the original operation id",
+			)
+			.into());
+		}
+		self.table_write_with(tenant_id, descriptor, payload, options, None, Some(fence))
 			.await
 	}
 
@@ -1789,6 +1848,7 @@ impl Client {
 		payload: RecordBatch,
 		options: WriteOptions,
 		credential: Option<CtasChunkCredential>,
+		fence: Option<UpdateFence>,
 	) -> Result<TableWriteReceipt, ClientError> {
 		let rows = payload.num_rows();
 		let parent_write_id = match options.operation_id {
@@ -1819,9 +1879,17 @@ impl Client {
 			payload,
 			deadline: options.deadline,
 		};
-		let result = match credential {
-			None => self.inner.table_write(request).await?,
-			Some(credential) => self.inner.ctas_chunk_write(request, credential).await?,
+		let result = match (credential, fence) {
+			(None, None) => self.inner.table_write(request).await?,
+			(Some(credential), None) => self.inner.ctas_chunk_write(request, credential).await?,
+			(None, Some(fence)) => self.inner.conditional_table_write(request, fence).await?,
+			(Some(_), Some(_)) => {
+				return Err(std::io::Error::new(
+					std::io::ErrorKind::InvalidInput,
+					"a CTAS chunk cannot be conditional",
+				)
+				.into());
+			}
 		};
 		if result.response.reject_code != PbcRejectCode::NONE.0 {
 			return Err(ClientError::TableWriteRejected {
@@ -1834,6 +1902,7 @@ impl Client {
 			response.status,
 			response.mutation_stop_reason(),
 			response.mutation_commit_knowledge(),
+			response.write_refusal()?,
 		)?;
 		match response.status {
 			_ if committed.is_some() => Ok(TableWriteReceipt {
@@ -1861,6 +1930,7 @@ impl Client {
 				status,
 				reason: response.mutation_stop_reason(),
 				knowledge: response.mutation_commit_knowledge(),
+				refusal: None,
 			}),
 			status => Err(ClientError::WriteFailed { status }),
 		}
@@ -1917,6 +1987,7 @@ impl Client {
 			response.status,
 			response.mutation_stop_reason(),
 			response.mutation_commit_knowledge(),
+			response.write_refusal()?,
 		)?;
 		match response.status {
 			_ if committed.is_some() => Ok(TableDeleteRowsReceipt {
@@ -1947,9 +2018,25 @@ impl Client {
 				status,
 				reason: response.mutation_stop_reason(),
 				knowledge: response.mutation_commit_knowledge(),
+				refusal: None,
 			}),
 			status => Err(ClientError::WriteFailed { status }),
 		}
+	}
+
+	/// Look up this tenant's operation before an UPDATE. Use a fresh fence
+	/// for this execution only. An unavailable result cannot authorize a write.
+	pub async fn update_fence(
+		&self,
+		tenant: TenantId,
+		table: TableObjectId,
+		generation: u64,
+		operation_id: ClientWriteId,
+	) -> Result<UpdateFenceOutcome, ClientError> {
+		Ok(self
+			.inner
+			.update_fence(tenant, table, generation, operation_id)
+			.await?)
 	}
 
 	/// Resolve a retained table mutation without submitting its payload again.
@@ -1990,6 +2077,7 @@ impl Client {
 			)));
 		}
 		Ok(ResolvedMutationOutcome::Present {
+			refusal: response.write.write_refusal()?,
 			operation_id: response.write.echoed_write_id,
 			status: response.write.status,
 			reason: response.write.mutation_stop_reason(),
@@ -2196,7 +2284,11 @@ impl Client {
 			runtime_filter,
 			row_identity: options.row_identity,
 		};
-		match self.inner.table_query(request).await {
+		let result = match options.current_fence()? {
+			Some(fence) => self.inner.fenced_table_query(request, fence).await,
+			None => self.inner.table_query(request).await,
+		};
+		match result {
 			Ok(result) => Ok(result),
 			Err(error) if is_table_descriptor_evolved_error(&error) => {
 				Err(ClientError::TableDescriptorEvolved {
@@ -2239,11 +2331,19 @@ impl Client {
 			options,
 			expected_physical_descriptor_fingerprint,
 		)?;
-		match self
-			.inner
-			.table_query_with_attempt_hook(request, &mut attempt_hook)
-			.await
-		{
+		let result = match options.current_fence()? {
+			Some(fence) => {
+				self.inner
+					.fenced_table_query_with_attempt_hook(request, fence, &mut attempt_hook)
+					.await
+			}
+			None => {
+				self.inner
+					.table_query_with_attempt_hook(request, &mut attempt_hook)
+					.await
+			}
+		};
+		match result {
 			Ok(result) => Ok(result),
 			Err(error) if is_table_descriptor_evolved_error(&error) => {
 				Err(ClientError::TableDescriptorEvolved {
@@ -2848,6 +2948,7 @@ mod tests {
 
 	#[test]
 	fn table_query_options_default_trace_context_absent() {
+		assert_eq!(TableQueryOptions::default().current_fence().unwrap(), None);
 		assert_eq!(
 			TableQueryOptions::default().trace_context,
 			TableQueryTraceContext::Absent

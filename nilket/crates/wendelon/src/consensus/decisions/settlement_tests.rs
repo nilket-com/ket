@@ -581,6 +581,10 @@ fn begun_chunk() -> (SmState, Claim, u64, Claim) {
 		fixture::children(&state, 2),
 		0,
 	);
+	// Provisional CTAS chunks have no conflict filter.
+	for child in &mut chunk.children {
+		child.buckets = Default::default();
+	}
 	chunk.request_digest = chunk_digest;
 	(state, a_claim, a, chunk)
 }

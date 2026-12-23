@@ -176,7 +176,7 @@ enum DeleteSettled {
 		/// (deleted, already deleted, not found) of the frozen selection.
 		counts: [u32; 3],
 	},
-	KnownNotCommitted,
+	KnownNotCommitted(crate::consensus::decisions::RefusalCause),
 	Redirect(NodeId),
 	Indeterminate(WriteStatus),
 	/// The caller's deadline passed: indeterminate, never known-not-committed.
@@ -236,7 +236,7 @@ impl WendelonDataServer {
 				counts,
 				PbcRejectCode::NONE,
 			),
-			DeleteSettled::KnownNotCommitted => (
+			DeleteSettled::KnownNotCommitted(_) => (
 				WriteStatus::WRITE_REFUSED,
 				MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
 				0,
@@ -295,6 +295,11 @@ impl WendelonDataServer {
 			_pad2: [0; 7],
 		}
 		.with_mutation_outcome(knowledge, stop);
+		let write = match settled {
+			DeleteSettled::KnownNotCommitted(cause) => write
+				.with_write_refusal(crate::network::update_fence::WriteRefusal::Recorded(cause)),
+			_ => write,
+		};
 		table_delete_rows_response(write, counts[0], counts[1], counts[2], reject)
 	}
 
@@ -410,8 +415,9 @@ impl WendelonDataServer {
 						},
 						Receipt::Refused {
 							kind: OperationKind::Delete,
+							cause,
 							..
-						} => DeleteSettled::KnownNotCommitted,
+						} => DeleteSettled::KnownNotCommitted(cause),
 						Receipt::Accepted { .. } | Receipt::Refused { .. } => {
 							DeleteSettled::Refused(
 								WriteStatus::WRITE_KEY_CONFLICT,
@@ -435,7 +441,9 @@ impl WendelonDataServer {
 								counts: selection.counts(),
 							};
 						}
-						ParentStatus::Refused { .. } => return DeleteSettled::KnownNotCommitted,
+						ParentStatus::Refused { cause, .. } => {
+							return DeleteSettled::KnownNotCommitted(cause);
+						}
 						ParentStatus::Noop { .. } => return stalled,
 						ParentStatus::Reserved => {
 							// Only the recorded coordinator drives it (S3c rule).
@@ -541,6 +549,7 @@ impl WendelonDataServer {
 							children,
 						} => {
 							let mut claim = Claim {
+								read_cut: None,
 								key,
 								request_digest: digest,
 								commit_hlc,
@@ -557,10 +566,12 @@ impl WendelonDataServer {
 							else {
 								return stalled;
 							};
-							for (child, (rows, content)) in claim.children.iter_mut().zip(contents)
+							for (child, (rows, content, buckets)) in
+								claim.children.iter_mut().zip(contents)
 							{
 								child.rows = rows;
 								child.content = content;
+								child.buckets = buckets;
 							}
 							ForwardedDecision::Reserve {
 								claim: crate::consensus::decisions::evidence::sign(
@@ -643,15 +654,24 @@ impl WendelonDataServer {
 		self.decisions
 			.pause_at(super::child_writes::PauseStage::BeforeFinalize)
 			.await;
-		let Some(finalized) = bounded(
+		// A delete has no owned write gate. Its first proposal is bounded too.
+		let end = super::proof::proof_end(deadline);
+		let Some(first) = bounded(
 			deadline,
 			proposals.propose(ForwardedDecision::Finalize {
 				key,
 				request_digest: digest,
-				acks,
+				acks: acks.clone(),
+				verdicts: Vec::new(),
 			}),
 		)
 		.await
+		else {
+			return DeleteSettled::Deadline;
+		};
+		let Some(finalized) = self
+			.continue_finalize(&proposals, &claim, rsv, acks, end, first)
+			.await
 		else {
 			return DeleteSettled::Deadline;
 		};
@@ -671,11 +691,11 @@ impl WendelonDataServer {
 			ProposalResponse::Applied {
 				outcome:
 					ProposalOutcome::Decision(crate::consensus::decisions::DecisionResult::Terminal {
-						status: ParentStatus::Refused { .. },
+						status: ParentStatus::Refused { cause, .. },
 						..
 					}),
 				..
-			} => DeleteSettled::KnownNotCommitted,
+			} => DeleteSettled::KnownNotCommitted(cause),
 			_ => stalled,
 		}
 	}
@@ -816,6 +836,7 @@ impl WendelonDataServer {
 			.map(|(first, last)| {
 				let placed = &view.placed[first];
 				ChildClaim {
+					buckets: Default::default(),
 					range_start: positions[first],
 					range_end: positions[last],
 					lineage: placed.lineage_ref(),
@@ -1037,7 +1058,13 @@ fn claim_child_contents(
 	tenant: TenantId,
 	descriptor: &TableSchemaDescriptor,
 	claim: &Claim,
-) -> Option<Vec<(u32, [u8; 32])>> {
+) -> Option<
+	Vec<(
+		u32,
+		[u8; 32],
+		crate::consensus::decisions::conflicts::Buckets,
+	)>,
+> {
 	let Operation::Delete { request, selection } = &claim.operation else {
 		return None;
 	};
@@ -1046,12 +1073,14 @@ fn claim_child_contents(
 		.iter()
 		.map(|child| {
 			let rows = child_rows(tenant, descriptor, request, selection, child)?;
-			let content = super::child_writes::manifest_content(&child_manifest(
-				request,
-				&rows,
-				claim.commit_hlc,
-			));
-			Some((rows.len() as u32, content))
+			let manifest = child_manifest(request, &rows, claim.commit_hlc);
+			Some((
+				rows.len() as u32,
+				super::child_writes::manifest_content(&manifest),
+				crate::consensus::decisions::conflicts::Buckets::for_manifest(
+					descriptor, &manifest,
+				),
+			))
 		})
 		.collect()
 }

@@ -349,6 +349,15 @@ impl WendelonDataServer {
 		// DC-290 (observation only): read only when this node traces.
 		let received = self.frame_reading();
 		let (meta, payload) = self.decode_table_write_request_frame(&frame)?;
+		let cut = crate::network::update_fence::write_fence(&frame, &meta)?;
+		if cut.is_some()
+			&& (!self.parent_decisions() || payload.num_rows() != meta.decoded_row_count())
+		{
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"invalid conditional table write",
+			));
+		}
 		let span = tracing::info_span!(
 			"data_ring.table_write.request",
 			stream_id = frame.header.stream_id,
@@ -365,7 +374,7 @@ impl WendelonDataServer {
 		let (resp, trailing) = super::write_stall_trace::in_frame_scope(
 			received,
 			Box::pin(
-				self.table_write_answering(meta, payload, early)
+				self.table_write_answering(meta, payload, early, cut)
 					.instrument(span),
 			),
 		)

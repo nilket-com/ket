@@ -57,10 +57,8 @@ async fn configured_window(
 		.read_state(|state| state.decisions.as_ref().and_then(|d| d.retention()))
 		.await;
 	assert_eq!(
-		bound,
-		Some(crate::consensus::decisions::RetentionBinding {
-			window_ms: window.as_millis() as u64
-		}),
+		bound.map(|b| b.window_ms),
+		Some(window.as_millis() as u64),
 		"the leader bound its configured window before the first write"
 	);
 	(cluster, leader, pk, append)
@@ -714,6 +712,7 @@ async fn a_member_installed_with_another_window_neither_serves_nor_signs() {
 pub(super) async fn installed_with_another_window(delay_purge: bool) {
 	let time = TestTime::new();
 	let (mut cluster, leader, _, append) = windowed(&time).await;
+	let original_id = bound_cluster(&cluster, leader).await;
 	// A row written while every member serves.
 	let t = time.clock.now_ms();
 	write_one(&cluster, leader, &append, (1, "w"), uuid_v7_at(t)).await;
@@ -841,7 +840,8 @@ pub(super) async fn installed_with_another_window(delay_purge: bool) {
 	assert_eq!(
 		bound,
 		Some(crate::consensus::decisions::RetentionBinding {
-			window_ms: WINDOW_MS
+			window_ms: WINDOW_MS,
+			cluster: original_id
 		}),
 		"nothing rebound"
 	);
@@ -855,6 +855,7 @@ pub(super) async fn installed_with_another_window(delay_purge: bool) {
 	cluster.reopen(member).await;
 	until_active(&cluster, 1).await;
 	append_rows_everywhere(&cluster, &append, &[(1, "w")], "served again").await;
+	assert_eq!(bound_cluster(&cluster, member).await, original_id);
 	shut_down(cluster, &time).await;
 }
 

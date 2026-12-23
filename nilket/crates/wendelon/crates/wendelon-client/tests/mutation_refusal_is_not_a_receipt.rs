@@ -325,3 +325,102 @@ async fn an_unservable_table_refusal_names_the_operation_and_stays_indeterminate
 		}
 	}
 }
+
+// After an ambiguous submission a later attempt's pre-Reserve refusal
+// cannot rule out a commit. A recorded refusal can settle the operation.
+#[tokio::test]
+async fn conditional_retries_keep_the_rows_and_fence_and_distinguish_reserve_from_recorded() {
+	use MutationCommitKnowledge as K;
+	use std::sync::atomic::{AtomicBool, Ordering};
+	use wendelon::consensus::decisions::RefusalCause;
+	use wendelon_client::{UpdateFence, WriteRefusal::*};
+	let tenant = TenantId::new(1);
+	let d = descriptor();
+	for (stalled, tag, expected) in [
+		(false, 9, Some(ReserveCutExpired)),
+		(false, 10, Some(ReserveTableChanged)),
+		(true, 9, None),
+		(true, 10, None),
+		(true, 8, Some(Recorded(RefusalCause::RowChanged))),
+	] {
+		let id = ClientWriteId {
+			client_uuid: *uuid::Uuid::now_v7().as_bytes(),
+			sequence_no: 1,
+			idempotency_ttl_ms: 60000,
+			_pad: 0,
+		};
+		let scope = (
+			tenant,
+			d.table_object_id,
+			d.schema_generation,
+			id.client_uuid,
+			id.sequence_no,
+		);
+		let raw = postcard::to_allocvec(&(scope, [7u8; 16], 42u64)).unwrap();
+		let fence: UpdateFence = postcard::from_bytes(&raw).unwrap();
+		let first = AtomicBool::new(stalled);
+		let wire = MutationWire::answering(Arc::new(move |kind, meta| {
+			assert_eq!(kind, MsgType::CONDITIONAL_TABLE_WRITE_REQ.0);
+			let sent = request_identity(MsgType::TABLE_WRITE_REQ.0, meta);
+			assert_eq!(
+				sent.canonical_idempotency_bytes(),
+				id.canonical_idempotency_bytes()
+			);
+			assert_eq!(
+				&meta[size_of::<TableWriteRequestMeta>()..],
+				postcard::to_allocvec(&(1u8, fence)).unwrap().as_slice()
+			);
+			let write = if first.swap(false, Ordering::Relaxed) {
+				write_answer(sent, WriteStatus::WRITE_STALLED, K::INDETERMINATE)
+			} else {
+				let mut write =
+					write_answer(sent, WriteStatus::WRITE_REFUSED, K::KNOWN_NOT_COMMITTED);
+				write._pad1[2..4].copy_from_slice(&[1, tag]);
+				write
+			};
+			let response = TableWriteResponseMeta {
+				write,
+				reject_code: 0,
+				_pad: [0; 6],
+			};
+			Some((
+				MsgType::TABLE_WRITE_RESP.0,
+				bytemuck::bytes_of(&response).to_vec(),
+			))
+		}));
+		let client = Client::from_inner(inner_client(&wire));
+		let options = WriteOptions {
+			operation_id: Some(id),
+			deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+			..Default::default()
+		};
+		let result = client
+			.conditional_table_write(tenant, &d, one_row(), options, fence)
+			.await;
+		let Err(ClientError::MutationStopped {
+			operation_id,
+			status,
+			knowledge,
+			refusal,
+			..
+		}) = result
+		else {
+			panic!("expected a stopped operation for stalled={stalled}, tag={tag}: {result:?}")
+		};
+		assert_eq!(
+			operation_id.canonical_idempotency_bytes(),
+			id.canonical_idempotency_bytes()
+		);
+		assert_eq!(refusal, expected);
+		let outcome = if expected.is_some() {
+			(WriteStatus::WRITE_REFUSED, K::KNOWN_NOT_COMMITTED)
+		} else {
+			(WriteStatus::WRITE_STALLED, K::INDETERMINATE)
+		};
+		assert_eq!((status, knowledge), outcome);
+		let rows = wire.conditional_rows.lock().unwrap();
+		assert_eq!(rows.len(), 1 + usize::from(stalled));
+		assert!(!rows[0].is_empty());
+		assert!(rows.iter().all(|r| r == &rows[0]));
+	}
+}

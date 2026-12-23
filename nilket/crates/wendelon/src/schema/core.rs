@@ -839,6 +839,9 @@ impl MsgType {
 	pub const TABLE_CHILD_WRITE_RESP: Self = Self(0x61);
 	pub const TABLE_CHILD_REPLICATE_REQ: Self = Self(0x62);
 	pub const TABLE_CHILD_REPLICATE_RESP: Self = Self(0x63);
+	/// ADR 0171: ask a holder to sign the conflict check for one child.
+	pub const TABLE_CHILD_PROOF_REQ: Self = Self(0x75);
+	pub const TABLE_CHILD_PROOF_RESP: Self = Self(0x76);
 	/// ADR 0699 S3c: a node's authoritative read of a parent's recorded decision.
 	pub const DECISION_LOOKUP_REQ: Self = Self(0x64);
 	pub const DECISION_LOOKUP_RESP: Self = Self(0x65);
@@ -878,6 +881,13 @@ impl MsgType {
 	pub const VOTE_RESP: Self = Self(0x25);
 	pub const CLOCK_OBSERVE_REQ: Self = Self(0x73);
 	pub const CLOCK_OBSERVE_RESP: Self = Self(0x74);
+	/// Wendelon ADR 0171. A tenant-scoped operation lookup and UPDATE read cut.
+	pub const UPDATE_FENCE_REQ: Self = Self(0x77);
+	pub const UPDATE_FENCE_RESP: Self = Self(0x78);
+	/// Table query with a mandatory UPDATE fence. The response stream is unchanged.
+	pub const FENCED_TABLE_QUERY_REQ: Self = Self(0x79);
+	/// A table write with a mandatory versioned UPDATE fence.
+	pub const CONDITIONAL_TABLE_WRITE_REQ: Self = Self(0x7A);
 
 	/// EVERY Data/Control Ring opcode. New `MsgType` consts MUST be added here —
 	/// the compile-time uniqueness guard below relies on this list to make an
@@ -977,6 +987,8 @@ impl MsgType {
 		Self::TABLE_CHILD_WRITE_RESP,
 		Self::TABLE_CHILD_REPLICATE_REQ,
 		Self::TABLE_CHILD_REPLICATE_RESP,
+		Self::TABLE_CHILD_PROOF_REQ,
+		Self::TABLE_CHILD_PROOF_RESP,
 		Self::DECISION_LOOKUP_REQ,
 		Self::DECISION_LOOKUP_RESP,
 		Self::DECISION_CUT_REQ,
@@ -1000,6 +1012,10 @@ impl MsgType {
 		Self::VOTE_RESP,
 		Self::CLOCK_OBSERVE_REQ,
 		Self::CLOCK_OBSERVE_RESP,
+		Self::UPDATE_FENCE_REQ,
+		Self::UPDATE_FENCE_RESP,
+		Self::FENCED_TABLE_QUERY_REQ,
+		Self::CONDITIONAL_TABLE_WRITE_REQ,
 	];
 }
 
@@ -2340,7 +2356,9 @@ pub const SNAPSHOT_FORMAT_VERSION: u8 = 21;
 ///
 /// Wendelon ADR 0157: 38, whose decision state keeps the greatest commit HLC it admitted
 /// (37 was wendelon ADR 0739 to ADR 0156's).
-pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 38;
+///
+/// Wendelon ADR 0171 adds cluster identity and the conditional write protocol.
+pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 39;
 
 /// Shape of the Control Ring WAL record bodies this build writes, including the
 /// `postcard(Entry<..>)` payload of a log record. ADR 0697 version 6 carries
@@ -2423,7 +2441,9 @@ pub const WAL_FORMAT_VERSION: u8 = 21;
 /// Wendelon ADR 0157: 38. A Reserve raises the commit high-water, which fresh writes are
 /// stamped above. No entry's body moved, but an earlier build orders writes differently, so an
 /// earlier log is refused whole (37 was wendelon ADR 0739 to ADR 0156's).
-pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 38;
+///
+/// Wendelon ADR 0171 adds cluster identity and the conditional write protocol.
+pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 39;
 
 // Static assertions to ensure all our size calculations remain exactly correct
 const _: () = assert!(std::mem::size_of::<HybridTimestamp>() == 16);

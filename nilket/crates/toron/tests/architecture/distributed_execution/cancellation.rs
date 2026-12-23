@@ -525,12 +525,15 @@ pub(crate) fn adr060_client_hook_exposes_attempt_without_retry_duplication() {
 	let core =
 		std::fs::read_to_string(workspace_root_dir().join("crates/wendelon/src/client/core.rs"))
 			.expect("read wendelon client core");
+	let compact_core: String = core.chars().filter(|c| !c.is_whitespace()).collect();
 
 	assert!(facade.contains("table_query_stream_with_runtime_filter_and_attempt_hook"));
 	assert!(core.contains("pub struct TableQueryAttempt"));
 	assert!(core.contains("attempt_request.meta.request_id = TableQueryRequestId::random();"));
 	assert!(core.contains("hook(TableQueryAttempt"));
-	assert!(core.contains("table_query_once(target, &attempt_request, attempt_guard, deadline)"));
+	assert!(compact_core.contains(
+		"self.table_query_once(target,&attempt_request,attempt_guard,deadline,fence_bytes.as_deref(),)"
+	));
 	assert!(!toron_storage_source().contains("TableQueryRequestId::random()"));
 }
 
@@ -633,9 +636,14 @@ pub(crate) fn adr060_attempt_registers_before_table_query_write() {
 	let core =
 		std::fs::read_to_string(workspace_root_dir().join("crates/wendelon/src/client/core.rs"))
 			.expect("read wendelon client core");
-	let hook_pos = core.find("hook(TableQueryAttempt").expect("hook call");
-	let request_pos = core
-		.find("table_query_once(target, &attempt_request, attempt_guard, deadline)")
+	let compact_core: String = core.chars().filter(|c| !c.is_whitespace()).collect();
+	let hook_pos = compact_core
+		.find("hook(TableQueryAttempt")
+		.expect("hook call");
+	let request_pos = compact_core
+		.find(
+			"self.table_query_once(target,&attempt_request,attempt_guard,deadline,fence_bytes.as_deref(),)",
+		)
 		.expect("table query once call");
 	let table_query_once = brace_blocks_after_marker(&core, "async fn table_query_once")
 		.into_iter()

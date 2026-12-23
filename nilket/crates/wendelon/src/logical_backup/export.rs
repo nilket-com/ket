@@ -32,7 +32,7 @@ use std::io::{Error, ErrorKind, Write};
 use std::path::Path;
 use std::time::Duration;
 
-const SETTLE_POLL: Duration = Duration::from_millis(250);
+pub(super) const SETTLE_POLL: Duration = Duration::from_millis(250);
 
 /// The credentials a backup or a restore uses, each for what its role admits:
 /// the operator's client enters and releases holds, reads rosters and
@@ -239,11 +239,7 @@ async fn export_held(
 			}),
 			other => other,
 		})?;
-	let same = |a: &BackupRoster, b: &BackupRoster| {
-		(a.hold, &a.tenants, &a.logical_types, &a.tables, &a.indexes)
-			== (b.hold, &b.tenants, &b.logical_types, &b.tables, &b.indexes)
-	};
-	if !same(&roster, &again) {
+	if !same_roster(&roster, &again) {
 		return Err(ExportError::Refused(BackupRefusal::ContinuityLost {
 			why: "the roster changed under the hold".into(),
 		}));
@@ -271,6 +267,16 @@ async fn export_held(
 	file.extend_from_slice(&sealed);
 	publish(dir, &file)?;
 	Ok(report)
+}
+
+/// Only the applied index may advance between the two reads.
+fn same_roster(a: &BackupRoster, b: &BackupRoster) -> bool {
+	a.cluster == b.cluster
+		&& a.hold == b.hold
+		&& a.tenants == b.tenants
+		&& a.logical_types == b.logical_types
+		&& a.tables == b.tables
+		&& a.indexes == b.indexes
 }
 
 /// The roster under `token`, waiting while it is only unsettled, within the
@@ -623,5 +629,26 @@ mod tests {
 		)
 		.unwrap();
 		assert!(fitting_pieces(&huge).is_err());
+	}
+
+	#[test]
+	fn backup_continuity_permits_a_later_cut_but_no_change_of_cluster() {
+		let first = BackupRoster {
+			cluster: [3; 16],
+			hold: (1, 1),
+			cut: 2,
+			tenants: vec![],
+			logical_types: vec![],
+			tables: vec![],
+			indexes: vec![],
+		};
+		// A pre-D8 wire roster ends just before the appended identity.
+		let encoded = postcard::to_allocvec(&first).unwrap();
+		assert!(postcard::from_bytes::<BackupRoster>(&encoded[..encoded.len() - 16]).is_err());
+		let mut again = first.clone();
+		again.cut += 1;
+		assert!(same_roster(&first, &again));
+		again.cluster[1] ^= 1;
+		assert!(!same_roster(&first, &again));
 	}
 }

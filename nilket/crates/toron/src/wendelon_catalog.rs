@@ -2952,6 +2952,7 @@ mod tests {
 					status: nilket_primitives::schema::WriteStatus::WRITE_REFUSED,
 					reason: wendelon::schema::MutationStopReason::NONE,
 					knowledge: wendelon::schema::MutationCommitKnowledge::KNOWN_NOT_COMMITTED,
+					refusal: None,
 				});
 			}
 			Ok(wendelon_client::TableWriteReceipt {

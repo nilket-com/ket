@@ -2353,6 +2353,36 @@ mod tests {
 		}
 	}
 
+	#[tokio::test]
+	async fn conditional_base_proof_checks_table_hlc_and_tombstones() {
+		let (_dir, index) = open("proof-clock").await;
+		let older = entry(1, 9, 0);
+		let equal = entry(2, 10, 0);
+		let newer = entry(3, 11, 0);
+		let tombstone = BaseEntry {
+			tombstone: true,
+			..entry(4, 11, 0)
+		};
+		let other = BaseEntry {
+			table: TableObjectId::new([4; 16]),
+			..entry(5, 11, 0)
+		};
+		activate(&index, 1, 0, 8, vec![older, equal, newer, tombstone, other]).await;
+		for (version, expected) in [
+			(older, true),
+			(equal, false),
+			(newer, false),
+			(tombstone, false),
+			(other, true),
+		] {
+			let clear = index
+				.proof_base_clear(TENANT, equal.table, vec![version.key_identity], equal.hlc)
+				.await
+				.unwrap();
+			assert_eq!(clear, expected, "key {:?}", version.key_identity);
+		}
+	}
+
 	async fn open(tag: &str) -> (crate::test_support::TestDir, PersistentLocalIndex) {
 		let dir = crate::test_support::TestDir::new(&format!("wendelon-certified-base-{tag}"));
 		let index = PersistentLocalIndex::initialize_new(dir.join("index.redb"), None)
@@ -6182,5 +6212,53 @@ mod tests {
 			"the retry empties the staging"
 		);
 		assert!(!after[3].is_empty(), "the retry records its debt");
+	}
+}
+
+impl PersistentLocalIndex {
+	/// One read transaction for the entire set, including tombstones.
+	pub(crate) async fn proof_base_clear(
+		&self,
+		tenant: TenantId,
+		table: TableObjectId,
+		keys: Vec<[u8; 32]>,
+		hlc: HybridTimestamp,
+	) -> std::io::Result<bool> {
+		if keys.is_empty() {
+			return Ok(true);
+		}
+		self.db
+			.run(move |db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				let active = match tx.open_table(BASE_ACTIVE_TABLE) {
+					Ok(table) => table,
+					Err(redb::TableError::TableDoesNotExist(_)) => {
+						let gid = match tx.open_table(BASE_META_TABLE) {
+							Ok(meta) => read_meta(&meta)?.active_gid,
+							Err(redb::TableError::TableDoesNotExist(_)) => 0,
+							Err(error) => return Err(redb_to_io(error)),
+						};
+						if gid != 0 {
+							return Err(std::io::Error::other("activated proof base absent"));
+						}
+						return Ok(true);
+					}
+					Err(error) => return Err(redb_to_io(error)),
+				};
+				for identity in keys {
+					let key = base_key(tenant, table, &identity);
+					if let Some(v) = active.get(key.as_slice()).map_err(redb_to_io)? {
+						let row = decode_entry(v.value())?;
+						if (row.tenant, row.table, row.key_identity) != (tenant, table, identity) {
+							return Err(std::io::Error::other("base identity mismatch"));
+						}
+						if row.hlc >= hlc {
+							return Ok(false);
+						}
+					}
+				}
+				Ok(true)
+			})
+			.await
 	}
 }
