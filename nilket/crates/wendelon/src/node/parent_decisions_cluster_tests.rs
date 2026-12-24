@@ -7657,6 +7657,8 @@ mod crossgen;
 mod ctas;
 #[path = "parent_decisions_cluster_tests/dc269.rs"]
 mod dc269;
+#[path = "parent_decisions_cluster_tests/dc351.rs"]
+mod dc351;
 #[path = "parent_decisions_cluster_tests/debt_before_append.rs"]
 mod debt_before_append;
 #[path = "parent_decisions_cluster_tests/delete_update_across_generations.rs"]

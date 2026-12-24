@@ -29,6 +29,9 @@ mod paged_install;
 mod paged_reclaim;
 pub(crate) use paged_reclaim::RECLAIM_BURST_PAGES;
 pub(super) use paged_reclaim::RECLAIM_INTENT_VERSIONS;
+#[cfg(test)]
+#[path = "certified_base/dc351_tests.rs"]
+mod dc351_tests;
 mod paged_stage;
 
 /// Proof that staged and aged table mutations are excluded from a concurrent
@@ -881,7 +884,7 @@ pub(super) fn logical_cut_in(tx: &redb::ReadTransaction) -> std::io::Result<Opti
 		Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
 		Err(error) => return Err(redb_to_io(error)),
 	};
-	Ok(match read_cut(&table, read_meta(&table)?.active_gid)? {
+	Ok(match read_cut(&table, installed_gid(&table)?)? {
 		CutState::Current(cut) => Some(cut.t),
 		CutState::Genesis | CutState::Unconfirmed => None,
 	})
@@ -940,12 +943,28 @@ fn settle_cut(
 
 /// ADR 0703: the active generation, read in the caller's write transaction.
 pub(super) fn active_gid_in(tx: &redb::WriteTransaction) -> std::io::Result<u64> {
-	Ok(read_meta(&tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?)?.active_gid)
+	let table = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
+	let gid = installed_gid(&table)?;
+	read_cut(&table, gid)?;
+	Ok(gid)
+}
+
+/// The installed generation is the first stored field. Narrow readers do not
+/// materialize the chunk vectors, including genesis's empty projections.
+fn installed_gid(table: &impl ReadableTable<&'static str, &'static [u8]>) -> std::io::Result<u64> {
+	match table.get(BASE_META_KEY).map_err(redb_to_io)? {
+		None => Ok(0),
+		Some(bytes) => postcard::take_from_bytes::<u64>(bytes.value())
+			.map(|(gid, _)| gid)
+			.map_err(|error| Error::new(ErrorKind::InvalidData, error)),
+	}
 }
 
 /// The base metadata. DC-269: every read also checks the installed cut against
 /// it, so an inconsistent store fails closed wherever its base is consulted.
 fn read_meta(table: &impl ReadableTable<&'static str, &'static [u8]>) -> std::io::Result<BaseMeta> {
+	#[cfg(test)]
+	dc351_tests::full_meta_read();
 	let meta: BaseMeta = match table.get(BASE_META_KEY).map_err(redb_to_io)? {
 		None => BaseMeta {
 			active_gid: 0,
@@ -1513,6 +1532,23 @@ impl PersistentLocalIndex {
 					tx.commit().map_err(redb_to_io)?;
 				}
 				Ok(confirmation)
+			})
+			.await
+	}
+
+	/// DC-351: observe the cold metadata premise without a full metadata read.
+	#[cfg(test)]
+	pub(crate) async fn dc351_metadata_presence_for_test(&self) -> std::io::Result<(bool, bool)> {
+		self.db
+			.run(|db| {
+				let tx = db.begin_read().map_err(redb_to_io)?;
+				let table = match tx.open_table(BASE_META_TABLE) {
+					Ok(table) => table,
+					Err(redb::TableError::TableDoesNotExist(_)) => return Ok((false, false)),
+					Err(error) => return Err(redb_to_io(error)),
+				};
+				let present = table.get(BASE_META_KEY).map_err(redb_to_io)?.is_some();
+				Ok((true, present))
 			})
 			.await
 	}

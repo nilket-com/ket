@@ -8284,6 +8284,136 @@ mod tests {
 		assert_tier_authority_outage_recovers(false, false).await;
 	}
 
+	// DC-353: a skipped busy source is a completed pass, not completed tiering.
+	// Keep the complete pass history; elapsed time or an Ok sweep is never success.
+	async fn sweep_test_slab_until_tiered(
+		sweeper: &SlabSweeper,
+		slab: &SlabManager,
+		slab_id: SlabId,
+		budget: Duration,
+	) -> Result<Vec<crate::storage::sweeper::SweepReport>, Vec<crate::storage::sweeper::SweepReport>>
+	{
+		let mut reports = Vec::new();
+		let finished = tokio::time::timeout(budget, async {
+			loop {
+				reports.push(
+					sweeper
+						.sweep_once()
+						.await
+						.expect("DC353 sweep returned an IO error"),
+				);
+				if slab.is_tiered(slab_id).await {
+					return;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await;
+		if finished.is_ok() {
+			Ok(reports)
+		} else {
+			Err(reports)
+		}
+	}
+
+	#[tokio::test]
+	async fn a_permanently_busy_slab_cannot_satisfy_the_kek_tiering_wait() {
+		let dir = tempdir("dc353-tiering-deadline");
+		let l2_dir = tempdir("dc353-tiering-deadline-l2");
+		let mut cfg = NodeBootstrapConfig::dev(353, dir.to_path_buf(), "127.0.0.1:0".into());
+		cfg.slab_max_bytes = 1;
+		cfg.l2 = Some(ObjectStoreConfig::LocalFs {
+			root: l2_dir.to_path_buf(),
+		});
+		park_background_tiering(&mut cfg);
+		let object_store = cfg.l2.as_ref().unwrap().build().unwrap();
+		let node = WendelonNode::bootstrap_single_node(cfg).await.unwrap();
+		wait_for_local_leader(&node).await;
+		wait_for_default_tenant_kek(&node).await;
+		let old = node
+			.slab
+			.append(
+				TenantId::ZERO,
+				Identity::blake3(b"dc353-busy"),
+				HybridTimestamp {
+					physical_ms: 1,
+					logical: 0,
+					node_id: node.local_node.id,
+				},
+				b"held",
+			)
+			.await
+			.unwrap();
+		node.slab
+			.append(
+				TenantId::ZERO,
+				Identity::blake3(b"dc353-seal"),
+				HybridTimestamp {
+					physical_ms: 2,
+					logical: 0,
+					node_id: node.local_node.id,
+				},
+				b"seal",
+			)
+			.await
+			.unwrap();
+		let sweeper = SlabSweeper::new(
+			node.slab.clone(),
+			object_store,
+			Arc::new(RaftCommitter::new(node.raft.clone())),
+			node.state_machine.clone(),
+			SweeperConfig {
+				scan_interval: Duration::from_millis(10),
+				op_driver_interval: Duration::from_millis(500),
+				min_slab_bytes: 0,
+				max_upload_bytes_per_sec: None,
+				key_prefix: "sealed/".into(),
+				max_plaintext_rewrites_per_pass: 1,
+				max_dek_rewraps_per_pass: 1,
+			},
+		);
+		let claim = node
+			.slab
+			.acquire_slab_rewrite_exclusive_claim(old.slab_id)
+			.await;
+		let busy = tokio::time::timeout(Duration::from_secs(10), sweeper.sweep_once())
+			.await
+			.expect("DC353 busy-source premise sweep timed out")
+			.unwrap();
+		assert!(
+			busy.tiered == 0 && busy.skipped_source_busy >= 1,
+			"{busy:#?}"
+		);
+		let rejected = sweep_test_slab_until_tiered(
+			&sweeper,
+			&node.slab,
+			old.slab_id,
+			Duration::from_millis(100),
+		)
+		.await
+		.expect_err("DC353_WAIT_ACCEPTED_A_PERMANENTLY_BUSY_SLAB");
+		assert!(
+			rejected
+				.iter()
+				.all(|r| r.tiered == 0 && r.skipped_source_busy >= 1),
+			"{rejected:#?}"
+		);
+		assert!(!node.slab.is_tiered(old.slab_id).await);
+		drop(claim);
+		let recovered = sweep_test_slab_until_tiered(
+			&sweeper,
+			&node.slab,
+			old.slab_id,
+			Duration::from_secs(10),
+		)
+		.await
+		.unwrap_or_else(|reports| {
+			panic!("DC353_TIERING_DEADLINE after releasing claim: {reports:#?}")
+		});
+		assert!(recovered.iter().any(|r| r.tiered >= 1), "{recovered:#?}");
+		assert!(node.slab.is_tiered(old.slab_id).await);
+	}
+
 	#[tokio::test]
 	async fn tenant_kek_rotation_is_raft_committed_and_old_l2_slabs_remain_readable() {
 		let dir = tempdir("tenant-kek-rotation");
@@ -8345,8 +8475,18 @@ mod tests {
 				max_dek_rewraps_per_pass: 1,
 			},
 		);
-		let first_report = sweeper.sweep_once().await.unwrap();
-		assert!(first_report.tiered >= 1);
+		let first_reports = sweep_test_slab_until_tiered(
+			&sweeper,
+			&node.slab,
+			old_loc.slab_id,
+			Duration::from_secs(10),
+		)
+		.await
+		.unwrap_or_else(|reports| panic!("DC353_TIERING_DEADLINE before rotation: {reports:#?}"));
+		assert!(
+			first_reports.iter().any(|r| r.tiered >= 1),
+			"{first_reports:#?}"
+		);
 		assert!(node.slab.is_tiered(old_loc.slab_id).await);
 
 		let old_pointer = node.slab.tier_pointer(old_loc.slab_id).await.unwrap();
@@ -8392,10 +8532,34 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let second_report = sweeper.sweep_once().await.unwrap();
-		assert!(second_report.tiered >= 1);
-		assert_eq!(second_report.rewrapped_tiered_deks, 1);
-		assert_eq!(second_report.dek_rewrap_failures, 0);
+		let second_reports = sweep_test_slab_until_tiered(
+			&sweeper,
+			&node.slab,
+			filler_loc.slab_id,
+			Duration::from_secs(10),
+		)
+		.await
+		.unwrap_or_else(|reports| panic!("DC353_TIERING_DEADLINE after rotation: {reports:#?}"));
+		assert!(
+			second_reports.iter().any(|r| r.tiered >= 1),
+			"{second_reports:#?}"
+		);
+		assert_eq!(
+			second_reports
+				.iter()
+				.map(|r| r.rewrapped_tiered_deks)
+				.sum::<usize>(),
+			1,
+			"{second_reports:#?}"
+		);
+		assert_eq!(
+			second_reports
+				.iter()
+				.map(|r| r.dek_rewrap_failures)
+				.sum::<usize>(),
+			0,
+			"{second_reports:#?}"
+		);
 		assert!(node.slab.is_tiered(filler_loc.slab_id).await);
 
 		let rewritten_old_pointer = node.slab.tier_pointer(old_loc.slab_id).await.unwrap();
