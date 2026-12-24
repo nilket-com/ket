@@ -4,6 +4,12 @@ use super::*;
 use openraft::{ServerState, Vote};
 use tokio::time::Instant;
 
+tokio::task_local! {
+	// A control may observe real setter calls made by this fixture helper. The
+	// observer neither changes the Raft configuration nor drives an election.
+	pub(super) static ELECTION_CHANGES: std::sync::Arc<std::sync::Mutex<Vec<(u32, bool)>>>;
+}
+
 pub(super) struct ElectionGuard<'a>(Box<dyn Fn(bool) + Send + Sync + 'a>);
 
 impl Drop for ElectionGuard<'_> {
@@ -37,6 +43,9 @@ pub(super) async fn guard_members(
 		move |enabled| {
 			for node in members() {
 				node.raft.runtime_config().elect(enabled);
+				let _ = ELECTION_CHANGES.try_with(|changes| {
+					changes.lock().unwrap().push((node.local_node.id, enabled));
+				});
 			}
 		},
 		async {

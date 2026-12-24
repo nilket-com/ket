@@ -2593,6 +2593,10 @@ mod controls {
 	async fn a_directed_sample_retries_one_quorum_miss_from_the_steps_leader() {
 		use crate::consensus::monitor::PhysicalClock;
 		let (time, cluster, leader, at_selection, follower) = retry_cluster().await;
+		let elections = super::super::setup_leadership::guard_members(&cluster, Some(leader))
+			.await
+			.unwrap();
+		assert_eq!(leading(&cluster, leader), Some(at_selection));
 		let soon = || Instant::now() + Duration::from_secs(2);
 		let run = |missed: &'static [u32], late: Option<Instant>| {
 			let cluster = &cluster;
@@ -2710,6 +2714,7 @@ mod controls {
 			"{ready_late:?}"
 		);
 		assert_eq!(leading(&cluster, leader), Some(at_selection));
+		drop(elections);
 		shut_down(cluster).await;
 	}
 

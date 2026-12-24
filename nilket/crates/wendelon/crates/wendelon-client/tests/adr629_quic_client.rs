@@ -13,9 +13,84 @@ use wendelon_client::{BootstrapPeer, Client, ClientConfig, ReadOptions, TlsPaths
 fn fresh_dir(tag: &str) -> test_dir::TestDir {
 	test_dir::TestDir::new(&format!("adr629-p1-{tag}"))
 }
-fn reserve_socket_addr() -> String {
-	let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-	socket.local_addr().unwrap().to_string()
+struct ReservedSocketAddr {
+	address: String,
+	_udp: std::net::UdpSocket,
+	_tcp: std::net::TcpListener,
+}
+
+fn reserve_socket_addr() -> ReservedSocketAddr {
+	// The node binds QUIC and TCP at the same advertised port. Keep ownership of
+	// both until that node's single bootstrap. Stay below the automatic port
+	// pool so a concurrent :0 bind cannot take it during the handoff gap.
+	use std::hash::BuildHasher;
+	let low = ephemeral_port_low();
+	let end = low.min(32_001);
+	assert!(end > 20_000, "no fixture ports below the ephemeral range");
+	let width = u32::from(end - 20_000);
+	let start = std::collections::hash_map::RandomState::new().hash_one(std::process::id())
+		% u64::from(width);
+	for offset in 0..width {
+		let port = 20_000 + ((start as u32 + offset) % width) as u16;
+		let udp = match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+			Ok(udp) => udp,
+			Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+			Err(e) => panic!("reserve QUIC: {e}"),
+		};
+		let address = udp.local_addr().unwrap();
+		match std::net::TcpListener::bind(address) {
+			Ok(tcp) => {
+				return ReservedSocketAddr {
+					address: address.to_string(),
+					_udp: udp,
+					_tcp: tcp,
+				};
+			}
+			Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+			Err(e) => panic!("reserve TCP beside QUIC: {e}"),
+		}
+	}
+	panic!("could not reserve a shared QUIC/TCP port below the ephemeral range");
+}
+
+fn ephemeral_port_low() -> u16 {
+	std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+		.unwrap()
+		.split_whitespace()
+		.next()
+		.unwrap()
+		.parse()
+		.unwrap()
+}
+
+#[test]
+fn node_addresses_hold_both_protocols_until_their_own_bootstrap() {
+	let first = reserve_socket_addr();
+	let second = reserve_socket_addr();
+	assert_ne!(first.address, second.address);
+	for reservation in [&first, &second] {
+		let port = reservation
+			.address
+			.parse::<std::net::SocketAddr>()
+			.unwrap()
+			.port();
+		assert!(port < ephemeral_port_low(), "DC355_NON_EPHEMERAL_PORT");
+		assert!(
+			matches!(std::net::TcpListener::bind(&reservation.address),
+				Err(e) if e.kind() == std::io::ErrorKind::AddrInUse),
+			"DC355_TCP_RESERVATION: a competing TCP listener acquired the node port"
+		);
+		assert!(
+			matches!(std::net::UdpSocket::bind(&reservation.address),
+				Err(e) if e.kind() == std::io::ErrorKind::AddrInUse),
+			"DC355_UDP_RESERVATION: a competing QUIC socket acquired the node port"
+		);
+	}
+	let address = first.address.clone();
+	drop(first);
+	let _udp = std::net::UdpSocket::bind(&address).unwrap();
+	let _tcp = std::net::TcpListener::bind(&address).unwrap();
+	assert!(std::net::TcpListener::bind(&second.address).is_err());
 }
 fn bootstrap_cfg(
 	tag: &str,
@@ -67,8 +142,10 @@ fn bootstrap_cfg(
 async fn adr629_p1_production_client_authenticates_a_discovered_data_route() {
 	let root = fresh_dir("production-client");
 	let pki = tls_pki::write_test_pki(&root.join("pki"));
-	let a = reserve_socket_addr();
-	let b = reserve_socket_addr();
+	let reserved_a = reserve_socket_addr();
+	let reserved_b = reserve_socket_addr();
+	let a = reserved_a.address.clone();
+	let b = reserved_b.address.clone();
 	let (_scratch_1, cfg_1) = bootstrap_cfg(
 		"node1",
 		1,
@@ -81,6 +158,7 @@ async fn adr629_p1_production_client_authenticates_a_discovered_data_route() {
 		&pki.ca_cert,
 		&pki.ops_ca_cert,
 	);
+	drop(reserved_a);
 	let node1 = WendelonNode::bootstrap(cfg_1).await.unwrap();
 	let (_scratch_2, cfg_2) = bootstrap_cfg(
 		"node2",
@@ -105,6 +183,7 @@ async fn adr629_p1_production_client_authenticates_a_discovered_data_route() {
 		&cfg_2.data_dir,
 	)
 	.unwrap();
+	drop(reserved_b);
 	let node2 = WendelonNode::bootstrap(cfg_2).await.unwrap();
 	let mut config = ClientConfig::new(
 		"0.0.0.0:0".parse().unwrap(),

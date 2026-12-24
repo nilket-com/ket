@@ -183,23 +183,76 @@ fn write_private(path: &Path, contents: &[u8]) {
 		.unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
 }
 
-/// One UDP and one TCP socket on the same loopback port, as a node's QUIC and TCP-TLS listeners
-/// share its advertised port. Released before the daemon starts; a port taken in between fails
-/// the test, it is not retried.
-fn reserve_shared_port() -> u16 {
-	let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve a UDP port");
-	let port = udp.local_addr().unwrap().port();
-	std::net::TcpListener::bind(("127.0.0.1", port))
-		.unwrap_or_else(|error| panic!("TCP port {port} is taken beside its UDP port: {error}"));
-	port
+/// Choose explicit listener ports below Linux's automatic allocation pool. A
+/// foreign explicit bind in the daemon handoff gap still fails startup once.
+fn process_ephemeral_port_low() -> u16 {
+	std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+		.unwrap()
+		.split_whitespace()
+		.next()
+		.unwrap()
+		.parse()
+		.unwrap()
 }
 
+fn reserve_listener_port(shared: bool) -> u16 {
+	use std::hash::BuildHasher;
+	static ISSUED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+		std::sync::Mutex::new(std::collections::BTreeSet::new());
+	let mut issued = ISSUED.lock().unwrap();
+	let end = process_ephemeral_port_low().min(32_001);
+	assert!(end > 20_000, "no fixture ports below the ephemeral range");
+	let width = u32::from(end - 20_000);
+	let start = std::collections::hash_map::RandomState::new().hash_one(std::process::id())
+		% u64::from(width);
+	for offset in 0..width {
+		let port = 20_000 + ((start as u32 + offset) % width) as u16;
+		if issued.contains(&port) {
+			continue;
+		}
+		let _udp = if shared {
+			match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+				Ok(udp) => Some(udp),
+				Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+				Err(e) => panic!("reserve QUIC listener: {e}"),
+			}
+		} else {
+			None
+		};
+		let _tcp = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+			Ok(tcp) => tcp,
+			Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+			Err(e) => panic!("reserve TCP listener: {e}"),
+		};
+		assert!(issued.insert(port));
+		return port;
+	}
+	panic!("no unused listener port below the ephemeral range");
+}
+
+fn reserve_shared_port() -> u16 {
+	reserve_listener_port(true)
+}
 fn reserve_tcp_port() -> u16 {
-	std::net::TcpListener::bind("127.0.0.1:0")
-		.expect("reserve a TCP port")
-		.local_addr()
-		.unwrap()
-		.port()
+	reserve_listener_port(false)
+}
+
+#[test]
+fn process_listener_ports_are_distinct_and_below_the_ephemeral_pool() {
+	let ports = [
+		reserve_shared_port(),
+		reserve_tcp_port(),
+		reserve_tcp_port(),
+		reserve_tcp_port(),
+	];
+	let unique: std::collections::BTreeSet<_> = ports.into_iter().collect();
+	assert_eq!(unique.len(), ports.len(), "DC355_PROCESS_PORT_REUSE");
+	for port in ports {
+		assert!(
+			port < process_ephemeral_port_low(),
+			"DC355_PROCESS_NON_EPHEMERAL_PORT: {port}"
+		);
+	}
 }
 
 #[derive(Clone)]

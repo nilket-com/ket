@@ -55,20 +55,85 @@ async fn poll_source(raft: &WendelonRaft, last_nudge: &mut Option<openraft::Vote
 
 /// Elect the surviving follower and verify both live voters see it as leader.
 pub(super) async fn elect_source(cluster: &Cluster, slot: u32) {
+	elect_source_with(cluster, slot, || std::future::ready(())).await;
+}
+
+// A point observation before fencing peers. Equality includes the full applied
+// LogId, and both logs must end there. A later append can still race this check;
+// a failed bounded round releases the peers so they can lead and replicate it.
+fn source_caught_up(cluster: &Cluster, slot: u32) -> bool {
+	let views: Vec<_> = cluster
+		.nodes
+		.iter()
+		.map(|n| n.raft.metrics().borrow().clone())
+		.collect();
+	let Some(leader) = views
+		.iter()
+		.find(|m| m.state == openraft::ServerState::Leader)
+	else {
+		return false;
+	};
+	let source = cluster.node(slot).raft.metrics().borrow().clone();
+	let Some(at) = leader.last_applied else {
+		return false;
+	};
+	views
+		.iter()
+		.all(|m| m.current_leader == Some(leader.id) && m.vote == leader.vote)
+		&& source.last_applied == Some(at)
+		&& source.last_log_index == Some(at.index)
+		&& leader.last_log_index == Some(at.index)
+}
+
+// The callback is a fixture-only control seam after catch-up and peer fencing,
+// immediately before ordering an election. Normal selection supplies ready(()).
+async fn elect_source_with<F, Fut>(cluster: &Cluster, slot: u32, mut before_order: F)
+where
+	F: FnMut() -> Fut,
+	Fut: std::future::Future<Output = ()>,
+{
 	let raft = &cluster.node(slot).raft;
 	let elected = raft.metrics().borrow().id;
-	tokio::time::timeout(BOUND, async {
-		let mut last_nudge = None;
+	let agreed = || {
+		cluster
+			.nodes
+			.iter()
+			.all(|n| n.raft.metrics().borrow().current_leader == Some(elected))
+	};
+	let deadline = Instant::now() + BOUND;
+	timeout_at(deadline, async {
 		loop {
-			if cluster
-				.nodes
-				.iter()
-				.all(|node| node.raft.metrics().borrow().current_leader == Some(elected))
-			{
-				break;
+			if agreed() {
+				return;
 			}
-			poll_source(raft, &mut last_nudge).await;
-			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+			while !agreed() && !source_caught_up(cluster, slot) {
+				tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+			}
+			let elections = super::setup_leadership::guard_members(cluster, Some(slot))
+				.await
+				.unwrap();
+			if agreed() {
+				return;
+			}
+			before_order().await;
+			// Order once. Leave the source's own election timer enabled to retry
+			// after the greater-log penalty; polling must not keep resetting it.
+			poll_source(raft, &mut None).await;
+			let round_end = deadline.min(Instant::now() + std::time::Duration::from_secs(2));
+			let won = timeout_at(round_end, async {
+				while !agreed() {
+					tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+				}
+			})
+			.await
+			.is_ok();
+			drop(elections);
+			if won {
+				return;
+			}
+			// Restore ordinary campaigns between rounds. An old leader may have
+			// appended after the catch-up observation and must be able to lead
+			// again before this source has enough log to win.
 		}
 	})
 	.await
