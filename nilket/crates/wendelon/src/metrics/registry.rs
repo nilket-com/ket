@@ -210,7 +210,7 @@ impl Gauge {
 	pub fn sub(&self, value: u64) {
 		let _ = self
 			.0
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
 				Some(current.saturating_sub(value))
 			});
 	}

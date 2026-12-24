@@ -8222,7 +8222,7 @@ mod tests {
 		async fn scan(&self, request: ScanRequest) -> Result<ScanStream, StorageError> {
 			if self
 				.remaining_failures
-				.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+				.try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
 					if remaining > 0 {
 						Some(remaining - 1)
 					} else {

@@ -6317,12 +6317,11 @@ fn test_adr070_all_null_page_skip_sparse_projection_guards() {
 			));
 		}
 	}
-	for forbidden in ["fixed_width_value_bytes(field.data_type()).is_none() ||"] {
-		if sparse_projection.contains(forbidden) {
-			violations.push(format!(
-				"src/storage/encoding/sparse_projection_fetch.rs: forbidden ADR 070 V1 widening token {forbidden}"
-			));
-		}
+	let forbidden = "fixed_width_value_bytes(field.data_type()).is_none() ||";
+	if sparse_projection.contains(forbidden) {
+		violations.push(format!(
+			"src/storage/encoding/sparse_projection_fetch.rs: forbidden ADR 070 V1 widening token {forbidden}"
+		));
 	}
 	for required in [
 		"pub(crate) enum PageMaterializeValueSource",

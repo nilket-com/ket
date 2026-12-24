@@ -1958,7 +1958,7 @@ impl TransportConnection for LostReplyConnection {
 		let stream = self.inner.open_bi().await?;
 		let silenced = self
 			.silent
-			.fetch_update(
+			.try_update(
 				std::sync::atomic::Ordering::SeqCst,
 				std::sync::atomic::Ordering::SeqCst,
 				|left| left.checked_sub(1),

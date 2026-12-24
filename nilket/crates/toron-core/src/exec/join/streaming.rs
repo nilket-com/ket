@@ -19109,7 +19109,6 @@ impl Executor {
 	}
 
 	#[allow(clippy::too_many_arguments)]
-	#[allow(clippy::too_many_arguments)]
 
 	async fn try_streaming_reoriented_inner_chain_scan_probe_base_grouped(
 		&self,
@@ -35536,11 +35535,8 @@ mod tests {
 		// Slot last holds one high key; the other five wrapped past the five low-home entries
 		// in slots 0..4 and sit in slots 5..9.
 		assert_ne!(summary.buckets[last], EMPTY_NEQ_EXISTENCE_SUMMARY_BUCKET);
-		for slot in 0..10 {
-			assert_ne!(
-				summary.buckets[slot], EMPTY_NEQ_EXISTENCE_SUMMARY_BUCKET,
-				"slot {slot}"
-			);
+		for (slot, bucket) in summary.buckets[..10].iter().enumerate() {
+			assert_ne!(*bucket, EMPTY_NEQ_EXISTENCE_SUMMARY_BUCKET, "slot {slot}");
 		}
 		assert_eq!(summary.buckets[10], EMPTY_NEQ_EXISTENCE_SUMMARY_BUCKET);
 		for key in low.iter().chain(low1.iter()).chain(high.iter()) {

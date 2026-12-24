@@ -308,7 +308,7 @@ fn write_meta(epoch: u64, key: &[u8], value: &[u8], sequence_no: u64) -> WriteRe
 
 fn take_retry(counter: &AtomicUsize) -> bool {
 	counter
-		.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+		.try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
 			if remaining > 0 {
 				Some(remaining - 1)
 			} else {

@@ -526,7 +526,7 @@ impl<'a> AttemptTrace<'a> {
 	/// DC-290: a Lookup was answered.
 	pub(crate) fn looked_up(&self) {
 		if self.trace.is_some() {
-			let _ = self.lookups.fetch_update(
+			let _ = self.lookups.try_update(
 				std::sync::atomic::Ordering::Relaxed,
 				std::sync::atomic::Ordering::Relaxed,
 				|n| Some(n.saturating_add(1)),

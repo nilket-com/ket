@@ -403,7 +403,7 @@ impl SlabManager {
 	pub(super) fn take_append_refusal_for_test(&self) -> bool {
 		self.continuity_test_holds
 			.append_refusal_after
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
 				(left > 1).then(|| left - 1)
 			})
 			.is_err_and(|left| left == 1)

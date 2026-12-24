@@ -95,7 +95,7 @@ impl Drop for HeldReference {
 impl ReferenceProgress {
 	pub(crate) fn reserve_invocation(&self) -> u64 {
 		self.ids
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
 			.expect("reference invocation exhausted")
 			+ 1
 	}

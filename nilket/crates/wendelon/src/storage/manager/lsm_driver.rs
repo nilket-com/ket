@@ -5232,7 +5232,7 @@ impl FrameAllowance {
 	fn try_reserve(&self, bytes: u64) -> bool {
 		use std::sync::atomic::Ordering::{AcqRel, Acquire};
 		let limit = self.limit.load(Acquire);
-		let reserved = self.used.fetch_update(AcqRel, Acquire, |used| {
+		let reserved = self.used.try_update(AcqRel, Acquire, |used| {
 			used.checked_add(bytes).filter(|total| *total <= limit)
 		});
 		match reserved {

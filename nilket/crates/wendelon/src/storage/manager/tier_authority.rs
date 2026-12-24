@@ -206,7 +206,7 @@ impl Drop for BootstrapStaging<'_> {
 		if self
 			.authority
 			.epoch
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
 				epoch.checked_add(1)
 			})
 			.is_err()
@@ -873,7 +873,7 @@ impl TierAuthority {
 		}
 		if self
 			.epoch
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
 				epoch.checked_add(1)
 			})
 			.is_err()
@@ -970,7 +970,7 @@ impl TierAuthority {
 		self.supersede_snapshot_reconciliation();
 		let _ = self
 			.epoch
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
 				epoch.checked_add(1)
 			});
 		self.set_status(AuthorityStatus::Closed);
@@ -2585,7 +2585,7 @@ impl SlabManager {
 		}
 		let epoch = self
 			.snapshot_epoch
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
 			.map_err(|_| Error::other("snapshot epoch exhausted"))?
 			+ 1;
 		self.tier_authority.snapshot_fences.insert(epoch);
@@ -2605,7 +2605,7 @@ impl SlabManager {
 		if self
 			.tier_authority
 			.epoch
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
 			.is_err()
 		{
 			return Err(Error::other("tier authority epoch exhausted"));

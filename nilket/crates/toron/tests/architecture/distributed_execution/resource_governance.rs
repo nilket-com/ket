@@ -908,7 +908,7 @@ pub(crate) fn adr056_no_lock_free_or_separate_rate_limiter_component() {
 		std::fs::read_to_string(toron_src("src/distributed/budget.rs")).expect("read budget");
 	assert!(budget.contains("rate_buckets: HashMap<RateBucketKey, TokenBucket>"));
 	assert!(budget.contains("last_refill_millis: u64"));
-	assert!(!budget.contains("fetch_update"));
+	assert!(!budget.contains("fetch_update") && !budget.contains("try_update"));
 }
 
 #[test]

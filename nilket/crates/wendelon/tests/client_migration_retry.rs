@@ -149,7 +149,7 @@ async fn refresh_leases(node: &wendelon::node::WendelonNode) {
 
 fn take_retry(counter: &AtomicUsize) -> bool {
 	counter
-		.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+		.try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
 			if remaining > 0 {
 				Some(remaining - 1)
 			} else {

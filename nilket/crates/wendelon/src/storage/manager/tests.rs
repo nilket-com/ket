@@ -54399,7 +54399,7 @@ impl TierCommitter for WatchesRemoval {
 		}
 		if self
 			.lost_cancels
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
 				left.checked_sub(1)
 			})
 			.is_ok()
@@ -77363,7 +77363,7 @@ impl AsyncFileOps for InstallerGateFileOps {
 		let fail = self
 			.gate
 			.fsync_dir_failures
-			.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+			.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
 				left.checked_sub(1)
 			})
 			.is_ok();

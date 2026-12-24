@@ -1918,7 +1918,7 @@ mod tests {
 				settles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 				operation.complete();
 				let fail = failures
-					.fetch_update(
+					.try_update(
 						std::sync::atomic::Ordering::SeqCst,
 						std::sync::atomic::Ordering::SeqCst,
 						|left| left.checked_sub(1),
@@ -1950,7 +1950,7 @@ mod tests {
 			}
 			let fail = self
 				.failures
-				.fetch_update(
+				.try_update(
 					std::sync::atomic::Ordering::SeqCst,
 					std::sync::atomic::Ordering::SeqCst,
 					|left| left.checked_sub(1),

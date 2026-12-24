@@ -376,7 +376,7 @@ impl ReadAuthority {
 		#[cfg(test)]
 		if self
 			.checks_left
-			.fetch_update(std::sync::atomic::Ordering::AcqRel, Acquire, |left| {
+			.try_update(std::sync::atomic::Ordering::AcqRel, Acquire, |left| {
 				left.checked_sub(1)
 			})
 			.is_err()
@@ -1381,7 +1381,7 @@ impl WendelonDataServer {
 				if self
 					.decisions
 					.leaderless_table_cuts_left
-					.fetch_update(
+					.try_update(
 						std::sync::atomic::Ordering::Relaxed,
 						std::sync::atomic::Ordering::Relaxed,
 						|left| match left {

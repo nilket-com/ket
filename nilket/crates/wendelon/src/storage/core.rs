@@ -1113,7 +1113,7 @@ impl LocalSlabStore {
 		reservation: &mut AppendReservation,
 	) -> std::io::Result<()> {
 		self.manager_appends_in_flight
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
 				count.checked_add(1)
 			})
 			.map_err(|_| Error::other("too many in-flight slab appends"))?;
@@ -1126,7 +1126,7 @@ impl LocalSlabStore {
 	/// Retain a recovered unresolved tentative until its owner resolves it.
 	pub(crate) fn track_recovered_counter(&self) -> std::io::Result<Arc<AppendInFlight>> {
 		self.manager_appends_in_flight
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
 				count.checked_add(1)
 			})
 			.map_err(|_| Error::other("too many recovered counter tentatives"))?;

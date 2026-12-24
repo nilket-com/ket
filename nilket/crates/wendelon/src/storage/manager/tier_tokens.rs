@@ -127,7 +127,7 @@ impl TierTokenRegistry {
 		// Attempt ids never wrap: an exhausted counter admits nothing.
 		let attempt = self
 			.next_attempt
-			.fetch_update(
+			.try_update(
 				std::sync::atomic::Ordering::AcqRel,
 				std::sync::atomic::Ordering::Acquire,
 				|attempt| attempt.checked_add(1),
