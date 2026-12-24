@@ -58,7 +58,7 @@ impl Sink {
 	}
 	fn admit(&self) -> Option<Reply> {
 		self.outstanding
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
 				(n < MAX_OUTSTANDING).then_some(n + 1)
 			})
 			.ok()?;

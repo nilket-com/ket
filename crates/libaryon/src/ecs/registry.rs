@@ -616,11 +616,10 @@ impl UastRegistry {
 			}
 		}
 		if removed_pending > 0 {
-			let _ = self.pending_scan_blocks.fetch_update(
-				Ordering::AcqRel,
-				Ordering::Acquire,
-				|current| Some(current.saturating_sub(removed_pending)),
-			);
+			self.pending_scan_blocks
+				.update(Ordering::AcqRel, Ordering::Acquire, |current| {
+					current.saturating_sub(removed_pending)
+				});
 		}
 		self.whole_leaf_read_outcomes
 			.lock()
@@ -691,10 +690,9 @@ impl UastRegistry {
 		if count == 0 {
 			return;
 		}
-		let _ = self
-			.retired_nodes
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-				Some(current.saturating_add(count))
+		self.retired_nodes
+			.update(Ordering::AcqRel, Ordering::Acquire, |current| {
+				current.saturating_add(count)
 			});
 		self.bump_inspector_revision();
 	}
@@ -704,7 +702,7 @@ impl UastRegistry {
 			return;
 		}
 		counter
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
 				current.checked_add(delta)
 			})
 			.expect(message);
@@ -1226,7 +1224,7 @@ impl UastRegistry {
 	}
 
 	fn bump_content_generation_index(&self, idx: usize, node: NodeId) -> u64 {
-		let generation = match self.content_generation[idx].fetch_update(
+		let generation = match self.content_generation[idx].try_update(
 			Ordering::AcqRel,
 			Ordering::Acquire,
 			|current| current.checked_add(1),
