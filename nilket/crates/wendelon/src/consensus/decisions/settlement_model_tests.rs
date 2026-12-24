@@ -986,7 +986,7 @@ impl History<'_> {
 				));
 			}
 		}
-		decided.validate()
+		decided.validate().map_err(|e| e.to_string())
 	}
 
 	/// The identical log from the same initial state: the same response and encoded state at
@@ -1010,7 +1010,7 @@ impl History<'_> {
 		let mut decoded: DecisionState = postcard::from_bytes(&unit::encoded(&self.state))
 			.map_err(|error| format!("decode: {error}"))?;
 		decoded.restore_table_operations()?;
-		decoded.validate()?;
+		decoded.validate().map_err(|e| e.to_string())?;
 		if *decoded.settleable() != self.model.settleable() {
 			return Err(format!(
 				"decode rebuild: expected settleable {:?}, actual {:?}",

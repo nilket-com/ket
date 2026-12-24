@@ -339,6 +339,10 @@ async fn conditional_retries_keep_the_rows_and_fence_and_distinguish_reserve_fro
 	for (stalled, tag, expected) in [
 		(false, 9, Some(ReserveCutExpired)),
 		(false, 10, Some(ReserveTableChanged)),
+		(false, 11, Some(BelowRequestedReplication)),
+		(false, 12, Some(PlacementBound)),
+		(true, 11, None),
+		(true, 12, None),
 		(true, 9, None),
 		(true, 10, None),
 		(true, 8, Some(Recorded(RefusalCause::RowChanged))),
@@ -422,5 +426,134 @@ async fn conditional_retries_keep_the_rows_and_fence_and_distinguish_reserve_fro
 		assert_eq!(rows.len(), 1 + usize::from(stalled));
 		assert!(!rows[0].is_empty());
 		assert!(rows.iter().all(|r| r == &rows[0]));
+	}
+}
+
+/// ADR 0173. A pre-record refusal only answers the attempt that got it.
+/// The same operation id may have reached storage before a stalled reply.
+#[tokio::test]
+async fn placement_refusals_do_not_erase_an_unresolved_write_delete_or_chunk() {
+	use MutationCommitKnowledge as K;
+	use std::sync::atomic::{AtomicBool, Ordering};
+	use wendelon_client::{CtasChunkCredential, WriteRefusal};
+	for (tag, cause) in [
+		(11, WriteRefusal::BelowRequestedReplication),
+		(12, WriteRefusal::PlacementBound),
+	] {
+		for request in [
+			MsgType::TABLE_WRITE_REQ,
+			MsgType::TABLE_DELETE_REQ,
+			MsgType::TABLE_CTAS_CHUNK_WRITE_REQ,
+		] {
+			for stalled in [false, true] {
+				let first = AtomicBool::new(stalled);
+				let delete = request == MsgType::TABLE_DELETE_REQ;
+				let wire = MutationWire::answering(Arc::new(move |kind, meta| {
+					assert_eq!(kind, request.0);
+					let sent = request_identity(
+						if delete {
+							kind
+						} else {
+							MsgType::TABLE_WRITE_REQ.0
+						},
+						meta,
+					);
+					let write = if first.swap(false, Ordering::Relaxed) {
+						write_answer(sent, WriteStatus::WRITE_STALLED, K::INDETERMINATE)
+					} else {
+						let mut write =
+							write_answer(sent, WriteStatus::WRITE_REFUSED, K::KNOWN_NOT_COMMITTED);
+						write._pad1[2..4].copy_from_slice(&[1, tag]);
+						write
+					};
+					Some(if delete {
+						let mut response: TableDeleteRowsResponseMeta =
+							bytemuck::Zeroable::zeroed();
+						response.write = write;
+						(
+							MsgType::TABLE_DELETE_RESP.0,
+							bytemuck::bytes_of(&response).to_vec(),
+						)
+					} else {
+						let response = TableWriteResponseMeta {
+							write,
+							reject_code: 0,
+							_pad: [0; 6],
+						};
+						(
+							MsgType::TABLE_WRITE_RESP.0,
+							bytemuck::bytes_of(&response).to_vec(),
+						)
+					})
+				}));
+				let client = Client::from_inner(inner_client(&wire));
+				let tenant = TenantId::new(1);
+				let options = WriteOptions {
+					deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+					..Default::default()
+				};
+				let result = if delete {
+					client
+						.table_delete(tenant, &descriptor(), vec![Identity::new([7; 32])], options)
+						.await
+						.map(|_| ())
+				} else if request == MsgType::TABLE_CTAS_CHUNK_WRITE_REQ {
+					client
+						.ctas_chunk_write(
+							tenant,
+							&descriptor(),
+							one_row(),
+							options,
+							CtasChunkCredential {
+								op: [1; 16],
+								secret: [2; 32],
+							},
+						)
+						.await
+						.map(|_| ())
+				} else {
+					client
+						.table_write(tenant, &descriptor(), one_row(), options)
+						.await
+						.map(|_| ())
+				};
+				let Err(ClientError::MutationStopped {
+					operation_id,
+					status,
+					knowledge,
+					refusal,
+					..
+				}) = result
+				else {
+					panic!("request {request:?} tag {tag} stalled {stalled}: {result:?}")
+				};
+				let expected = if stalled {
+					(WriteStatus::WRITE_STALLED, K::INDETERMINATE, None)
+				} else {
+					(
+						WriteStatus::WRITE_REFUSED,
+						K::KNOWN_NOT_COMMITTED,
+						Some(cause),
+					)
+				};
+				assert_eq!((status, knowledge, refusal), expected);
+				let sent = wire.requests.lock().unwrap();
+				assert_eq!(sent.len(), 1 + usize::from(stalled));
+				for (kind, meta) in sent.iter() {
+					let id = request_identity(
+						if delete {
+							*kind
+						} else {
+							MsgType::TABLE_WRITE_REQ.0
+						},
+						meta,
+					);
+					assert_eq!(
+						id.canonical_idempotency_bytes(),
+						operation_id.canonical_idempotency_bytes()
+					);
+				}
+			}
+		}
 	}
 }

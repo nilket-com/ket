@@ -958,7 +958,7 @@ mod certification_progress {
 			cluster
 				.node(leader)
 				.state_machine
-				.read_state(|state| state.decisions.as_ref().unwrap().sealed().is_some())
+				.read_state(|state| state.decisions.as_ref().unwrap().placement().is_some())
 				.await
 		);
 		same_leader(&cluster, leader, term);

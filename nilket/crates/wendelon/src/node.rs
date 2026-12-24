@@ -1226,6 +1226,9 @@ pub struct WendelonNode {
 	pub log_store: WendelonLogStore,
 	pub state_machine: WendelonStateMachine,
 	pub ring: Arc<RingRouter>,
+	/// Synchronous startup snapshot before any reconciliation can update the watch.
+	#[cfg(test)]
+	bootstrap_ring_epoch: u64,
 	pub router: Arc<MsgRouter>,
 	pub service: Arc<dyn HrftService>,
 	pub data_server: Arc<WendelonDataServer>,
@@ -3390,7 +3393,8 @@ impl WendelonNode {
 					.await?;
 			}
 		}
-		let seed_epoch = select_bootstrap_epoch(&recovered_state, &fallback_epoch, cfg.rf)?;
+		let seed_epoch =
+			select_bootstrap_epoch(&recovered_state, &fallback_epoch, cfg.rf, cfg.decision_mode)?;
 		let (epoch_tx, epoch_rx) = watch::channel(Arc::new(seed_epoch));
 
 		// 6. Liveness tracker shared by the data-ring, the Raft
@@ -3550,7 +3554,13 @@ impl WendelonNode {
 		let ring = Arc::new(RingRouter::empty());
 		scope
 			.handles()
-			.set_ring_updater(ring.clone().spawn_updater(epoch_rx.clone(), cfg.rf));
+			.set_ring_updater(ring.clone().spawn_for_mode(
+				epoch_rx.clone(),
+				cfg.rf,
+				cfg.decision_mode,
+			));
+		#[cfg(test)]
+		let bootstrap_ring_epoch = ring.current_epoch();
 		#[cfg(test)]
 		scope.checkpoint(&cfg, "set_ring_updater").await?;
 
@@ -4281,6 +4291,8 @@ impl WendelonNode {
 			log_store,
 			state_machine,
 			ring,
+			#[cfg(test)]
+			bootstrap_ring_epoch,
 			router,
 			service,
 			data_server,
@@ -4783,6 +4795,7 @@ fn advertised_capabilities(
 		capabilities
 			.with(NodeCapability::ParentDecisions)
 			.with(NodeCapability::ParentDecisionsBatchedLeases)
+			.with(NodeCapability::PlacementShapes)
 	} else {
 		capabilities
 	}
@@ -5035,7 +5048,19 @@ async fn commit_tenant_request(
 }
 
 fn tenant_request_response(response: WendelonResponse, context: &str) -> std::io::Result<()> {
+	use crate::consensus::decisions::{DecisionRefusal, DecisionResult};
 	match response {
+		WendelonResponse::Decision(DecisionResult::Refused(
+			DecisionRefusal::BelowRequestedReplication {
+				requested,
+				available,
+			},
+		)) => Err(Error::new(
+			ErrorKind::InvalidInput,
+			format!(
+				"{context}: BelowRequestedReplication: requested {requested} copies, placement has {available} data members"
+			),
+		)),
 		WendelonResponse::Success => Ok(()),
 		WendelonResponse::Error(message) => Err(Error::new(
 			ErrorKind::InvalidInput,
@@ -5510,9 +5535,9 @@ async fn run_secondary_index_lifecycle_tick(
 		let state = state_machine.state_snapshot().await;
 		// Wendelon ADR 0108: whether this store holds its receipt for a phase,
 		// by its incarnation under ParentDecisions, by slot under Today.
-		let holds = |tenant_id: TenantId,
-		             row: &crate::schema::SecondaryIndexCatalogRow,
-		             phase: IndexReceiptPhase| match (
+		let has_receipt = |tenant_id: TenantId,
+		                   row: &crate::schema::SecondaryIndexCatalogRow,
+		                   phase: IndexReceiptPhase| match (
 			receipts,
 			state.decisions.as_ref(),
 		) {
@@ -5544,8 +5569,8 @@ async fn run_secondary_index_lifecycle_tick(
 						.latest_by_id(tenant_id, row.descriptor.table_object_id)
 						.cloned(),
 					table_indexes,
-					holds(tenant_id, row, IndexReceiptPhase::Backfilled),
-					holds(tenant_id, row, IndexReceiptPhase::DropCollected),
+					has_receipt(tenant_id, row, IndexReceiptPhase::Backfilled),
+					has_receipt(tenant_id, row, IndexReceiptPhase::DropCollected),
 				)
 			})
 			.collect::<Vec<_>>()
@@ -6248,6 +6273,39 @@ mod tests {
 			assert_eq!(kept("PARENT_DECISIONS"), retired);
 			assert_eq!(kept("CLEAN_SHUTDOWN"), clean, "the clean record is kept");
 		}
+
+		// ADR 0173. Exercise real startup with a retired v29 marker, including
+		// the clean record. Compare every file, not just the marker.
+		fn inventory(
+			root: &std::path::Path,
+		) -> std::collections::BTreeMap<std::path::PathBuf, Option<blake3::Hash>> {
+			let mut files = std::collections::BTreeMap::new();
+			for entry in std::fs::read_dir(root).unwrap() {
+				let entry = entry.unwrap();
+				let path = entry.path();
+				if entry.file_type().unwrap().is_dir() {
+					files.insert(path.clone(), None);
+					files.extend(inventory(&path));
+				} else if entry.file_type().unwrap().is_file() {
+					let mut digest = blake3::Hasher::new();
+					std::io::copy(&mut std::fs::File::open(&path).unwrap(), &mut digest).unwrap();
+					files.insert(path, Some(digest.finalize()));
+				}
+			}
+			files
+		}
+		std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v29\n").unwrap();
+		let before = inventory(&dir);
+		let error = WendelonNode::bootstrap_single_node(cfg.clone())
+			.await
+			.err()
+			.unwrap()
+			.to_string();
+		assert!(
+			error.contains("v29") && error.contains("v30") && !error.contains("reset"),
+			"{error}"
+		);
+		assert_eq!(inventory(&dir), before);
 
 		// Its own binary's marker back: the store starts clean.
 		std::fs::write(dir.join("PARENT_DECISIONS"), &marker).unwrap();
@@ -8845,6 +8903,19 @@ mod dormant_response_tests {
 	}
 	#[test]
 	fn tenant_dormant_response_is_unsupported_and_other_mappings_are_preserved() {
+		use crate::consensus::decisions::{DecisionRefusal, DecisionResult};
+		let response = WendelonResponse::Decision(DecisionResult::Refused(
+			DecisionRefusal::BelowRequestedReplication {
+				requested: 4,
+				available: 3,
+			},
+		));
+		let error = tenant_request_response(response, "create_tenant").unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::InvalidInput);
+		assert_eq!(
+			error.to_string(),
+			"create_tenant: BelowRequestedReplication: requested 4 copies, placement has 3 data members"
+		);
 		assert!(tenant_request_response(WendelonResponse::Success, "ctx").is_ok());
 		let e = tenant_request_response(WendelonResponse::Root2Dormant, "ctx").unwrap_err();
 		assert_eq!(e.kind(), ErrorKind::Unsupported);

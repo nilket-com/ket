@@ -58,6 +58,29 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 	}
 }
 
+// The advertised tenant default is independent of the client's routing width.
+fn create_request(
+	target_tenant_id: TenantId,
+	quota_bytes: u64,
+	explicit: Option<u32>,
+	advertised: usize,
+) -> std::io::Result<TenantAdminRequestWire> {
+	let replication_factor = match explicit {
+		Some(value) => value,
+		None => u32::try_from(advertised).map_err(|_| {
+			std::io::Error::new(
+				std::io::ErrorKind::InvalidData,
+				"cluster replication factor does not fit the request",
+			)
+		})?,
+	};
+	Ok(TenantAdminRequestWire::Create {
+		target_tenant_id,
+		quota_bytes,
+		replication_factor,
+	})
+}
+
 async fn run_async(options: TenantOptions) -> std::io::Result<()> {
 	let client = connect(&options.connection).await?;
 	match options.operation {
@@ -66,22 +89,13 @@ async fn run_async(options: TenantOptions) -> std::io::Result<()> {
 			quota_bytes,
 			replication_factor,
 		} => {
-			let replication_factor = match replication_factor {
-				Some(explicit) => explicit,
-				None => u32::try_from(client.replication_factor()).map_err(|_| {
-					std::io::Error::new(
-						std::io::ErrorKind::InvalidData,
-						"cluster replication factor does not fit the request",
-					)
-				})?,
-			};
-			let response = client
-				.tenant_admin(&TenantAdminRequestWire::Create {
-					target_tenant_id: tenant_id,
-					quota_bytes,
-					replication_factor,
-				})
-				.await?;
+			let request = create_request(
+				tenant_id,
+				quota_bytes,
+				replication_factor,
+				client.replication_factor(),
+			)?;
+			let response = client.tenant_admin(&request).await?;
 			let tenant = response.tenant.ok_or_else(|| {
 				std::io::Error::new(
 					std::io::ErrorKind::InvalidData,
@@ -242,6 +256,27 @@ mod tests {
 		.chain(extra)
 		.map(|s| (*s).to_owned())
 		.collect()
+	}
+
+	#[test]
+	fn tenant_create_sends_the_advertised_minimum_or_an_explicit_override() {
+		for (extra, expected) in [
+			(&["--tenant", "9"][..], 1),
+			(&["--tenant", "9", "--replication-factor", "3"][..], 3),
+		] {
+			let TenantOperation::Create {
+				tenant_id,
+				quota_bytes,
+				replication_factor,
+			} = parse_args(&args("create", extra)).unwrap().operation
+			else {
+				panic!("not create")
+			};
+			let request = create_request(tenant_id, quota_bytes, replication_factor, 1).unwrap();
+			assert!(
+				matches!(request,TenantAdminRequestWire::Create{replication_factor,..} if replication_factor==expected)
+			);
+		}
 	}
 
 	#[test]

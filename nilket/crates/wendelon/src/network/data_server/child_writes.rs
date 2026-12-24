@@ -2340,6 +2340,8 @@ pub(crate) struct ChildHold {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MutationCutFault {
+	/// ADR 0173: exercise a matched DELETE before the first placement exists.
+	DeleteMatch,
 	/// The cut answers indeterminate.
 	Cut,
 	/// The cut succeeds and waiting for its local application fails.

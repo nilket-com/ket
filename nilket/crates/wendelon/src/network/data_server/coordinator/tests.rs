@@ -457,3 +457,59 @@ fn the_client_route_of_an_append_only_write_is_its_coordinators_row_zero_positio
 
 #[path = "claim_split/tests.rs"]
 mod claim_split;
+
+#[test]
+fn first_claim_checks_minimum_and_width_before_building_any_child() {
+	use crate::network::update_fence::WriteRefusal;
+	let descriptor = descriptor(false);
+	let rows = batch(&descriptor, 0..4);
+	let positions = positions(&descriptor, &rows);
+	let mut state = table_state(&descriptor);
+	let first = state
+		.decisions
+		.as_ref()
+		.unwrap()
+		.lineages()
+		.range(..=positions[0])
+		.next_back()
+		.unwrap()
+		.1;
+	let local = fixture::signer(first.holder.id);
+	let build = |state: &SmState| {
+		build_claim(
+			state,
+			local,
+			key(&descriptor),
+			[1; 32],
+			&descriptor,
+			&rows,
+			&positions,
+			HLC,
+		)
+	};
+	state.tenants.get_mut(&TENANT).unwrap().replication_factor = 1;
+	let full = build(&state).ok().unwrap();
+	assert!(full.children.iter().all(|child| child.plan.len() == 3));
+	state.tenants.get_mut(&TENANT).unwrap().replication_factor = 4;
+	assert!(matches!(
+		build(&state),
+		Err(ClaimStop::Settled(Settled::KnownNotCommitted(Some(
+			WriteRefusal::BelowRequestedReplication
+		))))
+	));
+	state.tenants.get_mut(&TENANT).unwrap().replication_factor = 3;
+	let slots = (1..=17).collect::<Vec<u32>>();
+	state.last_membership = fixture::formed_membership(&slots);
+	let config = state.epoch_history.last_entry().unwrap().into_mut();
+	for id in 4..=17 {
+		let mut peer = config.peers[&1].clone();
+		peer.node_id.id = id;
+		config.peers.insert(id, peer);
+	}
+	assert!(matches!(
+		build(&state),
+		Err(ClaimStop::Settled(Settled::KnownNotCommitted(Some(
+			WriteRefusal::PlacementBound
+		))))
+	));
+}

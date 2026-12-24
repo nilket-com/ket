@@ -355,14 +355,17 @@ pub enum NodeCapability {
 	/// ADR 0701: this node's `ParentDecisions` renews leases in batches.
 	/// Advertised with `ParentDecisions`; required by a cluster of that version.
 	ParentDecisionsBatchedLeases = 3,
+	/// ADR 0173: reads tagged placements and routes full copies.
+	PlacementShapes = 4,
 }
 
 impl NodeCapability {
-	pub const ALL: [NodeCapability; 4] = [
+	pub const ALL: [NodeCapability; 5] = [
 		NodeCapability::SlabStatsPruning,
 		NodeCapability::PartialAggregatePushdown,
 		NodeCapability::ParentDecisions,
 		NodeCapability::ParentDecisionsBatchedLeases,
+		NodeCapability::PlacementShapes,
 	];
 
 	#[inline]
@@ -448,6 +451,32 @@ pub struct MembershipEpoch {
 }
 
 impl MembershipEpoch {
+	pub(crate) fn data_width(&self) -> usize {
+		self.peers
+			.values()
+			.filter(|p| p.roles.contains(NodeRole::Data))
+			.count()
+	}
+
+	/// This view supplies both addresses and the feature bits. An empty seed
+	/// or even one older data peer preserves the advertised default.
+	pub(crate) fn routing_width(&self, default: usize) -> usize {
+		let mut data = 0;
+		for peer in self
+			.peers
+			.values()
+			.filter(|p| p.roles.contains(NodeRole::Data))
+		{
+			if !peer.capabilities.contains(NodeCapability::ParentDecisions)
+				|| !peer.capabilities.contains(NodeCapability::PlacementShapes)
+			{
+				return default;
+			}
+			data += 1;
+		}
+		if data == 0 { default } else { data }
+	}
+
 	/// Empty seed epoch — the value the consensus layer should
 	/// publish into the watch channel before wiring anything into
 	/// it, so the factory's initial `borrow()` is always valid.

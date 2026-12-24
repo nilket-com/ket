@@ -18,6 +18,7 @@
 //! at K, not that no other statement deleted the same rows (ADR 0699).
 
 use super::*;
+use crate::consensus::decisions::DecisionResult;
 use crate::consensus::decisions::{
 	ChildClaim, Claim, DeleteOutcome, DeleteRequest, DeleteSelection, LineageRef, Lookup,
 	MAX_DELETE_ROWS, NoopBody, Operation, ParentKey, ParentNamespace, ParentStatus, Signer,
@@ -27,6 +28,7 @@ use crate::network::decision_proposals::{
 	CutResponse, ForwardedDecision, LookupRequest, LookupResponse, ProposalOutcome,
 	ProposalResponse,
 };
+use crate::network::update_fence::WriteRefusal;
 use crate::storage::index::parent_intents::OwnedVersion;
 
 /// The column a delete child's payload carries: the row id.
@@ -176,7 +178,7 @@ enum DeleteSettled {
 		/// (deleted, already deleted, not found) of the frozen selection.
 		counts: [u32; 3],
 	},
-	KnownNotCommitted(crate::consensus::decisions::RefusalCause),
+	KnownNotCommitted(WriteRefusal),
 	Redirect(NodeId),
 	Indeterminate(WriteStatus),
 	/// The caller's deadline passed: indeterminate, never known-not-committed.
@@ -296,8 +298,7 @@ impl WendelonDataServer {
 		}
 		.with_mutation_outcome(knowledge, stop);
 		let write = match settled {
-			DeleteSettled::KnownNotCommitted(cause) => write
-				.with_write_refusal(crate::network::update_fence::WriteRefusal::Recorded(cause)),
+			DeleteSettled::KnownNotCommitted(reason) => write.with_write_refusal(reason),
 			_ => write,
 		};
 		table_delete_rows_response(write, counts[0], counts[1], counts[2], reject)
@@ -417,7 +418,7 @@ impl WendelonDataServer {
 							kind: OperationKind::Delete,
 							cause,
 							..
-						} => DeleteSettled::KnownNotCommitted(cause),
+						} => DeleteSettled::KnownNotCommitted(WriteRefusal::Recorded(cause)),
 						Receipt::Accepted { .. } | Receipt::Refused { .. } => {
 							DeleteSettled::Refused(
 								WriteStatus::WRITE_KEY_CONFLICT,
@@ -442,7 +443,7 @@ impl WendelonDataServer {
 							};
 						}
 						ParentStatus::Refused { cause, .. } => {
-							return DeleteSettled::KnownNotCommitted(cause);
+							return DeleteSettled::KnownNotCommitted(WriteRefusal::Recorded(cause));
 						}
 						ParentStatus::Noop { .. } => return stalled,
 						ParentStatus::Reserved => {
@@ -582,8 +583,23 @@ impl WendelonDataServer {
 							}
 						}
 					};
+					#[cfg(test)]
+					if matches!(&proposal, ForwardedDecision::Reserve { .. }) {
+						self.decisions
+							.pause_at(super::child_writes::PauseStage::StampedBeforeReserve)
+							.await;
+					}
 					match bounded(deadline, proposals.propose(proposal)).await {
-						// Whatever it answers, the record decides.
+						Some(ProposalResponse::Applied {
+							outcome: ProposalOutcome::Decision(DecisionResult::Refused(why)),
+							..
+						}) => {
+							if let Some(cause) = WriteRefusal::placement(why) {
+								return DeleteSettled::KnownNotCommitted(cause);
+							}
+							proposed = true;
+						}
+						// Other answers are decided by the record.
 						Some(ProposalResponse::Applied { .. }) => proposed = true,
 						Some(_) => return stalled,
 						None => return DeleteSettled::Deadline,
@@ -695,7 +711,7 @@ impl WendelonDataServer {
 						..
 					}),
 				..
-			} => DeleteSettled::KnownNotCommitted(cause),
+			} => DeleteSettled::KnownNotCommitted(WriteRefusal::Recorded(cause)),
 			_ => stalled,
 		}
 	}
@@ -727,14 +743,19 @@ impl WendelonDataServer {
 			PbcRejectCode::PBC_REJECT_LOCALITY_UNSUPPORTED,
 		));
 		let tenant = meta.tenant_id;
+		// This local view can lag formation. A refusal here says only that
+		// this attempt made no proposal. A fresh attempt can use a newer view.
+		// As for INSERT, it cannot settle an earlier ambiguous submission.
 		let view = {
 			let positions = positions.to_vec();
 			self.state_machine
 				.read_state(move |state| Placement::of(state, tenant, &positions))
 				.await
 		};
-		let Some(view) = view else {
-			return stalled;
+		let view = match view {
+			Ok(Some(view)) => view,
+			Err(why) => return Routed::Settled(DeleteSettled::KnownNotCommitted(why)),
+			Ok(None) => return stalled,
 		};
 		let fallback = view.lowest(0..positions.len());
 		// The fallback holder's coverage first, whatever the entry: a statement F
@@ -765,6 +786,10 @@ impl WendelonDataServer {
 			self.state_machine
 				.read_state(move |state| Placement::of(state, tenant, &positions))
 				.await
+		};
+		let again = match again {
+			Ok(view) => view,
+			Err(why) => return Routed::Settled(DeleteSettled::KnownNotCommitted(why)),
 		};
 		if again.as_ref() != Some(&view) {
 			return stalled;
@@ -909,6 +934,21 @@ impl WendelonDataServer {
 					.map_err(|_| ())?,
 			);
 		}
+		// A real live winner ordinarily implies a previous Reserve. Only this
+		// test substitutes one at a fresh cut, to reach the DELETE Reserve
+		// boundary before the first placement has been fixed.
+		#[cfg(test)]
+		if fault == Some(super::child_writes::MutationCutFault::DeleteMatch) {
+			assert_eq!(outcomes.as_slice(), &[DeleteOutcome::NotFound]);
+			outcomes[0] = DeleteOutcome::Deleted {
+				winner_rsv: k,
+				winner_hlc: HybridTimestamp {
+					physical_ms: 1,
+					logical: 0,
+					node_id: self.local_node.id,
+				},
+			};
+		}
 		Ok(Evaluated::Selection(DeleteSelection { cut: k, outcomes }))
 	}
 }
@@ -980,13 +1020,33 @@ struct Placement {
 }
 
 impl Placement {
-	fn of(state: &SmState, tenant: TenantId, positions: &[u64]) -> Option<Self> {
-		let (_, config) = state.epoch_history.last_key_value()?;
-		let record = state.tenants.get(&tenant)?;
-		let ring = crate::network::ring::RingState::build(
-			&crate::network::ring::membership_from_epoch_config(config),
-			record.replication_factor as usize,
-		);
+	fn of(
+		state: &SmState,
+		tenant: TenantId,
+		positions: &[u64],
+	) -> Result<Option<Self>, WriteRefusal> {
+		let Some(decisions) = state.decisions.as_ref() else {
+			return Ok(None);
+		};
+		if !state.tenants.contains_key(&tenant) {
+			return Ok(None);
+		}
+		let ring = match crate::consensus::decisions::write_replicas(state, decisions) {
+			Ok(ring) => ring,
+			Err(why) => {
+				return match WriteRefusal::placement(why) {
+					Some(why) => Err(why),
+					None => Ok(None),
+				};
+			}
+		};
+		Ok(Self::from_ring(state, positions, ring))
+	}
+	fn from_ring(
+		state: &SmState,
+		positions: &[u64],
+		ring: crate::network::ring::RingState,
+	) -> Option<Self> {
 		let all = ring.replica_segments();
 		let lineages = state.decisions.as_ref()?.lineages();
 		let mut placed = Vec::with_capacity(positions.len());
@@ -1117,6 +1177,38 @@ fn tombstone_hlc(
 #[cfg(test)]
 mod tests {
 	use super::bounded;
+
+	#[test]
+	fn delete_at_rf_one_names_every_data_slot_in_ring_order() {
+		use crate::consensus::decisions::tests as fixture;
+		let mut state = fixture::base(1);
+		fixture::grant_all(&mut state);
+		let segment = crate::consensus::decisions::placement_replicas(
+			&state,
+			state.decisions.as_ref().unwrap(),
+		)
+		.unwrap()
+		.replica_segments()
+		.remove(0);
+		let planned = super::Placement::of(&state, fixture::TENANT, &[segment.start])
+			.unwrap()
+			.unwrap();
+		let slots = planned.placed[0]
+			.plan
+			.iter()
+			.map(|member| member.node)
+			.collect::<Vec<_>>();
+		assert_eq!(slots.len(), 3);
+		assert_eq!(
+			slots,
+			segment
+				.replicas
+				.iter()
+				.map(|node| node.id)
+				.collect::<Vec<_>>()
+		);
+	}
+
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	/// ADR 0700 (replaces the +600 s premise of the S4b control): a coordinator

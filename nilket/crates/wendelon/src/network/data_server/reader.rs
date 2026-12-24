@@ -628,15 +628,8 @@ fn accepted_children_in(
 			// the slot at an incarnation in the store's recorded ancestry (ADR
 			// 0107 C2): an activated replacement reads the children it recovered
 			// for its predecessors. For a never-replaced store this is `contains`.
-			let named = child.plan.iter().any(|member| {
-				member.node == local.node
-					&& crate::consensus::decisions::in_recorded_ancestry(
-						state,
-						local.node,
-						local.incarnation,
-						member.incarnation,
-					)
-			});
+			let named = crate::consensus::decisions::holds(state, child, local)
+				== crate::consensus::decisions::Holding::NamedInPlan;
 			if !named {
 				return Err(ReadRefusal::Final(
 					"a child's plan excludes this store; this checkpoint reads only complete local copies"

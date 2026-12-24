@@ -8321,25 +8321,12 @@ fn apply_create_tenant(state: &mut SmState, create: CreateTenant) -> WendelonRes
 			create.tenant_id.get()
 		));
 	}
-	// ADR 0729: while a range's authority is held off its ring primary, a
-	// tenant whose replicas would not be every data member is refused: its
-	// writes to that range could name no admissible holder, and nothing would
-	// return the authority. Before any tenant or keyset state changes.
-	if state.decisions.is_some()
-		&& crate::consensus::decisions::any_lineage_off_primary(state)
-		&& state
-			.epoch_history
-			.last_key_value()
-			.is_some_and(|(_, config)| {
-				(create.replication_factor as usize)
-					< crate::consensus::decisions::data_members(config).len()
-			}) {
-		return WendelonResponse::Error(format!(
-			"tenant {} replication_factor {} is below the data member count while a range's \
-			 authority is held off its primary",
-			create.tenant_id.get(),
-			create.replication_factor
-		));
+	if let Some(record) = state.decisions.as_ref().and_then(|d| d.placement()) {
+		if let Err(why) = record.check_request(create.replication_factor) {
+			return WendelonResponse::Decision(
+				crate::consensus::decisions::DecisionResult::Refused(why),
+			);
+		}
 	}
 	if state.tenants.contains_key(&create.tenant_id) {
 		return WendelonResponse::Error(format!(
@@ -9330,6 +9317,7 @@ fn apply_table_drop_logical_finalize(
 	};
 	let stamp = match crate::consensus::drop_reclaim::derive_drop_participant_stamp(
 		state,
+		state.decisions.as_ref(),
 		operation_id.tenant_id,
 		&descriptor,
 	) {
@@ -12384,7 +12372,11 @@ fn decode_state_body(decision_mode: DecisionMode, body: &[u8]) -> Result<SmState
 			}
 			// Wendelon ADR 0113: the derived index is rebuilt, then checked, on every decode.
 			envelope.decisions.restore_table_operations()?;
-			envelope.decisions.validate()?;
+			envelope.decisions.validate().map_err(|e| e.to_string())?;
+			envelope
+				.decisions
+				.validate_placement(&envelope.sm)
+				.map_err(|e| e.to_string())?;
 			let mut state = envelope.sm;
 			state.decisions = Some(envelope.decisions);
 			Ok(state)

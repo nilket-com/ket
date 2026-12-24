@@ -1704,7 +1704,7 @@ fn a_snapshot_cannot_substitute_an_identity_or_lose_a_coordinate() {
 	twin.bodies.insert(9_999, copy);
 	cases.push(("two bodies with one key", twin, "share a key"));
 	for (label, state, reason) in cases {
-		let error = state.validate().unwrap_err();
+		let error = state.validate().unwrap_err().to_string();
 		assert!(error.contains(reason), "{label}: {error}");
 	}
 }
@@ -2579,7 +2579,7 @@ fn the_retention_window_binds_once_before_the_first_write() {
 		refused(DecisionRefusal::FormationIncomplete),
 		"no write before the window is bound"
 	);
-	assert!(decisions(&state).sealed().is_none(), "nothing sealed");
+	assert!(decisions(&state).placement().is_none(), "nothing sealed");
 	assert_eq!(
 		decide(
 			&mut state,
@@ -3566,7 +3566,7 @@ fn advance(state: &mut SmState, from: EpochConfig, to: EpochConfig) -> WendelonR
 
 fn sealed_placement(state: &SmState) -> Option<Vec<(u32, bool)>> {
 	decisions(state)
-		.sealed()
+		.placement()
 		.map(|sealed| sealed.placement().iter().copied().collect())
 }
 
@@ -3648,7 +3648,7 @@ fn an_unformed_cluster_admits_nothing_and_seals_nothing() {
 			),
 			"{what}"
 		);
-		assert!(decisions(&state).sealed().is_some(), "{what}");
+		assert!(decisions(&state).placement().is_some(), "{what}");
 	}
 }
 
@@ -3749,7 +3749,7 @@ fn a_voter_change_after_the_seal_fences_new_parents_and_nothing_else() {
 		reserve(&mut state, &second, T0),
 		DecisionResult::Reserved { .. }
 	));
-	let sealed = decisions(&state).sealed().cloned();
+	let sealed = decisions(&state).placement().cloned();
 
 	for (what, membership) in [
 		("a stray voter", formed_membership(&[1, 2, 3, 4])),
@@ -3798,7 +3798,7 @@ fn a_voter_change_after_the_seal_fences_new_parents_and_nothing_else() {
 		abort(&mut state, &second, second_reservation),
 		DecisionResult::Terminal { .. }
 	));
-	assert_eq!(decisions(&state).sealed().cloned(), sealed);
+	assert_eq!(decisions(&state).placement().cloned(), sealed);
 
 	// The sealed membership back in effect: parents are admitted again.
 	state.last_membership = formed_membership(&[1, 2, 3]);
@@ -3813,25 +3813,32 @@ fn a_voter_change_after_the_seal_fences_new_parents_and_nothing_else() {
 fn the_seal_outlives_every_record_and_a_snapshot_cannot_drop_it() {
 	let golden = golden_decisions();
 	golden.validate().unwrap();
-	assert!(golden.sealed().is_some());
+	assert!(golden.placement().is_some());
 	let bytes = postcard::to_stdvec(&golden).unwrap();
 	let mut decoded: DecisionState = postcard::from_bytes(&bytes).unwrap();
 	// Wendelon ADR 0113: as the snapshot reader does, the derived index is rebuilt.
 	decoded.restore_table_operations().unwrap();
-	assert_eq!(decoded.sealed(), golden.sealed());
+	assert_eq!(decoded.placement(), golden.placement());
 
 	// Records without a seal were not written by this build.
 	let mut unsealed = golden.clone();
-	unsealed.sealed = None;
+	unsealed.placement = None;
 	assert!(
 		unsealed
 			.validate()
 			.unwrap_err()
+			.to_string()
 			.contains("no membership is sealed")
 	);
 	let mut empty = golden.clone();
-	empty.sealed.as_mut().unwrap().placement.clear();
-	assert!(empty.validate().unwrap_err().contains("is empty"));
+	empty.placement.as_mut().unwrap().placement.clear();
+	assert!(
+		empty
+			.validate()
+			.unwrap_err()
+			.to_string()
+			.contains("is empty")
+	);
 
 	// Every record retired: the seal is all that says writes began.
 	let mut pruned = golden.clone();
@@ -3999,13 +4006,13 @@ fn a_takeover_needs_a_lapsed_lease_the_current_generation_and_an_eligible_succes
 		decisions(&replaced).lineages,
 		decisions(&replaced_before).lineages
 	);
-	// Some tenant's replicas are not every data member: unsupported.
+	// The requested minimum no longer narrows the replica plan.
 	let mut narrow = state.clone();
 	narrow.tenants.get_mut(&TENANT).unwrap().replication_factor = 2;
-	assert_eq!(
+	assert!(matches!(
 		takeover(&mut narrow, range.0, generation, successor, LAPSED),
-		refused(DecisionRefusal::UnsupportedShape)
-	);
+		DecisionResult::TookOver { .. }
+	));
 	// A membership that is not the sealed one.
 	let mut moved = state.clone();
 	moved.last_membership = formed_membership(&[1, 2, 3, 4]);
@@ -4435,7 +4442,7 @@ fn takeover_arithmetic_overflow_is_a_refusal_and_the_state_round_trips() {
 }
 
 #[test]
-fn a_tenant_with_fewer_replicas_than_data_members_is_refused_while_authority_is_off_its_primary() {
+fn tenant_minimum_is_bounded_by_the_recorded_placement_even_after_takeover() {
 	let (mut state, _claim, _rsv, range, holder) = sealed_with_a_live_lease();
 	let check = crate::crypto::test_root_check();
 	state.root_check = Some(check.clone());
@@ -4459,8 +4466,8 @@ fn a_tenant_with_fewer_replicas_than_data_members_is_refused_while_authority_is_
 			under_root: check.id(),
 		})
 	};
-	// Every lineage is on its primary: the factor is not judged here.
-	assert!(!any_lineage_off_primary(&state));
+	// A lower minimum does not narrow a placement.
+
 	assert_eq!(
 		apply_next(&mut state, create(100, 2)),
 		WendelonResponse::Success
@@ -4474,21 +4481,20 @@ fn a_tenant_with_fewer_replicas_than_data_members_is_refused_while_authority_is_
 		takeover(&mut state, range.0, generation, successor, LAPSED),
 		DecisionResult::TookOver { .. }
 	));
-	assert!(any_lineage_off_primary(&state));
 	let before = state.clone();
-	for factor in [1, 2] {
-		assert!(
-			matches!(
-				apply_next(&mut state, create(101, factor)),
-				WendelonResponse::Error(_)
-			),
-			"{factor}"
+	for factor in [4, 5] {
+		assert_eq!(
+			apply_next(&mut state, create(101, factor)),
+			WendelonResponse::Decision(refused(DecisionRefusal::BelowRequestedReplication {
+				requested: factor,
+				available: 3
+			}))
 		);
 		assert_eq!(state.tenants, before.tenants);
 		assert_eq!(state.tenant_keysets, before.tenant_keysets);
 	}
-	// At or above the data member count the replicas are every data member.
-	for (tenant, factor) in [(102, 3), (103, 5)] {
+	// Every admissible minimum retains full-copy placement.
+	for (tenant, factor) in [(102, 3), (103, 1)] {
 		assert_eq!(
 			apply_next(&mut state, create(tenant, factor)),
 			WendelonResponse::Success,
@@ -5597,6 +5603,7 @@ fn writes_stay_admitted_through_a_replacement_but_its_joint_entry() {
 		"admitted while the learner catches up"
 	);
 	state.last_membership = membership_of(&[&[1, 2, 3], &[1, 2, ALLOCATED_BASE]], &[]);
+	decisions(&state).validate_placement(&state).unwrap();
 	assert_eq!(
 		refusal_of(write(&mut state, 3)),
 		DecisionRefusal::MembershipSealed,
@@ -8796,7 +8803,7 @@ fn validate_refuses_impossible_receipts_by_isolated_mutation() {
 	));
 	let mut unbound = decisions(&noop_only).clone();
 	unbound.validate().unwrap();
-	assert!(unbound.sealed.is_none(), "premise: nothing sealed");
+	assert!(unbound.placement.is_none(), "premise: nothing sealed");
 	unbound.retention = None;
 	unbound.retained_key_bytes = 0;
 	assert!(
@@ -9686,3 +9693,247 @@ fn update_fence_returns_the_refusal_even_after_drop() {
 
 #[path = "decisions/plain_write_proof_tests.rs"]
 mod plain_write_proof_tests;
+
+// ADR 0173. Exercise apply, which takes DecisionState out of SmState.
+#[test]
+fn first_reserve_under_rf_one_requires_the_whole_formed_placement() {
+	let mut state = base(1);
+	grant_all(&mut state);
+	let full = claim(key(T0, 1), children(&state, 1), 0);
+	let mut subset = full.clone();
+	let c = &mut subset.children[0];
+	c.plan = vec![c.holder];
+	let before = decisions(&state).clone();
+	assert_eq!(
+		reserve(&mut state, &subset, T0),
+		refused(DecisionRefusal::PlanMismatch)
+	);
+	assert_eq!(decisions(&state), &before);
+	assert!(matches!(
+		reserve(&mut state, &full, T0),
+		DecisionResult::Reserved { .. }
+	));
+	assert_eq!(
+		sealed_placement(&state),
+		Some(vec![(1, true), (2, true), (3, true)])
+	);
+	assert_eq!(state.tenants[&TENANT].replication_factor, 1);
+}
+
+#[test]
+fn first_reserve_refuses_copy_bounds_without_recording_anything() {
+	for (width, expected) in [
+		(
+			1,
+			DecisionRefusal::BelowRequestedReplication {
+				requested: 3,
+				available: 1,
+			},
+		),
+		(
+			17,
+			DecisionRefusal::PlacementBound {
+				requested: 17,
+				available: 16,
+			},
+		),
+	] {
+		let mut state = base(3);
+		grant_all(&mut state);
+		let c = claim(key(T0, 1), children(&state, 1), 0);
+		let slots = (1..=width).collect::<Vec<u32>>();
+		state.last_membership = formed_membership(&slots);
+		state.epoch_history.insert(
+			EPOCH,
+			epoch_with(EPOCH, &slots.iter().map(|n| (*n, 1)).collect::<Vec<_>>()),
+		);
+		let before = postcard::to_stdvec(decisions(&state)).unwrap();
+		let answer = reserve(&mut state, &c, T0);
+		assert_eq!(answer, refused(expected));
+		assert_eq!(postcard::to_stdvec(decisions(&state)).unwrap(), before);
+	}
+}
+
+#[test]
+fn five_data_slots_admit_only_a_full_plan_and_allow_takeover_at_rf_three() {
+	let mut state = base(3);
+	let config = epoch_with(EPOCH, &[(1, 1), (2, 1), (3, 1), (4, 1), (5, 1)]);
+	state.epoch_history.insert(EPOCH, config.clone());
+	state.last_membership = formed_membership(&[1, 2, 3, 4, 5]);
+	for id in [4, 5] {
+		state.incarnations.insert(
+			id,
+			IncarnationRegistry {
+				current: Some(inc(id)),
+				..Default::default()
+			},
+		);
+		state.decisions.as_mut().unwrap().signers.insert(
+			(id, inc(id)),
+			decision_verifying_key_bytes(dev_decision_signing_secret(id)),
+		);
+	}
+	let full = RingState::build(&membership_from_epoch_config(&config), 5);
+	let segment = full.replica_segments().remove(0);
+	let holder = segment.replicas[0].id;
+	let range = full
+		.primary_ranges_for(node(holder))
+		.into_iter()
+		.find(|(s, e)| *s <= segment.start && segment.end <= *e)
+		.unwrap();
+	assert_eq!(
+		grant(&mut state, lease(holder, range, 0, 1_000)),
+		WendelonResponse::Success
+	);
+	let child = segment_child(&state, &segment, 1);
+	assert_eq!(child.plan.len(), 5);
+	let first = claim(key(T0, 1), vec![child.clone()], 0);
+	assert!(matches!(
+		reserve(&mut state, &first, T0),
+		DecisionResult::Reserved { .. }
+	));
+	let mut narrow = child.clone();
+	narrow.plan.truncate(3);
+	assert_eq!(
+		reserve(&mut state, &claim(key(T0, 2), vec![narrow], 0), T0),
+		refused(DecisionRefusal::PlanMismatch)
+	);
+	let successor = child.plan[4].node;
+	assert!(matches!(
+		takeover(
+			&mut state,
+			range.0,
+			child.lineage.generation,
+			successor,
+			LAPSED
+		),
+		DecisionResult::TookOver { .. }
+	));
+}
+
+#[test]
+fn recovery_checks_shape_version_and_only_the_latest_placement() {
+	use super::placement::ValidationError as Error;
+	let (mut state, _, _) = reserved_parent(1);
+	let d = decisions(&state).clone();
+	let mut changed = d.clone();
+	changed.placement.as_mut().unwrap().shape_tag = 1;
+	let bytes = postcard::to_stdvec(&changed).unwrap();
+	let decoded: DecisionState = postcard::from_bytes(&bytes).unwrap();
+	assert_eq!(
+		decoded.validate(),
+		Err(Error::UnknownPlacementShape { tag: 1 })
+	);
+	assert_eq!(postcard::to_stdvec(&decoded).unwrap(), bytes);
+	changed.placement.as_mut().unwrap().shape_tag = 0;
+	changed.placement.as_mut().unwrap().version = 0;
+	assert_eq!(changed.validate(), Err(Error::InvalidPlacementVersion(0)));
+	for (peers, why) in [
+		([(1, 1), (2, 1), (4, 1)], Error::PlacementSlotMismatch),
+		([(1, 1), (2, 1), (3, 2)], Error::PlacementDataFlagMismatch),
+	] {
+		state
+			.epoch_history
+			.insert(EPOCH + 1, epoch_with(EPOCH + 1, &peers));
+		assert_eq!(d.validate_placement(&state), Err(why));
+	}
+	state
+		.epoch_history
+		.insert(EPOCH + 2, epoch_config(EPOCH + 2));
+	d.validate_placement(&state).unwrap();
+	let mut oversized = d.clone();
+	oversized
+		.placement
+		.as_mut()
+		.unwrap()
+		.placement
+		.extend((4..=17).map(|slot| (slot, true)));
+	assert_eq!(
+		oversized.validate_placement(&state),
+		Err(Error::InvalidDataCount(17))
+	);
+	state.tenants.get_mut(&TENANT).unwrap().replication_factor = 4;
+	assert_eq!(
+		d.validate_placement(&state),
+		Err(Error::ReplicationExceedsPlacement {
+			requested: 4,
+			available: 3
+		})
+	);
+	state.tenants.get_mut(&TENANT).unwrap().state = TenantLifecycleState::Deleted;
+	d.validate_placement(&state).unwrap();
+}
+
+#[test]
+fn holding_requires_a_named_slot_and_the_planned_ancestor() {
+	let (mut state, claim, _) = reserved_parent(1);
+	let child = &claim.children[0];
+	let original = child.plan[0];
+	let successor = Signer {
+		node: original.node,
+		incarnation: inc(99),
+	};
+	assert_eq!(holds(&state, child, original), Holding::NamedInPlan);
+	assert_eq!(holds(&state, child, signer(99)), Holding::NotHeld);
+	assert_eq!(holds(&state, child, successor), Holding::NotHeld);
+	state
+		.incarnations
+		.get_mut(&original.node)
+		.unwrap()
+		.accepted
+		.insert((successor.incarnation, Some(original.incarnation)));
+	assert_eq!(holds(&state, child, successor), Holding::NamedInPlan);
+}
+
+#[test]
+fn rf_one_drop_stamp_covers_the_whole_data_placement() {
+	let state = base(1);
+	let stamp = crate::consensus::drop_reclaim::derive_drop_participant_stamp(
+		&state,
+		state.decisions.as_ref(),
+		TENANT,
+		&fixture_table(),
+	)
+	.unwrap();
+	for slot in 1..=3 {
+		assert!(stamp.participants.contains(node(slot)));
+	}
+}
+
+#[test]
+fn bootstrap_uses_latest_pd_epoch_even_while_today_lacks_its_seeds() {
+	use crate::consensus::decision_mode::DecisionMode;
+	use crate::network::control_server::select_bootstrap_epoch;
+	let mut state = base(1);
+	let previous = epoch_with(EPOCH, &[(1, 1), (2, 1)]);
+	let fallback = membership_from_epoch_config(&previous);
+	state.epoch_history.insert(EPOCH, previous);
+	state
+		.epoch_history
+		.insert(EPOCH + 1, epoch_config(EPOCH + 1));
+	assert_eq!(
+		select_bootstrap_epoch(&state, &fallback, 1, DecisionMode::Today)
+			.unwrap()
+			.epoch,
+		EPOCH
+	);
+	assert_eq!(
+		select_bootstrap_epoch(&state, &fallback, 1, DecisionMode::ParentDecisions)
+			.unwrap()
+			.epoch,
+		EPOCH + 1
+	);
+	let latest = membership_from_epoch_config(&state.epoch_history[&(EPOCH + 1)]);
+	let seeds =
+		crate::network::control_server::build_seed_batch(&fallback, &latest, 1, &state).unwrap();
+	assert!(!seeds.is_empty());
+	for seed in seeds {
+		state.migrations.insert(seed.entry.migration_id, seed.entry);
+	}
+	assert_eq!(
+		select_bootstrap_epoch(&state, &fallback, 1, DecisionMode::Today)
+			.unwrap()
+			.epoch,
+		EPOCH + 1
+	);
+}

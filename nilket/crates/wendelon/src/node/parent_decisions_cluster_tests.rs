@@ -7759,7 +7759,7 @@ async fn a_join_after_the_first_write_is_refused_and_adds_no_member() {
 	let sealed_before = cluster
 		.node(leader)
 		.state_machine
-		.read_state(|state| state.decisions.as_ref().unwrap().sealed().cloned())
+		.read_state(|state| state.decisions.as_ref().unwrap().placement().cloned())
 		.await;
 	assert!(sealed_before.is_none(), "nothing is sealed before a write");
 	assert_committed(
@@ -7850,7 +7850,7 @@ async fn a_join_after_the_first_write_is_refused_and_adds_no_member() {
 	let sealed = cluster
 		.node(leader)
 		.state_machine
-		.read_state(|state| state.decisions.as_ref().unwrap().sealed().cloned())
+		.read_state(|state| state.decisions.as_ref().unwrap().placement().cloned())
 		.await
 		.expect("the first write sealed");
 	assert_eq!(
@@ -8983,6 +8983,112 @@ mod continued_proofs;
 
 #[path = "parent_decisions_cluster_tests/holder_controls.rs"]
 mod holder_controls;
+#[path = "parent_decisions_cluster_tests/placement_races.rs"]
+mod placement_races;
 
 #[path = "parent_decisions_cluster_tests/update_fence.rs"]
 mod update_fence;
+
+/// ADR 0173 R3b/R4/R10. Record the initial router epoch before reconciliation.
+/// The joining epoch changed primaries and never seeded Today migrations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_default_copy_request_writes_certifies_and_reopens_on_a_full_ring() {
+	let (mut cluster, leader, descriptor) = ready_with(Cluster::start_with(|_, cfg| {
+		cfg.rf = 1;
+		None
+	}))
+	.await;
+	let mut by_primary = std::collections::BTreeMap::new();
+	for id in 1..=500 {
+		let primary = cluster
+			.node(leader)
+			.data_server
+			.primary_for_test(TenantId::ZERO, &descriptor, &rows(&descriptor, &[id]))
+			.await
+			.unwrap();
+		by_primary.entry(primary).or_insert(id);
+		if by_primary.len() == NODES.len() {
+			break;
+		}
+	}
+	assert_eq!(by_primary.len(), NODES.len());
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	let mut expected = Expected::new();
+	for &id in by_primary.values() {
+		assert_committed(
+			&write_through(
+				&cluster,
+				leader,
+				write_meta(&descriptor, 1, uuid_v7()),
+				named_rows(&descriptor, &[(id, "placed")]),
+			)
+			.await,
+			"one row per primary",
+		);
+		expected.insert(id, "placed".into());
+	}
+	expect_everywhere(&cluster, &descriptor, &expected, "before certification").await;
+	let (record, latest) = cluster
+		.node(leader)
+		.state_machine
+		.read_state(|state| {
+			assert_eq!(state.tenants[&TenantId::ZERO].replication_factor, 1);
+			let d = state.decisions.as_ref().unwrap();
+			assert!(!d.bodies().is_empty());
+			for body in d.bodies().values() {
+				for child in &body.claim.children {
+					let mut slots = child.plan.iter().map(|p| p.node).collect::<Vec<_>>();
+					slots.sort_unstable();
+					assert_eq!(slots, NODES);
+				}
+			}
+			let record = d.placement().unwrap().clone();
+			assert_eq!(record.version(), 1);
+			assert_eq!(record.placement().len(), NODES.len());
+			let (latest, config) = state.epoch_history.last_key_value().unwrap();
+			let fallback = crate::network::ring::membership_from_epoch_config(config);
+			let today = crate::network::control_server::select_bootstrap_epoch(
+				state,
+				&fallback,
+				1,
+				crate::consensus::decision_mode::DecisionMode::Today,
+			)
+			.unwrap();
+			assert!(
+				today.epoch < *latest,
+				"premise: previous epoch still needs Today seeds"
+			);
+			(record, *latest)
+		})
+		.await;
+	jump_floor(&cluster, now + 60_000).await;
+	until_active(&cluster, 1).await;
+	expect_everywhere(&cluster, &descriptor, &expected, "after certification").await;
+	let restarting = NODES.into_iter().find(|&slot| slot != leader).unwrap();
+	cluster.stop(restarting, false).await;
+	cluster.reopen(restarting).await;
+	let node = cluster.node(restarting);
+	assert_eq!(node.bootstrap_ring_epoch, latest);
+	let recovered = node
+		.state_machine
+		.read_state(|state| state.decisions.as_ref().unwrap().placement().cloned())
+		.await;
+	assert_eq!(recovered, Some(record));
+	until_settled(&cluster, &descriptor).await;
+	// A settled ring does not say that the restarted node has validated its certified base.
+	assert_eq!(
+		cluster.read_once_validated(restarting, &descriptor).await,
+		expected,
+		"the restarted node's first served read"
+	);
+	expect_everywhere(&cluster, &descriptor, &expected, "after reopen").await;
+	for node in cluster.nodes {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
+	}
+}

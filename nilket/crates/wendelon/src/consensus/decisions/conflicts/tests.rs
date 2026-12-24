@@ -39,7 +39,7 @@ fn rejects(original: &SmState, reason: &str, change: impl FnOnce(&mut DecisionSt
 	let d = s.decisions.as_mut().unwrap();
 	change(d);
 	let expected = format!("decisions: {reason}");
-	assert_eq!(d.validate().unwrap_err(), expected);
+	assert_eq!(d.validate().unwrap_err().to_string(), expected);
 	assert_eq!(read_back(&s).unwrap_err(), expected);
 }
 

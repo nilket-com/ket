@@ -100,19 +100,47 @@ impl RingState {
 	/// where N is the node count and V is [`VNODES_PER_NODE`];
 	/// call sites only pay this on epoch transitions.
 	pub fn build(membership: &MembershipEpoch, rf: usize) -> Self {
+		Self::from_roles(
+			membership.epoch,
+			rf,
+			membership
+				.peers
+				.iter()
+				.map(|(node, caps)| (*node, caps.roles)),
+		)
+	}
+
+	pub(crate) fn full_copy(epoch: u64, slots: &std::collections::BTreeSet<(u32, bool)>) -> Self {
+		let data = slots.iter().filter_map(|&(id, holds)| {
+			holds.then_some((
+				NodeId { id, _reserved: 0 },
+				NodeRoleSet::empty().with(NodeRole::Data),
+			))
+		});
+		Self::from_roles(
+			epoch,
+			slots.iter().filter(|(_, holds)| *holds).count(),
+			data,
+		)
+	}
+
+	fn from_roles(
+		epoch: u64,
+		rf: usize,
+		members: impl Iterator<Item = (NodeId, NodeRoleSet)>,
+	) -> Self {
 		let mut positions: Vec<(u64, NodeId)> =
-			Vec::with_capacity(membership.peers.len() * VNODES_PER_NODE);
-		let mut roles: HashMap<NodeId, NodeRoleSet> =
-			HashMap::with_capacity(membership.peers.len());
+			Vec::with_capacity(members.size_hint().0 * VNODES_PER_NODE);
+		let mut roles: HashMap<NodeId, NodeRoleSet> = HashMap::with_capacity(members.size_hint().0);
 		let mut data_count: usize = 0;
 
-		for (node, caps) in &membership.peers {
-			roles.insert(*node, caps.roles);
-			if caps.roles.contains(NodeRole::Data) {
+		for (node, role) in members {
+			roles.insert(node, role);
+			if role.contains(NodeRole::Data) {
 				data_count += 1;
 			}
 			for vnode_idx in 0..VNODES_PER_NODE as u64 {
-				positions.push((vnode_hash(*node, vnode_idx), *node));
+				positions.push((vnode_hash(node, vnode_idx), node));
 			}
 		}
 		// Sort by (hash, node_id) so a hash collision between two
@@ -125,7 +153,7 @@ impl RingState {
 			roles,
 			data_count,
 			rf: rf.max(1),
-			epoch: membership.epoch,
+			epoch,
 		}
 	}
 
@@ -473,20 +501,34 @@ impl RingRouter {
 	/// window where the router is empty after construction.
 	pub fn spawn_updater(
 		self: Arc<Self>,
-		mut rx: watch::Receiver<Arc<MembershipEpoch>>,
+		rx: watch::Receiver<Arc<MembershipEpoch>>,
 		rf: usize,
 	) -> tokio::task::JoinHandle<()> {
+		self.spawn_for_mode(rx, rf, crate::consensus::decision_mode::DecisionMode::Today)
+	}
+
+	pub(crate) fn spawn_for_mode(
+		self: Arc<Self>,
+		mut rx: watch::Receiver<Arc<MembershipEpoch>>,
+		rf: usize,
+		mode: crate::consensus::decision_mode::DecisionMode,
+	) -> tokio::task::JoinHandle<()> {
+		use crate::consensus::decision_mode::DecisionMode;
+		let width = move |epoch: &MembershipEpoch| match mode {
+			DecisionMode::Today => rf,
+			DecisionMode::ParentDecisions => epoch.data_width(),
+		};
 		// Apply the current snapshot synchronously so readers that
 		// call `replicas_for_locality` before the task runs see the
 		// seed epoch instead of the default-empty ring.
 		{
 			let membership = rx.borrow().clone();
-			self.install(RingState::build(&membership, rf));
+			self.install(RingState::build(&membership, width(&membership)));
 		}
 		tokio::spawn(async move {
 			while rx.changed().await.is_ok() {
 				let membership = rx.borrow().clone();
-				self.install(RingState::build(&membership, rf));
+				self.install(RingState::build(&membership, width(&membership)));
 			}
 		})
 	}
@@ -599,6 +641,35 @@ mod tests {
 		assert!(router.replicas_for_locality(Locality::ZERO).is_empty());
 		assert!(router.replicas_for_locality(Locality::MAX).is_empty());
 		assert_eq!(router.replication_factor(), 1);
+	}
+
+	#[tokio::test]
+	async fn parent_decisions_seeds_and_refreshes_from_the_published_data_slots() {
+		use crate::consensus::decision_mode::DecisionMode;
+		let epoch = |count| {
+			Arc::new(membership_of(
+				(1..=count).map(|id| (id, data_caps())).collect(),
+			))
+		};
+		let (tx, rx) = watch::channel(epoch(5));
+		let router = Arc::new(RingRouter::new(RingState::build(&epoch(1), 1)));
+		let task = router
+			.clone()
+			.spawn_for_mode(rx, 1, DecisionMode::ParentDecisions);
+		let width = || router.replicas_for_locality(Locality::new(42)).len();
+		assert_eq!(width(), 5);
+		for count in [3, 5] {
+			tx.send(epoch(count)).unwrap();
+			tokio::time::timeout(std::time::Duration::from_secs(2), async {
+				while width() != count as usize {
+					tokio::task::yield_now().await;
+				}
+			})
+			.await
+			.unwrap();
+		}
+		drop(tx);
+		task.await.unwrap();
 	}
 
 	#[test]

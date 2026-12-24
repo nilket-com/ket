@@ -1463,15 +1463,14 @@ pub(crate) fn owed_children(
 			.map_or(u64::MAX, |descriptor| descriptor.schema_generation)
 		};
 		for (ordinal, child) in body.claim.children.iter().enumerate() {
-			let names = child.plan.iter().any(|member| {
-				member.node == slot
-					&& crate::consensus::decisions::in_recorded_ancestry(
-						state,
-						slot,
-						store,
-						member.incarnation,
-					)
-			});
+			let names = crate::consensus::decisions::holds(
+				state,
+				child,
+				crate::consensus::decisions::Signer {
+					node: slot,
+					incarnation: store,
+				},
+			) == crate::consensus::decisions::Holding::NamedInPlan;
 			if names {
 				owed.push(OwedChild {
 					rsv: body.rsv,

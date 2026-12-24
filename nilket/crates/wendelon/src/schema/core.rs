@@ -2358,7 +2358,7 @@ pub const SNAPSHOT_FORMAT_VERSION: u8 = 21;
 /// (37 was wendelon ADR 0739 to ADR 0156's).
 ///
 /// Wendelon ADR 0171 adds cluster identity and the conditional write protocol.
-pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 39;
+pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 40;
 
 /// Shape of the Control Ring WAL record bodies this build writes, including the
 /// `postcard(Entry<..>)` payload of a log record. ADR 0697 version 6 carries
@@ -2443,7 +2443,7 @@ pub const WAL_FORMAT_VERSION: u8 = 21;
 /// earlier log is refused whole (37 was wendelon ADR 0739 to ADR 0156's).
 ///
 /// Wendelon ADR 0171 adds cluster identity and the conditional write protocol.
-pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 39;
+pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 40;
 
 // Static assertions to ensure all our size calculations remain exactly correct
 const _: () = assert!(std::mem::size_of::<HybridTimestamp>() == 16);

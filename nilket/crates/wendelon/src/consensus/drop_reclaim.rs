@@ -12,10 +12,15 @@ pub(crate) struct DropParticipantStamp {
 	pub participants: TableDropParticipantSet,
 }
 
+fn today_ring(config: &crate::consensus::EpochConfig, requested: u32) -> RingState {
+	RingState::build(&membership_from_epoch_config(config), requested as usize)
+}
+
 /// Compute the immutable ADR 0095 participant stamp exclusively from the
 /// replicated state visible to one finalize apply.
 pub(crate) fn derive_drop_participant_stamp(
 	state: &SmState,
+	decisions: Option<&crate::consensus::decisions::DecisionState>,
 	tenant_id: crate::schema::TenantId,
 	descriptor: &TableSchemaDescriptor,
 ) -> std::io::Result<DropParticipantStamp> {
@@ -31,8 +36,13 @@ pub(crate) fn derive_drop_participant_stamp(
 			format!("table drop finalize cannot find tenant {}", tenant_id.get()),
 		)
 	})?;
-	let membership = membership_from_epoch_config(epoch_config);
-	let ring = RingState::build(&membership, tenant.replication_factor as usize);
+	let ring = match decisions {
+		Some(decisions) => crate::consensus::decisions::placement_replicas(state, decisions)
+			.map_err(|why| {
+				Error::new(ErrorKind::InvalidData, format!("drop placement: {why:?}"))
+			})?,
+		None => today_ring(epoch_config, tenant.replication_factor),
+	};
 	let ranges = table_possible_locality_ranges(tenant_id, descriptor)?;
 	let mut participants = ring.replicas_intersecting_locality_ranges(&ranges);
 
@@ -212,7 +222,7 @@ mod tests {
 			},
 		);
 
-		let stamp = derive_drop_participant_stamp(&state, tenant_id, &descriptor).unwrap();
+		let stamp = derive_drop_participant_stamp(&state, None, tenant_id, &descriptor).unwrap();
 		assert_eq!(stamp.ownership_epoch, 8);
 		assert!(
 			partition_nodes

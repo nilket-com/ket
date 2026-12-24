@@ -27,7 +27,7 @@ use crate::schema::{
 /// older binaries do not read it, and for them that record is the boundary.
 const MODE_MARKER: &str = "PARENT_DECISIONS";
 const MODE_MARKER_TMP: &str = ".PARENT_DECISIONS.tmp";
-const MODE_MARKER_BYTES: &[u8] = b"parent-decisions-v29\n";
+const MODE_MARKER_BYTES: &[u8] = b"parent-decisions-v30\n";
 /// S1's development marker. Its stores hold format-9 records, whose bodies were
 /// today's; no conversion exists, so both authorities refuse it as malformed.
 #[cfg(test)]
@@ -166,6 +166,9 @@ const RETIRED_MARKER_BYTES_V27: &[u8] = b"parent-decisions-v27\n";
 #[cfg(test)]
 const RETIRED_MARKER_BYTES_V28: &[u8] = b"parent-decisions-v28\n";
 
+/// Format 39 lacks a tagged placement.
+const RETIRED_MARKER_BYTES_V29: &[u8] = b"parent-decisions-v29\n";
+
 /// The envelope version of Raft frames between Today nodes. ADR 0726: 13, its
 /// own, because tenant creation and tenant KEK install carry a root check id
 /// and a root check request exists: an earlier Today peer's Raft bodies decode
@@ -254,7 +257,8 @@ pub(crate) const RAFT_FRAME_VERSION_TODAY: u8 = 15;
 /// a version-30 peer decodes other bodies.
 ///
 /// Wendelon ADR 0171 adds the cluster binding, buckets, read cut and holder verdicts.
-pub(crate) const RAFT_FRAME_VERSION_PARENT_DECISIONS: u8 = 32;
+/// Wendelon ADR 0173: 33. The same claim now has different apply semantics.
+pub(crate) const RAFT_FRAME_VERSION_PARENT_DECISIONS: u8 = 33;
 
 /// ADR 0721: the frames that may carry the `ParentDecisions` envelope: the Raft
 /// frames and a forwarded decision proposal with its answer. This classifies an
@@ -393,7 +397,7 @@ impl DecisionMode {
 
 	/// Refuses a joiner on the other authority, or of another `ParentDecisions`
 	/// version, before it becomes a learner. ADR 0701: this version advertises
-	/// both `ParentDecisions` and `ParentDecisionsBatchedLeases`; a joiner with
+	/// `ParentDecisions`, `ParentDecisionsBatchedLeases` and `PlacementShapes`; a joiner with
 	/// only the first (an earlier version) is refused. An earlier cluster checks
 	/// only the first bit, so it may admit this version's joiner; their Raft
 	/// frames are refused both ways before decode.
@@ -402,12 +406,14 @@ impl DecisionMode {
 		joiner: crate::network::transport::NodeCapabilitySet,
 	) -> std::io::Result<()> {
 		use crate::network::transport::NodeCapability::{
-			ParentDecisions, ParentDecisionsBatchedLeases,
+			ParentDecisions, ParentDecisionsBatchedLeases, PlacementShapes,
 		};
-		let this_version =
-			joiner.contains(ParentDecisions) && joiner.contains(ParentDecisionsBatchedLeases);
-		let any_mode_bit =
-			joiner.contains(ParentDecisions) || joiner.contains(ParentDecisionsBatchedLeases);
+		let this_version = joiner.contains(ParentDecisions)
+			&& joiner.contains(ParentDecisionsBatchedLeases)
+			&& joiner.contains(PlacementShapes);
+		let any_mode_bit = joiner.contains(ParentDecisions)
+			|| joiner.contains(ParentDecisionsBatchedLeases)
+			|| joiner.contains(PlacementShapes);
 		let admitted = match self {
 			Self::ParentDecisions => this_version,
 			Self::Today => !any_mode_bit,
@@ -565,6 +571,12 @@ fn read_marker(dir: &Path) -> std::io::Result<bool> {
 	}
 	let mut bytes = Vec::new();
 	open_no_follow(&path, false)?.read_to_end(&mut bytes)?;
+	if bytes == RETIRED_MARKER_BYTES_V29 {
+		return Err(Error::new(
+			ErrorKind::InvalidData,
+			"ParentDecisions marker v29 (format 39), supported v30 (format 40). The binary that wrote the store can still read it.",
+		));
+	}
 	if bytes != MODE_MARKER_BYTES {
 		return Err(Error::new(
 			ErrorKind::InvalidData,
@@ -644,16 +656,16 @@ mod tests {
 		assert!(mode.wal_format() > WAL_FORMAT_VERSION);
 		assert_eq!(
 			(mode.wal_format(), mode.snapshot_format()),
-			(39, 39),
+			(40, 40),
 			"S1's 9, S2's 10, S3's 11, S4b's 12, S5a to ADR 0700's 13, ADR 0701 to ADR \
 			 0703's 14, ADR 0704 to ADR 0719's 16, ADR 0720 to ADR 0724's 17 and ADR \
 			 0725's 18 and ADR 0726 to ADR 0727's 20, ADR 0728's 22, ADR 0729 to \
 			 ADR 0735's 23, ADR 0736 to wendelon ADR 0103's 24, wendelon ADR 0104's 25, \
 			 wendelon ADR 0105's 26, wendelon ADR 0106's 27 and wendelon ADR 0108 to ADR \
-			 0111's 28 and wendelon ADR 0112's 29 and wendelon ADR 0113 to ADR 0117's 30 and wendelon ADR 0118's 31 and wendelon ADR 0119's 32 and wendelon ADR 0120's 33 and wendelon ADR 0121's 34 and wendelon ADR 0122's 35 and wendelon ADR 0123 to ADR 0738's 36 and wendelon ADR 0739 to ADR 0156's 37 and ADR 0157 to 0163's 38 are retired; 15 and 19 \
+			 0111's 28 and wendelon ADR 0112's 29 and wendelon ADR 0113 to ADR 0117's 30 and wendelon ADR 0118's 31 and wendelon ADR 0119's 32 and wendelon ADR 0120's 33 and wendelon ADR 0121's 34 and wendelon ADR 0122's 35 and wendelon ADR 0123 to ADR 0738's 36 and wendelon ADR 0739 to ADR 0156's 37 and ADR 0157 to 0163's 38 and ADR 0171's 39 are retired; 15 and 19 \
 			 were Today's and 21 is"
 		);
-		assert_eq!(mode.raft_frame_version(), 32);
+		assert_eq!(mode.raft_frame_version(), 33);
 		assert!(mode.snapshot_format() > SNAPSHOT_FORMAT_VERSION);
 		assert_ne!(mode.raft_frame_version(), 1);
 		assert!(mode.refuses_service());
@@ -663,7 +675,8 @@ mod tests {
 	fn a_frame_or_joiner_from_the_other_authority_is_refused_both_ways() {
 		let (today, new) = (DecisionMode::Today, DecisionMode::ParentDecisions);
 		today.check_raft_frame(15).unwrap();
-		new.check_raft_frame(32).unwrap();
+		new.check_raft_frame(33).unwrap();
+		assert!(new.check_raft_frame(32).is_err());
 		assert!(new.check_raft_frame(31).is_err());
 		// Wendelon ADR 0157: a version-30 peer's frames are refused before decode.
 		assert!(new.check_raft_frame(30).is_err());
@@ -691,7 +704,7 @@ mod tests {
 		assert!(new.check_raft_frame(16).is_err());
 		// ADR 0729: an ADR 0728 peer's version-14 frames are refused before decode.
 		assert!(new.check_raft_frame(14).is_err());
-		assert!(today.check_raft_frame(32).is_err());
+		assert!(today.check_raft_frame(33).is_err());
 		// ADR 0728: an ADR 0726 to ADR 0727 peer of either mode decides a tier
 		// publication naming an absent tenant KEK differently; its frames are
 		// refused before decode.
@@ -723,11 +736,11 @@ mod tests {
 				"S1's and S2's envelopes"
 			);
 		}
-		for other in (1..=32).filter(|other| *other != 15) {
+		for other in (1..=33).filter(|other| *other != 15) {
 			assert!(today.check_raft_frame(other).is_err(), "{other}");
 		}
 		assert_eq!(
-			today.check_raft_frame(32).unwrap_err().kind(),
+			today.check_raft_frame(33).unwrap_err().kind(),
 			ErrorKind::PermissionDenied
 		);
 		assert_eq!(
@@ -738,7 +751,9 @@ mod tests {
 		let none = NodeCapabilitySet::empty();
 		let earlier = none.with(NodeCapability::ParentDecisions);
 		let batched_only = none.with(NodeCapability::ParentDecisionsBatchedLeases);
-		let this_version = earlier.with(NodeCapability::ParentDecisionsBatchedLeases);
+		let previous = earlier.with(NodeCapability::ParentDecisionsBatchedLeases);
+		let this_version = previous.with(NodeCapability::PlacementShapes);
+		assert!(new.check_joiner(previous).is_err());
 		today.check_joiner(none).unwrap();
 		new.check_joiner(this_version).unwrap();
 		// ADR 0701: an earlier ParentDecisions version, a Today node and a
@@ -782,30 +797,30 @@ mod tests {
 		] {
 			assert!(validate_frame_version(15, other.0).is_err());
 		}
-		validate_frame_version(32, MsgType::VOTE_REQ.0).unwrap();
-		validate_frame_version(32, MsgType::APPEND_ENTRIES_RESP.0).unwrap();
+		validate_frame_version(33, MsgType::VOTE_REQ.0).unwrap();
+		validate_frame_version(33, MsgType::APPEND_ENTRIES_RESP.0).unwrap();
 		// ADR 0721: a forwarded decision proposal and its answer carry it too.
-		validate_frame_version(32, MsgType::DECISION_PROPOSE_REQ.0).unwrap();
-		validate_frame_version(32, MsgType::DECISION_PROPOSE_RESP.0).unwrap();
-		assert!(validate_frame_version(32, MsgType::READ_RESP.0).is_err());
-		assert!(validate_frame_version(32, MsgType::TABLE_WRITE_REQ.0).is_err());
+		validate_frame_version(33, MsgType::DECISION_PROPOSE_REQ.0).unwrap();
+		validate_frame_version(33, MsgType::DECISION_PROPOSE_RESP.0).unwrap();
+		assert!(validate_frame_version(33, MsgType::READ_RESP.0).is_err());
+		assert!(validate_frame_version(33, MsgType::TABLE_WRITE_REQ.0).is_err());
 		// ADR 0729: the lease batch travels in this envelope, both ways; the
 		// generic reader also admits envelope 1 for it, which its handlers refuse.
-		validate_frame_version(32, MsgType::LEASES_REQ.0).unwrap();
-		validate_frame_version(32, MsgType::LEASES_RESP.0).unwrap();
+		validate_frame_version(33, MsgType::LEASES_REQ.0).unwrap();
+		validate_frame_version(33, MsgType::LEASES_RESP.0).unwrap();
 		validate_frame_version(1, MsgType::LEASES_REQ.0).unwrap();
 		assert!(carries_decision_envelope(MsgType::LEASES_REQ.0));
 		assert!(carries_decision_envelope(MsgType::LEASES_RESP.0));
 		// Wendelon ADR 0123 D6: the lookup and its answer travel in this envelope too; the
 		// generic reader still admits envelope 1 for them, which the handler and the
 		// client refuse before decode. The cut, unchanged in its contract, does not.
-		validate_frame_version(32, MsgType::DECISION_LOOKUP_REQ.0).unwrap();
-		validate_frame_version(32, MsgType::DECISION_LOOKUP_RESP.0).unwrap();
+		validate_frame_version(33, MsgType::DECISION_LOOKUP_REQ.0).unwrap();
+		validate_frame_version(33, MsgType::DECISION_LOOKUP_RESP.0).unwrap();
 		assert!(validate_frame_version(30, MsgType::DECISION_LOOKUP_REQ.0).is_err());
-		assert!(validate_frame_version(32, MsgType::DECISION_CUT_REQ.0).is_err());
+		assert!(validate_frame_version(33, MsgType::DECISION_CUT_REQ.0).is_err());
 		for retired in [
 			2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-			27, 28, 29, 30, 31,
+			27, 28, 29, 30, 31, 32,
 		] {
 			assert!(
 				validate_frame_version(retired, MsgType::DECISION_PROPOSE_REQ.0).is_err(),
@@ -816,7 +831,7 @@ mod tests {
 				"retired envelope {retired}"
 			);
 		}
-		assert!(validate_frame_version(33, MsgType::VOTE_REQ.0).is_err());
+		assert!(validate_frame_version(34, MsgType::VOTE_REQ.0).is_err());
 		// The classifier is an envelope family, not Raft dispatch.
 		assert!(!is_raft_frame(MsgType::DECISION_PROPOSE_REQ.0));
 		assert!(carries_decision_envelope(MsgType::DECISION_PROPOSE_REQ.0));
@@ -834,7 +849,8 @@ mod tests {
 		assert!(today.check_raft_response(1, vote, vote).is_err());
 		assert!(today.check_raft_response(13, vote, vote).is_err());
 		assert!(new.check_raft_response(15, vote, vote).is_err());
-		new.check_raft_response(32, vote, vote).unwrap();
+		new.check_raft_response(33, vote, vote).unwrap();
+		assert!(new.check_raft_response(32, vote, vote).is_err());
 		assert!(new.check_raft_response(31, vote, vote).is_err());
 		assert!(new.check_raft_response(30, vote, vote).is_err());
 		assert!(new.check_raft_response(29, vote, vote).is_err());
@@ -860,7 +876,7 @@ mod tests {
 			assert!(new.check_raft_response(retired, vote, vote).is_err());
 		}
 		assert!(
-			new.check_raft_response(32, MsgType::APPEND_ENTRIES_RESP.0, vote)
+			new.check_raft_response(33, MsgType::APPEND_ENTRIES_RESP.0, vote)
 				.is_err()
 		);
 	}
@@ -950,6 +966,7 @@ mod tests {
 			("wendelon0738-v26", 29),
 			("wendelon0156-v27", 30),
 			("wendelon0163-v28", 31),
+			("wendelon0170-v29", 32),
 			("directory", 2),
 			("symlink", 3),
 		] {
@@ -986,6 +1003,7 @@ mod tests {
 				29 => fs::write(&marker, RETIRED_MARKER_BYTES_V26).unwrap(),
 				30 => fs::write(&marker, RETIRED_MARKER_BYTES_V27).unwrap(),
 				31 => fs::write(&marker, RETIRED_MARKER_BYTES_V28).unwrap(),
+				32 => fs::write(&marker, RETIRED_MARKER_BYTES_V29).unwrap(),
 				2 => fs::create_dir(&marker).unwrap(),
 				_ => {
 					fs::write(dir.join("target"), MODE_MARKER_BYTES).unwrap();
@@ -1008,13 +1026,13 @@ mod tests {
 	}
 
 	/// Wendelon ADR 0118 D2, then wendelon ADR 0119 D6, ADR 0120 D9, ADR 0121 D1 and ADR 0123 D6:
-	/// a store of the previous ParentDecisions format (wendelon ADR 0171: the v28 marker, with control-log bytes
+	/// a store of the previous ParentDecisions format (wendelon ADR 0171: the v29 marker, with control-log bytes
 	/// beside it) is refused by both modes, and
 	/// every byte under its directory is unchanged by the refused open.
 	#[test]
 	fn a_previous_format_parent_decisions_store_refuses_without_mutation() {
 		let dir = fresh_dir("adr0118-previous-format");
-		fs::write(dir.join(MODE_MARKER), RETIRED_MARKER_BYTES_V28).unwrap();
+		fs::write(dir.join(MODE_MARKER), RETIRED_MARKER_BYTES_V29).unwrap();
 		fs::write(
 			dir.join("control.wal.00000000000000000000.seg"),
 			[0x5a_u8; 4096],
@@ -1035,7 +1053,7 @@ mod tests {
 		for mode in [DecisionMode::Today, DecisionMode::ParentDecisions] {
 			assert!(
 				mode.admit_store(&dir).is_err(),
-				"{mode:?} refuses the v22 store"
+				"{mode:?} refuses the v29 store"
 			);
 			// Today's bind is a no-op by design; its admission is the refusal.
 			assert!(
@@ -1048,34 +1066,34 @@ mod tests {
 
 	/// Wendelon ADR 0118 D2, then wendelon ADR 0119 D6 and ADR 0120 D9, ADR 0121 D1, ADR 0122 D2 and ADR 0123 D6, the reverse
 	/// direction, BY SOURCE INFERENCE (the executed check is the mixed-binary
-	/// control): the previous build (wendelon ADR 0163, envelope 31) checks a received frame with this same
-	/// `check_frame_version`, at its constant 31. With that constant, a version-32
-	/// frame of this build is refused, and its own 31 is accepted.
+	/// control): the previous build (wendelon ADR 0171, envelope 32) checks a received frame with this same
+	/// `check_frame_version`, at its constant 32. With that constant, a version-33
+	/// frame of this build is refused, and its own 32 is accepted.
 	#[test]
 	fn the_previous_builds_receiver_rule_refuses_this_builds_frames() {
-		const PREVIOUS: u8 = 31;
+		const PREVIOUS: u8 = 32;
 		assert!(check_frame_version(PREVIOUS, RAFT_FRAME_VERSION_PARENT_DECISIONS).is_err());
 		assert!(check_frame_version(PREVIOUS, PREVIOUS).is_ok());
-		assert_eq!(RAFT_FRAME_VERSION_PARENT_DECISIONS, 32);
+		assert_eq!(RAFT_FRAME_VERSION_PARENT_DECISIONS, 33);
 	}
 
 	/// Wendelon ADR 0118 D2, then wendelon ADR 0119 D6: across the version fence,
 	/// every frame on the ParentDecisions envelope (Raft append, vote and
 	/// install-snapshot, a forwarded decision proposal with its answer, and (wendelon
 	/// ADR 0123) the decision lookup with its answer) is refused before decode at
-	/// the previous version 31 and at 33, and accepted at 32 (wendelon ADR 0171). The rule is
-	/// equality, so a version-31 node refuses version-32 frames by the same
+	/// the previous version 32 and at 34, and accepted at 33 (wendelon ADR 0173). The rule is
+	/// equality, so a version-32 node refuses version-33 frames by the same
 	/// check.
 	#[test]
 	fn every_parent_decisions_frame_is_refused_across_the_version_fence() {
 		use crate::network::wire::validate_frame_version;
 		use crate::schema::MsgType;
 		let mode = DecisionMode::ParentDecisions;
-		assert_eq!(mode.raft_frame_version(), 32);
-		for version in [31_u8, 33] {
+		assert_eq!(mode.raft_frame_version(), 33);
+		for version in [32_u8, 34] {
 			assert!(mode.check_raft_frame(version).is_err(), "version {version}");
 		}
-		mode.check_raft_frame(32).unwrap();
+		mode.check_raft_frame(33).unwrap();
 		for frame in [
 			MsgType::APPEND_ENTRIES_REQ,
 			MsgType::APPEND_ENTRIES_RESP,
@@ -1088,10 +1106,10 @@ mod tests {
 			MsgType::DECISION_LOOKUP_REQ,
 			MsgType::DECISION_LOOKUP_RESP,
 		] {
-			validate_frame_version(32, frame.0).unwrap();
+			validate_frame_version(33, frame.0).unwrap();
 			assert!(
-				validate_frame_version(33, frame.0).is_err(),
-				"{frame:?} at 33"
+				validate_frame_version(34, frame.0).is_err(),
+				"{frame:?} at 34"
 			);
 		}
 		// Today's Raft version is unchanged.
@@ -1101,7 +1119,7 @@ mod tests {
 	/// Wendelon ADR 0119 D6: every peer exchange (child write, replicate and
 	/// fetch, base fetch; request and response) travels in the decision envelope,
 	/// and each boundary admits exactly this build's version: not the previous
-	/// build's 31, not 33, and not the v1 the generic reader admits.
+	/// build's 32, not 34, and not the v1 the generic reader admits.
 	#[test]
 	fn every_peer_exchange_is_fenced_at_its_exact_envelope_version() {
 		use crate::network::wire::validate_frame_version;
@@ -1120,10 +1138,10 @@ mod tests {
 		] {
 			assert!(is_peer_exchange_frame(frame.0), "{frame:?}");
 			assert!(carries_decision_envelope(frame.0), "{frame:?}");
-			validate_frame_version(32, frame.0).unwrap();
+			validate_frame_version(33, frame.0).unwrap();
 		}
-		check_peer_exchange_version(32).unwrap();
-		for version in [1_u8, 31, 33] {
+		check_peer_exchange_version(33).unwrap();
+		for version in [1_u8, 32, 34] {
 			assert!(
 				check_peer_exchange_version(version).is_err(),
 				"version {version}"

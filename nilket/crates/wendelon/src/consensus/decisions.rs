@@ -931,6 +931,14 @@ pub enum DecisionRefusal {
 	CutExpired,
 	/// The write refers to a schema preceding the current one. No reservation.
 	StaleSchemaCut,
+	BelowRequestedReplication {
+		requested: u32,
+		available: u32,
+	},
+	PlacementBound {
+		requested: u32,
+		available: u32,
+	},
 }
 
 /// Wendelon ADR 0121 D1: whether a store configured with `configured_ms` may
@@ -987,19 +995,9 @@ pub(crate) fn local_signer_binding(
 	}
 }
 
-/// ADR 0720: what the first admitted write fixed. `placement` is every peer of
-/// the serving epoch with whether it holds the Data role, which is all a ring is
-/// built from; the voters at that moment were exactly those peers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SealedMembership {
-	placement: BTreeSet<(u32, bool)>,
-}
-
-impl SealedMembership {
-	pub fn placement(&self) -> &BTreeSet<(u32, bool)> {
-		&self.placement
-	}
-}
+mod placement;
+pub(crate) use placement::{Holding, holds, placement_replicas, write_replicas};
+pub use placement::{PlacementRecord, PlacementShape, UnknownPlacementShape};
 
 /// What a ring is built from: each peer and whether it holds the Data role.
 /// Addresses, tiers, capabilities and the epoch number place nothing.
@@ -1076,7 +1074,7 @@ pub(crate) fn admit_epoch_advance(
 	let Some(sealed) = state
 		.decisions
 		.as_ref()
-		.and_then(|decisions| decisions.sealed.as_ref())
+		.and_then(|decisions| decisions.placement.as_ref())
 	else {
 		return Ok(());
 	};
@@ -1425,7 +1423,7 @@ pub struct DecisionState {
 	/// ADR 0720: set by the first admitted Reserve, never cleared and never
 	/// pruned, so a store whose records have all been retired still knows that
 	/// writes began and under which membership.
-	sealed: Option<SealedMembership>,
+	placement: Option<PlacementRecord>,
 	/// ADR 0736: the backup hold, by its token (`id`, `entered_at`).
 	hold: Option<(u128, u64)>,
 	/// ADR 0104 (wendelon): granted Raft instances and replacements.
@@ -1494,7 +1492,7 @@ impl Default for DecisionState {
 			signers: BTreeMap::new(),
 			noops: BTreeMap::new(),
 			generations: Generations::default(),
-			sealed: None,
+			placement: None,
 			hold: None,
 			instances: instances::InstanceState::default(),
 			index_receipts: BTreeMap::new(),
@@ -1653,8 +1651,8 @@ impl DecisionState {
 	) {
 		self.generations.current = Some(certificate);
 	}
-	pub fn sealed(&self) -> Option<&SealedMembership> {
-		self.sealed.as_ref()
+	pub fn placement(&self) -> Option<&PlacementRecord> {
+		self.placement.as_ref()
 	}
 	pub fn retained_bodies(&self) -> usize {
 		self.bodies.len()
@@ -1920,13 +1918,13 @@ impl DecisionState {
 		Ok(())
 	}
 
-	pub(crate) fn validate(&self) -> Result<(), String> {
+	fn validate_records(&self) -> Result<(), String> {
 		self.instances
 			.validate()
 			.map_err(|error| format!("decisions: instances: {error}"))?;
 		// ADR 0720: a record exists only after an admitted write, and that write
 		// sealed. A state holding records and no seal was not written by this build.
-		match &self.sealed {
+		match &self.placement {
 			None if !self.bodies.is_empty() => {
 				return Err("decisions: parent records exist and no membership is sealed".into());
 			}
@@ -1942,7 +1940,7 @@ impl DecisionState {
 			None => {}
 		}
 		// Wendelon ADR 0121 D1: an admitted write follows a bound window.
-		if self.sealed.is_some() && self.retention.is_none() {
+		if self.placement.is_some() && self.retention.is_none() {
 			return Err("decisions: writes were admitted and no retention window is bound".into());
 		}
 		let mut seen_keys = std::collections::BTreeMap::new();
@@ -2150,10 +2148,10 @@ impl DecisionState {
 	/// Wendelon ADR 0157 D1: what this state alone can show of the commit high-water. It is not
 	/// required to equal the greatest retained HLC: the claim that set it may be pruned.
 	fn validate_commit_high(&self) -> Result<(), String> {
-		if self.sealed.is_none() && self.commit_high != NO_COMMIT_HLC {
+		if self.placement.is_none() && self.commit_high != NO_COMMIT_HLC {
 			return Err("decisions: a commit high-water and no admitted write".into());
 		}
-		if self.sealed.is_some() && self.commit_high == NO_COMMIT_HLC {
+		if self.placement.is_some() && self.commit_high == NO_COMMIT_HLC {
 			return Err("decisions: writes were admitted and the commit high-water is zero".into());
 		}
 		if self
@@ -2283,31 +2281,6 @@ pub(crate) enum GrantEffect {
 		clock_ms: u64,
 		floor_ms: u64,
 	},
-}
-
-/// ADR 0729: the data members of a configuration.
-pub(crate) fn data_members(config: &EpochConfig) -> BTreeSet<u32> {
-	placement_of(config)
-		.into_iter()
-		.filter_map(|(node, data)| data.then_some(node))
-		.collect()
-}
-
-/// ADR 0729: whether any lineage is held by a node other than its range's
-/// ring primary.
-pub(crate) fn any_lineage_off_primary(state: &SmState) -> bool {
-	let Some(decisions) = state.decisions.as_ref() else {
-		return false;
-	};
-	let Some((_, config)) = state.epoch_history.last_key_value() else {
-		return false;
-	};
-	let ring = RingState::build(&membership_from_epoch_config(config), 1);
-	decisions.lineages.iter().any(|(start, lineage)| {
-		!ring
-			.primary_ranges_for(lineage.holder)
-			.contains(&(*start, lineage.range_end))
-	})
 }
 
 /// Admission of a lease grant under this mode, before today's overlap rule
@@ -2453,11 +2426,12 @@ pub(crate) fn takeover_candidates(
 	let Some((_, config)) = state.epoch_history.last_key_value() else {
 		return Vec::new();
 	};
-	let data = data_members(config);
-	if decisions.sealed.is_none() || !data.contains(&node) {
+	if decisions.placement.is_none() {
 		return Vec::new();
 	}
-	let ring = RingState::build(&membership_from_epoch_config(config), data.len());
+	let Ok(ring) = placement_replicas(state, decisions) else {
+		return Vec::new();
+	};
 	let segments = ring.replica_segments();
 	decisions
 		.lineages
@@ -2513,7 +2487,7 @@ fn take_over(
 		return Err(TakeoverIneligible);
 	}
 	// The sealed placement, in effect: a takeover moves authority, never data.
-	let sealed = decisions.sealed.as_ref().ok_or(FormationIncomplete)?;
+	let sealed = decisions.placement.as_ref().ok_or(FormationIncomplete)?;
 	if placement_under(state, Some(&*decisions)).as_ref() != Some(&sealed.placement) {
 		return Err(MembershipSealed);
 	}
@@ -2527,19 +2501,7 @@ fn take_over(
 	if current_incarnation(state, body.successor.node) != Some(body.successor.incarnation) {
 		return Err(SignerNotCurrent);
 	}
-	// The supported shape: every segment's replicas are all the data members.
-	let data = data_members(config);
-	if !data.contains(&body.successor.node) {
-		return Err(TakeoverIneligible);
-	}
-	if state
-		.tenants
-		.values()
-		.any(|tenant| (tenant.replication_factor as usize) < data.len())
-	{
-		return Err(UnsupportedShape);
-	}
-	let ring = RingState::build(&membership_from_epoch_config(config), data.len());
+	let ring = placement_replicas(state, decisions)?;
 	let mut intersecting = 0usize;
 	for segment in ring.replica_segments() {
 		if segment.end < body.range_start || lineage.range_end < segment.start {
@@ -3543,7 +3505,9 @@ fn reserve(
 	}
 	commit_hlc_not_ahead(claim, stamp_ms)?;
 	// Wendelon ADR 0739 D2: the branch admission takes is recorded, never re-derived.
-	let admission = validate_claim(state, decisions, claim)?;
+	let first = placement::admission(state, decisions)?;
+	let ring = placement::replicas(state, decisions, first.as_ref())?;
+	let admission = validate_claim(state, decisions, claim, &ring)?;
 	conflicts::admit(state, decisions, claim, admission, log_index)?;
 	if let Operation::Delete { selection, .. } = &claim.operation {
 		if selection.cut >= log_index {
@@ -3580,16 +3544,13 @@ fn reserve(
 	// ADR 0720: the last check, so a claim refused for any other reason never
 	// seals. The first admitted write fixes the membership it was admitted
 	// under; every later one is admitted only under that membership.
-	let formed = placement_under(state, Some(&*decisions));
-	let seal = match (&decisions.sealed, formed) {
-		(None, None) => return Err(DecisionRefusal::FormationIncomplete),
-		(None, Some(placement)) => Some(SealedMembership { placement }),
-		(Some(sealed), Some(placement)) if sealed.placement == placement => None,
-		(Some(_), _) => return Err(DecisionRefusal::MembershipSealed),
-	};
-	// Every check passed: commit.
-	if seal.is_some() {
-		decisions.sealed = seal;
+	if let Some(record) = decisions.placement.as_ref()
+		&& placement_under(state, Some(decisions)).as_ref() != Some(&record.placement)
+	{
+		return Err(DecisionRefusal::MembershipSealed);
+	}
+	if let Some(first) = first {
+		decisions.placement = Some(first);
 	}
 	decisions.clock_ms = clock_ms;
 	// Wendelon ADR 0157 D1: raised by every admission, a write's, a CTAS chunk's and a matched
@@ -3882,6 +3843,7 @@ fn validate_claim(
 	state: &SmState,
 	decisions: &DecisionState,
 	claim: &Claim,
+	ring: &RingState,
 ) -> Result<Admission, DecisionRefusal> {
 	use DecisionRefusal::*;
 	let mut admission = Admission::Ordinary;
@@ -4022,11 +3984,6 @@ fn validate_claim(
 		}
 	}
 
-	let (_, config) = state.epoch_history.last_key_value().ok_or(PlanMismatch)?;
-	let ring = RingState::build(
-		&membership_from_epoch_config(config),
-		tenant.replication_factor as usize,
-	);
 	let segments = ring.replica_segments();
 	for child in children {
 		let lineage = decisions

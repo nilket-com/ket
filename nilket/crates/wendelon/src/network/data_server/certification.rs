@@ -1634,15 +1634,9 @@ impl StoreCertification<'_> {
 						// recorded ancestry (only itself, for a store never
 						// replaced). Copy eligibility only: the store still holds,
 						// proves and signs for its own copy.
-						let names_this_store = child.plan.iter().any(|member| {
-							member.node == local.node
-								&& crate::consensus::decisions::in_recorded_ancestry(
-									state,
-									local.node,
-									local.incarnation,
-									member.incarnation,
-								)
-						});
+						let names_this_store =
+							crate::consensus::decisions::holds(state, child, local)
+								== crate::consensus::decisions::Holding::NamedInPlan;
 						if !names_this_store {
 							// This store holds no copy of the closed set.
 							return None;

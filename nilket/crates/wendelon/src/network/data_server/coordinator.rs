@@ -270,18 +270,20 @@ pub(super) fn claim_facts(
 	if first_lineage.holder.id != local.node || first_lineage.incarnation != local.incarnation {
 		return Err(ClaimStop::Settled(Settled::Redirect(first_lineage.holder)));
 	}
-	let (_, config) = state
+	state
 		.epoch_history
 		.last_key_value()
 		.ok_or(stalled(Check::Epoch))?;
-	let tenant = state
+	state
 		.tenants
 		.get(&key.tenant)
 		.ok_or(stalled(Check::Tenant))?;
-	let ring = crate::network::ring::RingState::build(
-		&crate::network::ring::membership_from_epoch_config(config),
-		tenant.replication_factor as usize,
-	);
+	let ring = crate::consensus::decisions::write_replicas(state, decisions).map_err(|why| {
+		match crate::network::update_fence::WriteRefusal::placement(why) {
+			Some(cause) => ClaimStop::Settled(Settled::KnownNotCommitted(Some(cause))),
+			None => stalled(Check::Plan),
+		}
+	})?;
 	let segments = ring.replica_segments();
 	let mut groups: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
 	for (row, position) in positions.iter().enumerate() {
@@ -1197,6 +1199,14 @@ impl WendelonDataServer {
 					crate::consensus::decisions::verifier_reserve_witness::answered(&reserved);
 					owned = Some(claimed);
 					match reserved {
+						ProposalResponse::Applied {
+							outcome:
+								ProposalOutcome::Decision(DecisionResult::Refused(
+									why @ (DecisionRefusal::BelowRequestedReplication { .. }
+									| DecisionRefusal::PlacementBound { .. }),
+								)),
+							..
+						} => return Settled::KnownNotCommitted(WriteRefusal::placement(why)),
 						ProposalResponse::Applied {
 							outcome: ProposalOutcome::Decision(DecisionResult::Refused(why)),
 							..

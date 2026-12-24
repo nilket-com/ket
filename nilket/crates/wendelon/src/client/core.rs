@@ -429,7 +429,7 @@ impl WendelonClient {
 		let pool = BufPool::new(config.pool_max_retained, config.pool_max_cap_bytes);
 		let router = Arc::new(RingRouter::new(RingState::build(
 			&seed,
-			config.bootstrap.replication_factor as usize,
+			seed.routing_width(config.bootstrap.replication_factor as usize),
 		)));
 		let leader = config
 			.bootstrap
@@ -482,7 +482,8 @@ impl WendelonClient {
 		// client no longer needs an outer RwLock around the router.
 		// The watch send is last so any observer that sees the new
 		// epoch also sees the new ring.
-		self.router.install(RingState::build(&membership, rf));
+		self.router
+			.install(RingState::build(&membership, membership.routing_width(rf)));
 		*self.rf.write().unwrap() = rf;
 		*self.epoch.write().unwrap() = snapshot.epoch;
 		*self.leader.write().unwrap() = snapshot.leader.map(|id| NodeId { id, _reserved: 0 });
@@ -1054,10 +1055,12 @@ impl WendelonClient {
 			// A refusal before Reserve only rules out this attempt. If a
 			// previous one may have reached storage, resolve the id first.
 			if route.unresolved
-				&& matches!(
-					result.response.write.write_refusal()?,
-					Some(WriteRefusal::ReserveCutExpired | WriteRefusal::ReserveTableChanged)
-				) {
+				&& result
+					.response
+					.write
+					.write_refusal()?
+					.is_some_and(WriteRefusal::unrecorded)
+			{
 				return Ok(stopped(local_mutation_stop(
 					write_id,
 					WriteStatus::WRITE_STALLED,
@@ -1144,6 +1147,19 @@ impl WendelonClient {
 					Err(_) => return Ok(stopped(route.deadline_stop(write_id, true))),
 				};
 			self.observe_write_response(&result.response.write);
+			if route.unresolved
+				&& result
+					.response
+					.write
+					.write_refusal()?
+					.is_some_and(WriteRefusal::unrecorded)
+			{
+				return Ok(stopped(local_mutation_stop(
+					write_id,
+					WriteStatus::WRITE_STALLED,
+					crate::schema::MutationStopReason::NONE,
+				)));
+			}
 			if result.response.reject_code != PbcRejectCode::NONE.0 {
 				return Ok(result);
 			}
@@ -4468,12 +4484,16 @@ fn decode_table_delete_response_frame(
 		*bytemuck::from_bytes(&frame.meta[..std::mem::size_of::<TableDeleteRowsResponseMeta>()]);
 	if let Some(detail) = response.write.write_refusal()? {
 		if response.reject_code != PbcRejectCode::NONE.0
-			|| !matches!(detail, WriteRefusal::Recorded(_))
-			|| [
-				response.deleted_count,
-				response.already_deleted_count,
-				response.not_found_count,
-			] != [0; 3]
+			|| !matches!(
+				detail,
+				WriteRefusal::Recorded(_)
+					| WriteRefusal::BelowRequestedReplication
+					| WriteRefusal::PlacementBound
+			) || [
+			response.deleted_count,
+			response.already_deleted_count,
+			response.not_found_count,
+		] != [0; 3]
 		{
 			return Err(Error::new(
 				ErrorKind::InvalidData,
@@ -6527,6 +6547,33 @@ mod tests {
 			}
 		}
 		panic!("replica set never contained node 2 — router wiring regression");
+	}
+
+	#[tokio::test]
+	async fn placement_routing_at_bootstrap_and_refresh_preserves_the_requested_default() {
+		use crate::network::transport::{NodeCapability as C, NodeCapabilitySet};
+		let pd = NodeCapabilitySet::empty().with(C::ParentDecisions);
+		let both = pd.with(C::PlacementShapes).as_u8();
+		for (bits, last, width) in [
+			(0, 0, 1),
+			(pd.as_u8(), pd.as_u8(), 1),
+			(both, both, 5),
+			(both, pd.as_u8(), 1),
+		] {
+			let mut status = snapshot(2, Some(1), &[1, 2, 3, 4, 5]);
+			status.replication_factor = 1;
+			for p in &mut status.peers {
+				p.capability_bits = bits;
+			}
+			status.peers.last_mut().unwrap().capability_bits = last;
+			let initial = WendelonClient::new(test_config(status.clone()));
+			let refreshed = WendelonClient::new(test_config(snapshot(1, None, &[1])));
+			refreshed.apply_snapshot(&status);
+			for client in [&initial, &refreshed] {
+				assert_eq!(client.replication_factor(), 1);
+				assert_eq!(client.replicas_for_locality(Locality::new(42)).len(), width);
+			}
+		}
 	}
 
 	#[tokio::test]

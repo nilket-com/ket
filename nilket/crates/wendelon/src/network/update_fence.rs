@@ -203,6 +203,38 @@ pub enum WriteRefusal {
 	/// This attempt did not reserve and cannot apply. Report a catalog
 	/// change, without recommending a retry under a new identity.
 	ReserveTableChanged,
+	/// Formation has fewer data slots than the requested minimum.
+	BelowRequestedReplication,
+	/// The placement is larger than a child plan can represent.
+	PlacementBound,
+}
+
+impl WriteRefusal {
+	pub(crate) fn placement(why: crate::consensus::decisions::DecisionRefusal) -> Option<Self> {
+		use crate::consensus::decisions::DecisionRefusal as D;
+		let (cause, requested, available) = match why {
+			D::BelowRequestedReplication {
+				requested,
+				available,
+			} => (Self::BelowRequestedReplication, requested, available),
+			D::PlacementBound {
+				requested,
+				available,
+			} => (Self::PlacementBound, requested, available),
+			_ => return None,
+		};
+		tracing::warn!(
+			?cause,
+			requested,
+			available,
+			"first write refused by placement bounds"
+		);
+		Some(cause)
+	}
+
+	pub(crate) fn unrecorded(self) -> bool {
+		!matches!(self, Self::Recorded(_))
+	}
 }
 
 impl crate::schema::WriteResponseMeta {
@@ -223,6 +255,8 @@ impl crate::schema::WriteResponseMeta {
 			Recorded(RowChanged) => 8,
 			ReserveCutExpired => 9,
 			ReserveTableChanged => 10,
+			BelowRequestedReplication => 11,
+			PlacementBound => 12,
 		};
 		self
 	}
@@ -256,6 +290,8 @@ impl crate::schema::WriteResponseMeta {
 			8 => Recorded(RowChanged),
 			9 => ReserveCutExpired,
 			10 => ReserveTableChanged,
+			11 => BelowRequestedReplication,
+			12 => PlacementBound,
 			_ => return Err(invalid()),
 		}))
 	}
@@ -548,6 +584,8 @@ mod submit_tests {
 			Recorded(RowChanged),
 			ReserveCutExpired,
 			ReserveTableChanged,
+			BelowRequestedReplication,
+			PlacementBound,
 		] {
 			let reply = r.with_write_refusal(why);
 			assert_eq!(reply.write_refusal().unwrap(), Some(why));

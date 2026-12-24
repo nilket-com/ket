@@ -44,7 +44,7 @@ fn admit(state: &mut SmState, claim: &Claim) -> u64 {
 fn an_admitted_write_raises_the_commit_high_water_and_a_lower_one_does_not_lower_it() {
 	let mut state = leased();
 	assert_eq!(high(&state), hlc(0, 0, 0), "zero at formation");
-	assert!(decisions(&state).sealed().is_none());
+	assert!(decisions(&state).placement().is_none());
 	for (sequence_no, stamped, expected) in [
 		(1, hlc(T0, 0, 1), hlc(T0, 0, 1)),
 		(2, hlc(T0 + 2, 0, 1), hlc(T0 + 2, 0, 1)),
@@ -273,7 +273,7 @@ fn with_high(mut state: SmState, commit_high: HybridTimestamp) -> SmState {
 /// A high-water in a state that admitted no write, inside the clock's bound.
 pub(crate) fn raised_with_no_admitted_write() -> SmState {
 	let state = leased();
-	assert!(decisions(&state).sealed().is_none());
+	assert!(decisions(&state).placement().is_none());
 	with_high(state, hlc(1, 0, 0))
 }
 

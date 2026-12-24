@@ -1370,6 +1370,8 @@ pub(super) struct NodeParts {
 	pub(super) log_store: WendelonLogStore,
 	pub(super) state_machine: WendelonStateMachine,
 	pub(super) ring: Arc<RingRouter>,
+	#[cfg(test)]
+	pub(super) bootstrap_ring_epoch: u64,
 	pub(super) router: Arc<MsgRouter>,
 	pub(super) service: Arc<dyn HrftService>,
 	pub(super) data_server: Arc<WendelonDataServer>,
@@ -1411,6 +1413,8 @@ impl NodeParts {
 			log_store: self.log_store,
 			state_machine: self.state_machine,
 			ring: self.ring,
+			#[cfg(test)]
+			bootstrap_ring_epoch: self.bootstrap_ring_epoch,
 			router: self.router,
 			service: self.service,
 			data_server: self.data_server,

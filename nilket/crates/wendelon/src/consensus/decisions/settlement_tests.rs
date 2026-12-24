@@ -777,7 +777,7 @@ fn validate_refuses_an_inconsistent_in_memory_index() {
 	let mut chunk = valid.clone();
 	chunk.settleable_mut_for_test().insert(entry(b));
 	for (what, broken) in [("extra", extra), ("missing", missing), ("chunk", chunk)] {
-		let error = broken.validate().unwrap_err();
+		let error = broken.validate().unwrap_err().to_string();
 		assert!(error.contains("settleable index"), "{what}: {error}");
 	}
 	// Serialization carries no index: an encoding of each equals the valid state's.
@@ -805,14 +805,22 @@ fn the_immutable_admission_facts_are_checked_on_read() {
 	let mut ahead = valid.clone();
 	ahead.set_reserved_ms_for_test(a, clock + 1);
 	assert!(
-		ahead.validate().unwrap_err().contains("ahead of the clock"),
+		ahead
+			.validate()
+			.unwrap_err()
+			.to_string()
+			.contains("ahead of the clock"),
 		"ahead"
 	);
 	let mut decreasing = valid.clone();
 	decreasing.set_reserved_ms_for_test(a, clock);
 	decreasing.set_reserved_ms_for_test(b, clock - 1);
 	assert!(
-		decreasing.validate().unwrap_err().contains("decrease"),
+		decreasing
+			.validate()
+			.unwrap_err()
+			.to_string()
+			.contains("decrease"),
 		"decreasing"
 	);
 	let mut kv_chunk = valid.clone();

@@ -892,6 +892,7 @@ async fn an_append_only_write_converges_from_either_preview() {
 	let advertised = NodeCapabilitySet::empty()
 		.with(NodeCapability::ParentDecisions)
 		.with(NodeCapability::ParentDecisionsBatchedLeases)
+		.with(NodeCapability::PlacementShapes)
 		.as_u8();
 	let routed = client_advertised(&source, storage_actor(), advertised).await;
 	let rows = [(1, "same"), (1, "same"), (2, "other")];
@@ -999,6 +1000,7 @@ async fn an_append_only_write_reaches_its_holder_directly_or_by_its_hint() {
 	let advertised = NodeCapabilitySet::empty()
 		.with(NodeCapability::ParentDecisions)
 		.with(NodeCapability::ParentDecisionsBatchedLeases)
+		.with(NodeCapability::PlacementShapes)
 		.as_u8();
 	let routed = client_advertised(&source, storage_actor(), advertised).await;
 	let rows = [(1, "same"), (1, "same"), (2, "other")];

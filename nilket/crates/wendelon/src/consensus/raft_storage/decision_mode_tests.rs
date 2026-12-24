@@ -126,7 +126,7 @@ fn a_new_mode_snapshot_is_refused_by_today_before_its_body_is_trusted() {
 #[test]
 fn a_parent_decisions_snapshot_of_another_format_is_refused_before_its_body_is_trusted() {
 	let new = DecisionMode::ParentDecisions;
-	assert_eq!(new.snapshot_format(), 39);
+	assert_eq!(new.snapshot_format(), 40);
 	let state = SmState {
 		decisions: Some(Default::default()),
 		..SmState::default()
@@ -247,6 +247,8 @@ async fn a_new_mode_store_writes_its_own_format_and_reopens() {
 
 use crate::consensus::decisions::tests as fixture;
 
+const PARENT_DECISIONS_V40_MANIFEST: &str =
+	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v40.txt");
 const PARENT_DECISIONS_V39_MANIFEST: &str =
 	include_str!("../../../tests/fixtures/consensus_body/parent_decisions_v39.txt");
 const PARENT_DECISIONS_V38_MANIFEST: &str =
@@ -360,7 +362,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn manifest() -> BTreeMap<String, String> {
-	parse(PARENT_DECISIONS_V39_MANIFEST)
+	parse(PARENT_DECISIONS_V40_MANIFEST)
 }
 
 /// ADR 0725: the three owner-signed operation kinds pinned in the format-18
@@ -529,7 +531,7 @@ fn entry(index: u64, request: WendelonRequest) -> Entry<WendelonTypeConfig> {
 }
 
 #[test]
-fn the_format_39_bodies_match_their_goldens_and_round_trip() {
+fn the_format_40_bodies_match_their_goldens_and_round_trip() {
 	let stored = manifest();
 	let state = golden_state();
 	let body = encode_state_body(DecisionMode::ParentDecisions, &state).unwrap();
@@ -813,7 +815,7 @@ fn the_format_39_bodies_match_their_goldens_and_round_trip() {
 		.collect();
 	assert!(
 		moved.is_empty(),
-		"format-39 bodies moved or are missing; expected lines:\n{}",
+		"format-40 bodies moved or are missing; expected lines:\n{}",
 		moved.join("\n")
 	);
 	assert_eq!(stored.len(), actual.len());
@@ -826,7 +828,7 @@ fn the_format_39_bodies_match_their_goldens_and_round_trip() {
 	// ADR 0720: the golden history admitted writes, so its state is sealed, and
 	// only the decision state differs from the format-16 corpus: by exactly the
 	// appended seal.
-	assert!(decisions.sealed().is_some());
+	assert!(decisions.placement().is_some());
 	// Wendelon ADR 0121: against the format-33 corpus only the decision state moved,
 	// by exactly its appended retention binding (the golden history binds the
 	// Disabled window: `Some(0)`); the bind command and the cut's shapes were added.
@@ -848,6 +850,16 @@ fn the_format_39_bodies_match_their_goldens_and_round_trip() {
 	// record against the format-36 record shape, and in total length); the settlement
 	// command and a parent refused by an elapsed grace were added.
 	const ADDED_0739: [&str; 2] = ["settle_reserved", "parent_refused_grace_elapsed"];
+	// ADR 0173: independently spell the old seal and the v1 FullCopy record.
+	let mut prior = parse(PARENT_DECISIONS_V39_MANIFEST);
+	let old = prior["decisions_golden_history"].clone();
+	let (prefix, suffix) = old.rsplit_once("0103010102010301").unwrap();
+	prior.insert(
+		"decisions_golden_history".into(),
+		format!("{prefix}01010301010201030100{suffix}"),
+	);
+	assert_eq!(stored, prior);
+	let stored = parse(PARENT_DECISIONS_V39_MANIFEST);
 	// ADR 0171 changes only these existing bodies. Retain the entire old corpus.
 	let retained_v38 = parse(PARENT_DECISIONS_V38_MANIFEST);
 	assert!(stored.keys().eq(retained_v38.keys()));
@@ -3389,12 +3401,12 @@ fn a_snapshot_restores_the_admission_facts_and_rebuilds_the_settleable_index() {
 	assert_eq!(decisions, state.decisions.as_ref().unwrap());
 }
 
-/// Wendelon ADR 0739 control 16, then ADR 0171: a previous-format (38) ParentDecisions control log is
+/// Wendelon ADR 0739 control 16, then ADR 0173: a previous-format (39) ParentDecisions control log is
 /// refused by this build's open, and no file changes.
 #[tokio::test]
 async fn a_previous_format_parent_decisions_log_refuses_to_open_without_mutation() {
 	let new = DecisionMode::ParentDecisions;
-	assert_eq!(new.wal_format(), 39);
+	assert_eq!(new.wal_format(), 40);
 	let dir = crate::test_support::TestDir::new("adr0739-previous-format-log");
 	let page = serialize_entry_page_as(&blank(1), new.wal_format() - 1).unwrap();
 	write_segment(&dir, &[page]);
@@ -3757,12 +3769,12 @@ async fn the_previous_builds_log_is_refused_without_a_marker_or_a_snapshot() {
 	let theirs = previous_builds(&format!("store_log/{SEGMENT}"));
 	assert_eq!(header(&theirs).format_version, 37);
 	let ours = serialize_entry_page_as(&blank(0), new.wal_format()).unwrap();
-	assert_eq!(header(ours.as_slice()).format_version, 39);
+	assert_eq!(header(ours.as_slice()).format_version, 40);
 }
 
 /// Whether a refusal names the previous build's format and this build's.
 fn names_both_formats(error: &str) -> bool {
-	error.contains("37") && error.contains("39")
+	error.contains("37") && error.contains("40")
 }
 
 /// D5: the previous build's snapshot, opened in a store that is otherwise this build's, and
@@ -3793,5 +3805,5 @@ async fn the_previous_builds_snapshot_is_refused_opened_and_installed() {
 		(version(&theirs), version(&ours)),
 		(37, new.snapshot_format())
 	);
-	assert_eq!(new.snapshot_format(), 39);
+	assert_eq!(new.snapshot_format(), 40);
 }

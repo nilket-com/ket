@@ -228,7 +228,7 @@ async fn a_lost_follower_is_replaced_by_a_new_control_only_instance() {
 					.keys()
 					.copied()
 					.collect::<Vec<_>>()),
-				decisions.sealed(),
+				decisions.placement(),
 				crate::consensus::decisions::formed_placement(&state),
 				decisions
 					.lineages()

@@ -39,14 +39,14 @@ fn old_build_claim(
 		.epoch_history
 		.last_key_value()
 		.ok_or(stalled(Check::Epoch))?;
-	let tenant = state
+	state
 		.tenants
 		.get(&key.tenant)
 		.ok_or(stalled(Check::Tenant))?;
-	let ring = crate::network::ring::RingState::build(
-		&crate::network::ring::membership_from_epoch_config(config),
-		tenant.replication_factor as usize,
-	);
+	// ADR 0173: every data member, counted here from the epoch and not taken from the
+	// placement code this function checks.
+	let membership = crate::network::ring::membership_from_epoch_config(config);
+	let ring = crate::network::ring::RingState::build(&membership, membership.data_width());
 	let segments = ring.replica_segments();
 	let mut groups: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
 	for (row, position) in positions.iter().enumerate() {
@@ -214,18 +214,14 @@ fn a_claim_over_several_segments_builds_the_same_split() {
 	));
 }
 
-/// Two groups on two single-replica segments of different nodes. The first group's rows
-/// repeat a key, so it fails in hashing; the second group's node has no current incarnation,
-/// so it fails in its facts. The first group's failure is returned, as it always was.
+/// Two groups on segments of different primaries. The first group's rows repeat a key, so it
+/// fails in hashing; the second group's range was never granted, so it has no lineage and
+/// fails in its facts. The first group's failure is returned, as it always was. The missing
+/// grant is the second group's alone: since ADR 0173 every group's plan names every member,
+/// so a member without an incarnation would fail the first group too.
 #[test]
 fn an_earlier_groups_hashing_error_wins_over_a_later_groups_facts() {
 	let descriptor = descriptor(true);
-	let mut state = fixture::base(1);
-	fixture::grant_all(&mut state);
-	state
-		.table_schemas
-		.upsert(TENANT, descriptor.clone())
-		.unwrap();
 	let mut segments = crate::network::ring::RingState::build(
 		&crate::network::ring::membership_from_epoch_config(&fixture::epoch_config(fixture::EPOCH)),
 		1,
@@ -239,10 +235,29 @@ fn an_earlier_groups_hashing_error_wins_over_a_later_groups_facts() {
 		.expect("a later segment of another node")
 		.clone();
 	let (one, two) = (first.start, second.start);
+	// The same state with and without the grant that covers `two`.
+	let granted = |skip: Option<u64>| {
+		let mut state = fixture::base(1);
+		let mut skipped = 0;
+		for (holder, range) in fixture::universe() {
+			if skip.is_some_and(|position| range.0 <= position && position <= range.1) {
+				skipped += 1;
+				continue;
+			}
+			let request = fixture::grant_request(&state, fixture::lease(holder, range, 0, 1_000));
+			fixture::apply_next(&mut state, request);
+		}
+		assert_eq!(skipped, usize::from(skip.is_some()));
+		state
+			.table_schemas
+			.upsert(TENANT, descriptor.clone())
+			.unwrap();
+		state
+	};
+	let state = granted(None);
 	let local = holder_of(&state, one);
 	assert_eq!(first.replicas[0].id, local.node);
-	let other = second.replicas[0].id;
-	assert_ne!(other, local.node);
+	assert_ne!(second.replicas[0].id, local.node);
 
 	let unique = batch(&descriptor, [5, 6, 7].into_iter());
 	let repeated = batch(&descriptor, [5, 5, 7].into_iter());
@@ -261,7 +276,8 @@ fn an_earlier_groups_hashing_error_wins_over_a_later_groups_facts() {
 			WriteStatus::INTERNAL_ERROR
 		)))
 	);
-	state.incarnations.get_mut(&other).unwrap().current = None;
+	let state = granted(Some(two));
+	assert_eq!(holder_of(&state, one), local);
 	assert_eq!(
 		same(
 			"the second group's facts",
@@ -271,7 +287,7 @@ fn an_earlier_groups_hashing_error_wins_over_a_later_groups_facts() {
 			&positions
 		),
 		Err(ClaimStop::Stalled(
-			crate::network::data_server::write_stall_trace::ClaimCheck::Plan
+			crate::network::data_server::write_stall_trace::ClaimCheck::ChildLineage
 		))
 	);
 	// Both: the earlier group's hashing error wins.

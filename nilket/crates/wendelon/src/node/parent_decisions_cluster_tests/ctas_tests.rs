@@ -2070,6 +2070,7 @@ async fn maintenance_recovers_concludes_and_prunes_chains_whose_owner_stopped() 
 		crate::network::transport::NodeCapabilitySet::empty()
 			.with(crate::network::transport::NodeCapability::ParentDecisions)
 			.with(crate::network::transport::NodeCapability::ParentDecisionsBatchedLeases)
+			.with(crate::network::transport::NodeCapability::PlacementShapes)
 			.as_u8(),
 	)
 	.await;

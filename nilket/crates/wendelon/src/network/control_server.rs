@@ -3792,6 +3792,7 @@ impl WendelonControlServer {
 		request: WendelonRequest,
 		target_tenant_id: TenantId,
 	) -> std::io::Result<HrftFrame> {
+		use crate::consensus::decisions::{DecisionRefusal, DecisionResult};
 		match self.raft.client_write(request).await {
 			Ok(resp) => match resp.data {
 				WendelonResponse::Success => {
@@ -3813,6 +3814,20 @@ impl WendelonControlServer {
 				WendelonResponse::LeaseResults(results) => Err(Error::other(format!(
 					"unexpected lease results for a non-lease command: {results:?}"
 				))),
+				WendelonResponse::Decision(DecisionResult::Refused(
+					DecisionRefusal::BelowRequestedReplication {
+						requested,
+						available,
+					},
+				)) => self.tenant_admin_rejection(
+					frame,
+					CONTROL_REASON_INVALID_CONFIG,
+					format!(
+						"BelowRequestedReplication: requested {requested} copies, \
+						 placement has {available} data members"
+					),
+					None,
+				),
 				WendelonResponse::Decision(result) => Err(Error::other(format!(
 					"unexpected decision result for a non-decision command: {result:?}"
 				))),
@@ -6287,7 +6302,7 @@ impl WendelonControlServer {
 					state
 						.decisions
 						.as_ref()
-						.is_some_and(|decisions| decisions.sealed().is_some())
+						.is_some_and(|decisions| decisions.placement().is_some())
 				})
 				.await;
 			if sealed {
@@ -6609,11 +6624,16 @@ pub(crate) fn select_bootstrap_epoch(
 	snapshot: &crate::consensus::raft_storage::SmState,
 	fallback: &MembershipEpoch,
 	rf: usize,
+	mode: crate::consensus::decision_mode::DecisionMode,
 ) -> std::io::Result<MembershipEpoch> {
 	let Some((&latest_epoch, latest_cfg)) = snapshot.epoch_history.iter().next_back() else {
 		return Ok(fallback.clone());
 	};
 	let latest = membership_from_epoch_config(latest_cfg);
+	// ParentDecisions never schedules Today migration seeds.
+	if mode == crate::consensus::decision_mode::DecisionMode::ParentDecisions {
+		return Ok(latest);
+	}
 	let Some((_, previous_cfg)) = snapshot.epoch_history.range(..latest_epoch).next_back() else {
 		return Ok(latest);
 	};

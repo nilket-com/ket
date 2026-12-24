@@ -3275,9 +3275,9 @@ fn test_adr053_wire_ipc_compression_architecture_guards() {
 	}
 	let transport_source =
 		fs::read_to_string(manifest_dir.join("src/network/transport.rs")).unwrap();
-	if !transport_source.contains("pub const ALL: [NodeCapability; 4]") {
+	if !transport_source.contains("pub const ALL: [NodeCapability; 5]") {
 		violations.push(
-			"src/network/transport.rs: the capability census changed; only the decision authority (ADR 0699) and its batched leases (ADR 0701) added bits since ADR 053".to_string(),
+			"src/network/transport.rs: the capability census changed; only the decision authority (ADR 0699), its batched leases (ADR 0701) and placement shapes (ADR 0173) added bits since ADR 053".to_string(),
 		);
 	}
 
@@ -12991,7 +12991,15 @@ fn parent_decisions_have_no_producer_and_one_codec() {
 		"\nasync fn spawn_blocking_snapshot_io",
 	);
 	assert!(reader.contains("DecisionMode::Today => whole::<SmState>(body)"));
-	assert!(reader.contains("envelope.decisions.validate()?;"));
+	assert!(reader.contains("envelope.decisions.validate().map_err(|e| e.to_string())?;"));
+	// ADR 0173: the recorded placement is checked against the state it came with, after the
+	// record itself and before the state is assembled.
+	let validated = reader.find("envelope.decisions.validate()").unwrap();
+	let placed = reader.find(".validate_placement(&envelope.sm)").unwrap();
+	let assembled = reader
+		.find("state.decisions = Some(envelope.decisions);")
+		.unwrap();
+	assert!(validated < placed && placed < assembled);
 	assert!(brace_body(&raft, "pub struct SmState").contains(
 		"#[serde(skip)]\n\tpub decisions: Option<crate::consensus::decisions::DecisionState>,"
 	));

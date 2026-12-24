@@ -41,6 +41,7 @@ fn client_through_only(cluster: &Cluster, member: u32, leader: u32) -> Arc<Wende
 			capability_bits: NodeCapabilitySet::empty()
 				.with(NodeCapability::ParentDecisions)
 				.with(NodeCapability::ParentDecisionsBatchedLeases)
+				.with(NodeCapability::PlacementShapes)
 				.as_u8(),
 		}],
 	};

@@ -84,17 +84,9 @@ fn fetch_source_check(
 	// the source itself must be its slot's current store, named by the plan at an
 	// incarnation in its recorded ancestry (below).
 	let eligible = |node: u32| {
-		child.plan.iter().any(|member| {
-			member.node == node
-				&& current(node).is_some_and(|current| {
-					current == member.incarnation
-						|| crate::consensus::decisions::in_recorded_ancestry(
-							state,
-							node,
-							current,
-							member.incarnation,
-						)
-				})
+		current(node).is_some_and(|incarnation| {
+			crate::consensus::decisions::holds(state, child, Signer { node, incarnation })
+				== crate::consensus::decisions::Holding::NamedInPlan
 		})
 	};
 	if requester == local.node || !eligible(requester) {
@@ -103,15 +95,8 @@ fn fetch_source_check(
 	// Wendelon ADR 0108: this store serves a child whose plan names the slot at
 	// an incarnation in its recorded ancestry (ADR 0107 C2), so an activated
 	// replacement is a source for the children it recovered.
-	let named = child.plan.iter().any(|member| {
-		member.node == local.node
-			&& crate::consensus::decisions::in_recorded_ancestry(
-				state,
-				local.node,
-				local.incarnation,
-				member.incarnation,
-			)
-	});
+	let named = crate::consensus::decisions::holds(state, child, local)
+		== crate::consensus::decisions::Holding::NamedInPlan;
 	if current(local.node) != Some(local.incarnation) || !named {
 		return Err(ChildRefusal::NotInPlan);
 	}
