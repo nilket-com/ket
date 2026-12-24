@@ -5,8 +5,11 @@ FROM registry.fedoraproject.org/fedora:44 AS build
 RUN dnf -y install gcc gcc-c++ make cmake clang perl-core pkgconf-pkg-config \
 	&& dnf clean all
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-	| sh -s -- -y --profile minimal --default-toolchain stable
+	| sh -s -- -y --profile minimal --default-toolchain none
 ENV PATH=/root/.cargo/bin:$PATH
+# The same ancestor toolchain and Cargo policy apply inside the image.
+COPY rust-toolchain.toml /src/rust-toolchain.toml
+COPY .cargo/config.toml /src/.cargo/config.toml
 # nilket's workspace takes shared/boson as a path dependency.
 COPY nilket /src/nilket
 COPY shared /src/shared

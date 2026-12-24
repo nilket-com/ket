@@ -1,5 +1,8 @@
 # Build context filter for ./build: only what the image compiles or copies.
 *
+!rust-toolchain.toml
+!.cargo
+!.cargo/config.toml
 !nilket
 !shared
 !packaging/podman/image/nilket-container
