@@ -10894,7 +10894,7 @@ fn execution_census_query_error_reason(error: &QueryError) -> String {
 		QueryError::Runtime(RuntimeError::PartitionStoreMismatch { .. }) => {
 			"runtime_partition_store_mismatch".to_string()
 		}
-		QueryError::Runtime(RuntimeError::TaskFailure { kind }) => task_failure_reason(kind),
+		QueryError::Runtime(RuntimeError::TaskFailure { kind, .. }) => task_failure_reason(kind),
 		QueryError::Runtime(RuntimeError::QueryLeaseIgnored { .. }) => {
 			"runtime_query_lease_ignored".to_string()
 		}
@@ -24335,6 +24335,7 @@ mod adr529_execution_census {
 				requested: ByteCount::new(2),
 				available: ByteCount::new(1),
 			},
+			passed_on: toron::error::distributed::RowsPassedOn::No,
 		});
 		assert_eq!(
 			execution_census_query_error_reason(&error),

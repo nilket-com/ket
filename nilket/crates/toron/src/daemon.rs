@@ -2556,12 +2556,14 @@ fn map_sql_query_error(error: QueryError) -> (SqlErrorCode, String) {
 					dimension: BudgetDimension::Memory,
 					..
 				},
+			..
 		}) => (
 			SqlErrorCode::ResourceExhausted,
 			Some("tenant memory budget exhausted"),
 		),
 		QueryError::Runtime(crate::error::RuntimeError::TaskFailure {
 			kind: crate::error::TaskFailureKind::Cancelled,
+			..
 		}) => (SqlErrorCode::Cancelled, None),
 		QueryError::Internal { message } if message.contains("no live worker") => {
 			(SqlErrorCode::NoLiveWorker, None)
@@ -3337,6 +3339,27 @@ mod tests {
 		assert_eq!(message, "tenant descriptor sync limit exhausted");
 	}
 
+	/// ADR 0633: the fact that rows had been passed on stands beside the kind. The SQL error code
+	/// still follows the kind.
+	#[test]
+	fn a_task_failure_after_rows_were_passed_on_keeps_the_sql_error_code_of_its_kind() {
+		let after_rows = |kind| {
+			map_sql_query_error(QueryError::Runtime(RuntimeError::TaskFailure {
+				kind,
+				passed_on: crate::error::distributed::RowsPassedOn::Yes,
+			}))
+		};
+		let (code, _) = after_rows(TaskFailureKind::Cancelled);
+		assert_eq!(code, SqlErrorCode::Cancelled);
+		let (code, message) = after_rows(TaskFailureKind::BudgetExhausted {
+			dimension: BudgetDimension::Memory,
+			requested: ByteCount::new(16),
+			available: ByteCount::new(8),
+		});
+		assert_eq!(code, SqlErrorCode::ResourceExhausted);
+		assert_eq!(message, "tenant memory budget exhausted");
+	}
+
 	#[test]
 	fn distributed_task_budget_exhausted_maps_to_resource_exhausted_sql_error() {
 		let (code, message) = map_sql_query_error(QueryError::Runtime(RuntimeError::TaskFailure {
@@ -3345,6 +3368,7 @@ mod tests {
 				requested: ByteCount::new(16),
 				available: ByteCount::new(8),
 			},
+			passed_on: crate::error::distributed::RowsPassedOn::No,
 		}));
 
 		assert_eq!(code, SqlErrorCode::ResourceExhausted);

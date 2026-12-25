@@ -5469,9 +5469,9 @@ mod tests {
 
 	fn scheduler_error_for_test(error: SchedulerError) -> QueryError {
 		match error {
-			SchedulerError::TaskFailed { kind, .. } => {
-				QueryError::Runtime(RuntimeError::TaskFailure { kind })
-			}
+			SchedulerError::TaskFailed {
+				kind, passed_on, ..
+			} => QueryError::Runtime(RuntimeError::TaskFailure { kind, passed_on }),
 			other => QueryError::Remote {
 				message: format!("{other:?}"),
 			},

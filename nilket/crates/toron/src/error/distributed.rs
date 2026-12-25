@@ -153,6 +153,23 @@ pub enum PartitionMissingReason {
 	StoreEvicted,
 }
 
+/// ADR 0633: whether the failed attempt of a final task had passed rows on to the caller before it
+/// failed. Such an attempt is never run again, and the caller's rows are not a complete answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowsPassedOn {
+	No,
+	Yes,
+}
+
+impl std::fmt::Display for RowsPassedOn {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::No => Ok(()),
+			Self::Yes => write!(f, " after rows were passed on to the caller"),
+		}
+	}
+}
+
 #[derive(Debug, Error)]
 pub enum RuntimeError {
 	#[error("protocol version mismatch: expected {expected:?}, observed {observed:?}")]
@@ -162,8 +179,11 @@ pub enum RuntimeError {
 	},
 	#[error("partition store mismatch: {message}")]
 	PartitionStoreMismatch { message: String },
-	#[error("task failure: {kind:?}")]
-	TaskFailure { kind: TaskFailureKind },
+	#[error("task failure{passed_on}: {kind:?}")]
+	TaskFailure {
+		kind: TaskFailureKind,
+		passed_on: RowsPassedOn,
+	},
 	/// ADR 628 B0: the worker answered a lease issuance or renewal with `Ignored`.
 	#[error("query lease ignored by worker for {query_id:?}: {reason:?}")]
 	QueryLeaseIgnored {

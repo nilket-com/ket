@@ -194,6 +194,7 @@ impl WireEnvelope {
 					requested: ByteCount::new(u64::from(self.payload_len.get())),
 					available: ByteCount::new(u64::from(max_payload_len.get())),
 				},
+				passed_on: crate::error::distributed::RowsPassedOn::No,
 			});
 		}
 
@@ -478,7 +479,8 @@ mod tests {
 					dimension: BudgetDimension::FrameSize,
 					requested,
 					available,
-				}
+				},
+				..
 			} if requested == ByteCount::new(4) && available == ByteCount::new(3)
 		));
 	}

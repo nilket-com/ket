@@ -26,6 +26,7 @@ use crate::distributed::worker_registry::{
 	PlacementHints, UnixMillis, WorkerEntry, WorkerRegistry, WorkerReservation,
 };
 use crate::error::TaskFailureKind;
+use crate::error::distributed::RowsPassedOn;
 #[cfg(test)]
 use crate::ir::{BroadcastReplayEligibility, JoinReplayId};
 use crate::ir::{ExecutionPlan, JoinStrategy};
@@ -58,6 +59,12 @@ impl TaskPlan {
 #[async_trait]
 pub trait TaskDispatcher {
 	async fn dispatch(&self, worker: &WorkerEntry, spec: &TaskSpec) -> DispatchOutcome;
+
+	/// ADR 0633: whether this dispatcher passes a final task's batches on to the caller as they
+	/// arrive, before the task has completed. There is no default: a scheduler with the recovery
+	/// experiment refuses such a dispatcher, so each one has to say, and one that wraps another
+	/// has to ask it.
+	fn passes_on_final_batches(&self) -> bool;
 
 	/// ADR 626: the coordinator's own confirmation of a suspected worker, bounded by one outer
 	/// `deadline`. A dispatcher that cannot confirm says so; the scheduler then treats a report as
@@ -105,6 +112,12 @@ pub enum DispatchOutcome {
 	FailedWithTelemetry {
 		kind: TaskFailureKind,
 		telemetry: TaskTelemetry,
+	},
+	/// ADR 0633: this attempt of a final task failed after it had passed rows on to the caller.
+	/// Its own outcome, so that the scheduler cannot take it for a failure it may run again. The
+	/// kind is what it would have been in `Failed`.
+	FailedAfterRows {
+		kind: TaskFailureKind,
 	},
 	/// ADR 626: the coordinator's own bounded dial of the target worker failed establishment with a
 	/// liveness failure. Produced only by the local dispatcher, never decoded from a worker, so its
@@ -221,7 +234,13 @@ pub enum SchedulerError {
 	TaskFailed {
 		key: TaskKey,
 		kind: TaskFailureKind,
+		/// ADR 0633: whether the task's last attempt had passed rows on to the caller.
+		passed_on: RowsPassedOn,
 	},
+	/// ADR 0633: the recovery experiment runs an accepted or an aborted attempt again without its
+	/// outcome, so it cannot be used with a dispatcher that passes final batches on to the caller.
+	/// Raised before anything is dispatched.
+	RecoveryWithRowsPassedOn,
 	NoProgress {
 		blocked_stages: Vec<StageId>,
 	},
@@ -452,6 +471,12 @@ where
 	where
 		D: TaskDispatcher + Send + Sync,
 	{
+		// ADR 0633: with the recovery experiment an accepted attempt is run again and a running one
+		// is aborted, neither with an outcome that could say rows were passed on. Refused before
+		// anything is dispatched.
+		if self.recovery.is_some() && dispatcher.passes_on_final_batches() {
+			return Err(SchedulerError::RecoveryWithRowsPassedOn);
+		}
 		let mut dispatched = Vec::new();
 		// ADR 626: final batches are owned by the task that produced them, in acceptance order;
 		// an invalidated final task's batches are dropped before the run is returned.
@@ -861,6 +886,13 @@ where
 					&dispatch_span,
 					kind,
 				)
+			}
+			DispatchOutcome::FailedAfterRows { kind } => {
+				// ADR 0633: terminal whatever the kind and however many attempts are left. A
+				// second attempt would send the rows again.
+				crate::telemetry::record_task_failure(&dispatch_span, &kind);
+				self.record_dispatch_failure(&kind);
+				Err(self.fail_task_terminally(key, identity, kind, RowsPassedOn::Yes))
 			}
 			DispatchOutcome::WorkerUnreachable { failure, .. } => {
 				self.handle_worker_unreachable(
@@ -1278,6 +1310,7 @@ where
 						return Err(SchedulerError::TaskFailed {
 							key,
 							kind: waiter.kind,
+							passed_on: RowsPassedOn::No,
 						});
 					}
 					recovery.link_retried.insert(key, waiter.worker);
@@ -1400,12 +1433,26 @@ where
 			return Ok(());
 		}
 
+		Err(self.fail_task_terminally(key, identity, kind, RowsPassedOn::No))
+	}
+
+	fn fail_task_terminally(
+		&mut self,
+		key: TaskKey,
+		identity: TaskIdentity,
+		kind: TaskFailureKind,
+		passed_on: RowsPassedOn,
+	) -> SchedulerError {
 		self.state.set_attempt_state(
 			identity,
 			AttemptState::FailedTerminal { kind: kind.clone() },
 		);
 		self.state.fail_task(key, kind.clone());
-		Err(SchedulerError::TaskFailed { key, kind })
+		SchedulerError::TaskFailed {
+			key,
+			kind,
+			passed_on,
+		}
 	}
 
 	fn record_dispatch_failure(&mut self, kind: &TaskFailureKind) {
@@ -2403,6 +2450,10 @@ mod tests {
 
 	#[async_trait]
 	impl TaskDispatcher for ScriptedDispatcher {
+		fn passes_on_final_batches(&self) -> bool {
+			false
+		}
+
 		async fn dispatch(&self, _worker: &WorkerEntry, spec: &TaskSpec) -> DispatchOutcome {
 			self.seen.lock().expect("seen lock").push(spec.clone());
 			self.outcomes
@@ -2457,6 +2508,10 @@ mod tests {
 
 	#[async_trait]
 	impl TaskDispatcher for BlockingFirstDispatcher {
+		fn passes_on_final_batches(&self) -> bool {
+			false
+		}
+
 		async fn dispatch(&self, _worker: &WorkerEntry, spec: &TaskSpec) -> DispatchOutcome {
 			self.seen.lock().expect("seen lock").push(spec.identity);
 			self.seen_notify.notify_waiters();
@@ -2523,6 +2578,10 @@ mod tests {
 
 	#[async_trait]
 	impl TaskDispatcher for BlockingTaskSetDispatcher {
+		fn passes_on_final_batches(&self) -> bool {
+			false
+		}
+
 		async fn dispatch(&self, _worker: &WorkerEntry, spec: &TaskSpec) -> DispatchOutcome {
 			self.seen.lock().expect("seen lock").push(spec.clone());
 			self.seen_notify.notify_waiters();
@@ -2582,6 +2641,10 @@ mod tests {
 
 	#[async_trait]
 	impl TaskDispatcher for BlockingProducerDispatcher {
+		fn passes_on_final_batches(&self) -> bool {
+			false
+		}
+
 		async fn dispatch(&self, _worker: &WorkerEntry, spec: &TaskSpec) -> DispatchOutcome {
 			self.seen.lock().expect("seen lock").push(spec.clone());
 			self.seen_notify.notify_waiters();
@@ -3681,6 +3744,7 @@ mod tests {
 			SchedulerError::TaskFailed {
 				key,
 				kind: kind.clone(),
+				passed_on: RowsPassedOn::No,
 			}
 		);
 		assert_eq!(
@@ -4667,6 +4731,10 @@ mod tests {
 
 	#[async_trait]
 	impl TaskDispatcher for RecoveryDispatcher {
+		fn passes_on_final_batches(&self) -> bool {
+			false
+		}
+
 		async fn dispatch(&self, worker: &WorkerEntry, spec: &TaskSpec) -> DispatchOutcome {
 			self.seen
 				.lock()

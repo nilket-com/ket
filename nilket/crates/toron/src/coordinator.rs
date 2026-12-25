@@ -2592,6 +2592,7 @@ pub(crate) fn broadcast_cap_replay_trigger(
 				dimension: BudgetDimension::BroadcastReplication,
 				..
 			},
+		..
 	} = error
 	else {
 		return None;
@@ -2722,9 +2723,14 @@ fn fragment_error(error: FragmentError) -> QueryError {
 
 fn scheduler_error(error: SchedulerError) -> QueryError {
 	match error {
-		SchedulerError::TaskFailed { kind, .. } => {
-			QueryError::Runtime(crate::error::RuntimeError::TaskFailure { kind })
-		}
+		SchedulerError::TaskFailed {
+			kind, passed_on, ..
+		} => QueryError::Runtime(crate::error::RuntimeError::TaskFailure { kind, passed_on }),
+		SchedulerError::RecoveryWithRowsPassedOn => QueryError::Internal {
+			message: "the recovery experiment cannot be used while final batches are passed on \
+			          to the caller as they arrive"
+				.to_string(),
+		},
 		SchedulerError::NoLiveWorker => QueryError::Internal {
 			message: "no live worker available for distributed query".to_string(),
 		},
@@ -2763,6 +2769,7 @@ fn descriptor_evolved_table_id(error: &QueryError) -> Option<TableId> {
 		| QueryError::Storage(StorageError::DescriptorEvolved { table_id }) => Some(*table_id),
 		QueryError::Runtime(RuntimeError::TaskFailure {
 			kind: TaskFailureKind::DescriptorEvolved { table_id, .. },
+			..
 		}) => Some(*table_id),
 		_ => None,
 	}
@@ -4914,6 +4921,44 @@ mod binder_tests;
 mod tests {
 	use super::*;
 
+	/// ADR 0633 decision 5: the caller's error keeps the task's own kind and carries, as a typed
+	/// fact beside it, whether rows had been passed on.
+	#[test]
+	fn a_task_failure_reaches_the_caller_with_its_kind_and_whether_rows_were_passed_on() {
+		use crate::distributed::identity::{AttemptId, QueryId, StageId, TaskId, TaskIdentity};
+		use crate::error::distributed::RowsPassedOn;
+		let key = TaskKey::from_identity(TaskIdentity::new(
+			QueryId::from_u128(1),
+			StageId::new(0),
+			TaskId::new(0),
+			AttemptId::first(),
+		));
+		for (passed_on, text) in [
+			(
+				RowsPassedOn::Yes,
+				"task failure after rows were passed on to the caller: Cancelled",
+			),
+			(RowsPassedOn::No, "task failure: Cancelled"),
+		] {
+			let error = scheduler_error(SchedulerError::TaskFailed {
+				key,
+				kind: TaskFailureKind::Cancelled,
+				passed_on,
+			});
+			assert!(
+				matches!(
+					&error,
+					QueryError::Runtime(RuntimeError::TaskFailure {
+						kind: TaskFailureKind::Cancelled,
+						passed_on: carried,
+					}) if *carried == passed_on
+				),
+				"{error:?}"
+			);
+			assert_eq!(error.to_string(), text);
+		}
+	}
+
 	#[test]
 	fn adr0094_c6_chunk_ids_preserve_structure_and_refuse_sequence_overflow() {
 		let base = wendelon::schema::ClientWriteId {
@@ -5780,7 +5825,7 @@ mod tests {
 		clock.set(bound);
 		let late = commit_query_success(&handle, Ok(()));
 		assert!(
-			matches!(&late, Err(QueryError::Runtime(RuntimeError::TaskFailure { kind: TaskFailureKind::WorkerLost { worker_id } })) if *worker_id == scripted_worker().worker_id),
+			matches!(&late, Err(QueryError::Runtime(RuntimeError::TaskFailure { kind: TaskFailureKind::WorkerLost { worker_id }, .. })) if *worker_id == scripted_worker().worker_id),
 			"{late:?}"
 		);
 		let suppressed = stream.next().await.unwrap();
@@ -5919,7 +5964,7 @@ mod tests {
 		clock.set(bound);
 		let suppressed = stream.next().await.unwrap();
 		assert!(
-			matches!(&suppressed, Err(QueryError::Runtime(RuntimeError::TaskFailure { kind: TaskFailureKind::WorkerLost { worker_id } })) if *worker_id == scripted_worker().worker_id),
+			matches!(&suppressed, Err(QueryError::Runtime(RuntimeError::TaskFailure { kind: TaskFailureKind::WorkerLost { worker_id }, .. })) if *worker_id == scripted_worker().worker_id),
 			"{suppressed:?}"
 		);
 		assert!(stream.next().await.is_none());
@@ -5967,7 +6012,8 @@ mod tests {
 			matches!(
 				&item,
 				Err(QueryError::Runtime(RuntimeError::TaskFailure {
-					kind: TaskFailureKind::WorkerLost { .. }
+					kind: TaskFailureKind::WorkerLost { .. },
+					..
 				}))
 			),
 			"{item:?}"
@@ -6056,7 +6102,8 @@ mod tests {
 			matches!(
 				late,
 				Err(QueryError::Runtime(RuntimeError::TaskFailure {
-					kind: TaskFailureKind::Cancelled
+					kind: TaskFailureKind::Cancelled,
+					..
 				}))
 			),
 			"{late:?}"
@@ -6854,7 +6901,8 @@ mod tests {
 		assert!(matches!(
 			err,
 			QueryError::Runtime(RuntimeError::TaskFailure {
-				kind: TaskFailureKind::Cancelled
+				kind: TaskFailureKind::Cancelled,
+				..
 			})
 		));
 		assert_eq!(coordinator.tenant_memory_used(TenantId(7)), ByteCount::ZERO);

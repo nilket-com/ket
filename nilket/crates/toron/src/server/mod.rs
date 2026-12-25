@@ -32,6 +32,7 @@ use crate::distributed::task::{
 	shuffle_input_table_id,
 };
 use crate::distributed::worker_registry::WorkerEndpoint;
+use crate::error::distributed::RowsPassedOn;
 use crate::error::{
 	ExecutionError, PartitionMissingReason, QueryError, RuntimeError, StorageError,
 	TaskFailureKind, WireError,
@@ -288,7 +289,10 @@ impl ToronWorker {
 				failure,
 			}
 		};
-		Err(QueryError::Runtime(RuntimeError::TaskFailure { kind }))
+		Err(QueryError::Runtime(RuntimeError::TaskFailure {
+			kind,
+			passed_on: RowsPassedOn::No,
+		}))
 	}
 
 	/// Enable observe-only shuffle routing receipts. Diagnostic only: it changes no
@@ -1191,7 +1195,8 @@ impl ToronWorker {
 							if matches!(
 								error,
 								QueryError::Runtime(RuntimeError::TaskFailure {
-									kind: TaskFailureKind::Cancelled
+									kind: TaskFailureKind::Cancelled,
+									..
 								})
 							) {
 								self.partition_store.cancel_query(identity.query_id);
@@ -1199,7 +1204,8 @@ impl ToronWorker {
 							if matches!(
 								error,
 								QueryError::Runtime(RuntimeError::TaskFailure {
-									kind: TaskFailureKind::Cancelled
+									kind: TaskFailureKind::Cancelled,
+									..
 								})
 							) {
 								let error = match audit_recorder.record_cancelled().await {
@@ -1768,6 +1774,7 @@ fn broadcast_cap_exhausted(requested: u64, available: u64) -> QueryError {
 			requested: ByteCount::new(requested),
 			available: ByteCount::new(available),
 		},
+		passed_on: RowsPassedOn::No,
 	})
 }
 
@@ -1980,6 +1987,7 @@ mod tests {
 					failure,
 					..
 				},
+			..
 		}) = error
 		else {
 			panic!("expected ProducerUnreachable, got {error:?}");
@@ -2017,7 +2025,8 @@ mod tests {
 					kind: TaskFailureKind::ProducerUnreachable {
 						failure: crate::error::EstablishmentFailure::IdleTimedOut,
 						..
-					}
+					},
+					..
 				})
 			),
 			"{error:?}"
@@ -2045,7 +2054,8 @@ mod tests {
 					kind: TaskFailureKind::PeerRefused {
 						failure: crate::error::EstablishmentFailure::Tls { alert: 42, .. },
 						..
-					}
+					},
+					..
 				})
 			),
 			"{error:?}"
@@ -2708,7 +2718,8 @@ mod tests {
 					dimension: BudgetDimension::BroadcastReplication,
 					requested,
 					available,
-				}
+				},
+				..
 			}) if requested == ByteCount::new(16) && available == ByteCount::new(10)
 		));
 	}
@@ -2779,7 +2790,8 @@ mod tests {
 				kind: TaskFailureKind::BudgetExhausted {
 					dimension: BudgetDimension::ShuffleBytes,
 					..
-				}
+				},
+				..
 			})
 		));
 		worker_handle
@@ -2932,7 +2944,8 @@ mod tests {
 				kind: TaskFailureKind::BudgetExhausted {
 					dimension: BudgetDimension::ShuffleBytes,
 					..
-				}
+				},
+				..
 			})
 		));
 		let started = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -4254,6 +4267,439 @@ mod tests {
 		(registry, clock)
 	}
 
+	/// How a scripted worker's first attempt at a task ends early.
+	#[derive(Clone)]
+	enum Ending {
+		/// The connection ends without a terminal message.
+		Cut,
+		/// The worker reports this failure.
+		Reported(TaskFailureKind),
+		/// The worker sends nothing more and keeps the connection.
+		Holds,
+	}
+
+	/// DC-363: a scripted worker that sends task `t`'s rows `10t + 1` and `10t + 2` in two final
+	/// batches and completes. The first attempt at `failing.0` ends early, after `failing.1` batches.
+	struct CutWorkerTransport {
+		failing: Option<(TaskId, usize, Ending)>,
+		dials: Arc<std::sync::atomic::AtomicUsize>,
+		/// The failing attempt starts only when this is set: the statement-wide flag, so that
+		/// another task's rows are with the caller before it fails.
+		others_first: Option<Arc<AtomicBool>>,
+	}
+
+	#[async_trait::async_trait]
+	impl ToronTransport for CutWorkerTransport {
+		async fn connect(
+			&self,
+			_address: &str,
+		) -> Result<Box<dyn self::transport::ToronStream>, QueryError> {
+			self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			let failing = self.failing.clone();
+			let others_first = self.others_first.clone();
+			let (client, mut server) = test_duplex(1024 * 1024);
+			tokio::spawn(async move {
+				let memory = MemoryManager::new(1, 1024 * 1024);
+				let lease = read_envelope(&mut server, &memory).await.expect("lease");
+				let payload: QueryLeasePayload =
+					decode_payload(&lease.payload).expect("lease payload");
+				send_payload(
+					&mut server,
+					MessageKind::QueryLeaseAccepted,
+					EnvelopeIdentity::query(payload.query_id),
+					None,
+					&QueryLeaseAcceptedPayload {
+						query_id: payload.query_id,
+						outcome: QueryLeaseOutcome::Applied {
+							term_ms: payload.lease_term_millis,
+						},
+					},
+				)
+				.await
+				.expect("lease accepted");
+				let start = read_envelope(&mut server, &memory).await.expect("start");
+				let spec: StartTaskPayload = decode_payload(&start.payload).expect("start payload");
+				let identity = spec.spec.identity;
+				let failing = failing.filter(|(task, ..)| {
+					*task == identity.task_id && identity.attempt_id == AttemptId::first()
+				});
+				if let (Some(_), Some(sent)) = (&failing, &others_first) {
+					while !sent.load(Ordering::SeqCst) {
+						tokio::task::yield_now().await;
+					}
+				}
+				let base = i64::from(identity.task_id.get()) * 10;
+				send_payload(
+					&mut server,
+					MessageKind::TaskStarted,
+					EnvelopeIdentity::task(identity),
+					None,
+					&TaskStartedPayload { identity },
+				)
+				.await
+				.expect("started");
+				use arrow::array::Int64Array;
+				use arrow::datatypes::{DataType, Field, Schema};
+				for (sent, value) in [base + 1, base + 2].into_iter().enumerate() {
+					if let Some((_, after, ending)) = &failing
+						&& *after == sent
+					{
+						match ending {
+							Ending::Cut => return,
+							Ending::Reported(kind) => {
+								send_payload(
+									&mut server,
+									MessageKind::TaskFailed,
+									EnvelopeIdentity::task(identity),
+									None,
+									&TaskFailedPayload::new_worker_emitted(identity, kind.clone())
+										.expect("a kind a worker reports"),
+								)
+								.await
+								.expect("failure sent");
+							}
+							Ending::Holds => {}
+						}
+						std::future::pending::<()>().await;
+					}
+					let batch = RecordBatch::try_new(
+						Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)])),
+						vec![Arc::new(Int64Array::from(vec![value]))],
+					)
+					.expect("batch");
+					let seq = StreamSeq::new(sent as u64);
+					send_payload(
+						&mut server,
+						MessageKind::TaskBatch,
+						EnvelopeIdentity::task(identity),
+						Some(seq),
+						&TaskBatchPayload {
+							identity,
+							stream_seq: seq,
+							payload: ArrowIpcBytes::new(
+								encode_record_batch(&batch).expect("encode"),
+							),
+						},
+					)
+					.await
+					.expect("batch sent");
+				}
+				let _ = send_payload(
+					&mut server,
+					MessageKind::TaskComplete,
+					EnvelopeIdentity::task(identity),
+					None,
+					&TaskCompletePayload {
+						identity,
+						output: crate::distributed::task::TaskCompletionOutput::FinalResult {
+							output_digest: None,
+						},
+						telemetry: None,
+					},
+				)
+				.await;
+				std::future::pending::<()>().await;
+			});
+			Ok(Box::new(client))
+		}
+	}
+
+	type TwoWorkers = crate::distributed::worker_registry::StaticWorkerRegistry;
+
+	fn two_workers() -> TwoWorkers {
+		let mut other = adr628_worker();
+		other.worker_id = WorkerId::from_u128(18);
+		TwoWorkers::new([adr628_worker(), other])
+	}
+
+	/// What a run of final tasks gave: how it ended, the rows the caller was sent in value order,
+	/// the number of dials, and the statement-wide flag.
+	type FinalRun = (
+		Result<(), crate::distributed::scheduler::SchedulerError>,
+		Vec<i64>,
+		usize,
+		bool,
+	);
+
+	/// `tasks` final tasks through the real scheduler and the real dispatcher, as the streaming read
+	/// driver wires them.
+	async fn run_final_tasks(tasks: u32, failing: Option<(TaskId, usize, Ending)>) -> FinalRun {
+		let scheduler = crate::distributed::scheduler::DistributedScheduler::new(two_workers());
+		run_final_tasks_on(scheduler, tasks, failing).await
+	}
+
+	async fn run_final_tasks_on(
+		mut scheduler: crate::distributed::scheduler::DistributedScheduler<TwoWorkers>,
+		tasks: u32,
+		failing: Option<(TaskId, usize, Ending)>,
+	) -> FinalRun {
+		use crate::distributed::scheduler::{StagePlan, TaskPlan};
+		let queries = crate::distributed::cancellation::ActiveQueryRegistry::new();
+		let guard = queries.register(crate::storage::TenantId(7), QueryId::from_u128(41));
+		let dials = Arc::<std::sync::atomic::AtomicUsize>::default();
+		let (sender, mut receiver) = mpsc::channel(8);
+		let batch_sent = Arc::new(AtomicBool::new(false));
+		let dispatcher = NetworkTaskDispatcher::new(
+			Arc::new(MemoryManager::new(4, 1024 * 1024)),
+			Arc::new(CutWorkerTransport {
+				failing,
+				dials: dials.clone(),
+				others_first: (tasks > 1).then(|| batch_sent.clone()),
+			}),
+		)
+		.with_active_query(Some(guard.handle()))
+		.with_final_result_sender(Some(sender), Some(batch_sent.clone()));
+		let stage = StagePlan {
+			stage_id: StageId::new(0),
+			upstream_stages: vec![],
+			tasks: (0..tasks)
+				.map(|task| {
+					let mut spec = final_result_task_spec(41);
+					spec.identity.task_id = TaskId::new(task);
+					TaskPlan::new(spec)
+				})
+				.collect(),
+		};
+		let run = tokio::time::timeout(
+			Duration::from_secs(10),
+			scheduler.dispatch_loop(&[stage], &dispatcher),
+		)
+		.await
+		.expect("the run ends")
+		.map(|_| ());
+		drop(dispatcher);
+		let mut rows = Vec::new();
+		while let Ok(batch) = receiver.try_recv() {
+			let batch = batch.expect("a forwarded batch");
+			let values = batch
+				.column(0)
+				.as_any()
+				.downcast_ref::<arrow::array::Int64Array>()
+				.expect("int64");
+			rows.extend(values.values().iter().copied());
+		}
+		rows.sort_unstable();
+		(
+			run,
+			rows,
+			dials.load(std::sync::atomic::Ordering::SeqCst),
+			batch_sent.load(Ordering::SeqCst),
+		)
+	}
+
+	/// After a batch reached the caller, a run may end in an error. It must not send a row twice, and
+	/// it must not succeed without every row.
+	async fn assert_no_row_is_repeated(ending: Ending) {
+		let (run, rows, dials, _) = run_final_tasks(1, Some((TaskId::new(0), 1, ending))).await;
+		let mut distinct = rows.clone();
+		distinct.dedup();
+		assert_eq!(
+			rows, distinct,
+			"a row was sent twice: run {run:?}, dials {dials}"
+		);
+		assert!(
+			run.is_err() || rows == vec![1, 2],
+			"a run without every row succeeded: {rows:?}"
+		);
+	}
+
+	/// The statement-wide flag is set by a task that completed too: a later failure of another task
+	/// must not start the whole statement again.
+	#[tokio::test]
+	async fn an_unbroken_final_task_sends_its_rows_once() {
+		let run = run_final_tasks(1, None).await;
+		assert_eq!(run, (Ok(()), vec![1, 2], 1, true));
+	}
+
+	#[tokio::test]
+	async fn a_final_task_cut_before_its_first_batch_is_retried_and_sends_its_rows_once() {
+		let run = run_final_tasks(1, Some((TaskId::new(0), 0, Ending::Cut))).await;
+		assert_eq!(run, (Ok(()), vec![1, 2], 2, true));
+	}
+
+	/// A task that sent nothing may still be retried when another task of the statement has sent
+	/// rows. The scripted worker cuts task 1 only after the statement-wide flag is set, so task 0's
+	/// rows are with the caller first in every start.
+	#[tokio::test]
+	async fn a_final_task_that_sent_nothing_is_retried_beside_one_that_sent_its_rows() {
+		let run = run_final_tasks(2, Some((TaskId::new(1), 0, Ending::Cut))).await;
+		assert_eq!(run, (Ok(()), vec![1, 2, 11, 12], 3, true));
+	}
+
+	/// ADR 0633 decisions 1, 2 and 5: the task is not run again, the failure keeps its own kind, and
+	/// the error says that rows had been passed on.
+	#[tokio::test]
+	async fn a_final_task_that_failed_after_a_batch_ends_the_run_with_its_own_failure_and_the_fact()
+	{
+		use crate::distributed::scheduler::SchedulerError;
+		let out_of_memory = TaskFailureKind::BudgetExhausted {
+			dimension: BudgetDimension::Memory,
+			requested: ByteCount::new(2),
+			available: ByteCount::new(1),
+		};
+		let failing = (TaskId::new(0), 1, Ending::Reported(out_of_memory.clone()));
+		let (run, rows, dials, sent) = run_final_tasks(1, Some(failing)).await;
+		let Err(SchedulerError::TaskFailed {
+			kind, passed_on, ..
+		}) = run
+		else {
+			panic!("the run did not end with the task's failure: {run:?}");
+		};
+		assert_eq!(
+			(kind, passed_on, rows, dials, sent),
+			(out_of_memory, RowsPassedOn::Yes, vec![1], 1, true)
+		);
+
+		// The connection's own failure may be retried by its kind. It is terminal all the same.
+		let (run, rows, dials, _) =
+			run_final_tasks(1, Some((TaskId::new(0), 1, Ending::Cut))).await;
+		assert!(
+			matches!(
+				&run,
+				Err(SchedulerError::TaskFailed {
+					kind: TaskFailureKind::TaskFailed {
+						retryable: true,
+						..
+					},
+					passed_on: RowsPassedOn::Yes,
+					..
+				})
+			),
+			"{run:?}"
+		);
+		assert_eq!((rows, dials), (vec![1], 1));
+	}
+
+	/// The control for the fact: a task that failed for good before its first batch does not say
+	/// that rows had been passed on.
+	#[tokio::test]
+	async fn a_final_task_that_failed_before_its_first_batch_does_not_say_rows_were_passed_on() {
+		use crate::distributed::scheduler::SchedulerError;
+		let refused = TaskFailureKind::TaskFailed {
+			reason: "refused".to_string(),
+			retryable: false,
+		};
+		let failing = (TaskId::new(0), 0, Ending::Reported(refused.clone()));
+		let (run, rows, dials, sent) = run_final_tasks(1, Some(failing)).await;
+		let Err(SchedulerError::TaskFailed {
+			kind, passed_on, ..
+		}) = run
+		else {
+			panic!("the run did not end with the task's failure: {run:?}");
+		};
+		assert_eq!(
+			(kind, passed_on, rows, dials, sent),
+			(refused, RowsPassedOn::No, vec![], 1, false)
+		);
+	}
+
+	/// ADR 0633 decision 4: the recovery experiment runs attempts again without their outcome, so a
+	/// scheduler that has it refuses a dispatcher that passes final batches on, before any dial.
+	#[tokio::test]
+	async fn a_scheduler_with_the_recovery_experiment_refuses_a_dispatcher_that_passes_rows_on() {
+		use crate::distributed::scheduler::{DistributedScheduler, SchedulerError, TaskDispatcher};
+		let experiment =
+			crate::distributed::recovery::RecoveryExperiment::from_millis(5_000, 12_000)
+				.expect("experiment");
+		let scheduler =
+			DistributedScheduler::new(two_workers()).with_recovery_experiment(experiment);
+		let run = run_final_tasks_on(scheduler, 1, None).await;
+		assert_eq!(
+			run,
+			(
+				Err(SchedulerError::RecoveryWithRowsPassedOn),
+				vec![],
+				0,
+				false
+			)
+		);
+
+		// What the scheduler asked: only a dispatcher that was given the caller's channel says yes.
+		let dispatcher = |sender| {
+			NetworkTaskDispatcher::new(
+				Arc::new(MemoryManager::new(4, 1024 * 1024)),
+				Arc::new(CutWorkerTransport {
+					failing: None,
+					dials: Arc::default(),
+					others_first: None,
+				}),
+			)
+			.with_final_result_sender(sender, None)
+		};
+		let (sender, _receiver) = mpsc::channel(1);
+		assert!(dispatcher(Some(sender)).passes_on_final_batches());
+		assert!(!dispatcher(None).passes_on_final_batches());
+	}
+
+	/// A stopped query drops the attempt's future. What the attempt had passed on is still known,
+	/// because the dispatcher keeps the record.
+	#[tokio::test]
+	async fn an_attempt_stopped_after_a_batch_still_says_that_it_passed_rows_on() {
+		let registry = crate::distributed::cancellation::ActiveQueryRegistry::new();
+		let guard = registry.register(crate::storage::TenantId(7), QueryId::from_u128(41));
+		let handle = guard.handle();
+		let (sender, mut receiver) = mpsc::channel(8);
+		let dispatcher = NetworkTaskDispatcher::new(
+			Arc::new(MemoryManager::new(4, 1024 * 1024)),
+			Arc::new(CutWorkerTransport {
+				failing: Some((TaskId::new(0), 1, Ending::Holds)),
+				dials: Arc::default(),
+				others_first: None,
+			}),
+		)
+		.with_active_query(Some(handle.clone()))
+		.with_final_result_sender(Some(sender), None);
+		let worker = adr628_worker();
+		let spec = final_result_task_spec(41);
+		let failed_worker = WorkerId::from_u128(99);
+		let stop = async {
+			receiver
+				.recv()
+				.await
+				.expect("the first batch")
+				.expect("a batch");
+			assert!(handle.fail_query_lease(failed_worker));
+		};
+		let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+			tokio::join!(dispatcher.dispatch(&worker, &spec), stop)
+		})
+		.await
+		.expect("the dispatch returns once the query is stopped");
+		assert!(
+			matches!(
+				&outcome,
+				DispatchOutcome::FailedAfterRows {
+					kind: TaskFailureKind::WorkerLost { worker_id }
+				} if *worker_id == failed_worker
+			),
+			"{outcome:?}"
+		);
+	}
+
+	#[tokio::test]
+	async fn a_final_task_cut_after_a_forwarded_batch_never_repeats_a_row() {
+		assert_no_row_is_repeated(Ending::Cut).await;
+	}
+
+	#[tokio::test]
+	async fn a_final_task_that_reports_a_transient_failure_after_a_batch_never_repeats_a_row() {
+		assert_no_row_is_repeated(Ending::Reported(TaskFailureKind::TaskFailed {
+			reason: "audit_unavailable".to_string(),
+			retryable: true,
+		}))
+		.await;
+	}
+
+	#[tokio::test]
+	async fn a_final_task_that_runs_out_of_memory_after_a_batch_never_repeats_a_row() {
+		assert_no_row_is_repeated(Ending::Reported(TaskFailureKind::BudgetExhausted {
+			dimension: BudgetDimension::Memory,
+			requested: ByteCount::new(2),
+			available: ByteCount::new(1),
+		}))
+		.await;
+	}
+
 	/// ADR 628 B1.C: with reliance intact, the dispatch forwards its final batch and completes.
 	/// This is the control for the gate tests below.
 	#[tokio::test]
@@ -5016,6 +5462,7 @@ mod tests {
 	async fn terminal_application_error_outranks_shutdown_failure() {
 		let application_error = QueryError::Runtime(RuntimeError::TaskFailure {
 			kind: TaskFailureKind::Cancelled,
+			passed_on: RowsPassedOn::No,
 		});
 		let observed =
 			finish_terminal_exchange::<_, ()>(&mut ShutdownFails, Err(application_error))
@@ -5024,7 +5471,8 @@ mod tests {
 		assert!(matches!(
 			observed,
 			QueryError::Runtime(RuntimeError::TaskFailure {
-				kind: TaskFailureKind::Cancelled
+				kind: TaskFailureKind::Cancelled,
+				..
 			})
 		));
 
@@ -5111,7 +5559,8 @@ mod tests {
 		assert!(matches!(
 			error,
 			QueryError::Runtime(RuntimeError::TaskFailure {
-				kind: TaskFailureKind::Cancelled
+				kind: TaskFailureKind::Cancelled,
+				..
 			})
 		));
 		tokio::time::timeout(Duration::from_secs(2), worker_handle)
@@ -7171,6 +7620,28 @@ pub struct RemoteTaskCompletion {
 	pub telemetry: TaskTelemetry,
 }
 
+/// ADR 0633: one attempt's own record that it passed a final batch on to the caller. The
+/// dispatcher owns it and not the attempt's future, because a stopped query drops that future
+/// with whatever it knew.
+#[derive(Debug, Default)]
+pub struct AttemptRows {
+	passed_on: AtomicBool,
+}
+
+impl AttemptRows {
+	fn note_passed_on(&self) {
+		self.passed_on.store(true, Ordering::SeqCst);
+	}
+
+	pub fn passed_on(&self) -> RowsPassedOn {
+		if self.passed_on.load(Ordering::SeqCst) {
+			RowsPassedOn::Yes
+		} else {
+			RowsPassedOn::No
+		}
+	}
+}
+
 pub struct NetworkTaskDispatcher<Transport> {
 	coordinator: ToronCoordinator,
 	transport: Transport,
@@ -7445,11 +7916,15 @@ where
 			}
 		}
 
+		// ADR 0633: this attempt's own record. The statement-wide flag beside it is set by any
+		// attempt of any task and cannot say whether this one may be run again.
+		let rows = AttemptRows::default();
 		let execution = self.coordinator.execute_task_on_worker_with_lease(
 			stream,
 			spec.clone(),
 			self.final_result_sender.clone(),
 			self.final_result_batch_sent.clone(),
+			&rows,
 			lease.as_ref(),
 		);
 		tokio::pin!(execution);
@@ -7461,7 +7936,7 @@ where
 						TaskFailureKind::Cancelled,
 						|worker_id| TaskFailureKind::WorkerLost { worker_id },
 					);
-					Err(QueryError::Runtime(RuntimeError::TaskFailure { kind }))
+					Err(QueryError::Runtime(RuntimeError::TaskFailure { kind, passed_on: RowsPassedOn::No }))
 				}
 			}
 		} else {
@@ -7483,8 +7958,18 @@ where
 				batches: completion.batches,
 				telemetry: completion.telemetry,
 			},
-			Err(error) => DispatchOutcome::Failed(dispatch_failure_kind(error)),
+			Err(error) => {
+				let kind = dispatch_failure_kind(error);
+				match rows.passed_on() {
+					RowsPassedOn::Yes => DispatchOutcome::FailedAfterRows { kind },
+					RowsPassedOn::No => DispatchOutcome::Failed(kind),
+				}
+			}
 		}
+	}
+
+	fn passes_on_final_batches(&self) -> bool {
+		self.final_result_sender.is_some()
 	}
 
 	async fn confirm_worker(
@@ -7855,6 +8340,7 @@ impl ToronCoordinator {
 			spec,
 			final_result_sender,
 			final_result_batch_sent,
+			&AttemptRows::default(),
 			None,
 		)
 		.await
@@ -7870,6 +8356,7 @@ impl ToronCoordinator {
 		spec: TaskSpec,
 		final_result_sender: Option<mpsc::Sender<Result<RecordBatch, QueryError>>>,
 		final_result_batch_sent: Option<Arc<AtomicBool>>,
+		rows: &AttemptRows,
 		lease: Option<&DispatchLease>,
 	) -> Result<RemoteTaskCompletion, QueryError>
 	where
@@ -8000,6 +8487,10 @@ impl ToronCoordinator {
 							if let Some(lease) = lease {
 								lease.gate("publish", Some(published))?;
 							}
+							// ADR 0633: both records are set before the batch is handed over, and
+							// nothing between here and the send can fail or wait. An attempt the
+							// gate refused above has passed on nothing and does not say it has.
+							rows.note_passed_on();
 							if let Some(batch_sent) = &final_result_batch_sent {
 								batch_sent.store(true, Ordering::SeqCst);
 							}
@@ -8049,6 +8540,7 @@ impl ToronCoordinator {
 					}
 					break Err(QueryError::Runtime(RuntimeError::TaskFailure {
 						kind: payload.kind,
+						passed_on: RowsPassedOn::No,
 					}));
 				}
 				_ => {
@@ -8288,7 +8780,7 @@ where
 	Stream: tokio::io::AsyncWrite + Unpin,
 {
 	let kind = match &error {
-		QueryError::Runtime(RuntimeError::TaskFailure { kind }) if kind.worker_emittable() => {
+		QueryError::Runtime(RuntimeError::TaskFailure { kind, .. }) if kind.worker_emittable() => {
 			kind.clone()
 		}
 		QueryError::Frontend(crate::error::FrontendError::RuneSandbox { kind, .. }) => {
@@ -8352,6 +8844,7 @@ where
 fn cancelled_task_error() -> QueryError {
 	QueryError::Runtime(RuntimeError::TaskFailure {
 		kind: TaskFailureKind::Cancelled,
+		passed_on: RowsPassedOn::No,
 	})
 }
 
@@ -8361,6 +8854,7 @@ fn audit_unavailable_task_error() -> QueryError {
 			reason: "audit_unavailable".to_string(),
 			retryable: true,
 		},
+		passed_on: RowsPassedOn::No,
 	})
 }
 
@@ -8408,7 +8902,7 @@ fn storage_error_from_query_error(error: QueryError) -> StorageError {
 fn dispatch_failure_kind(error: QueryError) -> TaskFailureKind {
 	let reason = error.to_string();
 	match error {
-		QueryError::Runtime(RuntimeError::TaskFailure { kind }) => kind,
+		QueryError::Runtime(RuntimeError::TaskFailure { kind, .. }) => kind,
 		QueryError::Execution(crate::error::ExecutionError::BudgetExhausted {
 			dimension,
 			producer: _,
@@ -8483,20 +8977,24 @@ fn partition_store_publish_error(error: PartitionStoreError) -> QueryError {
 				requested,
 				available,
 			},
+			passed_on: RowsPassedOn::No,
 		}),
 		PartitionStoreError::CancelledQuery { .. } => {
 			QueryError::Runtime(RuntimeError::TaskFailure {
 				kind: TaskFailureKind::Cancelled,
+				passed_on: RowsPassedOn::No,
 			})
 		}
 		PartitionStoreError::QueryLeaseMissing { .. } => {
 			QueryError::Runtime(RuntimeError::TaskFailure {
 				kind: TaskFailureKind::QueryLeaseMissing,
+				passed_on: RowsPassedOn::No,
 			})
 		}
 		PartitionStoreError::QueryLeaseExpired { .. } => {
 			QueryError::Runtime(RuntimeError::TaskFailure {
 				kind: TaskFailureKind::QueryLeaseExpired,
+				passed_on: RowsPassedOn::No,
 			})
 		}
 		other => QueryError::Internal {

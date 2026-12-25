@@ -498,7 +498,10 @@ impl Refusal {
 		use crate::error::{QueryError, RuntimeError, TaskFailureKind};
 		match self.task_failure_kind() {
 			TaskFailureKind::Internal { reason } => QueryError::Internal { message: reason },
-			kind => QueryError::Runtime(RuntimeError::TaskFailure { kind }),
+			kind => QueryError::Runtime(RuntimeError::TaskFailure {
+				kind,
+				passed_on: crate::error::distributed::RowsPassedOn::No,
+			}),
 		}
 	}
 }

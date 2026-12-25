@@ -4506,6 +4506,7 @@ fn scheduler_error_kind(error: &toron::distributed::scheduler::SchedulerError) -
 	match error {
 		SchedulerError::NoLiveWorker => "no_live_worker",
 		SchedulerError::TaskFailed { .. } => "task_failed",
+		SchedulerError::RecoveryWithRowsPassedOn => "recovery_with_rows_passed_on",
 		SchedulerError::NoProgress { .. } => "no_progress",
 		SchedulerError::PartitionManifestMismatch { .. } => "partition_manifest_mismatch",
 		SchedulerError::Acceptance(_) => "acceptance",
@@ -4548,6 +4549,9 @@ fn dispatch_outcome_text(outcome: &toron::distributed::scheduler::DispatchOutcom
 		DispatchOutcome::Failed(kind) | DispatchOutcome::FailedWithTelemetry { kind, .. } => {
 			format!("failed: {kind:?}")
 		}
+		DispatchOutcome::FailedAfterRows { kind } => {
+			format!("failed after rows were passed on: {kind:?}")
+		}
 		DispatchOutcome::WorkerUnreachable {
 			failure,
 			elapsed_micros,
@@ -4560,6 +4564,11 @@ impl<D> toron::distributed::scheduler::TaskDispatcher for ObservedDispatcher<D>
 where
 	D: toron::distributed::scheduler::TaskDispatcher + Send + Sync,
 {
+	// ADR 0633: this dispatcher only observes; the one it wraps says what it does.
+	fn passes_on_final_batches(&self) -> bool {
+		self.inner.passes_on_final_batches()
+	}
+
 	async fn dispatch(
 		&self,
 		worker: &WorkerEntry,
@@ -7123,7 +7132,7 @@ async fn adr627_run(
 					"outcome": "error",
 					"error": format!("{error:?}"),
 					"error_task_failure": match &error {
-						toron::error::QueryError::Runtime(toron::error::RuntimeError::TaskFailure { kind }) => adr627_task_failure(kind),
+						toron::error::QueryError::Runtime(toron::error::RuntimeError::TaskFailure { kind, .. }) => adr627_task_failure(kind),
 						_ => serde_json::Value::Null,
 					},
 				}),
