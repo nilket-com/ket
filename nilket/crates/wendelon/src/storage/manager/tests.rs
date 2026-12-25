@@ -20606,6 +20606,139 @@ async fn tier_readiness_does_not_allocate_with_no_unresolved_intent() {
 	mgr.lsm_install_unresolved.remove(&job);
 }
 
+/// Both admissions of a read, as (read scope, tier authority).
+fn read_admissions(mgr: &SlabManager) -> (bool, bool) {
+	(
+		mgr.require_tier_read_scope(&[]).is_ok(),
+		mgr.require_tier_authority_ready().is_ok(),
+	)
+}
+
+/// ADR 0175: a read's admission asks whether any LSM install is unresolved. With none, it answers
+/// without visiting the registry. Here one part of the empty registry is held for a write, as a
+/// registration in flight holds it, and both admissions still answer.
+#[tokio::test]
+async fn a_read_is_admitted_without_visiting_an_empty_registry_of_unresolved_lsm_installs() {
+	use crate::storage::counted_map::tests::answered_while_held;
+	let (_dirs, mgr, _l2) = fresh_manager_with_l2("adr0175-lsm-registry").await;
+	mgr.wait_tier_authority_ready().await.unwrap();
+	assert_eq!(read_admissions(&mgr), (true, true), "premise: admitted");
+	let held = mgr
+		.lsm_install_unresolved
+		.entry(CompactionJobId::new(0x0175));
+	assert_eq!(
+		answered_while_held(held, || read_admissions(&mgr)),
+		Some((true, true)),
+		"both admissions answer while a part of the empty registry is held for a write"
+	);
+}
+
+/// ADR 0175: the same for the tier pointers this node has not published.
+#[tokio::test]
+async fn a_read_is_admitted_without_visiting_an_empty_map_of_unapplied_tier_pointers() {
+	use crate::storage::counted_map::tests::answered_while_held;
+	let (_dirs, mgr, _l2) = fresh_manager_with_l2("adr0175-unapplied-map").await;
+	mgr.wait_tier_authority_ready().await.unwrap();
+	assert_eq!(read_admissions(&mgr), (true, true), "premise: admitted");
+	let held = mgr
+		.unapplied_tier_pointers
+		.hold_vacant_for_test(SlabId::new(0x0175));
+	assert_eq!(
+		answered_while_held(held, || read_admissions(&mgr)),
+		Some((true, true)),
+		"both admissions answer while a part of the empty map is held for a write"
+	);
+}
+
+/// ADR 0175: the answers that refuse are unchanged. One unresolved LSM install that no job owns,
+/// or one tier pointer that is not applied, refuses reads. Reads are admitted again when it is
+/// gone, whichever writer recorded it, however often it was written and however often its removal
+/// is repeated.
+#[tokio::test]
+async fn one_orphaned_lsm_install_or_one_unapplied_pointer_refuses_reads_until_it_is_gone() {
+	use super::tier_deferral::{DeferralOutcome, Recorded, TierDeferral};
+	let (_dirs, mgr, l2) = fresh_manager_with_l2("adr0175-refusals").await;
+	mgr.append_durable(tenant(), id(0x0175), hlc(176), b"value")
+		.await
+		.unwrap();
+	let pointer = upload_kv_slab(&mgr, &l2, "adr0175-refusals/object").await;
+	let slab = pointer.slab_id;
+	mgr.wait_tier_authority_ready().await.unwrap();
+	let admitted = || mgr.require_tier_read_scope(&[]).is_ok();
+	assert!(admitted(), "premise: reads are admitted");
+
+	let job = scope_holding(&mgr, 0x0175, slab);
+	assert!(admitted(), "an install in flight does not refuse reads");
+	let orphaned = {
+		let mut scope = mgr.lsm_install_unresolved.get_mut(&job).unwrap();
+		scope.in_flight = false;
+		lsm_driver::UnresolvedLsmScope {
+			control_legacy: None,
+			control_metric: None,
+			slabs: scope.slabs.clone(),
+			keys_unknown: false,
+			in_flight: false,
+			owner_token: Arc::new(()),
+			gc_lifecycle: false,
+		}
+	};
+	assert!(!admitted(), "an install that no job owns refuses reads");
+	assert!(mgr.lsm_install_unresolved.insert(job, orphaned).is_some());
+	assert!(!admitted(), "registered twice, it is one install");
+	assert!(mgr.lsm_install_unresolved.remove(&job).is_some());
+	assert!(admitted(), "reads are admitted when the install is gone");
+	assert!(mgr.lsm_install_unresolved.remove(&job).is_none());
+	assert!(admitted(), "a repeated removal changes nothing");
+
+	let deferral = TierDeferral::for_test(
+		pointer,
+		DeferralOutcome::Refused(StaleLocationReason::LayoutCollision),
+		None,
+	);
+	assert_eq!(
+		mgr.record_tier_deferral_if_vacant(slab, deferral.clone()),
+		Recorded::Inserted
+	);
+	assert!(!admitted(), "a pointer that is not applied refuses reads");
+	assert_eq!(
+		mgr.record_tier_deferral(slab, deferral.clone(), None),
+		Recorded::Replaced
+	);
+	assert_eq!(
+		mgr.record_tier_deferral_if_vacant(slab, deferral.clone()),
+		Recorded::Occupied
+	);
+	assert!(!admitted(), "written three times, it is one record");
+	assert!(mgr.unapplied_tier_pointers.remove(&slab).is_some());
+	assert!(admitted(), "reads are admitted when the record is gone");
+	assert!(mgr.unapplied_tier_pointers.remove(&slab).is_none());
+	assert!(
+		mgr.unapplied_tier_pointers
+			.remove_if(&slab, |_, _| true)
+			.is_none()
+	);
+	assert!(admitted(), "a repeated removal changes nothing");
+	assert_eq!(
+		mgr.record_tier_deferral(slab, deferral, None),
+		Recorded::Inserted
+	);
+	assert!(
+		mgr.unapplied_tier_pointers
+			.remove_if(&slab, |_, _| false)
+			.is_none()
+	);
+	assert!(
+		!admitted(),
+		"a removal that did not match leaves the record"
+	);
+	assert!(
+		mgr.unapplied_tier_pointers
+			.remove_if(&slab, |_, _| true)
+			.is_some()
+	);
+	assert!(admitted(), "and the matching one removes it");
+}
+
 /// A real install over a really tiered input on a real ring, stopped at `cut` with its task parked.
 struct TieredInputInstall {
 	dir: crate::test_support::TestDir,

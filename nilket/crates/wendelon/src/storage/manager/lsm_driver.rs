@@ -406,6 +406,11 @@ impl Drop for UnresolvedControlIntentMetric {
 	}
 }
 
+/// Every LSM install that is not resolved, by its job. It knows without a walk that it is empty
+/// (wendelon ADR 0175): a read's admission asks that for every row.
+pub(super) type UnresolvedLsmInstalls =
+	crate::storage::counted_map::CountedMap<CompactionJobId, UnresolvedLsmScope>;
+
 /// Empty slab scope is unknown and fences every slab. On restart, or
 /// when output keys are not cheaply knowable, private cross-slab apply also
 /// remains fenced until the intent resolves.
@@ -602,11 +607,6 @@ impl SlabManager {
 		self.lsm_install_unresolved.remove(&job_id);
 	}
 
-	/// Called per row, so it must not allocate when there is nothing to find. `DashMap::iter`
-	/// allocates an `Arc` per shard it visits, even an empty one; `is_empty` only reads each shard.
-	/// Both visit the shards one at a time with no snapshot, so `is_empty` being true is an answer
-	/// the walk could also have given: an intent standing throughout is seen by both, and one
-	/// inserted behind the cursor by neither. With intents present, the walk runs and allocates.
 	/// DC-259 (test-only, read only): each registered unresolved LSM intent as
 	/// (job, in_flight, keys_unknown, gc_lifecycle).
 	#[cfg(test)]
@@ -627,6 +627,9 @@ impl SlabManager {
 			.collect()
 	}
 
+	/// Called per row, so with nothing to find it must neither allocate nor visit the map: the
+	/// registry answers that it is empty from its count (wendelon ADR 0175), and the count is
+	/// never below the installs registered. With installs present, the walk runs and allocates.
 	pub(super) fn has_orphaned_lsm_intents(&self) -> bool {
 		!self.lsm_install_unresolved.is_empty()
 			&& self

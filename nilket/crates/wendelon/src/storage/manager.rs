@@ -754,7 +754,7 @@ pub struct SlabManager {
 	/// ADR 0697: set once when the ring shows this store is not (or no longer)
 	/// its node's current incarnation; never cleared in this process.
 	owner_authority_fence: std::sync::OnceLock<&'static str>,
-	lsm_install_unresolved: DashMap<CompactionJobId, lsm_driver::UnresolvedLsmScope>,
+	lsm_install_unresolved: lsm_driver::UnresolvedLsmInstalls,
 	// Lock order: all required tier locks, then this scope gate, then state.
 	// Never acquire a tier lock while holding either scope guard.
 	lsm_intent_scope_gate: Arc<tokio::sync::RwLock<()>>,

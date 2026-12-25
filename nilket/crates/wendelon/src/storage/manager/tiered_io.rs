@@ -1696,7 +1696,7 @@ impl SlabManager {
 		// index. Tier-only, missing, or counter-bearing sources cannot cheaply
 		// establish complete key disjointness and are refused conservatively.
 		let mut named_slabs = HashSet::new();
-		for intent in &self.lsm_install_unresolved {
+		for intent in self.lsm_install_unresolved.iter() {
 			if intent.value().slabs.is_empty() || intent.value().keys_unknown {
 				return Err(stale_location_error(slab_id, StaleLocationReason::Fenced));
 			}

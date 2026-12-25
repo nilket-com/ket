@@ -10,6 +10,8 @@
 //! replay runs that callback again through the function it used.
 use std::io::{Error, ErrorKind};
 
+use crate::storage::counted_map::{CountedMap, Entry};
+
 use super::tiered_io::{needs_tier_preparation, tier_delivery_moved};
 
 use super::*;
@@ -486,8 +488,11 @@ impl TierDeferral {
 /// The committed tier pointers this node has not published, one per slab (ADR 0740: the only
 /// owner of the map). A record is replaced only through `record_tier_deferral` and inserted
 /// where vacant only through `record_tier_deferral_if_vacant`; there is no other write.
+///
+/// The map knows without a walk that it is empty (wendelon ADR 0175): a read's admission asks
+/// that for every row.
 #[derive(Debug, Default)]
-pub(super) struct UnappliedTierPointers(DashMap<SlabId, TierDeferral>);
+pub(super) struct UnappliedTierPointers(CountedMap<SlabId, TierDeferral>);
 
 impl UnappliedTierPointers {
 	pub(super) fn get(
@@ -528,6 +533,13 @@ impl UnappliedTierPointers {
 		matches: impl FnOnce(&SlabId, &TierDeferral) -> bool,
 	) -> Option<(SlabId, TierDeferral)> {
 		self.0.remove_if(slab_id, matches)
+	}
+
+	/// Holds the slab's part of the map for a write and inserts nothing, as a record being
+	/// written holds it. For tests of what a reader does meanwhile.
+	#[cfg(test)]
+	pub(super) fn hold_vacant_for_test(&self, slab_id: SlabId) -> impl Sized + '_ {
+		self.0.entry(slab_id)
 	}
 
 	/// Stands a record in directly, for fixtures; no wake.
@@ -593,7 +605,7 @@ impl SlabManager {
 	) -> Recorded {
 		let replayable = deferral.replayable_index().is_some();
 		let recorded = match self.unapplied_tier_pointers.0.entry(slab_id) {
-			dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+			Entry::Occupied(mut entry) => {
 				if let Some(claim) = claim
 					&& claim.keeps(entry.get(), &deferral)
 				{
@@ -609,7 +621,7 @@ impl SlabManager {
 				entry.insert(deferral);
 				Recorded::Replaced
 			}
-			dashmap::mapref::entry::Entry::Vacant(entry) => {
+			Entry::Vacant(entry) => {
 				entry.insert(deferral);
 				Recorded::Inserted
 			}
@@ -625,7 +637,7 @@ impl SlabManager {
 	/// whole authority-bearing state) with what it effectively is there. Not replayable: no wake.
 	pub(super) fn demote_held_tier_deferral(&self, slab_id: SlabId, read: &TierDeferral) -> bool {
 		match self.unapplied_tier_pointers.0.entry(slab_id) {
-			dashmap::mapref::entry::Entry::Occupied(mut entry)
+			Entry::Occupied(mut entry)
 				if entry.get().same_authority(read)
 					&& read.held.is_some()
 					&& read.replayable_index().is_some() =>
@@ -648,11 +660,11 @@ impl SlabManager {
 	) -> Recorded {
 		let replayable = deferral.replayable_index().is_some();
 		let inserted = match self.unapplied_tier_pointers.0.entry(slab_id) {
-			dashmap::mapref::entry::Entry::Vacant(entry) => {
+			Entry::Vacant(entry) => {
 				entry.insert(deferral);
 				true
 			}
-			dashmap::mapref::entry::Entry::Occupied(_) => false,
+			Entry::Occupied(_) => false,
 		};
 		if inserted && replayable {
 			self.tier_authority.start();

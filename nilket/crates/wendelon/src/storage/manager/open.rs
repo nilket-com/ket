@@ -531,7 +531,7 @@ impl SlabManager {
 			}
 		}
 		let index_authority_unavailable = snapshot.is_none();
-		let lsm_install_intents = DashMap::new();
+		let lsm_install_intents = lsm_driver::UnresolvedLsmInstalls::default();
 		#[cfg(test)]
 		let mut startup_lsm_seed = Vec::new();
 		if let Some(snapshot) = &snapshot {
