@@ -29,6 +29,11 @@ use crate::consensus::decisions::{ParentNamespace, ParentStatus, Signer};
 use crate::network::decision_proposals::CutResponse;
 use crate::storage::index::parent_intents::{ManifestProof, OwnedVersion};
 use crate::storage::manager::QueryTails;
+
+/// Wendelon ADR 0174: the proof's reads, each stored frame once.
+mod proof_reads;
+#[cfg(test)]
+pub(crate) use proof_reads::ProofObserved;
 // Codex 01a23abe: the TABLE_QUERY capture lives in test source; this is its crate path.
 #[cfg(test)]
 pub(crate) use super::tests::table_query_capture;
@@ -1111,7 +1116,8 @@ impl WendelonDataServer {
 		local: Signer,
 		max_versions: u64,
 		tails: &QueryTails,
-		mut each: impl FnMut(Identity, &Winner, Locality, RecordLocation, Option<usize>) + Send,
+		yield_every: usize,
+		each: impl FnMut(Identity, &Winner, Locality, RecordLocation, Option<usize>) + Send,
 	) -> Result<SchemaGenerations, ReadRefusal> {
 		let table = descriptor.table_object_id;
 		// Wendelon ADR 0156 D1: the table's retained generations, cloned with the
@@ -1172,15 +1178,50 @@ impl WendelonDataServer {
 				"two parents hold one key at an equal full HLC: no winner".into(),
 			));
 		}
-		let mut repaired = std::collections::BTreeSet::new();
-		for (key, winner) in &winners {
-			let mut proved = self
-				.proved_location(tenant, &generations, *key, winner, Some(tails))
-				.await?;
-			if proved.is_none()
-				&& let Some(at) = winner.child
-				&& repaired.insert(at)
-			{
+		// Wendelon ADR 0174: the winners' positions are fixed from here on, and their
+		// stored copies are read in frame order, each frame once.
+		let winners: Vec<(Identity, Winner)> = winners.into_iter().collect();
+		let transient_absence = || {
+			ReadRefusal::Transient("an Accepted version is not stored here with its content".into())
+		};
+		let mut proof = proof_reads::ProofReads::new(
+			&self.slab,
+			tenant,
+			&generations,
+			&winners,
+			tails,
+			yield_every,
+			each,
+		);
+		let pieces = proof.list_into_pieces().await?;
+		#[cfg(test)]
+		self.decisions
+			.pause_at(super::child_writes::PauseStage::ReaderAfterListing)
+			.await;
+		let read = async {
+			for piece in pieces.into_pieces() {
+				proof.read_piece(piece).await?;
+			}
+			// A copy whose listed location no longer read: its version is listed and read
+			// once more. A second such answer is the read's error.
+			while !proof.left.is_empty() {
+				let again = std::mem::take(&mut proof.left);
+				proof.list_and_read(&again).await?;
+			}
+			if proof.unproved.is_empty() {
+				return Ok(());
+			}
+			// Not stored here with its content: each such winner's child is repaired
+			// once, and those winners are proved again.
+			let unproved = std::mem::take(&mut proof.unproved);
+			let mut repaired = std::collections::BTreeSet::new();
+			for position in &unproved {
+				let Some(at) = winners[*position as usize].1.child else {
+					return Err(transient_absence());
+				};
+				repaired.insert(at);
+			}
+			for at in repaired {
 				let child = &children[at];
 				self.repair_child(child.rsv, child.ordinal, descriptor.schema_generation)
 					.await
@@ -1190,23 +1231,23 @@ impl WendelonDataServer {
 							child.rsv, child.ordinal
 						))
 					})?;
-				proved = self
-					.proved_location(tenant, &generations, *key, winner, Some(tails))
-					.await?;
 			}
-			let Some((locality, location, generation)) = proved else {
-				return Err(ReadRefusal::Transient(
-					"an Accepted version is not stored here with its content".into(),
-				));
-			};
-			let resolved_at = match generation {
-				Some(generation) => Some(generations.position(generation).ok_or_else(|| {
-					ReadRefusal::Final(format!("generation {generation} is not retained"))
-				})?),
-				None => None,
-			};
-			each(*key, winner, locality, location, resolved_at);
+			proof.list_and_read(&unproved).await?;
+			while !proof.left.is_empty() {
+				let again = std::mem::take(&mut proof.left);
+				proof.list_and_read(&again).await?;
+			}
+			if proof.unproved.is_empty() {
+				Ok(())
+			} else {
+				Err(transient_absence())
+			}
 		}
+		.await;
+		#[cfg(test)]
+		self.slab.note_proof_for_test(proof.observed());
+		drop(proof);
+		read?;
 		Ok(generations)
 	}
 
@@ -1224,6 +1265,7 @@ impl WendelonDataServer {
 		local: Signer,
 		max_versions: u64,
 		tails: &QueryTails,
+		yield_every: usize,
 	) -> Result<ProvedRows, ReadRefusal> {
 		let mut buckets: Vec<Vec<ProvedRow>> = ranges.iter().map(|_| Vec::new()).collect();
 		let generations = self
@@ -1234,6 +1276,7 @@ impl WendelonDataServer {
 				local,
 				max_versions,
 				tails,
+				yield_every,
 				|key, _winner, locality, location, resolved_at| {
 					// A tombstone wins its key and suppresses it.
 					let Some(resolved_at) = resolved_at else {
@@ -1562,6 +1605,7 @@ impl WendelonDataServer {
 				signer.signer,
 				max_versions,
 				&tails,
+				budget.max_locations,
 			))
 			.await;
 		let rows = match proved.and_then(|proved| proved) {
@@ -2191,6 +2235,7 @@ impl WendelonDataServer {
 				signer.signer,
 				CHECKPOINT_MAX_VERSIONS,
 				&tails,
+				QueryExecutionBudget::server_default(self.query_stall_bound).max_locations,
 				|key, winner, _locality, location, resolved_at| {
 					proved.push((key, *winner, location.is_tombstone, resolved_at));
 				},

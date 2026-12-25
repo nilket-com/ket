@@ -61,7 +61,7 @@ impl SlabManager {
 			verified: resolved.tiered,
 		};
 		let row = self
-			.stored_row_resolved(location, frames, Some(resolved))
+			.stored_row_resolved(location, frames, Some(resolved), None)
 			.await?;
 		Ok(Some((row, witness)))
 	}

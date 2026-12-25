@@ -50,7 +50,92 @@ pub(super) struct HeldTail {
 	pub(super) bytes: Bytes,
 }
 
+/// Test observation of one manager's table queries: the holder the latest query made, and
+/// (DC-359) the frame reads made on behalf of queries, that is the reads that carried a
+/// query's holder. Each such read is of a whole frame, and its caller decodes the whole frame,
+/// so a read counted here is also a decode.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct QueryObservation {
+	last_tails: Mutex<std::sync::Weak<QueryTails>>,
+	/// The frames the queries' executions read ([`SlabManager::read_reusing`] with tails).
+	execution_frame_reads: std::sync::atomic::AtomicU64,
+	/// The frames the queries' proofs read, and what the last proof showed.
+	proof_frame_reads: std::sync::atomic::AtomicU64,
+	last_proof: Mutex<crate::network::data_server::reader::ProofObserved>,
+	/// The proofs that hold their state now: their frame set and what it holds.
+	proofs_alive: std::sync::atomic::AtomicU64,
+}
+
+/// Test seam (wendelon ADR 0174): held by a proof for as long as its state lives.
+#[cfg(test)]
+struct ProofAlive<'a>(&'a QueryObservation);
+
+#[cfg(test)]
+impl Drop for ProofAlive<'_> {
+	fn drop(&mut self) {
+		self.0
+			.proofs_alive
+			.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+	}
+}
+
+#[cfg(test)]
+impl QueryObservation {
+	pub(super) fn execution_frame_read(&self) {
+		self.execution_frame_reads
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+}
+
 impl SlabManager {
+	/// Test seam (wendelon ADR 0174): the frames read so far for table queries, as
+	/// `(the proofs', the executions')`.
+	#[cfg(test)]
+	pub(crate) fn query_frame_reads_for_test(&self) -> (u64, u64) {
+		let load =
+			|count: &std::sync::atomic::AtomicU64| count.load(std::sync::atomic::Ordering::Relaxed);
+		(
+			load(&self.query_observation.proof_frame_reads),
+			load(&self.query_observation.execution_frame_reads),
+		)
+	}
+
+	/// Test seam (wendelon ADR 0174): what the last table query's proof showed.
+	#[cfg(test)]
+	pub(crate) fn last_proof_for_test(&self) -> crate::network::data_server::reader::ProofObserved {
+		self.query_observation.last_proof.lock().unwrap().clone()
+	}
+
+	/// Test seam (wendelon ADR 0174): a proof's state begins; it ends when the guard drops.
+	#[cfg(test)]
+	pub(crate) fn proof_alive_for_test(&self) -> Box<dyn Send + '_> {
+		self.query_observation
+			.proofs_alive
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		Box::new(ProofAlive(&self.query_observation))
+	}
+
+	/// Test seam (wendelon ADR 0174): the proofs whose state lives now.
+	#[cfg(test)]
+	pub(crate) fn proofs_alive_for_test(&self) -> u64 {
+		self.query_observation
+			.proofs_alive
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Test seam (wendelon ADR 0174): one proof, as it ended.
+	#[cfg(test)]
+	pub(crate) fn note_proof_for_test(
+		&self,
+		proof: crate::network::data_server::reader::ProofObserved,
+	) {
+		self.query_observation
+			.proof_frame_reads
+			.fetch_add(proof.frames, std::sync::atomic::Ordering::Relaxed);
+		*self.query_observation.last_proof.lock().unwrap() = proof;
+	}
+
 	/// A holder for one query's fetched tails, bound to this manager's object
 	/// store and tail window.
 	pub(crate) fn query_tails(&self) -> Arc<QueryTails> {
@@ -63,7 +148,8 @@ impl SlabManager {
 		#[cfg(test)]
 		{
 			*self
-				.last_query_tails
+				.query_observation
+				.last_tails
 				.lock()
 				.expect("the test observation lock is never poisoned") = Arc::downgrade(&tails);
 		}
@@ -74,7 +160,8 @@ impl SlabManager {
 	/// is still alive.
 	#[cfg(test)]
 	pub(crate) fn last_query_tails_for_test(&self) -> std::sync::Weak<QueryTails> {
-		self.last_query_tails
+		self.query_observation
+			.last_tails
 			.lock()
 			.expect("the test observation lock is never poisoned")
 			.clone()

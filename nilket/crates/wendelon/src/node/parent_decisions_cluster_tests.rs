@@ -7713,6 +7713,9 @@ mod mixed_slab_offload;
 #[path = "parent_decisions_cluster_tests/offload.rs"]
 mod offload;
 
+/// Wendelon ADR 0174: the frame reads of one query's proof.
+#[path = "parent_decisions_cluster_tests/frame_reads.rs"]
+mod frame_reads;
 /// ADR 0733: the remote requests of one query.
 #[path = "parent_decisions_cluster_tests/lease_renewal.rs"]
 mod lease_renewal;

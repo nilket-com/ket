@@ -1418,6 +1418,21 @@ impl SchemaGenerations {
 			.then_some(resolved)
 	}
 
+	/// [`Self::resolve_copies`] for a reader that meets a version's copies apart
+	/// (wendelon ADR 0174): `generation`, the one the version's first copy
+	/// resolved at, if this other copy carries `committed` there.
+	pub(crate) fn resolve_at(
+		&self,
+		generation: u64,
+		stored: &RecordBatch,
+		committed: [u8; 32],
+	) -> Option<ResolvedGeneration<'_>> {
+		let resolved = ResolvedGeneration {
+			descriptor: self.at(generation)?,
+		};
+		resolved.verifies(stored, committed).then_some(resolved)
+	}
+
 	/// The generation a typed tombstone version was published at: the newest
 	/// candidate whose tombstone digest of its key is the version's digest.
 	pub(crate) fn resolve_tombstone(
@@ -2393,6 +2408,9 @@ pub(crate) enum PauseStage {
 	ReaderAfterCut,
 	/// In a reader, before it repairs a child it lacks.
 	ReaderBeforeRepair,
+	/// Wendelon ADR 0174: in a reader, after its winners' locations are listed and before
+	/// the first of them is read.
+	ReaderAfterListing,
 	/// Wendelon ADR 0157: in a delete, after its lookup found the key absent and eligible,
 	/// before its evaluation's cut.
 	DeleteAfterAbsent,

@@ -3792,6 +3792,10 @@ impl SlabManager {
 		location: RecordLocation,
 		tails: Option<&QueryTails>,
 	) -> std::io::Result<Vec<u8>> {
+		#[cfg(test)]
+		if tails.is_some() {
+			self.query_observation.execution_frame_read();
+		}
 		self.read_expected_version(location, PublishedReferenceOrigin::Read, None, tails)
 			.await
 	}
@@ -5519,7 +5523,20 @@ impl SlabManager {
 		location: RecordLocation,
 		reuse: &mut FrameReuse,
 	) -> std::io::Result<RecordBatch> {
-		self.stored_row_resolved(location, reuse, None).await
+		self.stored_row_resolved(location, reuse, None, None).await
+	}
+
+	/// [`Self::stored_row_reusing_frame`] for a table query (Wendelon ADR 0174): a frame of a
+	/// remote object is read through the query's `tails`, as [`SlabManager::read_reusing`]
+	/// reads it for that query.
+	pub(crate) async fn stored_row_reusing_frame_in_query(
+		&self,
+		location: RecordLocation,
+		reuse: &mut FrameReuse,
+		tails: &QueryTails,
+	) -> std::io::Result<RecordBatch> {
+		self.stored_row_resolved(location, reuse, None, Some(tails))
+			.await
 	}
 
 	/// [`Self::stored_row_reusing_frame`], with its first resolution already made by the caller
@@ -5530,6 +5547,7 @@ impl SlabManager {
 		location: RecordLocation,
 		reuse: &mut FrameReuse,
 		mut resolved: Option<ReadTarget>,
+		tails: Option<&QueryTails>,
 	) -> std::io::Result<RecordBatch> {
 		let mut attempts = 0;
 		loop {
@@ -5657,7 +5675,7 @@ impl SlabManager {
 					}
 					SlabBacking::L2(pointer) => {
 						let started = Instant::now();
-						let result = self.read_from_l2(pointer, target, None).await;
+						let result = self.read_from_l2(pointer, target, tails).await;
 						metrics()
 							.l2_range_read_latency_seconds
 							.observe_duration(started.elapsed());

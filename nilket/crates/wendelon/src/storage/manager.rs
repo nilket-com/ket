@@ -825,9 +825,9 @@ pub struct SlabManager {
 	/// locator identity. This avoids repeated L2 range reads and
 	/// AEAD decrypts for WFRM query bursts over the same cold slab.
 	tiered_stats_cache: DashMap<TieredStatsCacheKey, ParsedColumnStatsBlock>,
-	/// Test observation: the holder the latest query made.
+	/// Test observation: the holder the latest query made, and the frame reads of queries.
 	#[cfg(test)]
-	last_query_tails: std::sync::Mutex<std::sync::Weak<QueryTails>>,
+	query_observation: query_tails::QueryObservation,
 	/// Per-slab tier publication locks (tier publication and retirement only).
 	tier_publication_locks: DashMap<SlabId, Arc<tokio::sync::Mutex<()>>>,
 	/// Serializes legacy cleanup with new unresolved records for a slab.

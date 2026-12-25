@@ -9848,6 +9848,9 @@ fn adr077_data_server_source_concatenates_submodules() {
 			// keeps ratcheting down rather than absorbing each new one.
 			"query_clocks.rs",
 			"query_encode.rs",
+			// Wendelon ADR 0174: the reader's proof reads, each stored frame once
+			// (`reader/proof_reads.rs`, which sorts ahead of its parent's file).
+			"proof_reads.rs",
 			// ADR 0699 S4: the reader of that mode, and the typed repair of an
 			// Accepted child it relies on.
 			"reader.rs",
