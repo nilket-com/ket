@@ -4301,6 +4301,10 @@ async fn certified_lsm_elides_the_obsolete_versions_on_the_leader() {
 	let obsolete = [(one, ones[0]), (one, ones[1]), (two, twos[0])];
 	jump_floor(&cluster, now + 60_000).await;
 	until_active(&cluster, 1).await;
+	// The debt is written page by page after the activation. A job that runs earlier keeps a
+	// version whose debt is not there yet and moves it to L1, which this worker never picks.
+	let index = slab.persistent_index().unwrap();
+	until_base_reclaimed(&index).await;
 	// Certified LSM on the leader, driven here: every L0 run qualifies.
 	let worker = crate::storage::LsmCompactionWorker::new(
 		crate::storage::LsmConfig {
@@ -4320,7 +4324,6 @@ async fn certified_lsm_elides_the_obsolete_versions_on_the_leader() {
 		logical: 0,
 		node_id: 0,
 	};
-	let index = slab.persistent_index().unwrap();
 	let deadline = tokio::time::Instant::now() + BOUND;
 	let (mut jobs, mut elided) = (0, 0);
 	loop {
