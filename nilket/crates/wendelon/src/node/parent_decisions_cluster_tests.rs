@@ -2680,16 +2680,7 @@ async fn a_generation_erases_its_cut_and_reads_stay_exact_from_the_certified_bas
 		.hold_activation
 		.clone();
 	hold.store(true, std::sync::atomic::Ordering::Release);
-	assert_committed(
-		&write_through(
-			&cluster,
-			leader,
-			write_meta(&descriptor, 1, later(120_001)),
-			named_rows(&descriptor, &[(5, "a")]),
-		)
-		.await,
-		"a row for generation 3",
-	);
+	retention_window::write_one(&cluster, leader, &descriptor, (5, "a"), later(120_001)).await;
 	expected.insert(5, "a".into());
 	// A delete of a base row and a delete that matches nothing (a noop): the
 	// winning tombstone stays in the base as the key's one entry, and the noop

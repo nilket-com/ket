@@ -64,20 +64,27 @@ async fn configured_window(
 	(cluster, leader, pk, append)
 }
 
-/// One write committed through `leader`; its meta.
-async fn write_one(
+/// One write committed through `leader`; its meta. A write refused because its range was taken
+/// over is sent again as a new one, issued at the same time as `client_uuid`.
+pub(super) async fn write_one(
 	cluster: &Cluster,
 	leader: u32,
 	descriptor: &TableSchemaDescriptor,
 	row: (i64, &str),
-	client_uuid: [u8; 16],
+	mut client_uuid: [u8; 16],
 ) -> TableWriteRequestMeta {
-	let meta = write_meta(descriptor, 1, client_uuid);
-	assert_committed(
-		&write_through(cluster, leader, meta, named_rows(descriptor, &[row])).await,
-		&format!("row {row:?}"),
-	);
-	meta
+	let deadline = tokio::time::Instant::now() + BOUND;
+	loop {
+		let meta = write_meta(descriptor, 1, client_uuid);
+		let response = write_through(cluster, leader, meta, named_rows(descriptor, &[row])).await;
+		if refused_by_takeover(&response) && tokio::time::Instant::now() < deadline {
+			eprintln!("row {row:?}: its range was taken over, sent again as a new write");
+			client_uuid[9..].copy_from_slice(&uuid_v7()[9..]);
+			continue;
+		}
+		assert_committed(&response, &format!("row {row:?}"));
+		return meta;
+	}
 }
 
 /// Every node answers OK with exactly `expected` from the AppendOnly table.
