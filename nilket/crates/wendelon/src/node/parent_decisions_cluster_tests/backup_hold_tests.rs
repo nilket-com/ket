@@ -210,23 +210,16 @@ async fn an_orphaned_hold_survives_a_leader_crash_until_its_exact_release() {
 	};
 	cluster.stop(leader, true).await;
 	let deadline = tokio::time::Instant::now() + BOUND;
-	let successor = loop {
-		let now = cluster.leader().await;
-		if now != leader {
-			break now;
-		}
+	while cluster.leader().await == leader {
 		assert!(tokio::time::Instant::now() < deadline, "no new leader");
 		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	};
-	assert_eq!(
-		cluster
-			.node(successor)
-			.state_machine
-			.read_state(|state| state.decisions.as_ref().unwrap().backup_hold())
-			.await,
-		Some((id, entered_at)),
-		"the hold outlives its leader"
-	);
+	}
+	// A leader is elected before it has applied everything the last one committed.
+	cluster
+		.until("the hold outlives its leader", move |state| {
+			state.decisions.as_ref().unwrap().backup_hold() == Some((id, entered_at))
+		})
+		.await;
 	assert_eq!(
 		decide(
 			&cluster,

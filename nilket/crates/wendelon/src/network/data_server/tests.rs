@@ -1652,11 +1652,27 @@ struct OrphanWitnessFixture {
 	_dirs: Vec<crate::test_support::TestDir>,
 }
 
+/// Neither node's own reconciler runs: each node leads a group of its own here, so its
+/// reconciler would finalize and remove a witness that a test plants on it.
 async fn build_orphan_witness_fixture(tag: &str) -> OrphanWitnessFixture {
-	build_two_node_fixture(tag, false, |leader, follower| {
+	let fixture = build_two_node_fixture(tag, false, |leader, follower| {
 		Arc::new(FixedReplicaRouter::new(vec![leader, follower]))
 	})
-	.await
+	.await;
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	for node in [&fixture.leader_node, &fixture.follower_node] {
+		let reconciler = &node.handles.pending_finalization_reconciler;
+		reconciler.abort();
+		while !reconciler.is_finished() {
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"node {}: the reconciler did not stop",
+				node.local_node.id
+			);
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	}
+	fixture
 }
 
 /// Two real nodes joined by the loopback transport, each with a data server over `router`. The

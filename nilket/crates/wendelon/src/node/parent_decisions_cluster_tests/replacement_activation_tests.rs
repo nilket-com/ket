@@ -528,20 +528,38 @@ async fn a_full_replacement_indexes_its_recovered_rows_under_its_own_receipt() {
 		node: lost,
 		incarnation: store,
 	};
-	assert!(
-		cluster
+	// The leader's state said Ready; the replacement applies the same entries after it. In
+	// its own state, too, an index that is Ready has the replacement's receipt.
+	let deadline = tokio::time::Instant::now() + BOUND;
+	let receipt = loop {
+		let ready = cluster
 			.node(lost)
 			.state_machine
-			.read_state(
-				move |state| state.decisions.as_ref().unwrap().holds_index_receipt(
-					TenantId::ZERO,
-					id,
-					IndexReceiptPhase::Backfilled,
-					replacement,
-				)
-			)
-			.await
-	);
+			.read_state(move |state| {
+				state
+					.secondary_indexes
+					.get(TenantId::ZERO, id)
+					.is_some_and(|row| row.state == crate::schema::SecondaryIndexState::Ready)
+					.then(|| {
+						state.decisions.as_ref().unwrap().holds_index_receipt(
+							TenantId::ZERO,
+							id,
+							IndexReceiptPhase::Backfilled,
+							replacement,
+						)
+					})
+			})
+			.await;
+		if let Some(receipt) = ready {
+			break receipt;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the replacement never applied that its index is Ready"
+		);
+		tokio::time::sleep(TICK).await;
+	};
+	assert!(receipt, "Ready without the replacement's own receipt");
 	let encoded_key = crate::storage::secondary_index::encode_secondary_index_key_from_array(
 		&arrow::array::StringArray::from(vec!["a"]),
 		0,
