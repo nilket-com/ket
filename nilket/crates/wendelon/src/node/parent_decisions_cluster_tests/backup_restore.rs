@@ -9,6 +9,7 @@
 //! tenant 1 because the default tenant 0 can have no storage credential. The
 //! tenant and its table are created through the public admin routes.
 
+use super::drop_exclusion::finalize_tests::DropRollForwardHold;
 use super::*;
 use crate::client::core::TableWriteRequest;
 use crate::client::{
@@ -1788,6 +1789,8 @@ async fn a_held_attempt_under_a_later_hold_reports_the_fence() {
 	let (cluster, clients, descriptor) = source_with_table().await;
 	let (cluster, clients) = (Arc::new(cluster), Arc::new(clients));
 	let (b, release) = held_attempt(&cluster, &clients, &descriptor).await;
+	// The sweeper would finish the prepared drop itself if it came before the hold.
+	let _sweeper = DropRollForwardHold::arm(&cluster);
 	let fence = prepare_through_raft(&cluster, &descriptor).await;
 	let hold = begin_hold_through_raft(&cluster, 18).await;
 	release.notify_one();
@@ -1845,6 +1848,8 @@ async fn the_public_drop_answer_under_a_hold_follows_its_progress() {
 	);
 	release_hold_through_raft(&cluster, hold).await;
 
+	// The sweeper would finish the prepared drop itself if it came before the hold.
+	let _sweeper = DropRollForwardHold::arm(&cluster);
 	let fence = prepare_through_raft(&cluster, &descriptor).await;
 	let hold = begin_hold_through_raft(&cluster, 21).await;
 	assert_eq!(

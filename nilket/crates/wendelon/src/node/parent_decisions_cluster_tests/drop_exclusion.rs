@@ -36,7 +36,7 @@ use crate::storage::index::certified_base::{BaseEntry, DebtSource};
 use tokio::time::Instant;
 
 #[path = "drop_exclusion/tests.rs"]
-mod finalize_tests;
+pub(super) mod finalize_tests;
 
 async fn base_of(cluster: &Cluster, node: u32) -> Vec<BaseEntry> {
 	let index = cluster.node(node).slab.persistent_index().unwrap();

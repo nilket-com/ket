@@ -786,6 +786,18 @@ async fn write_retrying(
 	}
 }
 
+/// Whether a write was refused because its range was taken over while it was open: a
+/// recorded, definite no, after which the same rows may be sent as a new write.
+fn refused_by_takeover(response: &crate::schema::TableWriteResponseMeta) -> bool {
+	use crate::consensus::decisions::RefusalCause;
+	use crate::network::update_fence::WriteRefusal;
+	response.write.status == WriteStatus::WRITE_REFUSED
+		&& matches!(
+			response.write.write_refusal(),
+			Ok(Some(WriteRefusal::Recorded(RefusalCause::LineageClosed)))
+		)
+}
+
 fn assert_committed(response: &crate::schema::TableWriteResponseMeta, what: &str) {
 	assert_eq!(
 		response.write.status,

@@ -2553,6 +2553,9 @@ async fn write_at(
 /// claim there would be refused `CommitFromFuture` (its commit HLC must be
 /// above the floor and within `DECISION_COMMIT_HLC_LEAD_MS` of the stamp): a
 /// fixture artifact, avoided by choosing the row.
+///
+/// The range can still be taken over after the row is chosen (a leader change is enough).
+/// Then no attempt at this write can commit any more, and another row is chosen.
 async fn write_current(
 	cluster: &Cluster,
 	descriptor: &TableSchemaDescriptor,
@@ -2560,28 +2563,87 @@ async fn write_current(
 	from: i64,
 	name: &'static str,
 ) -> (i64, String) {
-	let leader = cluster.leader().await;
+	let deadline = tokio::time::Instant::now() + BOUND;
 	for id in from..from + 256 {
-		let (_, lineage) = cluster
-			.node(leader)
-			.data_server
-			.lineage_for_test(
-				TenantId::ZERO,
-				descriptor,
-				&named_rows(descriptor, &[(id, name)]),
-			)
-			.await
-			.expect("a sealed placement");
-		let real = std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.unwrap()
-			.as_millis() as u64;
-		if lineage.floor_ms <= real {
-			write_at(cluster, descriptor, at, &[(id, name)]).await;
-			return (id, name.to_owned());
+		if !floor_is_current(cluster, descriptor, id, name).await {
+			continue;
 		}
+		let meta = write_meta(descriptor, 1, uuid_v7_at(at));
+		let response = loop {
+			let response = attempt(cluster, meta, &named_rows(descriptor, &[(id, name)])).await;
+			if response.write.status == WriteStatus::WRITE_STALLED
+				&& (floor_is_current(cluster, descriptor, id, name).await
+					|| record_of(cluster, key_of(descriptor, &meta))
+						.await
+						.is_some())
+			{
+				assert!(
+					tokio::time::Instant::now() < deadline,
+					"a write: {response:?}"
+				);
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+				continue;
+			}
+			break response;
+		};
+		// Still stalled: the takeover is applied at the leader and there is no record, so any
+		// claim of this write that is on its way is refused.
+		if refused_by_takeover(&response) || response.write.status == WriteStatus::WRITE_STALLED {
+			eprintln!("row {id}: its range was taken over, another row is written");
+			continue;
+		}
+		assert_committed(&response, "a write");
+		return (id, name.to_owned());
 	}
 	panic!("no row from {from} in a range with a current floor");
+}
+
+/// One attempt at a write, at the leader or where it is redirected.
+async fn attempt(
+	cluster: &Cluster,
+	meta: TableWriteRequestMeta,
+	batch: &RecordBatch,
+) -> crate::schema::TableWriteResponseMeta {
+	let mut entry = cluster.leader().await;
+	loop {
+		let (response, _) = cluster
+			.node(entry)
+			.data_server
+			.table_write_for_test(meta, batch.clone())
+			.await
+			.unwrap();
+		if response.write.status != WriteStatus::NOT_LEADER
+			|| response.write.leader_hint.id == entry
+		{
+			return response;
+		}
+		entry = response.write.leader_hint.id;
+	}
+}
+
+/// Whether the tenure floor of row `id`'s range, as the leader applied it, is not ahead of
+/// the real clock.
+async fn floor_is_current(
+	cluster: &Cluster,
+	descriptor: &TableSchemaDescriptor,
+	id: i64,
+	name: &str,
+) -> bool {
+	let (_, lineage) = cluster
+		.node(cluster.leader().await)
+		.data_server
+		.lineage_for_test(
+			TenantId::ZERO,
+			descriptor,
+			&named_rows(descriptor, &[(id, name)]),
+		)
+		.await
+		.expect("a sealed placement");
+	let real = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	lineage.floor_ms <= real
 }
 
 async fn until_recorded(

@@ -1587,13 +1587,14 @@ async fn run_pending_successor(scenario: Scenario) {
 				index.try_retire_proofs().is_none(),
 				"DC341_ABORT_PROOF_HELD"
 			);
-			drop(guard);
+			// The abort comes first: a released owner could commit another page before it.
 			let owner = node
 				.handles
 				.decision_maintenance
 				.as_ref()
 				.expect("DC341_DATA_OWNER_TASK");
 			owner.abort();
+			drop(guard);
 			tokio::time::timeout(BOUND, async {
 				while !owner.is_finished() {
 					tokio::task::yield_now().await;

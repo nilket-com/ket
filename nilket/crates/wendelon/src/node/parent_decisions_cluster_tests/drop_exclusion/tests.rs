@@ -42,10 +42,12 @@ pub(super) async fn assert_stored_finalize(cluster: &Cluster, drop_id: DropOpera
 	);
 }
 
-struct DropRollForwardHold(Vec<Arc<AtomicBool>>);
+pub(in crate::node::parent_decisions_cluster_tests) struct DropRollForwardHold(
+	Vec<Arc<AtomicBool>>,
+);
 
 impl DropRollForwardHold {
-	fn arm(cluster: &Cluster) -> Self {
+	pub(in crate::node::parent_decisions_cluster_tests) fn arm(cluster: &Cluster) -> Self {
 		let hold = Self(
 			NODES
 				.iter()

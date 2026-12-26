@@ -2426,6 +2426,20 @@ mod controls {
 			})
 			.await
 		};
+		// The members agree before each one has heard of the last to join, and a follower
+		// cannot reach a peer it has not heard of.
+		for node in &cluster.nodes {
+			let mut known = node.epoch_tx.subscribe();
+			let all = known.wait_for(|epoch| {
+				NODES
+					.iter()
+					.all(|id| *id == node.local_node.id || epoch.peers.contains_key(&node_id(*id)))
+			});
+			tokio::time::timeout(Duration::from_secs(30), all)
+				.await
+				.expect("every member knows its peers within the bound")
+				.expect("the node publishes its epochs");
+		}
 		let leader = cluster.leader().await;
 		let bound = Instant::now() + Duration::from_secs(10);
 		let at_selection = loop {

@@ -165,7 +165,17 @@ pub(super) async fn write(
 	rows: &[Row],
 	what: &str,
 ) -> HybridTimestamp {
-	write_as(cluster, descriptor, uuid_v7(), rows, what).await
+	let deadline = tokio::time::Instant::now() + BOUND;
+	loop {
+		let response = send_as(cluster, descriptor, uuid_v7(), rows).await;
+		// A leader change is enough to have the range taken over.
+		if refused_by_takeover(&response) && tokio::time::Instant::now() < deadline {
+			eprintln!("{what}: its range was taken over, sent again as a new write");
+			continue;
+		}
+		assert_committed(&response, what);
+		return response.write.commit_hlc;
+	}
 }
 
 /// [`write`] under the identity `client_uuid`, as one issued after a floor jump.
@@ -176,15 +186,24 @@ pub(super) async fn write_as(
 	rows: &[Row],
 	what: &str,
 ) -> HybridTimestamp {
-	let response = write_through(
+	let response = send_as(cluster, descriptor, client_uuid, rows).await;
+	assert_committed(&response, what);
+	response.write.commit_hlc
+}
+
+async fn send_as(
+	cluster: &Cluster,
+	descriptor: &TableSchemaDescriptor,
+	client_uuid: [u8; 16],
+	rows: &[Row],
+) -> crate::schema::TableWriteResponseMeta {
+	write_through(
 		cluster,
 		cluster.leader().await,
 		write_meta(descriptor, rows.len(), client_uuid),
 		batch_of(descriptor, rows),
 	)
-	.await;
-	assert_committed(&response, what);
-	response.write.commit_hlc
+	.await
 }
 
 /// A committed DELETE of the keys `ids` naming `descriptor`'s generation, each a live row.
