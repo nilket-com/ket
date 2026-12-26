@@ -5279,6 +5279,22 @@ impl FrameAllowance {
 	}
 }
 
+/// One read through a [`FrameReuse`]: the decoded batch of the whole frame, the row asked for
+/// (checked to lie inside it), and whether this call read and decoded the frame.
+pub(crate) struct ReusedFrame {
+	pub(crate) batch: RecordBatch,
+	pub(crate) row: usize,
+	/// `None` when a frame already held served the call.
+	pub(crate) fresh: Option<FreshFrame>,
+}
+
+/// A frame this call read: its stored bytes and how long its decode took.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FreshFrame {
+	pub(crate) bytes: u64,
+	pub(crate) decode: Duration,
+}
+
 /// What a [`FrameReuse`] did: physical frame reads (each decoded once), copies served by a held
 /// frame, rows its decodes produced, and multi-row index parses for verification.
 ///
@@ -5542,6 +5558,27 @@ impl SlabManager {
 			.await
 	}
 
+	/// The whole frame that holds `location`'s row, for a table query's execution (Wendelon ADR
+	/// 0180): the read of [`Self::stored_row_reusing_frame_in_query`], with the frame's decoded
+	/// batch handed out whole. The executor takes its row from it and holds no decoded frame
+	/// of its own: `reuse` keeps the one frame, so a range whose rows come in frame order reads
+	/// and decodes each frame once.
+	pub(crate) async fn stored_frame_reusing_in_query(
+		&self,
+		location: RecordLocation,
+		reuse: &mut FrameReuse,
+		tails: &QueryTails,
+	) -> std::io::Result<ReusedFrame> {
+		let frame = self
+			.stored_frame_resolved(location, reuse, None, Some(tails))
+			.await?;
+		#[cfg(test)]
+		if frame.fresh.is_some() {
+			self.note_execution_frame_read_for_test();
+		}
+		Ok(frame)
+	}
+
 	/// [`Self::stored_row_reusing_frame`], with its first resolution already made by the caller
 	/// (Wendelon ADR 0130: a witnessed read resolves, decides from the backing whether it reads
 	/// at all, and then reads through exactly that resolution). A later attempt resolves anew.
@@ -5549,9 +5586,26 @@ impl SlabManager {
 		&self,
 		location: RecordLocation,
 		reuse: &mut FrameReuse,
-		mut resolved: Option<ReadTarget>,
+		resolved: Option<ReadTarget>,
 		tails: Option<&QueryTails>,
 	) -> std::io::Result<RecordBatch> {
+		let frame = self
+			.stored_frame_resolved(location, reuse, resolved, tails)
+			.await?;
+		// The slice shares the frame's decoded buffers: a caller holding one keeps them alive
+		// past the frame's release, as it does a slice of an ordinary read's batch.
+		Ok(frame.batch.slice(frame.row, 1))
+	}
+
+	/// The frame behind [`Self::stored_row_resolved`]: resolved, pinned, verified against its
+	/// target and its row checked to lie inside it, as there; the batch is the whole frame's.
+	async fn stored_frame_resolved(
+		&self,
+		location: RecordLocation,
+		reuse: &mut FrameReuse,
+		mut resolved: Option<ReadTarget>,
+		tails: Option<&QueryTails>,
+	) -> std::io::Result<ReusedFrame> {
 		let mut attempts = 0;
 		loop {
 			attempts += 1;
@@ -5639,7 +5693,11 @@ impl SlabManager {
 					if row >= frame.batch.num_rows() {
 						return Err(outside());
 					}
-					Ok(frame.batch.slice(row, 1))
+					Ok(ReusedFrame {
+						batch: frame.batch.clone(),
+						row,
+						fresh: None,
+					})
 				})();
 				// On every outcome, a refusal included: a frame holding more than it is charged
 				// leaves the set before this call returns.
@@ -5650,8 +5708,6 @@ impl SlabManager {
 				if served.is_ok() {
 					reuse.stats.reused += 1;
 				}
-				// The slice shares the frame's decoded buffers: a caller holding one keeps them
-				// alive past the frame's release, as it does a slice of an ordinary read's batch.
 				return served;
 			} else {
 				// An uncharged holder releases its frame before the next is read, parsed and
@@ -5700,13 +5756,21 @@ impl SlabManager {
 				} else {
 					None
 				};
+				let decode_started = Instant::now();
 				let batch = decode_record_batch(&frame)?;
+				let read = ReusedFrame {
+					batch: batch.clone(),
+					row,
+					fresh: Some(FreshFrame {
+						bytes: frame.len() as u64,
+						decode: decode_started.elapsed(),
+					}),
+				};
 				reuse.stats.reads += 1;
 				reuse.stats.rows_decoded += batch.num_rows() as u64;
 				if row >= batch.num_rows() {
 					return Err(outside());
 				}
-				let slice = batch.slice(row, 1);
 				let mut frame = Box::new(HeldFrame {
 					backing: HeldBacking::of(&backing).expect("not missing"),
 					target,
@@ -5770,7 +5834,7 @@ impl SlabManager {
 						}
 					}
 				}
-				return Ok(slice);
+				return Ok(read);
 			}
 		}
 	}

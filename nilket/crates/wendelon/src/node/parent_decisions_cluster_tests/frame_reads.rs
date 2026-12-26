@@ -11,8 +11,10 @@
 //! whole frame, so the counts are decodes too. Counts, never time.
 //!
 //! The bound: the proof reads each frame once. Nothing in the first case calls for another
-//! read: no repair, no remote object, no slab that leaves during the query. The execution's
-//! reads are printed and not bounded here; they belong to the execution's own ADR.
+//! read: no repair, no remote object, no slab that leaves during the query.
+//!
+//! Wendelon ADR 0180: the execution answers each scan range's rows in frame order through one
+//! held frame, so it reads each frame once for each range that has rows in it.
 
 use super::append_only::{append_only_descriptor, multiset};
 use super::*;
@@ -51,6 +53,14 @@ struct Stored {
 	frames: u64,
 	/// For each scan range of the table, the distinct frames that hold its rows.
 	frames_by_range: Vec<u64>,
+}
+
+impl Stored {
+	/// The most frame reads the execution of one whole-table query needs: one of each frame
+	/// for each scan range that has rows in it.
+	fn execution_bound(&self) -> u64 {
+		self.frames_by_range.iter().sum()
+	}
 }
 
 /// The table's rows at `node`, by the frame `(slab, offset)` that holds each and by the scan
@@ -210,6 +220,40 @@ async fn the_proof_reads_each_frame_once() {
 		counted.proof
 	);
 	assert_eq!(counted.proof.listed_again, 0, "nothing moved");
+}
+
+/// Wendelon ADR 0180, validation 1. The execution reads each frame once for each scan range
+/// that has rows in it, in whatever order the rows of a range are answered. The case shows
+/// the difference only if a range's rows lie in more frames than the executor's decoded set
+/// held before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_execution_reads_each_frame_once() {
+	let counted = one_counted_query(COUNTED).await;
+	assert!(
+		counted
+			.stored
+			.frames_by_range
+			.iter()
+			.any(|frames| *frames > 8),
+		"not the counted case: no range has rows in more than 8 frames ({:?})",
+		counted.stored.frames_by_range
+	);
+	assert!(
+		counted.execution_reads <= counted.stored.execution_bound(),
+		"the execution made {} frame reads for {} rows; one read of each frame of each range is {} ({:?} by range)",
+		counted.execution_reads,
+		counted.stored.rows,
+		counted.stored.execution_bound(),
+		counted.stored.frames_by_range
+	);
+	// The count is of real reads: the execution has a frame set of its own, so it reads each
+	// frame at least once.
+	assert!(
+		counted.execution_reads >= counted.stored.frames,
+		"the execution's {} frame reads were counted for {} frames",
+		counted.execution_reads,
+		counted.stored.frames
+	);
 }
 
 /// Validation 7. A table whose copies fill more than one piece of the work list: each piece
@@ -892,6 +936,98 @@ async fn a_cancelled_and_a_timed_out_proof_release_its_frames_and_its_pin() {
 			(pins.pin_count(sealed), slab.proofs_alive_for_test()),
 			(0, 0),
 			"the pin and the proof's frames are released with the query ({status:?})"
+		);
+	}
+	expect_at(&cluster, leader, &descriptor, &expected, "afterwards").await;
+}
+
+/// Wendelon ADR 0180, validation 3. A query cancelled, and one timed out, while its execution
+/// holds a read: the proof has ended, the execution's first read has pinned its slab and
+/// waits before its backing is chosen. The execution looks for a cancellation between rows,
+/// so the cancelled query's read is let go and the cancellation is seen with the frame
+/// decoded and held; the timed-out query's read is dropped where it waits, by the caller's
+/// deadline. Either way the held frame set and the pin end with the query, and no row was
+/// answered. The node's stall bound is raised, so that it ends neither read first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_cancelled_and_a_timed_out_execution_release_its_frame_and_its_pin() {
+	let (cluster, leader, descriptor) = ready_with(Cluster::start_with(|_, cfg| {
+		cfg.query_stall_bound =
+			crate::network::data_server::QueryStallBound::from_millis(60_000).unwrap();
+		None
+	}))
+	.await;
+	let expected = offload::write_rows(
+		&cluster,
+		leader,
+		&descriptor,
+		&[(1, "a"), (2, "b"), (3, "c")],
+	)
+	.await;
+	let slab = cluster.node(leader).slab.clone();
+	let sealed = slab.force_seal_active_for_test().await;
+	let pins = slab.slab_pin_table();
+	let held = || {
+		(
+			pins.pin_count(sealed),
+			slab.proofs_alive_for_test(),
+			slab.executions_alive_for_test(),
+		)
+	};
+	for (deadline_ms, status) in [
+		(None, crate::schema::ReadStatus::QUERY_CANCELLED),
+		(
+			Some(3_000),
+			crate::schema::ReadStatus::QUERY_DEADLINE_EXCEEDED,
+		),
+	] {
+		assert_eq!(held(), (0, 0, 0), "premise: nothing held before the query");
+		let (request, reading, release) =
+			listed_and_held(&cluster, leader, &descriptor, deadline_ms).await;
+		// The store's next reads are the proof's. Each is held and let go, with the next read
+		// held in its turn, until the read that holds is the execution's first.
+		let mut read = slab.pause_read_before_backing_selection_once();
+		release.notify_one();
+		let mut proof_reads = 0;
+		loop {
+			tokio::time::timeout(BOUND, read.reached.notified())
+				.await
+				.expect("a read of the query holds");
+			if slab.proofs_alive_for_test() == 0 {
+				break;
+			}
+			assert_eq!(held(), (1, 1, 0), "premise: the proof reads first");
+			proof_reads += 1;
+			assert!(proof_reads <= 3, "the proof reads three rows at the most");
+			let next = slab.pause_read_before_backing_selection_once();
+			read.resume.notify_one();
+			read = next;
+		}
+		assert!(
+			proof_reads > 0,
+			"premise: the proof read before the execution"
+		);
+		assert_eq!(
+			held(),
+			(1, 0, 1),
+			"premise: the proof has ended, and the execution's read has its pin"
+		);
+		if deadline_ms.is_none() {
+			cluster
+				.node(leader)
+				.data_server
+				.cancel_table_query_for_test(TenantId::ZERO, request);
+			read.resume.notify_one();
+		}
+		let answer = tokio::time::timeout(BOUND, reading)
+			.await
+			.expect("the query ends")
+			.unwrap();
+		assert_eq!(answer.status, Some(status), "{answer:?}");
+		assert!(answer.batches.is_empty(), "no partial answer");
+		assert_eq!(
+			held(),
+			(0, 0, 0),
+			"the pin and the execution's frame are released with the query ({status:?})"
 		);
 	}
 	expect_at(&cluster, leader, &descriptor, &expected, "afterwards").await;

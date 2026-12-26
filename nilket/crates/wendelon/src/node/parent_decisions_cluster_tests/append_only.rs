@@ -176,6 +176,117 @@ async fn append_only_retries_conflicts_and_distinct_operations() {
 	.await;
 }
 
+/// Wendelon ADR 0180, validation 6: what a second send of one operation meets when it read
+/// its rows again and got them in another order, or got other rows. (a) A table without a
+/// primary key: a row's identity is its place in the payload, so the same rows in another
+/// order are another payload. (b) A table with a primary key: the same rows in another order
+/// are the same write, and another set of rows is another payload. Another payload is a key
+/// conflict, the operation's record still says committed, and the table holds the first
+/// send's rows once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_second_send_that_read_its_rows_again_meets_the_first_sends_record() {
+	use crate::schema::{MutationCommitKnowledge, MutationResolutionStatus};
+	let (cluster, leader, appended) = append_only_cluster().await;
+	let keyed = descriptor();
+	let recorded = |answer: &crate::schema::MutationOutcomeResponseMeta| {
+		(
+			answer.resolution,
+			answer.write.status,
+			answer.write.mutation_commit_knowledge(),
+			answer.write.log_index,
+			answer.write.commit_hlc,
+		)
+	};
+
+	// (a) Without a primary key.
+	let rows = [(1, "a"), (2, "b"), (3, "c")];
+	let meta = write_meta(&appended, rows.len(), uuid_v7());
+	assert_committed(
+		&write_through(&cluster, leader, meta, named_rows(&appended, &rows)).await,
+		"the first send",
+	);
+	let first = super::resolve::resolve_at(&cluster, leader, meta.parent_write_id).await;
+	assert_eq!(
+		(first.resolution, first.write.mutation_commit_knowledge()),
+		(
+			MutationResolutionStatus::PRESENT,
+			MutationCommitKnowledge::COMMITTED
+		),
+		"{first:?}"
+	);
+	let reordered = write_through(
+		&cluster,
+		leader,
+		meta,
+		named_rows(&appended, &[(3, "c"), (1, "a"), (2, "b")]),
+	)
+	.await;
+	assert_eq!(
+		reordered.write.status,
+		WriteStatus::WRITE_KEY_CONFLICT,
+		"the same rows in another order, without a primary key: {reordered:?}"
+	);
+	expect_multiset_everywhere(&cluster, &appended, &rows, "after the reordered send").await;
+	for node in NODES {
+		let again = super::resolve::resolve_at(&cluster, node, meta.parent_write_id).await;
+		assert_eq!(recorded(&again), recorded(&first), "at {node}: {again:?}");
+	}
+
+	// (b) With a primary key.
+	let meta = write_meta(&keyed, 2, uuid_v7());
+	assert_committed(
+		&write_through(
+			&cluster,
+			leader,
+			meta,
+			named_rows(&keyed, &[(1, "a"), (2, "b")]),
+		)
+		.await,
+		"the first send",
+	);
+	let first = super::resolve::resolve_at(&cluster, leader, meta.parent_write_id).await;
+	assert_eq!(
+		(first.resolution, first.write.mutation_commit_knowledge()),
+		(
+			MutationResolutionStatus::PRESENT,
+			MutationCommitKnowledge::COMMITTED
+		),
+		"{first:?}"
+	);
+	let reordered = write_through(
+		&cluster,
+		leader,
+		meta,
+		named_rows(&keyed, &[(2, "b"), (1, "a")]),
+	)
+	.await;
+	assert!(
+		matches!(
+			reordered.write.status,
+			WriteStatus::OK | WriteStatus::DUPLICATE
+		),
+		"the same rows in another order, with a primary key: {reordered:?}"
+	);
+	let other = write_through(
+		&cluster,
+		leader,
+		meta,
+		named_rows(&keyed, &[(2, "b"), (3, "c")]),
+	)
+	.await;
+	assert_eq!(
+		other.write.status,
+		WriteStatus::WRITE_KEY_CONFLICT,
+		"another set of rows, with a primary key: {other:?}"
+	);
+	let expected: Expected = [(1, "a".to_string()), (2, "b".to_string())].into();
+	expect_everywhere(&cluster, &keyed, &expected, "after the other set").await;
+	for node in NODES {
+		let again = super::resolve::resolve_at(&cluster, node, meta.parent_write_id).await;
+		assert_eq!(recorded(&again), recorded(&first), "at {node}: {again:?}");
+	}
+}
+
 /// A partially present child is repaired sparsely, as after a holder that began
 /// its intent and stored only some rows (a crash mid-append). One store refused
 /// the write's replicas; on it, the largest child's intent (its owners) is begun

@@ -10554,12 +10554,43 @@ fn adr0090_placement_is_resolved_centrally_never_from_the_index_alone() {
 	// ADR 0089 moved the scan loop's decode inside its coalescing cache-miss
 	// arm, where the decoded record is shared across the rows that reference
 	// it; both spellings are read-side decodes and both must resolve placement.
-	let read_decodes = data_server
-		.matches("let storage_batch = decode_batch(&bytes)?;")
-		.count()
-		+ data_server
-			.matches("let batch = Arc::new(decode_batch(&bytes)?);")
-			.count();
+	// Wendelon ADR 0180 carved that decode out of the root: the scan loop takes
+	// its record from `DecodedRecordCache::decoded` (the one decode of
+	// `scan_accounting`) or, for a proved scan, decoded from the frame its
+	// execution holds. Both are the scan loop's one read-side decode site, and
+	// both reach the same resolver call.
+	const SCAN_DECODE: &str = "decoded_records.decoded(location, &bytes, &mut phase_trace)?";
+	const SCAN_FRAME: &str = "held.frame(slab, location)";
+	let scan_accounting =
+		fs::read_to_string(manifest_dir.join("src/network/data_server/scan_accounting.rs"))
+			.unwrap();
+	assert_eq!(
+		(
+			data_server.matches(SCAN_DECODE).count(),
+			data_server.matches(SCAN_FRAME).count(),
+			scan_accounting
+				.matches("let batch = Arc::new(decode_batch(bytes)?);")
+				.count(),
+			scan_accounting.matches("decode_batch(").count(),
+		),
+		(1, 1, 1, 1),
+		"the scan loop decodes at one site: the scan accounting's one decode, or a held frame"
+	);
+	let resolver_after = |site: &str| {
+		let at = data_server.find(site).expect("counted above");
+		at + data_server[at..]
+			.find("resolve_record_placement(")
+			.expect("a resolver call after the scan loop's decode site")
+	};
+	assert_eq!(
+		resolver_after(SCAN_FRAME),
+		resolver_after(SCAN_DECODE),
+		"a proved scan's held frame and a base scan's decode reach one resolver call"
+	);
+	let sites = |spelling: &str| data_server.matches(spelling).count();
+	let read_decodes = sites("let storage_batch = decode_batch(&bytes)?;")
+		+ sites("let batch = Arc::new(decode_batch(&bytes)?);")
+		+ sites(SCAN_DECODE);
 	let kv_decodes = data_server
 		.matches("let stored = decode_batch(&bytes)?;")
 		.count();

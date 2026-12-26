@@ -564,9 +564,10 @@ fn a_row_that_cannot_be_projected_is_refused_by_table_and_generation() {
 	}
 }
 
-/// Where the proof becomes executor input: each range's rows in `(locality, key)` order,
-/// each with its generation. A row repeated at one locality refuses; so does a row whose
-/// generation is not in the list; a row above the read's generation is a refresh.
+/// Where the proof becomes executor input: each range's rows in frame order, `(slab, offset,
+/// row index)`, each with its generation (Wendelon ADR 0180). A row repeated at one locality
+/// refuses, wherever its two entries are stored; so does a row whose generation is not in
+/// the list; a row above the read's generation is a refresh.
 #[test]
 fn proved_rows_are_ordered_and_a_repeated_or_unplanned_row_refuses() {
 	let id = || field("id", DataType::Int64, false);
@@ -582,9 +583,28 @@ fn proved_rows_are_ordered_and_a_repeated_or_unplanned_row_refuses() {
 			resolved_at,
 		)
 	};
+	// A row stored at row `index` of the frame at `offset` of `slab`.
+	let placed = |key: u8, locality: u64, resolved_at: usize, slab, offset, index| {
+		ProvedRow::new(
+			Identity::new([key; 32]),
+			Locality::new(locality),
+			RecordLocation {
+				slab_id: SlabId::new(slab),
+				offset,
+				record_row_index: RecordRowIndex::new(index),
+				..location()
+			},
+			resolved_at,
+		)
+	};
 	let rows = ProvedRows::new(
 		vec![
-			vec![row(3, 8, 1), row(2, 9, 0), row(1, 9, 1), row(9, 1, 0)],
+			vec![
+				placed(3, 8, 1, 2, 0, 1),
+				placed(2, 9, 0, 1, 4096, 0),
+				placed(1, 9, 1, 2, 0, 0),
+				placed(9, 1, 0, 1, 0, 5),
+			],
 			Vec::new(),
 			vec![row(4, 20, 1)],
 		],
@@ -607,7 +627,7 @@ fn proved_rows_are_ordered_and_a_repeated_or_unplanned_row_refuses() {
 	assert_eq!(
 		taken,
 		[
-			vec![(9, 1, 2), (3, 8, 1), (1, 9, 1), (2, 9, 2)],
+			vec![(9, 1, 2), (2, 9, 2), (1, 9, 1), (3, 8, 1)],
 			vec![],
 			vec![(4, 20, 1)]
 		]
@@ -629,6 +649,20 @@ fn proved_rows_are_ordered_and_a_repeated_or_unplanned_row_refuses() {
 	assert!(
 		matches!(&repeat, ReadRefusal::Final(why) if why == "table analytics.events: a proved row repeats"),
 		"{repeat:?}"
+	);
+	// Repeated in two frames, with a row of a third frame between them in frame order: the
+	// check runs before the rows are put in that order.
+	let apart = refused(
+		vec![
+			placed(1, 9, 1, 1, 0, 0),
+			placed(2, 9, 1, 2, 0, 0),
+			placed(1, 9, 1, 3, 0, 0),
+		],
+		generations.latest(),
+	);
+	assert!(
+		matches!(&apart, ReadRefusal::Final(why) if why == "table analytics.events: a proved row repeats"),
+		"{apart:?}"
 	);
 	for unknown in [2, usize::MAX] {
 		let refusal = refused(vec![row(1, 9, unknown)], generations.latest());

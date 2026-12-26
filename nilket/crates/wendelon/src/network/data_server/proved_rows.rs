@@ -78,6 +78,18 @@ impl ProvedRow {
 		}
 	}
 
+	/// Where the row is stored, as an order and never as an identity: the rows of one frame
+	/// are neighbours in it.
+	fn frame_order(&self) -> (SlabId, u64, RecordRowIndex, Locality, Identity) {
+		(
+			self.slab_id,
+			self.offset,
+			self.record_row_index,
+			self.locality,
+			self.key,
+		)
+	}
+
 	fn location(&self) -> RecordLocation {
 		RecordLocation {
 			slab_id: self.slab_id,
@@ -92,15 +104,15 @@ impl ProvedRow {
 	}
 }
 
-/// A statement's proved rows, one list per scan range in `(locality, key)` order, with the
-/// plans that bring each row to the read's schema.
+/// A statement's proved rows, one list per scan range in frame order (Wendelon ADR 0180), with
+/// the plans that bring each row to the read's schema.
 pub(super) struct ProvedRows {
 	buckets: Vec<Vec<ProvedRow>>,
 	projections: GenerationProjections,
 }
 
 impl ProvedRows {
-	/// Orders each range's rows and checks them, once, where the proof becomes executor
+	/// Checks each range's rows and orders them, once, where the proof becomes executor
 	/// input:
 	/// - a row repeated in a range at one locality refuses (D3). An identity repeated at
 	///   two localities, or in two ranges, is not seen here: the proof keeps one winner
@@ -108,6 +120,13 @@ impl ProvedRows {
 	/// - a row above the read's generation refuses as evolved. It cannot be reached: the
 	///   read's generation was the latest at or after the cut, and a write at a later one
 	///   follows the ALTER in the log.
+	///
+	/// Wendelon ADR 0180: the checks run in `(locality, key)` order, where a repeated row's
+	/// two entries are neighbours. Only then is the range put in frame order, `(slab, offset,
+	/// row index)`, so that the executor meets the rows of one stored frame together and
+	/// reads that frame once. That order is storage's: it differs between two holders and
+	/// before and after a compaction, and it is not part of the answer. Locality and key
+	/// only settle two entries at one place, which a checked range does not have.
 	pub(super) fn new(
 		mut buckets: Vec<Vec<ProvedRow>>,
 		projections: GenerationProjections,
@@ -123,7 +142,7 @@ impl ProvedRows {
 					projections.table
 				)));
 			}
-			for row in bucket {
+			for row in bucket.iter() {
 				match projections.plans.get(row.resolved_at as usize) {
 					Some(plan) if matches!(plan.columns, PlanColumns::Newer) => {
 						return Err(ReadRefusal::Status(ReadStatus::TABLE_DESCRIPTOR_EVOLVED));
@@ -137,6 +156,7 @@ impl ProvedRows {
 					}
 				}
 			}
+			bucket.sort_unstable_by_key(ProvedRow::frame_order);
 		}
 		Ok(Self {
 			buckets,

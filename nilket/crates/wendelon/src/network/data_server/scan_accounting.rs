@@ -6,15 +6,19 @@
 //! same question — what did this one scan actually do: the decode audit that
 //! makes the amortization checkable, the bounded cache that produces it, and
 //! the sampled phase trace that attributes the time the amortization left
-//! behind.
+//! behind. Wendelon ADR 0180 adds the fourth: the one decoded frame a proved
+//! scan holds in place of that cache.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::record_batch::RecordBatch;
 
+use crate::metrics::global as metrics;
 use crate::schema::SlabId;
 use crate::storage::core::RecordLocation;
+use crate::storage::manager::{FrameReuse, QueryTails, SlabManager};
+use crate::storage::multirow::{decode_batch, has_storage_synthetic_columns};
 
 /// ADR 0089: per-request accounting for the whole-record scan's physical
 /// reads. Rows of one packed record share a read and a decode, so the audit
@@ -87,7 +91,23 @@ impl PostPackingScanPhaseTrace {
 		let Some(started) = started else {
 			return;
 		};
-		let elapsed = started.elapsed();
+		self.add(phase, started.elapsed());
+	}
+
+	/// A read that also decoded (Wendelon ADR 0180: a proved scan's frame comes decoded from
+	/// its frame set): the decode's own time is its phase, the rest is the physical read.
+	pub(crate) fn record_read_and_decode(&mut self, started: Option<Instant>, decode: Duration) {
+		let Some(started) = started else {
+			return;
+		};
+		self.add(
+			ScanPhase::PhysicalRead,
+			started.elapsed().saturating_sub(decode),
+		);
+		self.add(ScanPhase::Decode, decode);
+	}
+
+	fn add(&mut self, phase: ScanPhase, elapsed: Duration) {
 		let target = match phase {
 			ScanPhase::IndexEntries => &mut self.index_entries,
 			ScanPhase::StatsPrune => &mut self.stats_prune,
@@ -164,6 +184,40 @@ impl DecodedRecordCache {
 		hit
 	}
 
+	/// [`Self::get`], timed as the scan's cache look-up: the record and "not decoded now".
+	pub(crate) fn cached(
+		&mut self,
+		location: RecordLocation,
+		phases: &mut PostPackingScanPhaseTrace,
+		started: Option<Instant>,
+	) -> Option<(Arc<RecordBatch>, bool)> {
+		let cached = self.get(location);
+		phases.record(ScanPhase::CacheLookup, started);
+		cached.map(|batch| (batch, false))
+	}
+
+	/// Decodes the record just read at `location`, counts the decode and keeps the record.
+	pub(crate) fn decoded(
+		&mut self,
+		location: RecordLocation,
+		bytes: &[u8],
+		phases: &mut PostPackingScanPhaseTrace,
+	) -> std::io::Result<Arc<RecordBatch>> {
+		let phase_started = phases.started();
+		let decode_started = Instant::now();
+		let batch = Arc::new(decode_batch(bytes)?);
+		phases.record(ScanPhase::Decode, phase_started);
+		if has_storage_synthetic_columns(&batch) {
+			metrics().observe_storage_multirow_decode(
+				batch.num_rows() as u64,
+				bytes.len() as u64,
+				decode_started.elapsed(),
+			);
+		}
+		self.insert(location, Arc::clone(&batch));
+		Ok(batch)
+	}
+
 	pub(crate) fn insert(&mut self, location: RecordLocation, batch: Arc<RecordBatch>) {
 		self.audit.distinct_records_decoded = self.audit.distinct_records_decoded.saturating_add(1);
 		let bytes = batch.get_array_memory_size();
@@ -184,4 +238,94 @@ impl DecodedRecordCache {
 			.max_resident_records
 			.max(self.entries.len() as u64);
 	}
+
+	/// Wendelon ADR 0180: a proved scan keeps no decoded record here; its one frame is held by
+	/// its frame set. The audit still says what the scan did: a frame read and decoded, or a
+	/// row served by the frame already held.
+	fn note_held_frame(&mut self, fresh: bool) {
+		if fresh {
+			self.audit.distinct_records_decoded =
+				self.audit.distinct_records_decoded.saturating_add(1);
+			self.audit.max_resident_records = self.audit.max_resident_records.max(1);
+		} else {
+			self.audit.coalesced_hits = self.audit.coalesced_hits.saturating_add(1);
+		}
+	}
 }
+
+/// Wendelon ADR 0180: the one decoded frame the execution of a proved scan holds. Its rows
+/// come in frame order, range by range, so the frame that holds a row is the one held, or it
+/// is read and decoded now and held in its place. No second set of decoded records is kept.
+/// It ends with the execution on every path: an answer, a refusal, an error, or the caller
+/// dropping the query.
+pub(crate) struct HeldScanFrame<'a> {
+	frames: FrameReuse,
+	tails: &'a QueryTails,
+	#[cfg(test)]
+	_alive: Box<dyn Send + 'a>,
+}
+
+impl<'a> HeldScanFrame<'a> {
+	pub(crate) fn of(slab: &'a SlabManager, tails: &'a QueryTails) -> Self {
+		#[cfg(not(test))]
+		let _ = slab;
+		Self {
+			frames: FrameReuse::default(),
+			tails,
+			#[cfg(test)]
+			_alive: slab.execution_alive_for_test(),
+		}
+	}
+
+	/// The decoded frame that holds `location`'s row, read through the query's tails.
+	pub(crate) async fn frame(
+		&mut self,
+		slab: &SlabManager,
+		location: RecordLocation,
+	) -> std::io::Result<ScanFrame> {
+		let read = slab
+			.stored_frame_reusing_in_query(location, &mut self.frames, self.tails)
+			.await?;
+		Ok(ScanFrame {
+			batch: Arc::new(read.batch),
+			fresh: read.fresh.map(|fresh| (fresh.bytes, fresh.decode)),
+		})
+	}
+}
+
+/// One answer of a [`HeldScanFrame`]: the frame's decoded batch, and for a frame read now
+/// its stored bytes and its decode's time.
+pub(crate) struct ScanFrame {
+	batch: Arc<RecordBatch>,
+	fresh: Option<(u64, Duration)>,
+}
+
+impl ScanFrame {
+	/// Says in the scan's audit, phases and metrics what this read was, and gives the batch
+	/// and whether it was decoded now.
+	pub(crate) fn noted(
+		self,
+		decoded: &mut DecodedRecordCache,
+		phases: &mut PostPackingScanPhaseTrace,
+		started: Option<Instant>,
+	) -> (Arc<RecordBatch>, bool) {
+		decoded.note_held_frame(self.fresh.is_some());
+		match self.fresh {
+			None => phases.record(ScanPhase::CacheLookup, started),
+			Some((bytes, decode)) => {
+				phases.record_read_and_decode(started, decode);
+				if has_storage_synthetic_columns(&self.batch) {
+					metrics().observe_storage_multirow_decode(
+						self.batch.num_rows() as u64,
+						bytes,
+						decode,
+					);
+				}
+			}
+		}
+		(self.batch, self.fresh.is_some())
+	}
+}
+
+#[cfg(test)]
+mod tests;

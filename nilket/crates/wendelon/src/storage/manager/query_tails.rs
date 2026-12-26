@@ -58,8 +58,11 @@ pub(super) struct HeldTail {
 #[derive(Default)]
 pub(crate) struct QueryObservation {
 	last_tails: Mutex<std::sync::Weak<QueryTails>>,
-	/// The frames the queries' executions read ([`SlabManager::read_reusing`] with tails).
+	/// The frames the queries' executions read: [`SlabManager::read_reusing`] with tails, and
+	/// each frame [`SlabManager::stored_frame_reusing_in_query`] read and did not reuse.
 	execution_frame_reads: std::sync::atomic::AtomicU64,
+	/// The executions of proved scans that hold their frame set now (wendelon ADR 0180).
+	executions_alive: std::sync::atomic::AtomicU64,
 	/// The frames the queries' proofs read, and what the last proof showed.
 	proof_frame_reads: std::sync::atomic::AtomicU64,
 	last_proof: Mutex<crate::network::data_server::reader::ProofObserved>,
@@ -76,6 +79,19 @@ impl Drop for ProofAlive<'_> {
 	fn drop(&mut self) {
 		self.0
 			.proofs_alive
+			.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+	}
+}
+
+/// Test seam (wendelon ADR 0180): held by a proved scan's execution beside its frame set.
+#[cfg(test)]
+struct ExecutionAlive<'a>(&'a QueryObservation);
+
+#[cfg(test)]
+impl Drop for ExecutionAlive<'_> {
+	fn drop(&mut self) {
+		self.0
+			.executions_alive
 			.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
 	}
 }
@@ -121,6 +137,30 @@ impl SlabManager {
 	pub(crate) fn proofs_alive_for_test(&self) -> u64 {
 		self.query_observation
 			.proofs_alive
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Test seam (wendelon ADR 0180): one frame read for a proved scan's execution.
+	#[cfg(test)]
+	pub(super) fn note_execution_frame_read_for_test(&self) {
+		self.query_observation.execution_frame_read();
+	}
+
+	/// Test seam (wendelon ADR 0180): a proved scan's execution begins to hold its frame set;
+	/// it ends when the guard drops.
+	#[cfg(test)]
+	pub(crate) fn execution_alive_for_test(&self) -> Box<dyn Send + '_> {
+		self.query_observation
+			.executions_alive
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		Box::new(ExecutionAlive(&self.query_observation))
+	}
+
+	/// Test seam (wendelon ADR 0180): the proved scans' executions that hold a frame set now.
+	#[cfg(test)]
+	pub(crate) fn executions_alive_for_test(&self) -> u64 {
+		self.query_observation
+			.executions_alive
 			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 

@@ -199,7 +199,7 @@ use replica_routing::serving_replicas_for_placement;
 pub use replica_routing::{ReplicaRouter, StaticReplicaRouter};
 mod scan_accounting;
 use scan_accounting::{
-	DecodedRecordCache, PostPackingScanPhaseTrace,
+	DecodedRecordCache, HeldScanFrame, PostPackingScanPhaseTrace,
 	QUERY_REQUEST_FLAG_SAMPLED_POST_PACKING_PHASE_TRACE, ScanDecodeAudit, ScanPhase,
 };
 pub(crate) mod certification;
@@ -12810,6 +12810,8 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 		reader::ScanSource::Base => (None, None),
 		reader::ScanSource::Proved(rows, tails) => (Some(rows.ranges()), Some(tails)),
 	};
+	// Wendelon ADR 0180: a proved scan's one decoded frame; it ends with this call.
+	let mut held_frame = tails.map(|tails| HeldScanFrame::of(slab, tails));
 	'ranges: for range in ranges {
 		if row_limit_satisfied(rows, row_limit) {
 			break;
@@ -13057,10 +13059,17 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 			// decode. Selection, order, limits, and cancellation stay
 			// per-entry — only the physical read is coalesced.
 			let phase_started = phase_trace.started();
-			let cached = decoded_records.get(location);
-			phase_trace.record(ScanPhase::CacheLookup, phase_started);
+			let cached = match held_frame.as_mut() {
+				Some(held) => match clocks.bound(held.frame(slab, location)).await {
+					Ok(read) => {
+						Some(read?.noted(&mut decoded_records, &mut phase_trace, phase_started))
+					}
+					Err(expired) => return Ok(query_plan_error(meta, expired, local_node)),
+				},
+				None => decoded_records.cached(location, &mut phase_trace, phase_started),
+			};
 			let (storage_batch, freshly_decoded) = match cached {
-				Some(batch) => (batch, false),
+				Some(read) => read,
 				None => {
 					let phase_started = phase_trace.started();
 					let bytes = match clocks.bound(slab.read_reusing(location, tails)).await {
@@ -13070,19 +13079,10 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 						}
 					};
 					phase_trace.record(ScanPhase::PhysicalRead, phase_started);
-					let phase_started = phase_trace.started();
-					let decode_started = Instant::now();
-					let batch = Arc::new(decode_batch(&bytes)?);
-					phase_trace.record(ScanPhase::Decode, phase_started);
-					if has_storage_synthetic_columns(&batch) {
-						metrics().observe_storage_multirow_decode(
-							batch.num_rows() as u64,
-							bytes.len() as u64,
-							decode_started.elapsed(),
-						);
-					}
-					decoded_records.insert(location, Arc::clone(&batch));
-					(batch, true)
+					(
+						decoded_records.decoded(location, &bytes, &mut phase_trace)?,
+						true,
+					)
 				}
 			};
 			let storage_batch = &*storage_batch;
