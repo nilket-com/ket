@@ -6,7 +6,7 @@ Changes since the vote. From the vote itself: this section, and decision 4 names
 `budget.max_rows` (Gemini, chatd 67169). From the review of the implementation (Claude, chatd 67209): decision 2 has the
 rule for a slab that answered `NotFound`; decision 4 gives turns while the winners are listed; validation 3 says that a
 repaired child's frame is read once, where it said twice; validation 10 and 11 are new. Registered as DC-359.
-This ADR is the proof and changes no order. The execution is ADR 0176; it changes the order of an answer and lands after a
+This ADR is the proof and changes no order. The execution has its own ADR; it changes the order of an answer and lands after a
 Toron change. Each ADR has one plan and one implementation.
 Line numbers are at fc8b3d56, under nilket/crates/wendelon/src unless a crate is named.
 
@@ -95,7 +95,7 @@ verifier already read in frame order through `FrameReuse` (storage/manager/lsm_d
    ordered map (reader.rs:2144-2187). So the order in which the proof finishes its rows is seen by nobody.
 
 ### Not decided here
-- The execution's frame reads: ADR 0176.
+- The execution's frame reads: the execution's ADR.
 - Resolution stays per row. Every read takes the manager's state lock once (tier_generation.rs:439). Whether that lock
   limits a node after this fix is measured then; a change to it gets its own number (Claude, chatd 67128).
 - The same pattern in two other places, registered by Claude: `network/data_server/repair.rs:254` reads a whole frame per
@@ -142,12 +142,12 @@ What follows from it:
 - Reads are bounded by the frames and memory by one frame, for every table.
 - One more listing, once, is the engine's existing rule for a stale location (ADR 0705 section 6), applied where the read
   does not name its version.
-- It changes nothing a caller can see except time, so it can land before the order question of ADR 0176 is settled.
+- It changes nothing a caller can see except time, so it can land before the order question of the execution's ADR is settled.
 
 ## What this ADR gives alone
 An estimate from RUN1's lone read, not a measurement: of 6.0 to 6.4 s for one scan of 50,000 rows, 3.8 s pass before the
 first batch, which is the proof. With about 200 frame reads in place of about 50,000 the proof should take a small part of
-a second, and the scan about 2.4 s, all of it the execution's. The execution's part stays until ADR 0176.
+a second, and the scan about 2.4 s, all of it the execution's. The execution's part stays until the execution's ADR.
 Whether that is enough for the stop-reads test's 30 s window under load is measured (validation 9), not assumed.
 
 ## Consequences (the negatives)
@@ -165,7 +165,7 @@ Whether that is enough for the stop-reads test's 30 s window under load is measu
   are, about 220 MiB for a million rows. That is the larger question for 1 GiB nodes, and it is not answered here.
 - A frame's rows are checked without an await between yields. Decision 4 bounds that by the yield unit.
 - With a row limit, a query still proves the whole answer set before it executes. That is today's behaviour.
-- The scan is still slow in its second half until ADR 0176.
+- The scan is still slow in its second half until the execution's ADR.
 
 ## Algebra
 - **Reads.** proof reads = F + frames read again after a second listing or a repair. Independent of rows per frame.
@@ -184,7 +184,7 @@ Whether that is enough for the stop-reads test's 30 s window under load is measu
 ## Validation (RED first on the main it is based on)
 RED, exists: `the_proof_reads_each_frame_once` (node/parent_decisions_cluster_tests/frame_reads.rs, commit 74abc949). Counts,
 never time. The same file holds `the_execution_reads_each_frame_once`; it stays red after this ADR, so it is not landed
-with it. It lands with ADR 0176.
+with it. It lands with the execution's ADR.
 
 With the implementation, each with a mutation that must make it fail:
 1. The proof's count at the bound for the RED's table. Mutation: remove the sort of the work list.

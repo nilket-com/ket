@@ -19923,6 +19923,8 @@ async fn dc259_a_gc_removal_cut_with_its_intent_stored_is_resolved_after_reopen(
 
 #[path = "tests/op_fence/tests.rs"]
 mod op_fence;
+#[path = "tests/stop_leftovers/tests.rs"]
+mod stop_leftovers;
 
 async fn compaction_workflow(stage: std::sync::Arc<std::sync::Mutex<String>>) {
 	let enter = |now: String| *stage.lock().unwrap() = now;
@@ -20102,6 +20104,12 @@ async fn compaction_workflow(stage: std::sync::Arc<std::sync::Mutex<String>>) {
 		.data_server
 		.refresh_leases_once(&reopened.ring, &*reopened.clock, 600_000)
 		.await;
+	let at_open = reopened.slab.compaction_manifest_snapshot();
+	assert!(inputs.iter().all(|input| at_open.run(*input).is_none()));
+	// Wendelon ADR 0176: the stop can land in the node's own compaction or GC. What it cut is the
+	// ordinary resolver's to finish, and until then the manifest may be behind.
+	enter("what the stop left".to_owned());
+	stop_leftovers::the_epoch_survives_the_stop(&reopened.slab, epoch, polls_end).await;
 	// The manifest and the installs up to it. A publication is noted inside its install's gate,
 	// after its manifest change and before GC can take what it retired: with no note arriving
 	// across the read, every run of the lineage below is in this manifest, Live or Retired.
@@ -20136,10 +20144,6 @@ async fn compaction_workflow(stage: std::sync::Arc<std::sync::Mutex<String>>) {
 			"{held:?} of the lineage of {outputs:?}: {run:?}"
 		);
 	}
-	// DC-259: the restart can leave a GC-lifecycle step for the ordinary resolver; the first
-	// query waits only for those named steps, read only, within the workflow's bound.
-	enter("startup GC obligations".to_owned());
-	wait_for_startup_gc_obligations(&reopened.slab, polls_end, || {}).await;
 	enter("query after the restart".to_owned());
 	assert_eq!(
 		all_rows_through_the_query_path(&reopened, &descriptor, as_of).await,

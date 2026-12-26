@@ -37852,6 +37852,11 @@ async fn missing_cleanup_table_reopen_fences_manager() {
 		reopened.tier_authority_readiness_reason().as_deref(),
 		Some("TierCleanupAuthorityMissing(RestartRequired)")
 	);
+	assert!(matches!(
+		reopened.stop_leftover(),
+		super::fence_tests::StopLeftover::Stuck(why)
+			if why.starts_with("no cleanup authority until a restart")
+	));
 	assert!(metrics().storage_cleanup_authority_missing.get() >= 1);
 	assert!(
 		metrics()
@@ -58371,6 +58376,16 @@ async fn assert_gc_stopped_at(gc: &ReopenedGc, stop: GcStop) {
 		stands,
 		"{stop:?} stands at {progress:?}, submittable {submittable}, original {original}, entry {entry}"
 	);
+	// Open fences on a removal from its run drop on, and on no earlier stage (Wendelon ADR 0176).
+	let dropped = !matches!(
+		stop,
+		GcStop::MarkHandedOff | GcStop::BeforeUnlink | GcStop::AfterUnlink
+	);
+	let open = gc.mgr.startup_op_fence_witness_for_test().unwrap();
+	assert_eq!(
+		open.fenced, dropped,
+		"{stop:?}: the fence open set: {open:?}"
+	);
 }
 
 async fn assert_gc_finishes_from(stop: GcStop) {
@@ -60754,6 +60769,9 @@ async fn reopen_install_seeded_on_ring(
 		),
 		"{cut:?}: {view:?}"
 	);
+	// An install fences its own scope, never the operation fence (Wendelon ADR 0176).
+	let open = mgr.startup_op_fence_witness_for_test().unwrap();
+	assert!(!open.fenced, "{cut:?}: the fence open set: {open:?}");
 	assert_eq!(
 		slab_path(&dir, output).exists(),
 		cut != lsm_driver::ControlLsmInstallCut::BeforeRename,
@@ -67565,6 +67583,54 @@ async fn a_cut_cleanup_resumes_across_a_real_reopen() {
 			let _ = next.close(Duration::from_secs(2)).await;
 		}
 	}
+}
+
+/// The same for an output that never got a file. Its Complete is then sent at `RunDropped(None)`,
+/// the row a node's own stop left on disk (DC-366), and open fences on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_cleanup_of_an_output_without_a_file_resumes_across_a_real_reopen() {
+	use super::fence_tests::wait_for_what_the_stop_left;
+	use crate::consensus::slab_ops::SlabCommand;
+	use crate::storage::index::{OpProgress, OpTxnCut};
+	let mut met = 0;
+	for skip in 0..8_u8 {
+		for cut in [OpTxnCut::BeforeCommit, OpTxnCut::AfterCommit] {
+			let (dir, mgr, owner, cluster, plain) =
+				reopenable_reservation_store("adr0176-no-file").await;
+			let driver = op_driver(&cluster, &mgr, plain.clone());
+			let exposed = mgr.reserve_exposed_slab_ids(1).await.unwrap();
+			let slab = exposed[0].id();
+			drop(exposed);
+			driver.drive_once().await.unwrap();
+			mgr.require_op_index().unwrap().cut_nth_op_txn(skip, cut);
+			let _ = driver.drive_once().await;
+			drop(driver);
+			drop(mgr);
+			let (mgr, next) = reopen_reservation_store(&dir, owner, &cluster).await;
+			let open = mgr.startup_op_fence_witness_for_test().unwrap();
+			let dropped = |op: &&LoadedOp| {
+				matches!(op.command(), SlabCommand::Complete(_))
+					&& matches!(op.progress(), Some(OpProgress::RunDropped(None)))
+			};
+			let left = open.at_open.iter().find(dropped);
+			assert_eq!(open.fenced, left.is_some(), "{skip} {cut:?}: {open:?}");
+			met += usize::from(matches!(left, Some(LoadedOp::Submittable(_))));
+			let driver = op_driver(&cluster, &mgr, plain);
+			drive_until_id_ends(&mgr, &driver, slab).await;
+			driver.drive_once().await.unwrap();
+			wait_for_what_the_stop_left(
+				&mgr,
+				tokio::time::Instant::now() + Duration::from_secs(30),
+			)
+			.await;
+			assert!(no_cleanup_entries(&dir), "{skip} {cut:?}");
+			assert!(!slab_path(&dir, slab).exists(), "{skip} {cut:?}");
+			drop(driver);
+			drop(mgr);
+			let _ = next.close(Duration::from_secs(2)).await;
+		}
+	}
+	assert!(met > 0, "premise: no cut left the row at RunDropped(None)");
 }
 
 /// One cleanup fenced on its own file: another finishes, the fenced one's rows and bytes stay
@@ -82435,11 +82501,7 @@ fn dc283_helper_task(
 }
 
 async fn dc283_helper_failure(task: tokio::task::JoinHandle<Vec<CompactionJobId>>) -> String {
-	let error = task.await.expect_err("the helper must refuse this restart");
-	*error
-		.into_panic()
-		.downcast::<String>()
-		.expect("the helper's own diagnostic")
+	dc283_panic_text(task.await.expect_err("the helper must refuse this restart"))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -82512,6 +82574,106 @@ async fn dc283_assert_removal_waits(stop: GcStop, step: pause_hooks::RemovalRece
 		.expect("finish the removal before the fixture deadline");
 	task.await.expect("helper observed clearance");
 	assert!(!gc.mgr.raw_op_fence() && gc.rows().await.is_empty());
+	gc.close().await;
+}
+
+/// Wendelon ADR 0176: what nothing in the process clears ends the wait at once, each for its own
+/// reason. The missing cleanup table has its own reopen:
+/// `missing_cleanup_table_reopen_fences_manager`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_nothing_here_clears_ends_the_wait_for_a_stops_leftovers_at_once() {
+	use super::fence_tests::wait_for_what_the_stop_left;
+	use tokio::time::Instant;
+	type Fault = fn(&Arc<SlabManager>);
+	let faults: [(&str, Fault); 7] = [
+		("owner fence: control", |mgr| {
+			mgr.owner_authority_fence.set("control").unwrap();
+		}),
+		("integrity error: ", |mgr| {
+			mgr.tier_authority.conflict_for_test(SlabId::new(1), 1);
+		}),
+		("index authority unavailable", |mgr| {
+			mgr.index_authority_unavailable
+				.store(true, Ordering::Release);
+		}),
+		("an index publication without its owner", |mgr| {
+			mgr.orphaned_index_publications.store(1, Ordering::Release);
+		}),
+		("the tier authority is closed", |mgr| {
+			mgr.tier_authority.stop()
+		}),
+		("a fenced LSM job that open did not seed", |mgr| {
+			let job = scope_holding(mgr, 0x0176, SlabId::new(1));
+			mgr.lsm_install_unresolved.get_mut(&job).unwrap().in_flight = false;
+		}),
+		("an operation fence that open did not set", |mgr| {
+			mgr.fence_unresolved_op_for_test();
+		}),
+	];
+	for (reason, fault) in faults {
+		let dir = fresh_dir("adr0176-stuck");
+		let mgr = SlabManager::initialize_new_store(gc_owned_test_config(&dir))
+			.await
+			.unwrap();
+		wait_for_what_the_stop_left(&mgr, Instant::now() + Duration::from_secs(30)).await;
+		fault(&mgr);
+		let waiting = {
+			let mgr = mgr.clone();
+			tokio::spawn(async move {
+				wait_for_what_the_stop_left(&mgr, Instant::now() + Duration::from_secs(600)).await;
+			})
+		};
+		let ended = tokio::time::timeout(Duration::from_secs(20), waiting)
+			.await
+			.unwrap_or_else(|_| panic!("{reason}: it waits for its deadline"));
+		let message = dc283_panic_text(ended.expect_err(reason));
+		assert!(
+			message.contains(&format!("what nothing here clears: {reason}")),
+			"{reason}: {message}"
+		);
+	}
+}
+
+fn dc283_panic_text(error: tokio::task::JoinError) -> String {
+	*error
+		.into_panic()
+		.downcast::<String>()
+		.expect("the helper's own diagnostic")
+}
+
+/// Wendelon ADR 0176: a leftover that stays is waited for and named at the deadline; one that the
+/// ordinary recovery finishes ends the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stops_leftover_is_named_at_the_deadline_or_waited_for_until_it_is_finished() {
+	use super::fence_tests::wait_for_what_the_stop_left;
+	use tokio::time::Instant;
+	let gc = reopen_gc_at(GcStop::CompleteAppliedAnswerLost).await;
+	let seq = gc.rows().await.remove(0).key().op_seq;
+	let hold = gc
+		.mgr
+		.require_op_index()
+		.unwrap()
+		.try_acquire_ops(vec![seq])
+		.unwrap();
+	let wait = |bound| {
+		let mgr = gc.mgr.clone();
+		tokio::spawn(async move {
+			wait_for_what_the_stop_left(&mgr, Instant::now() + bound).await;
+		})
+	};
+	let message = dc283_panic_text(wait(Duration::from_secs(1)).await.expect_err("it is held"));
+	assert!(
+		message.contains("what the stop left is still there at the deadline")
+			&& message.contains(&format!("op_seq: {seq}")),
+		"{message}"
+	);
+	let waiting = wait(Duration::from_secs(120));
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert!(!waiting.is_finished(), "it waits while the removal stands");
+	drop(hold);
+	gc.finish("after the wait began").await;
+	waiting.await.expect("it ends when the removal is finished");
+	assert!(gc.rows().await.is_empty());
 	gc.close().await;
 }
 

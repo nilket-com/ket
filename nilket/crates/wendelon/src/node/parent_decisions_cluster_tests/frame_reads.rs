@@ -12,7 +12,7 @@
 //!
 //! The bound: the proof reads each frame once. Nothing in the first case calls for another
 //! read: no repair, no remote object, no slab that leaves during the query. The execution's
-//! reads are printed and not bounded here; they are wendelon ADR 0176's.
+//! reads are printed and not bounded here; they belong to the execution's own ADR.
 
 use super::append_only::{append_only_descriptor, multiset};
 use super::*;

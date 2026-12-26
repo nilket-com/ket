@@ -3864,15 +3864,8 @@ async fn the_watermark_survives_a_leader_change_and_a_restart_and_spaces_the_nex
 	// Leadership transfer, then a restart of another member.
 	let old = cluster.leader().await;
 	let next = *NODES.iter().find(|id| **id != old).unwrap();
-	cluster.node(next).raft.trigger().elect().await.unwrap();
-	let deadline = tokio::time::Instant::now() + BOUND;
-	while cluster.leader().await != next {
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"node {next} never led"
-		);
-		tokio::time::sleep(Duration::from_millis(100)).await;
-	}
+	super::snapshot_catch_up::elect_source(&cluster, next).await;
+	assert_eq!(cluster.leader().await, next);
 	let restarted = *NODES.iter().find(|id| **id != next).unwrap();
 	cluster.stop(restarted, false).await;
 	cluster.reopen(restarted).await;

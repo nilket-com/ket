@@ -99,6 +99,153 @@ impl SlabManager {
 	}
 }
 
+/// What stands between a reopened store and the end of the work its stop cut (Wendelon ADR 0176).
+/// Read from the state itself, not from the text of a readiness reason.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StopLeftover {
+	/// The store is ready, and no job that open seeded is unresolved in memory.
+	Cleared,
+	/// The ordinary resolver, or the end of the open, still clears it.
+	Resolving(String),
+	/// Nothing in this process clears it.
+	Stuck(String),
+}
+
+impl SlabManager {
+	pub(crate) fn stop_leftover(&self) -> StopLeftover {
+		use StopLeftover::*;
+		if let Some(reason) = self.owner_authority_fence.get() {
+			return Stuck(format!("owner fence: {reason}"));
+		}
+		if let Some(error) = self.tier_authority.integrity_error() {
+			return Stuck(format!("integrity error: {error}"));
+		}
+		if self.index_authority_unavailable.load(Ordering::Acquire) {
+			return Stuck("index authority unavailable until a restart".into());
+		}
+		if let Err(error) = self.require_cleanup_authority() {
+			return Stuck(format!("no cleanup authority until a restart: {error}"));
+		}
+		if self.has_orphaned_index_publications() {
+			return Stuck("an index publication without its owner, until a restart".into());
+		}
+		if self.tier_authority.closed_for_test() {
+			return Stuck("the tier authority is closed".into());
+		}
+		let seeded: BTreeSet<_> = self
+			.startup_lsm_seed_for_test()
+			.iter()
+			.map(|seed| seed.job)
+			.collect();
+		let scopes = self.lsm_install_unresolved_for_test();
+		if let Some(other) = scopes
+			.iter()
+			.find(|(job, in_flight, ..)| !in_flight && !seeded.contains(job))
+		{
+			return Stuck(format!(
+				"a fenced LSM job that open did not seed: {other:?}"
+			));
+		}
+		if self.raw_op_fence() {
+			let open = self.startup_op_fence_witness_for_test();
+			if !open.as_ref().is_some_and(|open| open.fenced) {
+				return Stuck(format!(
+					"an operation fence that open did not set: {open:?}"
+				));
+			}
+		}
+		let left: Vec<_> = scopes
+			.iter()
+			.filter(|(job, ..)| seeded.contains(job))
+			.collect();
+		match self.tier_authority_readiness_reason() {
+			None if left.is_empty() => Cleared,
+			reason => Resolving(format!("readiness {reason:?}, seeded jobs {left:?}")),
+		}
+	}
+
+	/// Holds this store's next compaction install through the ring: right after the ring accepted
+	/// it, or with its outputs renamed and the ring not yet asked. `entered` gets a permit when an
+	/// install is held there; a node's task abort drops the held install.
+	pub(crate) fn hold_compaction_install_for_test(
+		&self,
+		accepted: bool,
+	) -> (
+		std::sync::Arc<tokio::sync::Semaphore>,
+		std::sync::Arc<tokio::sync::Semaphore>,
+	) {
+		use crate::storage::manager::lsm_driver::ControlLsmInstallCut::{
+			AfterAcceptance, AfterRename,
+		};
+		let entered = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+		let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+		let cut = if accepted {
+			AfterAcceptance
+		} else {
+			AfterRename
+		};
+		*self.lsm_control_install_hold.lock().unwrap() =
+			Some((cut, entered.clone(), release.clone()));
+		(entered, release)
+	}
+}
+
+/// After a reopen, until the ordinary resolver has finished what the stop cut, of any kind
+/// (Wendelon ADR 0176): the store is ready, and each job that open seeded is gone from memory and
+/// from disk. Panics at once on what nothing in this process clears, and at `deadline` on
+/// anything still there, with what open recorded. Every state it waits in is printed.
+pub(crate) async fn wait_for_what_the_stop_left(slab: &SlabManager, deadline: Instant) {
+	let seeded = slab.startup_lsm_seed_for_test();
+	let recorded = || {
+		format!(
+			"seeded at open {seeded:?}; operations at open {:?}",
+			slab.startup_op_fence_witness_for_test()
+		)
+	};
+	let mut last = String::new();
+	loop {
+		let left = match slab.stop_leftover() {
+			StopLeftover::Stuck(why) => {
+				panic!(
+					"the stop left what nothing here clears: {why}; {}",
+					recorded()
+				)
+			}
+			StopLeftover::Resolving(why) => why,
+			StopLeftover::Cleared => {
+				let durable = timeout_at(deadline, slab.durable_index_snapshot_for_test())
+					.await
+					.unwrap_or_else(|_| panic!("no durable snapshot in time; {}", recorded()));
+				let on_disk: Vec<_> = durable
+					.lsm_install_intents
+					.iter()
+					.map(|intent| intent.commit.job_id)
+					.filter(|job| seeded.iter().any(|seed| seed.job == *job))
+					.collect();
+				if on_disk.is_empty() {
+					assert!(
+						Instant::now() <= deadline,
+						"what the stop left was cleared too late; {}",
+						recorded()
+					);
+					return;
+				}
+				format!("seeded jobs on disk {on_disk:?}")
+			}
+		};
+		if left != last {
+			eprintln!("the stop left, still to clear: {left}");
+			last = left;
+		}
+		assert!(
+			Instant::now() < deadline,
+			"what the stop left is still there at the deadline: {last}; {}",
+			recorded()
+		);
+		sleep_until(deadline.min(Instant::now() + Duration::from_millis(20))).await;
+	}
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Row {
 	Present {
