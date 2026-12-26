@@ -175,6 +175,19 @@ async fn validation_refuses_another_installed_cut_and_confirms_a_missing_one() {
 		index.installed_cut().await.unwrap(),
 		CutState::Current(InstalledCut { gid: 1, t })
 	);
+	// Only this test validates from here on: a pass of the node's own maintenance that read the
+	// base before a change below would mark it validated after it.
+	let maintenance = cluster.node(node).handles.decision_maintenance.as_ref();
+	let maintenance = maintenance.expect("the node's maintenance");
+	maintenance.abort();
+	let deadline = tokio::time::Instant::now() + BOUND;
+	while !maintenance.is_finished() {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the node's maintenance did not stop"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+	}
 	let validated = server.base_validated_for_test();
 	// Same gid and chunks, another cut: validation fails closed and writes nothing.
 	index
@@ -191,8 +204,7 @@ async fn validation_refuses_another_installed_cut_and_confirms_a_missing_one() {
 		CutState::Current(InstalledCut { gid: 1, t: t + 3 })
 	);
 	// Missing (an earlier build's store; admission refuses it, see the unit
-	// test): validation, or the maintenance step racing it, writes the
-	// certificate's cut.
+	// test): validation writes the certificate's cut.
 	index.set_installed_cut_for_test(None).await.unwrap();
 	server.validate_certified_base().await.unwrap();
 	assert_eq!(
