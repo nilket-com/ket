@@ -532,6 +532,8 @@ fn stored_rows_are_digested_and_projected_only_at_a_resolved_generation() {
 	let tests_of_home = src.join("network/data_server/child_writes");
 	let test_entry_users = [
 		src.join("network/data_server/child_writes/generation_resolution/tests.rs"),
+		// Wendelon ADR 0177: a dictionary row's copy keeps its stored row's digest.
+		src.join("network/data_server/child_writes/serving/tests.rs"),
 		src.join("node/parent_decisions_cluster_tests/debt_before_append.rs"),
 		src.join("node/parent_decisions_cluster_tests/offload.rs"),
 	];

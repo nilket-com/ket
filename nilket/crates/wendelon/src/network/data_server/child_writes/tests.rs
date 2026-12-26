@@ -3598,6 +3598,9 @@ mod verification_order;
 #[path = "verifier_runs/tests.rs"]
 mod verifier_runs;
 
+#[path = "serving/tests.rs"]
+mod serving;
+
 /// Use the same cut-bound stage call as the production report path.
 async fn dc345_stage_at(
 	index: &crate::storage::index::PersistentLocalIndex,

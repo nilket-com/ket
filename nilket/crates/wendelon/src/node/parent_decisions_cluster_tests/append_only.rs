@@ -79,7 +79,7 @@ pub(super) fn multiset(
 }
 
 /// Every node answers OK with exactly `expected`, as a multiset.
-async fn expect_multiset_everywhere(
+pub(super) async fn expect_multiset_everywhere(
 	cluster: &Cluster,
 	descriptor: &TableSchemaDescriptor,
 	expected: &[(i64, &str)],
@@ -417,7 +417,7 @@ async fn deleting_one_of_two_identical_rows_removes_exactly_that_one() {
 
 /// An AppendOnly table whose spread factor is 1: every row shares one partition,
 /// so a write is one child (the size controls need its whole payload in one).
-fn single_child_append_only_descriptor() -> TableSchemaDescriptor {
+pub(super) fn single_child_append_only_descriptor() -> TableSchemaDescriptor {
 	TableSchemaDescriptor::new_with_layout(
 		TableObjectId::new([0xA1; 16]),
 		SchemaGeneration::new(1).get(),
@@ -647,7 +647,8 @@ async fn a_near_limit_append_only_child_is_repaired_over_the_wire() {
 	assert!(
 		served
 			.iter()
-			.all(|bytes| bytes * 100 >= section * 98 && *bytes <= bound && *bytes <= section),
+			.map(|served| served.row_bytes)
+			.all(|bytes| bytes * 100 >= section * 98 && bytes <= bound && bytes <= section),
 		"every answer for this child is near the limit and within the bound: {served:?}"
 	);
 }

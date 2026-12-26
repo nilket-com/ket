@@ -7733,6 +7733,9 @@ mod frame_reads;
 mod lease_renewal;
 #[path = "parent_decisions_cluster_tests/query_tails.rs"]
 mod query_tails;
+/// Wendelon ADR 0177: the frames a source decodes to serve a child.
+#[path = "parent_decisions_cluster_tests/repair_serving.rs"]
+mod repair_serving;
 
 /// ADR 0726: joins and the root check.
 #[path = "parent_decisions_cluster_tests/root_check.rs"]

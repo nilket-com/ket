@@ -13,8 +13,9 @@
 use super::child_writes::{
 	ChildAuthority, ChildRefusal, ChildRole, ChildWriteMeta, MAX_CHILD_META_BYTES,
 	MAX_CHILD_ROWS_BYTES, SchemaGenerations, child_facts, persist_locked, plan_child_rows,
-	verify_owned_rows,
+	verify_owned_rows_handing_over,
 };
+use super::served_rows::ServedRows;
 use super::*;
 use crate::consensus::decisions::{ParentStatus, Signer};
 use crate::storage::index::parent_intents::ParentIntentState;
@@ -207,7 +208,7 @@ impl WendelonDataServer {
 			.await?;
 		let slab = self.slab.clone();
 		let guard = self.decisions.locks.lock(meta.rsv).await;
-		let work = tokio::spawn(async move {
+		let work = async move {
 			let _guard = guard;
 			let storage = |error: std::io::Error| ChildRefusal::Storage(error.to_string());
 			let index = slab
@@ -225,7 +226,10 @@ impl WendelonDataServer {
 						&& intent.manifest.len() == child.rows as usize
 				})
 				.ok_or_else(|| ChildRefusal::Unverified("no complete intent to serve".into()))?;
-			verify_owned_rows(&slab, &index, &intent, &generations).await?;
+			// Wendelon ADR 0177: the verification hands over every row it verifies, so the
+			// answer is built from what it read and no stored frame is read a second time.
+			let mut rows = ServedRows::new(intent.manifest.len());
+			verify_owned_rows_handing_over(&slab, &index, &intent, &generations, &mut rows).await?;
 			// ADR 0699 S4b, wendelon ADR 0112: a delete child's payload is its row ids,
 			// in manifest (identity) order; its typed tombstones were just verified.
 			if !intent.manifest.is_empty()
@@ -245,47 +249,9 @@ impl WendelonDataServer {
 					Vec::new(),
 				));
 			}
-			// Wendelon ADR 0156 D1: each row is served projected to the generation its
-			// manifest digest resolves at; a child's rows are written at one generation,
-			// and a child whose rows resolve at two is not served.
-			let mut rows = Vec::with_capacity(intent.manifest.len());
-			let mut served: Option<&TableSchemaDescriptor> = None;
-			for version in &intent.manifest {
-				let stored = slab
-					.stored_rows_at_version(
-						tenant,
-						Identity::new(version.key_identity),
-						version.hlc,
-						None,
-					)
-					.await
-					.map_err(storage)?;
-				let first = stored
-					.first()
-					.ok_or_else(|| ChildRefusal::Unverified("a version vanished".into()))?;
-				// Every copy this read returned verifies at one generation, not only
-				// the one served.
-				let resolved = generations
-					.resolve_copies(&stored, version.row_digest)
-					.ok_or_else(|| {
-						ChildRefusal::Unverified("a stored copy differs from the manifest".into())
-					})?;
-				if served.is_some_and(|served| served.schema_generation != resolved.generation()) {
-					return Err(ChildRefusal::Unverified(
-						"a child's rows resolve at two generations".into(),
-					));
-				}
-				served = Some(resolved.descriptor());
-				rows.push(resolved.project(first).map_err(ChildRefusal::Unverified)?);
-			}
-			let descriptor = served.unwrap_or_else(|| generations.latest());
-			let schema = Arc::new(
-				descriptor
-					.arrow_schema()
-					.map_err(|error| ChildRefusal::Storage(error.to_string()))?,
-			);
-			let batch = arrow::compute::concat_batches(&schema, &rows)
-				.map_err(|error| ChildRefusal::Storage(error.to_string()))?;
+			#[cfg(test)]
+			let kept_bytes = rows.kept_bytes();
+			let (batch, descriptor) = rows.into_answer(&generations)?;
 			#[cfg(test)]
 			let batch = if tamper { tampered(batch) } else { batch };
 			let bytes = crate::storage::multirow::encode_batch(&batch).map_err(storage)?;
@@ -295,7 +261,12 @@ impl WendelonDataServer {
 				.unwrap()
 				.get_mut(&(meta.claim_digest, meta.ordinal))
 			{
-				served.push(bytes.len());
+				served.push(ServedFetch {
+					row_bytes: bytes.len(),
+					frame_decodes: crate::storage::multirow::task_decodes()
+						.expect("the serving counts its decodes"),
+					kept_bytes,
+				});
 			}
 			if bytes.len() > MAX_CHILD_ROWS_BYTES {
 				return Err(ChildRefusal::Storage(
@@ -319,7 +290,10 @@ impl WendelonDataServer {
 				Vec::new()
 			};
 			Ok((bytes, trailing))
-		});
+		};
+		#[cfg(test)]
+		let work = crate::storage::multirow::counting_task_decodes(work);
+		let work = tokio::spawn(work);
 		work.await
 			.map_err(|error| ChildRefusal::Storage(error.to_string()))?
 	}
@@ -650,14 +624,27 @@ fn tampered(batch: RecordBatch) -> RecordBatch {
 	RecordBatch::try_new(batch.schema(), columns).expect("the same schema")
 }
 
-/// Test-only: the encoded row bytes of each fetch answer served for an armed
-/// child, by its claim digest and ordinal (wendelon ADR 0119 D5's near-limit
-/// repair control). Nothing is recorded for a child no test armed; a test arms
-/// its own child and takes its record back, so no other test can satisfy or
-/// perturb it, and nothing outlives the test (Codex 01a1f9fb).
+/// Test-only: one fetch answer a source served for an armed child.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ServedFetch {
+	/// The answer's encoded rows, in bytes.
+	pub(crate) row_bytes: usize,
+	/// The stored frames the serving decoded, its verification's included.
+	pub(crate) frame_decodes: usize,
+	/// What the rows held for the answer kept alive just before they were joined, by the
+	/// capacity of the buffers they hold: a row that is a slice of its frame keeps the frame.
+	pub(crate) kept_bytes: usize,
+}
+
+/// Test-only: each fetch answer served for an armed child, by its claim digest and ordinal
+/// (wendelon ADR 0119 D5's near-limit repair control; wendelon ADR 0177's frame counts).
+/// Nothing is recorded for a child no test armed; a test arms its own child and takes its
+/// record back, so no other test can satisfy or perturb it, and nothing outlives the test
+/// (Codex 01a1f9fb).
 #[cfg(test)]
 static SERVED_FETCH_ROW_BYTES: std::sync::Mutex<
-	std::collections::BTreeMap<([u8; 32], u16), Vec<usize>>,
+	std::collections::BTreeMap<([u8; 32], u16), Vec<ServedFetch>>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Test-only: records the fetch answers served for this child from now on.
@@ -671,7 +658,7 @@ pub(crate) fn arm_served_fetch(claim_digest: [u8; 32], ordinal: u16) {
 
 /// Test-only: this child's recorded answers, and its arming removed.
 #[cfg(test)]
-pub(crate) fn take_served_fetch(claim_digest: [u8; 32], ordinal: u16) -> Vec<usize> {
+pub(crate) fn take_served_fetch(claim_digest: [u8; 32], ordinal: u16) -> Vec<ServedFetch> {
 	SERVED_FETCH_ROW_BYTES
 		.lock()
 		.unwrap()

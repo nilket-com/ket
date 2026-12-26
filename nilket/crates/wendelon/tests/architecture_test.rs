@@ -9864,6 +9864,9 @@ fn adr077_data_server_source_concatenates_submodules() {
 			// the sampled phase trace that attributes what the amortization left
 			// behind. One question — what did this scan do — so one module.
 			"scan_accounting.rs",
+			// Wendelon ADR 0177: the rows a source serves for a child, taken from its
+			// verification.
+			"served_rows.rs",
 			"streaming.rs",
 			"table_query.rs",
 			// Wendelon ADR 0129: a member's tenant admission policy (its cache, its

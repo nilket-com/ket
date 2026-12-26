@@ -1539,10 +1539,65 @@ pub(crate) async fn verify_owned_rows_waiting(
 	generations: &SchemaGenerations,
 	wait: RetirementWait,
 ) -> Result<(), ChildRefusal> {
+	verify_handing_over(slab, index, intent, generations, wait, &mut NoRows).await
+}
+
+/// Wendelon ADR 0177: what a verification hands each row it has verified to, in the call that
+/// verified it.
+///
+/// The row is a one-row slice of its stored frame and shares the frame's buffers. No slice
+/// outlives its own version (wendelon ADR 0128 D4, ADR 0166): a taker that needs the row
+/// after this call copies it out before it returns, and keeps no clone of the slice.
+pub(crate) trait VerifiedRows<'g>: Send {
+	/// The first listed copy of the manifest version at `position`, with the generation every
+	/// listed copy of that version resolved at. Called once for each version that is a row
+	/// and verified, in the order the verification read them, which is not the manifest's.
+	/// A typed tombstone has no row and is not handed over.
+	fn verified(&mut self, position: usize, resolved: ResolvedGeneration<'g>, first: &RecordBatch);
+}
+
+/// The verification of a caller that needs no rows: the proof an acknowledgement attests and
+/// the recoveries.
+pub(crate) struct NoRows;
+
+impl VerifiedRows<'_> for NoRows {
+	fn verified(&mut self, _: usize, _: ResolvedGeneration<'_>, _: &RecordBatch) {}
+}
+
+/// [`verify_owned_rows`] for a caller that then uses the rows (wendelon ADR 0177: a source
+/// serving a repair fetch): each row is handed to `verified` as it is verified, so the
+/// caller reads no stored frame again. What `verified` was handed is the child's verified
+/// content only if this returns `Ok`.
+pub(crate) async fn verify_owned_rows_handing_over<'g>(
+	slab: &SlabManager,
+	index: &crate::storage::index::PersistentLocalIndex,
+	intent: &crate::storage::index::parent_intents::ParentIntent,
+	generations: &'g SchemaGenerations,
+	verified: &mut impl VerifiedRows<'g>,
+) -> Result<(), ChildRefusal> {
+	verify_handing_over(
+		slab,
+		index,
+		intent,
+		generations,
+		RetirementWait::NONE,
+		verified,
+	)
+	.await
+}
+
+async fn verify_handing_over<'g>(
+	slab: &SlabManager,
+	index: &crate::storage::index::PersistentLocalIndex,
+	intent: &crate::storage::index::parent_intents::ParentIntent,
+	generations: &'g SchemaGenerations,
+	wait: RetirementWait,
+	verified: &mut impl VerifiedRows<'g>,
+) -> Result<(), ChildRefusal> {
 	let entries = intent.manifest.len().min(VERIFIER_RUN_ENTRIES);
 	#[cfg(test)]
 	let entries = verify_pause::run_entries(slab, entries);
-	verify_in_runs(slab, index, intent, generations, wait, entries).await
+	verify_in_runs(slab, index, intent, generations, wait, entries, verified).await
 }
 
 const VERIFIER_RUN_ENTRIES: usize = 65_536;
@@ -1552,19 +1607,23 @@ fn read_refusal(error: std::io::Error) -> ChildRefusal {
 	ChildRefusal::Unverified(error.to_string())
 }
 
-fn check_copies(
-	generations: &SchemaGenerations,
-	version: &OwnedVersion,
+/// Checks the listed copies of the manifest version at `position` and, when every one of
+/// them carries the manifest's content, hands the first to `verified`.
+fn check_copies<'g>(
+	generations: &'g SchemaGenerations,
+	(position, version): (usize, &OwnedVersion),
 	rows: &[RecordBatch],
+	verified: &mut impl VerifiedRows<'g>,
 ) -> Result<(), ChildRefusal> {
-	if generations
-		.resolve_copies(rows, version.row_digest)
-		.is_none()
-	{
+	let (Some(resolved), Some(first)) = (
+		generations.resolve_copies(rows, version.row_digest),
+		rows.first(),
+	) else {
 		return Err(ChildRefusal::Unverified(
 			"a stored copy differs from the manifest".into(),
 		));
-	}
+	};
+	verified.verified(position, resolved, first);
 	Ok(())
 }
 
@@ -1617,12 +1676,13 @@ async fn admit_version(
 /// ADR 0166. A location is a listing, never proof. Resolve and pin it at
 /// read time, and drop its row before the next read. After a failure only
 /// earlier manifest positions can change the reported outcome.
-async fn flush_run(
+async fn flush_run<'g>(
 	slab: &SlabManager,
 	manifest: &[OwnedVersion],
-	generations: &SchemaGenerations,
+	generations: &'g SchemaGenerations,
 	frames: &mut crate::storage::manager::FrameReuse,
 	run: &mut Vec<VerifierEntry>,
+	verified: &mut impl VerifiedRows<'g>,
 ) -> Result<(), ChildRefusal> {
 	run.sort_unstable_by_key(|(location, position)| {
 		(
@@ -1642,7 +1702,14 @@ async fn flush_run(
 			.stored_row_reusing_frame(location, frames)
 			.await
 			.map_err(read_refusal)
-			.and_then(|row| check_copies(generations, &manifest[position], &[row]));
+			.and_then(|row| {
+				check_copies(
+					generations,
+					(position, &manifest[position]),
+					&[row],
+					verified,
+				)
+			});
 		if let Err(error) = result {
 			earliest = Some((position, error));
 		}
@@ -1654,13 +1721,14 @@ async fn flush_run(
 	}
 }
 
-async fn verify_in_runs(
+async fn verify_in_runs<'g>(
 	slab: &SlabManager,
 	index: &crate::storage::index::PersistentLocalIndex,
 	intent: &crate::storage::index::parent_intents::ParentIntent,
-	generations: &SchemaGenerations,
+	generations: &'g SchemaGenerations,
 	wait: RetirementWait,
 	entries: usize,
+	verified: &mut impl VerifiedRows<'g>,
 ) -> Result<(), ChildRefusal> {
 	let mut frames = slab.verifier_frames();
 	let mut run = Vec::<VerifierEntry>::new();
@@ -1676,18 +1744,18 @@ async fn verify_in_runs(
 			Ok(None) => continue,
 			Ok(Some(locations)) => locations,
 			Err(error) => {
-				flush_run(slab, manifest, generations, &mut frames, &mut run).await?;
+				flush_run(slab, manifest, generations, &mut frames, &mut run, verified).await?;
 				return Err(error);
 			}
 		};
 		if ordered && locations.len() == 1 {
 			run.push((locations[0], position));
 			if run.len() == entries {
-				flush_run(slab, manifest, generations, &mut frames, &mut run).await?;
+				flush_run(slab, manifest, generations, &mut frames, &mut run, verified).await?;
 			}
 			continue;
 		}
-		flush_run(slab, manifest, generations, &mut frames, &mut run).await?;
+		flush_run(slab, manifest, generations, &mut frames, &mut run, verified).await?;
 		// Every listed copy must be readable before checking any digest.
 		let mut rows = Vec::with_capacity(locations.len());
 		for location in locations {
@@ -1697,9 +1765,9 @@ async fn verify_in_runs(
 					.map_err(read_refusal)?,
 			);
 		}
-		check_copies(generations, version, &rows)?;
+		check_copies(generations, (position, version), &rows, verified)?;
 	}
-	flush_run(slab, manifest, generations, &mut frames, &mut run).await
+	flush_run(slab, manifest, generations, &mut frames, &mut run, verified).await
 }
 
 /// Test only: a pause inside `verify_owned_rows_waiting`, before the manifest version at an armed

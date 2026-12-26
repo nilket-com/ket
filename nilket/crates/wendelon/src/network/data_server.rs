@@ -209,6 +209,7 @@ pub(crate) mod deletes;
 pub(crate) mod proved_rows;
 pub(crate) mod reader;
 pub(crate) mod repair;
+mod served_rows;
 // The table reads that run here: their cancellation, and their end when the node stops.
 mod active_queries;
 use active_queries::{ActiveTableQueryRegistration, ActiveTableQueryRegistry};

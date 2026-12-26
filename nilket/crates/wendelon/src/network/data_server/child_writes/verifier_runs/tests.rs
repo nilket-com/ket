@@ -226,9 +226,17 @@ async fn holder_flushes_bounded_runs_and_reservation_failure_falls_back() {
 		verifier_calls::watch(allowance);
 		let wait =
 			RetirementWait::until(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
-		verify_in_runs(&slab, &index, &intent, &generations, wait, entries)
-			.await
-			.unwrap();
+		verify_in_runs(
+			&slab,
+			&index,
+			&intent,
+			&generations,
+			wait,
+			entries,
+			&mut NoRows,
+		)
+		.await
+		.unwrap();
 		let calls = verifier_calls::take(allowance);
 		let [stats] = calls.as_slice() else {
 			panic!("one verification expected")

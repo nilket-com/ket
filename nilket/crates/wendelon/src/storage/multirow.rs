@@ -1322,9 +1322,32 @@ impl Drop for DecodeCountGuard {
 	}
 }
 
+#[cfg(test)]
+tokio::task_local! {
+	/// Test only: the batches decoded by the task that [`counting_task_decodes`] runs.
+	static TASK_DECODES: std::cell::Cell<usize>;
+}
+
+/// Test only: `work`, with every batch it decodes counted for [`task_decodes`]. A thread's
+/// [`DecodeCountGuard`] cannot follow a task that moves between the threads of a runtime; this
+/// does, and it counts only what `work` itself decodes, not what a task it spawns does.
+#[cfg(test)]
+pub(crate) async fn counting_task_decodes<F: std::future::Future>(work: F) -> F::Output {
+	TASK_DECODES.scope(std::cell::Cell::new(0), work).await
+}
+
+/// Test only: the batches the running task has decoded so far; `None` outside
+/// [`counting_task_decodes`].
+#[cfg(test)]
+pub(crate) fn task_decodes() -> Option<usize> {
+	TASK_DECODES.try_with(std::cell::Cell::get).ok()
+}
+
 pub fn decode_batch(bytes: &[u8]) -> std::io::Result<RecordBatch> {
 	#[cfg(test)]
 	SCOPED_DECODE_COUNT.with(|count| count.set(count.get().map(|n| n + 1)));
+	#[cfg(test)]
+	let _ = TASK_DECODES.try_with(|count| count.set(count.get() + 1));
 	#[cfg(test)]
 	if SCOPED_FAIL_NEXT.with(|fail| fail.replace(false)) {
 		return Err(Error::new(
