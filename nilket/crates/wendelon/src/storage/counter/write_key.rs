@@ -197,6 +197,21 @@ mod reclamation_tests {
 		run_multithread_gate_stress(true).await;
 	}
 
+	/// `admission`'s guard, or `None` if it is not admitted within `turns` turns of its task: the
+	/// waiting admission is then dropped. Turns and not time: a timer counts milliseconds, and on
+	/// busy CPUs a whole run can pass without one waiter that outlasts a tick.
+	async fn admitted_within<T>(turns: u64, admission: impl Future<Output = T>) -> Option<T> {
+		let mut admission = std::pin::pin!(admission);
+		for _ in 0..turns {
+			tokio::select! {
+				biased;
+				guard = &mut admission => return Some(guard),
+				() = tokio::task::yield_now() => {}
+			}
+		}
+		None
+	}
+
 	async fn run_multithread_gate_stress(bypass: bool) {
 		let gates = Arc::new(WriteKeyGates::new());
 		let active = Arc::new([
@@ -207,6 +222,14 @@ mod reclamation_tests {
 		let admitted = Arc::new(AtomicUsize::new(0));
 		let cancelled = Arc::new(AtomicUsize::new(0));
 		let start = Arc::new(tokio::sync::Barrier::new(48));
+		// The stress holds the three gates until every task has waited for one and given up.
+		let mut held = Vec::new();
+		if !bypass {
+			for key in 0..3 {
+				held.push(WriteKeyGate::admit(&gates, [key; 24]).await);
+			}
+		}
+		let gave_up = Arc::new(tokio::sync::Barrier::new(49));
 		let mut tasks = tokio::task::JoinSet::new();
 		for task in 0..48u64 {
 			let gates = gates.clone();
@@ -214,9 +237,21 @@ mod reclamation_tests {
 			let admitted = admitted.clone();
 			let cancelled = cancelled.clone();
 			let start = start.clone();
+			let gave_up = gave_up.clone();
 			tasks.spawn(async move {
 				let mut random = task + 1;
 				start.wait().await;
+				let mut refused = true;
+				if !bypass {
+					let admission = WriteKeyGate::admit(&gates, [(task % 3) as u8; 24]);
+					refused = tokio::time::timeout(Duration::from_millis(1), admission)
+						.await
+						.is_err();
+					cancelled.fetch_add(1, Ordering::Relaxed);
+				}
+				// Every task meets here first, so a wrong admission fails at once and by name.
+				gave_up.wait().await;
+				assert!(refused, "admitted to a gate the stress holds");
 				for _ in 0..80 {
 					random ^= random << 13;
 					random ^= random >> 7;
@@ -229,8 +264,7 @@ mod reclamation_tests {
 							WriteKeyGate::admit(&gates, [key as u8; 24]).await
 						}
 					};
-					let deadline = Duration::from_micros(1 + random % 200);
-					if let Ok(guard) = tokio::time::timeout(deadline, admission).await {
+					if let Some(guard) = admitted_within(1 + (random >> 8) % 256, admission).await {
 						if active[key].fetch_add(1, Ordering::SeqCst) != 0 {
 							active[key].fetch_sub(1, Ordering::SeqCst);
 							panic!("two holders for key {key} at admission");
@@ -251,6 +285,10 @@ mod reclamation_tests {
 				}
 			});
 		}
+		tokio::time::timeout(Duration::from_secs(60), gave_up.wait())
+			.await
+			.expect("every task gives up once while the stress holds the gates");
+		drop(held);
 		let mut detected = false;
 		tokio::time::timeout(Duration::from_secs(60), async {
 			while let Some(result) = tasks.join_next().await {
@@ -280,9 +318,10 @@ mod reclamation_tests {
 			"bypass mutant must trip the same exclusion oracle"
 		);
 		assert!(admitted.load(Ordering::Relaxed) > 0);
-		assert!(
-			bypass || cancelled.load(Ordering::Relaxed) > 0,
-			"stress did not exercise timeout cancellation"
+		println!(
+			"admitted {}, gave up {}",
+			admitted.load(Ordering::Relaxed),
+			cancelled.load(Ordering::Relaxed)
 		);
 		assert!(active.iter().all(|value| value.load(Ordering::SeqCst) == 0));
 		assert!(
