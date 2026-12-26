@@ -242,6 +242,7 @@ mod tests {
 				table_object_id: TableObjectId::new([5; 16]),
 				physical_descriptor_fingerprint: fingerprint([7; 32]),
 				payload: batch(),
+				payload_origin: crate::storage::PayloadOrigin::Fixed,
 				profile_hint: None,
 				trace_context: None,
 				operation_id: None,

@@ -315,6 +315,7 @@ async fn seed_people(catalog: &MockCatalog, storage: &InMemoryTableStorage, tabl
 			table_object_id: binding.table,
 			physical_descriptor_fingerprint: binding.fingerprint,
 			payload: people_batch(),
+			payload_origin: toron::storage::PayloadOrigin::Fixed,
 			profile_hint: None,
 			trace_context: None,
 			operation_id: None,
@@ -606,6 +607,267 @@ mod fenced_updates {
 			] {
 				exercise(distributed, case).await;
 			}
+		}
+	}
+}
+
+/// Toron ADR 0634: an INSERT ... SELECT that is sent again is answered from its record when it
+/// cannot repeat its payload, and before it says that it wrote nothing.
+mod insert_select_retries {
+	use super::*;
+	use std::sync::Mutex;
+	use toron::error::{QueryError, StorageError};
+	use toron::storage::{
+		OperationTarget, PayloadOrigin, ScanOrigin, ScanRequest, ScanStream, StorageScan,
+		WriteOutcome,
+	};
+
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Source {
+		Rows,
+		Empty,
+	}
+
+	/// What the storage says about the statement's operation id.
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Record {
+		None,
+		Applied,
+		LookupFails,
+	}
+
+	struct Probe {
+		source: Source,
+		record: Record,
+		id: QueryId,
+		events: Mutex<Vec<&'static str>>,
+	}
+
+	#[async_trait::async_trait]
+	impl StorageScan for Probe {
+		async fn scan(&self, request: ScanRequest) -> Result<ScanStream, StorageError> {
+			self.events.lock().unwrap().push("scan");
+			let batches = match self.source {
+				Source::Rows => vec![people_batch()],
+				Source::Empty => vec![],
+			};
+			Ok(ScanStream::from_batches(
+				Arc::new(people_schema()),
+				request.session_id,
+				request.query_id,
+				ScanOrigin::BaseRelation,
+				batches,
+			))
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl StorageWrite for Probe {
+		async fn write(&self, r: WriteRequest) -> Result<WriteOutcome, StorageError> {
+			self.events.lock().unwrap().push(match r.payload_origin {
+				PayloadOrigin::Fixed => "write of fixed rows",
+				PayloadOrigin::Derived => "write of derived rows",
+			});
+			assert_eq!(
+				r.operation_id.unwrap().client_uuid,
+				*self.id.get().as_bytes()
+			);
+			assert_eq!(r.payload.num_rows(), 3);
+			match self.record {
+				Record::None => Ok(WriteOutcome::new(3)),
+				// As the adapter answers a payload that was refused for a recorded id.
+				Record::Applied => Err(StorageError::OperationRecorded("applied".into())),
+				Record::LookupFails => panic!("no case writes with a look-up that fails"),
+			}
+		}
+		async fn operation_unrecorded(&self, t: OperationTarget) -> Result<(), StorageError> {
+			self.events.lock().unwrap().push("lookup");
+			assert_eq!(t.operation_id.client_uuid, *self.id.get().as_bytes());
+			assert_eq!(t.operation_id.sequence_no, 0);
+			assert_eq!(t.tenant_id, TenantId(1));
+			match self.record {
+				Record::None => Ok(()),
+				Record::Applied => Err(StorageError::OperationRecorded("applied".into())),
+				Record::LookupFails => Err(StorageError::MutationUnknown),
+			}
+		}
+	}
+
+	/// The statement's answer and what the storage saw, in order.
+	async fn send(
+		distributed: bool,
+		source: Source,
+		record: Record,
+	) -> (Result<Vec<RecordBatch>, QueryError>, Vec<&'static str>) {
+		let catalog = Arc::new(catalog_with_tables([
+			table_descriptor(1, "people", people_schema()),
+			table_descriptor(2, "archive", people_schema()),
+		]));
+		let id = QueryId::new();
+		let ctx = ExecutionContext::new(SessionId(1), id, TenantId(1), HlcBound(0));
+		let probe = Arc::new(Probe {
+			source,
+			record,
+			id,
+			events: Mutex::default(),
+		});
+		let plan = SqlPlanner::new()
+			.plan("INSERT INTO archive SELECT id, name FROM people")
+			.unwrap();
+		let result = if distributed {
+			let worker = spawn_worker(probe.clone(), WorkerId::from_u128(43)).await;
+			DistributedQueryCoordinator::with_writer(
+				catalog,
+				Arc::new(StaticWorkerRegistry::new([worker.entry.clone()])),
+				Arc::new(MemoryManager::new(16, 1024 * 1024)),
+				Arc::new(toron::server::transport::TcpTransport::new()),
+				PlannerConfig::default(),
+				QueryBudget::test_default(),
+				probe.clone(),
+			)
+			.execute_query_with_context(&plan, ctx)
+			.await
+		} else {
+			QueryCoordinator::with_writer(
+				catalog,
+				Executor::with_context(probe.clone(), ctx),
+				PlannerConfig::default(),
+				probe.clone(),
+			)
+			.execute_mutation_with_query_id(&plan, id)
+			.await
+		};
+		let events = probe.events.lock().unwrap().clone();
+		(result, events)
+	}
+
+	/// A storage that was written before the look-up existed: it has the write only.
+	struct NoLookUp;
+
+	#[async_trait::async_trait]
+	impl StorageScan for NoLookUp {
+		async fn scan(&self, request: ScanRequest) -> Result<ScanStream, StorageError> {
+			Ok(ScanStream::from_batches(
+				Arc::new(people_schema()),
+				request.session_id,
+				request.query_id,
+				ScanOrigin::BaseRelation,
+				vec![],
+			))
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl StorageWrite for NoLookUp {
+		async fn write(&self, _: WriteRequest) -> Result<WriteOutcome, StorageError> {
+			panic!("an empty source writes nothing")
+		}
+	}
+
+	/// The look-up's default is an error, so a storage that forgets it cannot answer "0 rows"
+	/// for an operation that may have a record.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_storage_without_the_look_up_fails_an_empty_source_and_does_not_answer_zero_rows() {
+		let catalog = Arc::new(catalog_with_tables([
+			table_descriptor(1, "people", people_schema()),
+			table_descriptor(2, "archive", people_schema()),
+		]));
+		let id = QueryId::new();
+		let ctx = ExecutionContext::new(SessionId(1), id, TenantId(1), HlcBound(0));
+		let storage = Arc::new(NoLookUp);
+		let plan = SqlPlanner::new()
+			.plan("INSERT INTO archive SELECT id, name FROM people")
+			.unwrap();
+		let result = QueryCoordinator::with_writer(
+			catalog,
+			Executor::with_context(storage.clone(), ctx),
+			PlannerConfig::default(),
+			storage,
+		)
+		.execute_mutation_with_query_id(&plan, id)
+		.await;
+		assert!(
+			matches!(
+				&result,
+				Err(QueryError::Storage(StorageError::Internal { message }))
+					if message.contains("look-up unavailable")
+			),
+			"got {result:?}"
+		);
+	}
+
+	fn recorded(result: &Result<Vec<RecordBatch>, QueryError>) -> bool {
+		matches!(
+			result,
+			Err(QueryError::Storage(StorageError::OperationRecorded(answer))) if answer == "applied"
+		)
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn an_applied_statement_whose_source_is_now_empty_does_not_answer_zero_rows() {
+		for distributed in [false, true] {
+			let (result, events) = send(distributed, Source::Empty, Record::Applied).await;
+			assert!(
+				recorded(&result),
+				"distributed {distributed}: the caller is told what is recorded, got {result:?}"
+			);
+			assert_eq!(events, ["scan", "lookup"], "distributed {distributed}");
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_look_up_that_fails_before_zero_rows_is_an_error_and_never_zero_rows() {
+		for distributed in [false, true] {
+			let (result, events) = send(distributed, Source::Empty, Record::LookupFails).await;
+			assert!(
+				matches!(
+					result,
+					Err(QueryError::Storage(StorageError::MutationUnknown))
+				),
+				"distributed {distributed}: got {result:?}"
+			);
+			assert_eq!(events, ["scan", "lookup"], "distributed {distributed}");
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn an_empty_source_with_no_record_answers_zero_rows_after_one_look_up() {
+		for distributed in [false, true] {
+			let (result, events) = send(distributed, Source::Empty, Record::None).await;
+			assert_eq!(
+				deleted_count(&result.unwrap()),
+				0,
+				"distributed {distributed}: the affected count"
+			);
+			assert_eq!(events, ["scan", "lookup"], "distributed {distributed}");
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn the_payload_goes_once_as_derived_rows() {
+		for distributed in [false, true] {
+			let (result, events) = send(distributed, Source::Rows, Record::None).await;
+			assert_eq!(
+				deleted_count(&result.unwrap()),
+				3,
+				"distributed {distributed}: the affected count"
+			);
+			assert_eq!(
+				events,
+				["scan", "write of derived rows"],
+				"distributed {distributed}"
+			);
+
+			let (result, events) = send(distributed, Source::Rows, Record::Applied).await;
+			assert!(
+				recorded(&result),
+				"distributed {distributed}: a recorded answer reaches the caller, got {result:?}"
+			);
+			assert_eq!(
+				events,
+				["scan", "write of derived rows"],
+				"distributed {distributed}"
+			);
 		}
 	}
 }

@@ -77,6 +77,7 @@ async fn query() -> Result<Vec<(i64, i64)>, String> {
 			table_object_id: descriptor.table_object_id,
 			physical_descriptor_fingerprint: descriptor.physical_descriptor_fingerprint,
 			payload,
+			payload_origin: toron_core::storage::PayloadOrigin::Fixed,
 			profile_hint: None,
 			trace_context: None,
 			operation_id: None,

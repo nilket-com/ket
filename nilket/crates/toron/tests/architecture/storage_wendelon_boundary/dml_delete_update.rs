@@ -1668,6 +1668,168 @@ pub(crate) fn adr063_fixture_worker_source_unchanged() {
 	}
 }
 
+/// Toron ADR 0634. One operation has one record, and a write of derived rows is answered from
+/// it. The write trait has one write, whose request names where its payload comes from, and
+/// one look-up of an operation's record. Wendelon's adapter looks the record up after it
+/// refused a derived payload for its operation id, and the coordinator's arm for a write whose
+/// rows come from a read asks before it answers "0 rows".
+#[test]
+pub(crate) fn a_write_of_derived_rows_reaches_its_operations_record() {
+	let storage = toron_storage_source();
+	let core = &storage;
+	let write_request = brace_blocks_after_marker(core, "pub struct WriteRequest")
+		.into_iter()
+		.next()
+		.expect("WriteRequest body")
+		.1;
+	assert!(write_request.contains("pub payload_origin: PayloadOrigin,"));
+	let origin = brace_blocks_after_marker(core, "pub enum PayloadOrigin")
+		.into_iter()
+		.next()
+		.expect("PayloadOrigin body")
+		.1;
+	let variants: Vec<&str> = origin
+		.lines()
+		.map(str::trim)
+		.filter(|line| line.ends_with(',') && !line.starts_with("//"))
+		.collect();
+	assert_eq!(variants, ["Fixed,", "Derived,"], "two origins and no third");
+	let declared = core
+		.split("pub enum PayloadOrigin")
+		.next()
+		.expect("the text before PayloadOrigin")
+		.rsplit("\n\n")
+		.next()
+		.expect("the attributes of PayloadOrigin");
+	assert!(
+		!declared.contains("Default"),
+		"a request has no default origin: {declared}"
+	);
+	assert!(!core.contains("impl Default for PayloadOrigin"));
+	let storage_write = brace_blocks_after_marker(core, "pub trait StorageWrite")
+		.into_iter()
+		.next()
+		.expect("StorageWrite body")
+		.1;
+	assert_eq!(
+		storage_write
+			.matches("async fn operation_unrecorded(&self, _target: OperationTarget)")
+			.count(),
+		1
+	);
+	let default_lookup =
+		brace_blocks_after_marker(&storage_write, "async fn operation_unrecorded(")
+			.into_iter()
+			.next()
+			.expect("the default of operation_unrecorded")
+			.1;
+	assert!(
+		default_lookup.contains("Err(StorageError::Internal") && !default_lookup.contains("Ok("),
+		"the default look-up is an error and never \"no record\""
+	);
+	let target = brace_blocks_after_marker(core, "pub struct OperationTarget")
+		.into_iter()
+		.next()
+		.expect("OperationTarget body")
+		.1;
+	assert!(
+		!target.contains("physical_descriptor_fingerprint"),
+		"the look-up of a record binds no descriptor"
+	);
+
+	let write_impl =
+		brace_blocks_after_marker(&storage, "impl StorageWrite for WendelonStorageWrite")
+			.into_iter()
+			.next()
+			.expect("WendelonStorageWrite impl")
+			.1;
+	for text in [
+		"let derived = record_of_derived_rows(&request);",
+		"match (self.send(request).await, derived) {",
+		"(Err(refused), Some(target)) if refused_for_its_operation_id(&refused)",
+		"after_refused_payload(self.lookup_record(target).await, refused)",
+		"async fn operation_unrecorded(&self, target: OperationTarget)",
+	] {
+		assert!(write_impl.contains(text), "the adapter lacks: {text}");
+	}
+	assert_eq!(
+		write_impl
+			.matches("self.lookup_record(target).await")
+			.count(),
+		2,
+		"one look-up after a refused derived payload and one for the trait's look-up"
+	);
+	assert_eq!(
+		storage.matches("self.send(request)").count(),
+		1,
+		"only the one write sends a payload this way"
+	);
+	// The record is asked whatever has become of the table: the look-up does not compare the
+	// table with a descriptor first, as the look-up of an UPDATE does.
+	let lookup_record = brace_blocks_after_marker(&storage, "async fn lookup_record")
+		.into_iter()
+		.next()
+		.expect("lookup_record body")
+		.1;
+	assert!(lookup_record.contains("self.update_fence(target, generation).await?"));
+	assert!(lookup_record.contains("unrecorded(outcome)"));
+	for text in [
+		"physical_descriptor_fingerprint",
+		"table_object_id",
+		"UpdateTableChanged",
+		"begin_update",
+		"update_authority",
+	] {
+		assert!(
+			!lookup_record.contains(text),
+			"lookup_record judges the table: {text}"
+		);
+	}
+
+	let coordinator = std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coord");
+	let origins: Vec<&str> = coordinator
+		.match_indices("payload_origin: crate::storage::PayloadOrigin::")
+		.map(|(at, text)| {
+			let rest = &coordinator[at + text.len()..];
+			&rest[..rest.find(',').expect("the origin's end")]
+		})
+		.collect();
+	assert_eq!(
+		origins,
+		["Fixed", "Derived", "Derived", "Fixed"],
+		"INSERT's own rows, the rows an INSERT ... SELECT read, the rows an UPDATE computed, a CTAS chunk"
+	);
+	let start = coordinator
+		.find("ExecutionPlan::InsertSelect {\n\t\t\tlocal")
+		.expect("coordinator INSERT ... SELECT arm start");
+	let end = start
+		+ coordinator[start..]
+			.find("ExecutionPlan::Update {\n\t\t\tlocal")
+			.expect("coordinator INSERT ... SELECT arm end");
+	let arm = &coordinator[start..end];
+	let read = arm
+		.find("source_executor.execute_read_plan(source).await?")
+		.expect("the source read");
+	let lookup = arm
+		.find(".operation_unrecorded(crate::storage::OperationTarget {")
+		.expect("the look-up before a zero-row answer");
+	let zero = arm
+		.find("write::affected_count_batch(0)")
+		.expect("the zero-row answer");
+	let write = arm.find(".write(WriteRequest {").expect("the one write");
+	assert!(read < lookup && lookup < zero && zero < write);
+	assert!(
+		arm[lookup..zero].contains(".await?;"),
+		"a look-up that fails must end the statement before the zero-row answer"
+	);
+	assert_eq!(
+		arm.matches("PayloadOrigin::").collect::<Vec<_>>(),
+		["PayloadOrigin::"],
+		"the arm writes once"
+	);
+	assert!(arm.contains("payload_origin: crate::storage::PayloadOrigin::Derived,"));
+}
+
 #[test]
 pub(crate) fn adr063_new_surface_is_brand_clean_and_has_no_v1_suffix() {
 	assert_toron_sources_do_not_contain(&[

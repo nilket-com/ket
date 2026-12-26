@@ -3624,6 +3624,8 @@ async fn execute_write_plan_with_source(
 					table_object_id: *table,
 					physical_descriptor_fingerprint: *fingerprint,
 					payload,
+					// The rows are the statement's own: every send carries them.
+					payload_origin: crate::storage::PayloadOrigin::Fixed,
 					profile_hint: context.profile_hint,
 					trace_context: context.trace_context,
 					operation_id: Some(operation_id),
@@ -3650,6 +3652,18 @@ async fn execute_write_plan_with_source(
 			let Some(payload) =
 				write::materialize_insert_select_batch(schema, target_columns, &source_batches)?
 			else {
+				// Toron ADR 0634: an earlier send of this operation may have been applied
+				// when the source still had rows. "0 rows" is said only of an operation
+				// that has no record, and never after a look-up that could not answer.
+				writer
+					.operation_unrecorded(crate::storage::OperationTarget {
+						tenant_id: context.tenant_id,
+						table_id: *local_table_id,
+						table_object_id: *table,
+						operation_id,
+						deadline: context.deadline,
+					})
+					.await?;
 				return if returning.is_some() {
 					Ok(Vec::new())
 				} else {
@@ -3672,6 +3686,10 @@ async fn execute_write_plan_with_source(
 					table_object_id: *table,
 					physical_descriptor_fingerprint: *fingerprint,
 					payload,
+					// Toron ADR 0634: the rows were read, and a second send may have read
+					// other rows than the first. A payload refused for this operation id is
+					// answered from the operation's record.
+					payload_origin: crate::storage::PayloadOrigin::Derived,
 					profile_hint: context.profile_hint,
 					trace_context: context.trace_context,
 					operation_id: Some(operation_id),
@@ -3746,6 +3764,8 @@ async fn execute_write_plan_with_source(
 				table_object_id: *table,
 				physical_descriptor_fingerprint: *fingerprint,
 				payload,
+				// The rows were computed from the scan.
+				payload_origin: crate::storage::PayloadOrigin::Derived,
 				profile_hint: Some(*profile_hint),
 				trace_context: context.trace_context,
 				operation_id: Some(operation_id),
@@ -4016,6 +4036,9 @@ async fn execute_write_plan_with_source(
 						table_object_id: binding.table,
 						physical_descriptor_fingerprint: binding.fingerprint,
 						payload,
+						// One chunk id is bound to one chunk: another payload under it is
+						// refused, and the saga resolves it by its own outcome ledger.
+						payload_origin: crate::storage::PayloadOrigin::Fixed,
 						profile_hint: context.profile_hint,
 						trace_context: context.trace_context,
 						operation_id: Some(chunk_write_id),
@@ -4890,6 +4913,16 @@ struct UnsupportedStorageWrite;
 #[async_trait::async_trait]
 impl StorageWrite for UnsupportedStorageWrite {
 	async fn write(&self, _request: WriteRequest) -> Result<WriteOutcome, StorageError> {
+		Err(StorageError::Internal {
+			message: "INSERT execution requires a configured StorageWrite".to_string(),
+		})
+	}
+
+	/// Toron ADR 0634: with no storage to ask, no operation is known to have no record.
+	async fn operation_unrecorded(
+		&self,
+		_target: crate::storage::OperationTarget,
+	) -> Result<(), StorageError> {
 		Err(StorageError::Internal {
 			message: "INSERT execution requires a configured StorageWrite".to_string(),
 		})

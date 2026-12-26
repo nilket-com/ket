@@ -1089,6 +1089,7 @@ async fn write_table(
 			table_object_id: descriptor.table_object_id,
 			physical_descriptor_fingerprint: descriptor.physical_descriptor_fingerprint,
 			payload,
+			payload_origin: toron::storage::PayloadOrigin::Fixed,
 			profile_hint: Some(QueryProfileHint::Scan),
 			trace_context: None,
 			operation_id: None,

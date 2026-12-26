@@ -132,6 +132,7 @@ async fn bound_interleaving(left_delete: bool, left_first: bool) {
 				],
 			)
 			.unwrap(),
+			payload_origin: crate::storage::PayloadOrigin::Fixed,
 			profile_hint: None,
 			trace_context: None,
 			operation_id: None,

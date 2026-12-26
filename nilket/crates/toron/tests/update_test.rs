@@ -1063,6 +1063,7 @@ fn write_request(binding: &TableBinding, payload: RecordBatch) -> WriteRequest {
 		table_object_id: binding.table,
 		physical_descriptor_fingerprint: binding.fingerprint,
 		payload,
+		payload_origin: toron::storage::PayloadOrigin::Fixed,
 		profile_hint: None,
 		trace_context: None,
 		operation_id: None,

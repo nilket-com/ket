@@ -8,10 +8,10 @@ use crate::error::StorageError;
 use crate::ir::{ColumnOrdinal, TableId};
 use crate::storage::{
 	CreateLogicalTypeOutcome, CreateLogicalTypeRequest, DeleteRowsOutcome, DeleteRowsRequest,
-	DropTableStorageOutcome, DropTableStorageRequest, MutationResolution, ResolvedMutationOutcome,
-	RowIdentityProjection, ScanFence, ScanOrigin, ScanRequest, ScanStream, StorageAdmin,
-	StorageDeleteRows, StorageScan, StorageWrite, TenantId, UpdateAuthority, UpdateTarget,
-	WriteConflictCause, WriteOutcome, WriteRequest,
+	DropTableStorageOutcome, DropTableStorageRequest, MutationResolution, OperationTarget,
+	PayloadOrigin, ResolvedMutationOutcome, RowIdentityProjection, ScanFence, ScanOrigin,
+	ScanRequest, ScanStream, StorageAdmin, StorageDeleteRows, StorageScan, StorageWrite, TenantId,
+	UpdateAuthority, UpdateTarget, WriteConflictCause, WriteOutcome, WriteRequest,
 };
 use crate::wendelon_storage_error::storage_error_from_client;
 use futures::StreamExt;
@@ -511,18 +511,24 @@ fn conflict_cause(reason: wendelon_client::WriteRefusal) -> Option<WriteConflict
 	}
 }
 
-fn update_authority(
-	outcome: wendelon_client::UpdateFenceOutcome,
-	target: UpdateTarget,
-	generation: u64,
-) -> Result<UpdateAuthority, StorageError> {
+/// What a look-up says when Wendelon has no record of the operation: only the table's state.
+#[derive(Debug)]
+enum Unrecorded {
+	Today,
+	Fresh(wendelon_client::UpdateFence),
+	TableChanged,
+	UnsupportedTable,
+}
+
+/// An operation that has a record is answered with it, whatever its table is now. This is the
+/// one mapping for every look-up of an operation (Toron ADR 0634).
+fn unrecorded(outcome: wendelon_client::UpdateFenceOutcome) -> Result<Unrecorded, StorageError> {
 	use wendelon_client::{TableResolution as Record, UpdateFenceOutcome::*};
 	match outcome {
-		Today => Ok(UpdateAuthority::Today),
-		Fresh(fence) => {
-			validate_update_scope(fence, target, generation)?;
-			Ok(UpdateAuthority::Conditional(fence_wire::pack(fence)?))
-		}
+		Today => Ok(Unrecorded::Today),
+		Fresh(fence) => Ok(Unrecorded::Fresh(fence)),
+		TableChanged => Ok(Unrecorded::TableChanged),
+		UnsupportedTable => Ok(Unrecorded::UnsupportedTable),
 		Recorded(Record::Accepted { .. } | Record::Noop { .. }) => {
 			Err(StorageError::OperationRecorded("applied".into()))
 		}
@@ -535,13 +541,73 @@ fn update_authority(
 		Retired | Recorded(Record::Expired) => Err(StorageError::OperationRecorded(
 			"retired, outcome no longer known".into(),
 		)),
-		TableChanged => Err(StorageError::UpdateTableChanged),
-		UnsupportedTable => Err(StorageError::Internal {
-			message: "table does not support conditional UPDATE".into(),
-		}),
 		InvalidIdentity | Recorded(Record::InvalidIdentity | Record::Unknown) => {
 			Err(StorageError::MutationUnknown)
 		}
+	}
+}
+
+/// The operation of an UPDATE's binding, without the descriptor it bound.
+fn operation_of(target: UpdateTarget) -> OperationTarget {
+	OperationTarget {
+		tenant_id: target.tenant_id,
+		table_id: target.table_id,
+		table_object_id: target.table_object_id,
+		operation_id: target.operation_id,
+		deadline: target.deadline,
+	}
+}
+
+fn update_authority(
+	outcome: wendelon_client::UpdateFenceOutcome,
+	target: UpdateTarget,
+	generation: u64,
+) -> Result<UpdateAuthority, StorageError> {
+	match unrecorded(outcome)? {
+		Unrecorded::Today => Ok(UpdateAuthority::Today),
+		Unrecorded::Fresh(fence) => {
+			validate_update_scope(fence, target, generation)?;
+			Ok(UpdateAuthority::Conditional(fence_wire::pack(fence)?))
+		}
+		Unrecorded::TableChanged => Err(StorageError::UpdateTableChanged),
+		Unrecorded::UnsupportedTable => Err(StorageError::Internal {
+			message: "table does not support conditional UPDATE".into(),
+		}),
+	}
+}
+
+/// Wendelon refuses a payload with this when its operation id is bound to another payload.
+fn refused_for_its_operation_id(error: &StorageError) -> bool {
+	matches!(
+		crate::wendelon_storage_error::client_error(error),
+		Some(wendelon_client::ClientError::WriteFailed {
+			status: nilket_primitives::schema::WriteStatus::WRITE_KEY_CONFLICT,
+		})
+	)
+}
+
+// Toron ADR 0634: a later send of derived rows may carry another payload than the first, so a
+// payload refused for its operation id is answered from the record. Fixed rows are refused as
+// they were, and so is a write that has no operation id.
+fn record_of_derived_rows(request: &WriteRequest) -> Option<OperationTarget> {
+	match (request.payload_origin, request.operation_id) {
+		(PayloadOrigin::Derived, Some(operation_id)) => Some(OperationTarget {
+			tenant_id: request.tenant_id,
+			table_id: request.table_id,
+			table_object_id: request.table_object_id,
+			operation_id,
+			deadline: request.deadline,
+		}),
+		(PayloadOrigin::Derived, None) | (PayloadOrigin::Fixed, _) => None,
+	}
+}
+
+// Toron ADR 0634: only a record changes the answer to a refused payload. No record, or a
+// look-up that fails, leaves the refusal as it was.
+fn after_refused_payload(lookup: Result<(), StorageError>, refused: StorageError) -> StorageError {
+	match lookup {
+		Err(recorded @ StorageError::OperationRecorded(_)) => recorded,
+		_ => refused,
 	}
 }
 
@@ -582,25 +648,97 @@ fn validate_update_scope(
 }
 
 impl WendelonStorageWrite {
-	async fn lookup_update(
+	/// One read barrier at the decision leader. It answers the operation's record first, and
+	/// the table's state only for an operation that has none.
+	async fn update_fence(
 		&self,
-		target: UpdateTarget,
+		target: OperationTarget,
 		generation: u64,
-	) -> Result<UpdateAuthority, StorageError> {
+	) -> Result<wendelon_client::UpdateFenceOutcome, StorageError> {
 		let pending = self.client.update_fence(
 			nilket_primitives::schema::TenantId::new(target.tenant_id.0),
 			target.table_object_id,
 			generation,
 			target.operation_id,
 		);
-		let result = match target.deadline {
+		match target.deadline {
 			Some(end) => tokio::time::timeout_at(end.into(), pending)
 				.await
 				.map_err(|_| StorageError::MutationTimeout)?,
 			None => pending.await,
 		}
-		.map_err(|_| StorageError::MutationUnknown)?;
-		update_authority(result, target, generation)
+		.map_err(|_| StorageError::MutationUnknown)
+	}
+
+	async fn lookup_update(
+		&self,
+		target: UpdateTarget,
+		generation: u64,
+	) -> Result<UpdateAuthority, StorageError> {
+		let outcome = self.update_fence(operation_of(target), generation).await?;
+		update_authority(outcome, target, generation)
+	}
+
+	/// `Ok` when the operation has no record (Toron ADR 0634). The table is not compared with
+	/// a descriptor first, and its state in the answer is not judged: a record is answered
+	/// whatever has become of the table since. That is also why a `Fresh` fence is dropped
+	/// here unread: it is the table's state for an operation without a record, and nothing
+	/// is written under it.
+	async fn lookup_record(&self, target: OperationTarget) -> Result<(), StorageError> {
+		let generation = self
+			.descriptor_registry
+			.descriptor(target.tenant_id, target.table_id)?
+			.schema_generation;
+		let outcome = self.update_fence(target, generation).await?;
+		unrecorded(outcome).map(drop)
+	}
+
+	/// One send of a write's payload under its operation id.
+	async fn send(&self, request: WriteRequest) -> Result<WriteOutcome, StorageError> {
+		let descriptor = self
+			.descriptor_registry
+			.descriptor(request.tenant_id, request.table_id)?;
+		if request.table_object_id != descriptor.table_object_id {
+			return Err(StorageError::DescriptorEvolved {
+				table_id: request.table_id,
+			});
+		}
+		if request.physical_descriptor_fingerprint != descriptor.physical_descriptor_fingerprint {
+			return Err(StorageError::DescriptorEvolved {
+				table_id: request.table_id,
+			});
+		}
+
+		let descriptor_schema =
+			descriptor
+				.arrow_schema()
+				.map_err(|error| StorageError::Internal {
+					message: format!("descriptor arrow_schema: {error}"),
+				})?;
+		if request.payload.schema().as_ref() != &descriptor_schema {
+			return Err(StorageError::Internal {
+				message: "INSERT payload schema does not match descriptor".to_string(),
+			});
+		}
+
+		let tenant_id = nilket_primitives::schema::TenantId::new(request.tenant_id.0);
+		let receipt = self
+			.client
+			.table_write(
+				tenant_id,
+				&descriptor,
+				request.payload,
+				wendelon_client::WriteOptions {
+					await_finalization: true,
+					deadline: request.deadline,
+					operation_id: request.operation_id,
+					..Default::default()
+				},
+			)
+			.await
+			.map_err(|error| map_wendelon_client_error_to_storage(request.table_id, error))?;
+
+		Ok(WriteOutcome::new(receipt.rows))
 	}
 }
 
@@ -704,50 +842,17 @@ impl StorageWrite for WendelonStorageWrite {
 	}
 
 	async fn write(&self, request: WriteRequest) -> Result<WriteOutcome, StorageError> {
-		let descriptor = self
-			.descriptor_registry
-			.descriptor(request.tenant_id, request.table_id)?;
-		if request.table_object_id != descriptor.table_object_id {
-			return Err(StorageError::DescriptorEvolved {
-				table_id: request.table_id,
-			});
+		let derived = record_of_derived_rows(&request);
+		match (self.send(request).await, derived) {
+			(Err(refused), Some(target)) if refused_for_its_operation_id(&refused) => Err(
+				after_refused_payload(self.lookup_record(target).await, refused),
+			),
+			(answer, _) => answer,
 		}
-		if request.physical_descriptor_fingerprint != descriptor.physical_descriptor_fingerprint {
-			return Err(StorageError::DescriptorEvolved {
-				table_id: request.table_id,
-			});
-		}
+	}
 
-		let descriptor_schema =
-			descriptor
-				.arrow_schema()
-				.map_err(|error| StorageError::Internal {
-					message: format!("descriptor arrow_schema: {error}"),
-				})?;
-		if request.payload.schema().as_ref() != &descriptor_schema {
-			return Err(StorageError::Internal {
-				message: "INSERT payload schema does not match descriptor".to_string(),
-			});
-		}
-
-		let tenant_id = nilket_primitives::schema::TenantId::new(request.tenant_id.0);
-		let receipt = self
-			.client
-			.table_write(
-				tenant_id,
-				&descriptor,
-				request.payload,
-				wendelon_client::WriteOptions {
-					await_finalization: true,
-					deadline: request.deadline,
-					operation_id: request.operation_id,
-					..Default::default()
-				},
-			)
-			.await
-			.map_err(|error| map_wendelon_client_error_to_storage(request.table_id, error))?;
-
-		Ok(WriteOutcome::new(receipt.rows))
+	async fn operation_unrecorded(&self, target: OperationTarget) -> Result<(), StorageError> {
+		self.lookup_record(target).await
 	}
 
 	async fn resolve_mutation(
@@ -1051,6 +1156,175 @@ mod tests {
 			after_uncertain_lookup(Err(OperationRecorded("applied".into()))),
 			OperationRecorded(_)
 		));
+	}
+
+	/// Toron ADR 0634. A record is answered with UPDATE's four texts, and the state of the
+	/// table alone is never taken for a record.
+	#[test]
+	fn a_look_up_answers_a_record_and_takes_nothing_else_for_one() {
+		use super::{Unrecorded, unrecorded};
+		use wendelon_client::{
+			RefusalCause, TableResolution as Record, UpdateFenceOutcome as Outcome,
+		};
+		let recorded = |outcome| match unrecorded(outcome) {
+			Err(StorageError::OperationRecorded(answer)) => answer,
+			other => panic!("not a recorded answer: {other:?}"),
+		};
+		let commit_hlc = nilket_primitives::schema::HybridTimestamp {
+			physical_ms: 1,
+			logical: 0,
+			node_id: 1,
+		};
+		let accepted = Record::Accepted {
+			dec: 1,
+			commit_hlc,
+			delete_counts: None,
+		};
+		let noop = Record::Noop {
+			dec: 1,
+			counts: [0; 3],
+		};
+		let refused = Record::Refused {
+			delete: false,
+			cause: RefusalCause::Aborted,
+		};
+		assert_eq!(recorded(Outcome::Recorded(accepted)), "applied");
+		assert_eq!(recorded(Outcome::Recorded(noop)), "applied");
+		assert_eq!(
+			recorded(Outcome::Recorded(Record::Reserved { delete: false })),
+			"still open"
+		);
+		assert_eq!(recorded(Outcome::Recorded(refused)), "refused (Aborted)");
+		for retired in [Outcome::Retired, Outcome::Recorded(Record::Expired)] {
+			assert_eq!(recorded(retired), "retired, outcome no longer known");
+		}
+		for unknown in [
+			Outcome::InvalidIdentity,
+			Outcome::Recorded(Record::InvalidIdentity),
+			Outcome::Recorded(Record::Unknown),
+		] {
+			assert!(
+				matches!(unrecorded(unknown), Err(StorageError::MutationUnknown)),
+				"{unknown:?} is neither a record nor the absence of one"
+			);
+		}
+
+		let table = TableObjectId::new([5; 16]);
+		let scope = (
+			nilket_primitives::schema::TenantId::new(3),
+			table,
+			4u64,
+			[7u8; 16],
+			0u64,
+		);
+		let bytes = postcard::to_stdvec(&(scope, [9u8; 16], 67u64)).unwrap();
+		let fence =
+			fence_wire::unpack(&crate::storage::ScanFence::new(table, &bytes).unwrap()).unwrap();
+		assert!(matches!(unrecorded(Outcome::Today), Ok(Unrecorded::Today)));
+		assert!(matches!(
+			unrecorded(Outcome::Fresh(fence)),
+			Ok(Unrecorded::Fresh(same)) if same == fence
+		));
+		assert!(matches!(
+			unrecorded(Outcome::TableChanged),
+			Ok(Unrecorded::TableChanged)
+		));
+		assert!(matches!(
+			unrecorded(Outcome::UnsupportedTable),
+			Ok(Unrecorded::UnsupportedTable)
+		));
+	}
+
+	/// Toron ADR 0634. Only a write of derived rows that has an operation id looks its record
+	/// up after a refusal, and it asks for its own operation at its own table.
+	#[test]
+	fn only_a_write_of_derived_rows_with_an_operation_id_looks_its_record_up() {
+		use super::record_of_derived_rows;
+		use crate::storage::{PayloadOrigin, WriteRequest};
+		let operation_id = nilket_primitives::schema::ClientWriteId {
+			client_uuid: [0x11; 16],
+			sequence_no: 7,
+			idempotency_ttl_ms: 1_000,
+			_pad: 0,
+		};
+		let deadline = std::time::Instant::now();
+		let request = |payload_origin, operation_id| WriteRequest {
+			session_id: SessionId(1),
+			query_id: QueryId::from_u128(2),
+			tenant_id: TenantId(3),
+			table_id: TableId(7),
+			table_object_id: TableObjectId::new([5; 16]),
+			physical_descriptor_fingerprint: fingerprint([9; 32]),
+			payload: arrow::record_batch::RecordBatch::new_empty(std::sync::Arc::new(
+				arrow::datatypes::Schema::empty(),
+			)),
+			payload_origin,
+			profile_hint: None,
+			trace_context: None,
+			operation_id,
+			deadline: Some(deadline),
+		};
+		for (origin, id) in [
+			(PayloadOrigin::Fixed, Some(operation_id)),
+			(PayloadOrigin::Fixed, None),
+			(PayloadOrigin::Derived, None),
+		] {
+			assert!(
+				record_of_derived_rows(&request(origin, id)).is_none(),
+				"{origin:?} with {id:?} is refused as it was"
+			);
+		}
+		let target = record_of_derived_rows(&request(PayloadOrigin::Derived, Some(operation_id)))
+			.expect("derived rows with an operation id");
+		assert_eq!(target.tenant_id, TenantId(3));
+		assert_eq!(target.table_id, TableId(7));
+		assert_eq!(target.table_object_id, TableObjectId::new([5; 16]));
+		assert_eq!(target.operation_id, operation_id);
+		assert_eq!(target.deadline, Some(deadline));
+	}
+
+	/// Toron ADR 0634, decision 3. After a refused payload only a record changes the answer:
+	/// no record, or a look-up that fails, leaves the refusal.
+	#[test]
+	fn only_a_record_changes_the_answer_to_a_refused_payload() {
+		use super::{after_refused_payload, refused_for_its_operation_id};
+		use crate::error::StorageError::*;
+		use nilket_primitives::schema::WriteStatus;
+		let failed = |status| {
+			map_wendelon_client_error_to_storage(
+				TableId(7),
+				wendelon_client::ClientError::WriteFailed { status },
+			)
+		};
+		let refused = || failed(WriteStatus::WRITE_KEY_CONFLICT);
+		assert!(refused_for_its_operation_id(&refused()));
+		for other in [
+			failed(WriteStatus::WRITE_IDENTITY_INVALID),
+			MutationUnknown,
+			WriteConflict(crate::storage::WriteConflictCause::RowChanged),
+			OperationRecorded("applied".into()),
+		] {
+			assert!(!refused_for_its_operation_id(&other), "{other:?}");
+		}
+
+		for lookup in [
+			Ok(()),
+			Err(MutationUnknown),
+			Err(MutationTimeout),
+			Err(UpdateTableChanged),
+		] {
+			let said = format!("{lookup:?}");
+			assert!(
+				refused_for_its_operation_id(&after_refused_payload(lookup, refused())),
+				"a look-up that said {said} keeps the refusal"
+			);
+		}
+		for state in ["applied", "still open", "retired, outcome no longer known"] {
+			assert!(matches!(
+				after_refused_payload(Err(OperationRecorded(state.into())), refused()),
+				OperationRecorded(answer) if answer == state
+			));
+		}
 	}
 
 	#[test]

@@ -545,9 +545,10 @@ pub(crate) fn adr542_mutation_producer_census_keeps_ctas_visibly_excluded() {
 	);
 	assert_eq!(
 		rail.matches("deadline: context.deadline").count(),
-		7,
-		"INSERT, INSERT SELECT, UPDATE fence and write, CTAS row dispatch, DELETE and the ParentDecisions CTAS \
-		 (wendelon ADR 0120) carry the original deadline"
+		8,
+		"INSERT, INSERT SELECT's write and its look-up before a zero-row answer (ADR 0634), UPDATE fence and \
+		 write, CTAS row dispatch, DELETE and the ParentDecisions CTAS (wendelon ADR 0120) carry the original \
+		 deadline"
 	);
 	let ctas_start = rail
 		.find("ExecutionPlan::CreateTableAsSelect")

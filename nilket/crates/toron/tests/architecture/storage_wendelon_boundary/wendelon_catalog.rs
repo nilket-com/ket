@@ -108,15 +108,31 @@ pub(crate) fn adr030_catalog_has_no_insert_method() {
 	assert!(!trait_body.contains("write_"));
 }
 
-#[test]
-pub(crate) fn adr030_coordinator_insert_uses_wendelon_client_wrapper() {
-	let storage = toron_storage_source();
+/// The body of the adapter's one send of a write's payload. The trait's `write` reaches
+/// Wendelon through it and nowhere else: the body is its own method so that a refused
+/// write of derived rows can look its operation's record up after it.
+fn wendelon_write_send(storage: &str) -> String {
 	let write_impl =
-		brace_blocks_after_marker(&storage, "impl StorageWrite for WendelonStorageWrite")
+		brace_blocks_after_marker(storage, "impl StorageWrite for WendelonStorageWrite")
 			.into_iter()
 			.next()
 			.expect("WendelonStorageWrite impl")
 			.1;
+	assert_eq!(
+		write_impl.matches("self.send(request).await").count(),
+		1,
+		"the trait's write sends its payload once, through `send`"
+	);
+	assert!(!write_impl.contains("\t.table_write("));
+	let sends = brace_blocks_after_marker(storage, "async fn send(&self, request: WriteRequest)");
+	assert_eq!(sends.len(), 1, "one `send`");
+	sends.into_iter().next().expect("the adapter's send").1
+}
+
+#[test]
+pub(crate) fn adr030_coordinator_insert_uses_wendelon_client_wrapper() {
+	let storage = toron_storage_source();
+	let write_impl = wendelon_write_send(&storage);
 
 	assert!(write_impl.contains("self\n\t\t\t.client\n\t\t\t.table_write("));
 	assert!(write_impl.contains("wendelon_client::WriteOptions"));
@@ -135,12 +151,7 @@ pub(crate) fn adr030_coordinator_insert_uses_wendelon_client_wrapper() {
 #[test]
 pub(crate) fn adr030_wendelon_storage_write_mirrors_scan_error_mapping() {
 	let storage = toron_storage_source();
-	let write_impl =
-		brace_blocks_after_marker(&storage, "impl StorageWrite for WendelonStorageWrite")
-			.into_iter()
-			.next()
-			.expect("WendelonStorageWrite impl")
-			.1;
+	let write_impl = wendelon_write_send(&storage);
 
 	assert!(write_impl.contains("descriptor(request.tenant_id, request.table_id)?"));
 	assert!(write_impl.contains("StorageError::DescriptorEvolved"));

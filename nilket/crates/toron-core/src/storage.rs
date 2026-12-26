@@ -154,6 +154,17 @@ pub struct UpdateTarget {
 	pub deadline: Option<std::time::Instant>,
 }
 
+/// One operation at its table, for the look-up of its record. It names no statement and
+/// binds no descriptor: a record is answered whatever has become of the table since.
+#[derive(Debug, Clone, Copy)]
+pub struct OperationTarget {
+	pub tenant_id: TenantId,
+	pub table_id: TableId,
+	pub table_object_id: TableObjectId,
+	pub operation_id: nilket_primitives::schema::ClientWriteId,
+	pub deadline: Option<std::time::Instant>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateAuthority {
 	Today,
@@ -177,6 +188,18 @@ impl std::fmt::Display for WriteConflictCause {
 	}
 }
 
+/// What the sends of one operation carry. A request names one of the two: there is no
+/// default, so a new writer has to choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadOrigin {
+	/// The caller holds the rows. Every send of the operation carries the same payload, and
+	/// another payload under its operation id is refused.
+	Fixed,
+	/// The caller computed the rows, and a later send of the operation may compute other
+	/// rows. A payload refused for its operation id is answered from the operation's record.
+	Derived,
+}
+
 #[derive(Debug)]
 pub struct WriteRequest {
 	pub session_id: SessionId,
@@ -186,6 +209,7 @@ pub struct WriteRequest {
 	pub table_object_id: TableObjectId,
 	pub physical_descriptor_fingerprint: PhysicalDescriptorFingerprint,
 	pub payload: RecordBatch,
+	pub payload_origin: PayloadOrigin,
 	pub profile_hint: Option<QueryProfileHint>,
 	pub trace_context: Option<TraceContext>,
 	/// ADR 542: caller-minted identity for this logical mutation. Every retry carries
@@ -423,7 +447,19 @@ pub trait StorageWrite: Send + Sync {
 		})
 	}
 
+	/// The one write. A backend that keeps a record of each operation answers a `Derived`
+	/// payload it refused for its operation id from that record (Toron ADR 0634).
 	async fn write(&self, request: WriteRequest) -> Result<WriteOutcome, StorageError>;
+
+	/// The look-up of one operation's record (Toron ADR 0634). `Ok` says that the operation
+	/// has no record. A recorded operation is `OperationRecorded`. A look-up that cannot
+	/// answer is an error and never `Ok`. A backend must say itself that it keeps no records:
+	/// the default cannot look anything up.
+	async fn operation_unrecorded(&self, _target: OperationTarget) -> Result<(), StorageError> {
+		Err(StorageError::Internal {
+			message: "operation record look-up unavailable".into(),
+		})
+	}
 
 	/// Pin row-mutation evidence for a cross-ring CTAS saga. Non-Wendelon test
 	/// storage has no bounded outcome ledger, so the default is intentionally a
@@ -533,6 +569,10 @@ impl StorageWrite for InMemoryTableStorage {
 		_target: UpdateTarget,
 	) -> Result<UpdateAuthority, crate::error::StorageError> {
 		Ok(UpdateAuthority::Today)
+	}
+	/// This storage keeps no record of an operation.
+	async fn operation_unrecorded(&self, _target: OperationTarget) -> Result<(), StorageError> {
+		Ok(())
 	}
 	async fn write(&self, request: WriteRequest) -> Result<WriteOutcome, StorageError> {
 		let mut tables = self
@@ -1270,6 +1310,7 @@ mod tests {
 				table_object_id: TableObjectId::new([5; 16]),
 				physical_descriptor_fingerprint: fingerprint([7; 32]),
 				payload: identity_test_batch(),
+				payload_origin: crate::storage::PayloadOrigin::Fixed,
 				profile_hint: None,
 				trace_context: None,
 				operation_id: None,

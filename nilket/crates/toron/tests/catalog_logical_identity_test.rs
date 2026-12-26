@@ -843,6 +843,7 @@ async fn seed_sales_storage(catalog: &MockCatalog, storage: &InMemoryTableStorag
 			table_object_id: binding.table,
 			physical_descriptor_fingerprint: binding.fingerprint,
 			payload: sales_batch(),
+			payload_origin: toron::storage::PayloadOrigin::Fixed,
 			profile_hint: None,
 			trace_context: None,
 			operation_id: None,

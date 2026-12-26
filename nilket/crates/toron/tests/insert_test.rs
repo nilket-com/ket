@@ -1043,6 +1043,49 @@ async fn query_coordinator_default_writer_rejects_insert() {
 	);
 }
 
+/// Toron ADR 0634: with no storage to ask for the operation's record, an INSERT ... SELECT
+/// whose source gives no row is refused as every other INSERT is. It is not answered "0 rows".
+#[tokio::test]
+async fn query_coordinator_default_writer_rejects_an_insert_select_with_an_empty_source() {
+	let catalog = Arc::new(MockCatalog::new());
+	let storage = Arc::new(InMemoryTableStorage::new());
+	let with_writer = QueryCoordinator::with_writer(
+		catalog.clone(),
+		Executor::new(storage.clone()),
+		PlannerConfig::default(),
+		storage.clone(),
+	);
+	let planner = SqlPlanner::new();
+	for sql in [
+		"CREATE TABLE src (id INT NOT NULL)",
+		"CREATE TABLE dst (id INT NOT NULL)",
+		"INSERT INTO src VALUES (1)",
+	] {
+		with_writer
+			.execute_query(&planner.plan(sql).expect("plan SQL"), None)
+			.await
+			.expect(sql);
+	}
+
+	let without_writer =
+		QueryCoordinator::new(catalog, Executor::new(storage), PlannerConfig::default());
+	let err = without_writer
+		.execute_query(
+			&planner
+				.plan("INSERT INTO dst SELECT id FROM src WHERE id > 10")
+				.expect("plan insert select"),
+			None,
+		)
+		.await
+		.expect_err("no writer: an empty source is not answered 0 rows");
+
+	assert!(
+		err.to_string()
+			.contains("INSERT execution requires a configured StorageWrite"),
+		"unexpected error: {err}"
+	);
+}
+
 #[tokio::test]
 async fn distributed_query_coordinator_default_writer_rejects_insert_values() {
 	let catalog = Arc::new(people_catalog().await);
@@ -1317,6 +1360,7 @@ fn write_request(binding: &TableBinding, payload: RecordBatch) -> WriteRequest {
 		table_object_id: binding.table,
 		physical_descriptor_fingerprint: binding.fingerprint,
 		payload,
+		payload_origin: toron::storage::PayloadOrigin::Fixed,
 		profile_hint: None,
 		trace_context: None,
 		operation_id: None,
