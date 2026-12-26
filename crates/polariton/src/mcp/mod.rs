@@ -318,8 +318,10 @@ impl Bridge {
 			&& matches!(
 				method.as_str(),
 				"initialize"
-					| "ping" | "tools/list"
-					| "tools/call" | "resources/list"
+					| "ping"
+					| "tools/list"
+					| "tools/call"
+					| "resources/list"
 					| "resources/templates/list"
 					| "resources/read"
 					| "resources/subscribe"
@@ -459,7 +461,8 @@ fn tool_result(value: Value) -> Value {
 		|| matches!(
 			value["event"].as_str(),
 			Some("refused" | "failed" | "superseded" | "unknown")
-		) || value.get("refusal").is_some_and(|v| !v.is_null())
+		)
+		|| value.get("refusal").is_some_and(|v| !v.is_null())
 		|| value["commands"]
 			.as_array()
 			.is_some_and(|commands| commands.iter().any(|c| c["outcome"] != "applied"));

@@ -316,7 +316,8 @@ mod tests {
 			let mode = std::fs::metadata(out.join("operator.key"))
 				.unwrap()
 				.permissions()
-				.mode() & 0o777;
+				.mode()
+				& 0o777;
 			assert_eq!(mode, 0o600);
 		}
 		assert!(
@@ -363,7 +364,8 @@ mod tests {
 			let mode = std::fs::metadata(dir.join(name))
 				.unwrap()
 				.permissions()
-				.mode() & 0o777;
+				.mode()
+				& 0o777;
 			assert_eq!(mode, 0o600, "{name}");
 		}
 		// Never overwrite what was issued before.

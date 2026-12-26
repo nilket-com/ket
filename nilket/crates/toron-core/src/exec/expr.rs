@@ -330,7 +330,8 @@ impl Executor {
 					}
 					let arr = self.evaluate_expr(timestamp, batch)?;
 					if *id == ScalarFunctionId::Extract
-						&& zone.is_none() && arr.data_type() != &DataType::Date32
+						&& zone.is_none()
+						&& arr.data_type() != &DataType::Date32
 					{
 						return Err(ExecutionError::InvalidExpression {
 							message: "unbound EXTRACT on Timestamp requires explicit AT TIME ZONE"
@@ -1176,7 +1177,8 @@ fn evaluate_ordered_extreme(
 	) as ArrayRef);
 	fold_primitive!(LargeStringArray, |values: Vec<Option<&str>>| Arc::new(
 		values.into_iter().collect::<LargeStringArray>()
-	) as ArrayRef);
+	)
+		as ArrayRef);
 
 	if let Some(first) = args[0].as_any().downcast_ref::<Decimal128Array>() {
 		let (precision, scale) = match first.data_type() {

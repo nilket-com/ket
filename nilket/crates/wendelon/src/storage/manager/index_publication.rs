@@ -328,7 +328,8 @@ impl SlabManager {
 						key_identity: Some(evidence.row.key_identity),
 					},
 				)
-				.is_err() || crate::hash::content::digest(&frame) != evidence.frame_digest
+				.is_err()
+				|| crate::hash::content::digest(&frame) != evidence.frame_digest
 			{
 				continue;
 			}

@@ -1223,7 +1223,8 @@ mod tests {
 				.buffers
 				.iter()
 				.filter(|(id, buffer)| durable_document_candidate(&editor, *id, buffer).is_some())
-				.count() >= 2
+				.count()
+				>= 2
 		);
 		checkpoint_documents(&registry, &mut editor, 1024).unwrap();
 		let saved = editor.saved_documents.as_ref().unwrap();

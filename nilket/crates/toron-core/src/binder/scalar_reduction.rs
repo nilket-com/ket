@@ -161,7 +161,8 @@ impl<'a> Binder<'a> {
 							}
 							JoinKind::LeftSemi
 								if self.config.semi_filtered_reachable_keys
-									&& owns_left && !owns_right =>
+									&& owns_left
+									&& !owns_right =>
 							{
 								for (left_key, right_key) in on {
 									if let (Some(left_key), Some(right_key)) =
@@ -176,7 +177,8 @@ impl<'a> Binder<'a> {
 							}
 							JoinKind::RightSemi
 								if self.config.semi_filtered_reachable_keys
-									&& owns_right && !owns_left =>
+									&& owns_right
+									&& !owns_left =>
 							{
 								for (left_key, right_key) in on {
 									if let (Some(left_key), Some(right_key)) =

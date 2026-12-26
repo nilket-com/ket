@@ -1502,7 +1502,8 @@ impl<'a> Binder<'a> {
 	pub(super) fn logical_scope_for_outer_demotion<'b>(
 		&'b self,
 		plan: &'b LogicalPlan,
-	) -> Pin<Box<dyn Future<Output = Result<Option<RelationScope>, BindingError>> + Send + 'b>> {
+	) -> Pin<Box<dyn Future<Output = Result<Option<RelationScope>, BindingError>> + Send + 'b>>
+	{
 		Box::pin(async move {
 			match plan {
 				LogicalPlan::Scan { table, projection } => {

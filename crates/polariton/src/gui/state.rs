@@ -3860,39 +3860,15 @@ fn rune_view_outcome_with_palettes(
 									&selection,
 									&prior_identity,
 								)
-								.and_then(|(resolved, next_identity)| {
-									if tick_step_spans.x.is_none()
-										&& tick_step_spans.y.is_none() && tick_every_spans
-										.x
-										.is_none() && tick_every_spans.y.is_none()
-										&& !has_authored_minor_ticks
-									{
-										return Ok(RuneRelationSinkOutput::StyledPlot(
-											resolved,
-											settings,
-											authored_settings,
-											RuneCategoricalContinuation {
-												palette_len,
-												identity: next_identity,
-											},
-										));
-									}
-									styled_plot_layout(
-										&resolved.resolved_spec,
-										&resolved.data,
-										&resolved_tick_settings,
-									)
-									.and_then(|layout| {
-										validate_rune_tick_capacity(
-											&layout,
-											&resolved_tick_settings,
-											&tick_step_spans,
-											&tick_every_spans,
-											&minor_tick_spans,
-										)
-										.map_err(|(_, error)| error)
-										.map(|_| {
-											RuneRelationSinkOutput::StyledPlot(
+								.and_then(
+									|(resolved, next_identity)| {
+										if tick_step_spans.x.is_none()
+											&& tick_step_spans.y.is_none()
+											&& tick_every_spans.x.is_none()
+											&& tick_every_spans.y.is_none()
+											&& !has_authored_minor_ticks
+										{
+											return Ok(RuneRelationSinkOutput::StyledPlot(
 												resolved,
 												settings,
 												authored_settings,
@@ -3900,10 +3876,38 @@ fn rune_view_outcome_with_palettes(
 													palette_len,
 													identity: next_identity,
 												},
-											)
-										})
-									})
-								})
+											));
+										}
+										styled_plot_layout(
+											&resolved.resolved_spec,
+											&resolved.data,
+											&resolved_tick_settings,
+										)
+										.and_then(
+											|layout| {
+												validate_rune_tick_capacity(
+													&layout,
+													&resolved_tick_settings,
+													&tick_step_spans,
+													&tick_every_spans,
+													&minor_tick_spans,
+												)
+												.map_err(|(_, error)| error)
+												.map(|_| {
+													RuneRelationSinkOutput::StyledPlot(
+														resolved,
+														settings,
+														authored_settings,
+														RuneCategoricalContinuation {
+															palette_len,
+															identity: next_identity,
+														},
+													)
+												})
+											},
+										)
+									},
+								)
 							}
 						},
 						RunePlotBody::Layered(specification) => {
@@ -5977,8 +5981,8 @@ fn update_inner(app_state: &mut AppState, message: Message) -> Task<Message> {
 					context.attachment.source.buffer_id == source_buffer
 						&& context.attachment.source.document_generation == document_generation
 						&& context.attachment.identity == identity
-				}) && app_state.rune_buffer_revisions.get(&source_buffer)
-				== Some(&relation_revision);
+				})
+				&& app_state.rune_buffer_revisions.get(&source_buffer) == Some(&relation_revision);
 			if !still_attached {
 				app_state.code_editor.discard_plot_source_preview(panel_id);
 				app_state.code_editor.set_plot_writeback_status(
@@ -15688,7 +15692,8 @@ mod product_0159_probe_tests {
 		for n in 1..=10_u64 {
 			assert!(
 				a.observe(base + ms(16 * n), base + ms(16 * n + 1))
-					.is_none() || n == 1
+					.is_none()
+					|| n == 1
 			);
 		}
 		let stalled = a.observe(base + ms(16 * 11), base + ms(16 * 11 + 2_000));

@@ -318,7 +318,8 @@ mod tests {
 		assert!(
 			select(&found, &Selector::Source(PathBuf::from("showcase.rn")))
 				.unwrap()
-				.window == a.advertisement.window
+				.window
+				== a.advertisement.window
 		);
 		assert_eq!(
 			select(&found, &Selector::Session("session".into()))

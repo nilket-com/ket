@@ -64,13 +64,14 @@ impl WendelonDataServer {
 						fence.operation_id.tenant_id,
 						fence.operation_id.table_object_id,
 					)
-					.is_none() && state
-					.table_drop_reclaim_debts
-					.get(
-						fence.operation_id.tenant_id,
-						fence.operation_id.table_object_id,
-					)
 					.is_none()
+					&& state
+						.table_drop_reclaim_debts
+						.get(
+							fence.operation_id.tenant_id,
+							fence.operation_id.table_object_id,
+						)
+						.is_none()
 			})
 			.copied()
 			.collect::<Vec<_>>();

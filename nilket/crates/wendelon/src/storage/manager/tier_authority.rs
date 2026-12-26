@@ -2855,18 +2855,19 @@ impl SlabManager {
 										.last_control_log_index
 										.zip(index)
 										.is_some_and(|(callback, applied)| callback <= applied)
-							}) || self
-							.unapplied_tier_pointers
-							.get(&pointer.slab_id)
-							.is_some_and(|entry| {
-								entry.value().fences(pointer)
-									&& entry
-										.value()
-										// ADR 0740: held evidence carries no index here, in any view.
-										.index_outside_replay()
-										.zip(index)
-										.is_some_and(|(callback, applied)| callback <= applied)
-							}))
+							})
+							|| self
+								.unapplied_tier_pointers
+								.get(&pointer.slab_id)
+								.is_some_and(|entry| {
+									entry.value().fences(pointer)
+										&& entry
+											.value()
+											// ADR 0740: held evidence carries no index here, in any view.
+											.index_outside_replay()
+											.zip(index)
+											.is_some_and(|(callback, applied)| callback <= applied)
+								}))
 				})
 				.cloned()
 				.collect()

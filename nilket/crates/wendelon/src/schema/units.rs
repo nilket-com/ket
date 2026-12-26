@@ -549,29 +549,34 @@ impl From<TenantKekId> for u64 {
 
 impl_unit!(
 	/// Raft term. Monotonically non-decreasing across leader elections.
-	Term, u64
+	Term,
+	u64
 );
 
 impl_unit!(
 	/// Wall-clock milliseconds since the Unix epoch. Component of `HybridTimestamp`.
 	/// Bounded-drift (ADR 012) is enforced against this value, not against raw `u64`.
-	PhysicalMs, u64
+	PhysicalMs,
+	u64
 );
 
 impl_unit!(
 	/// HLC logical counter. Resets to zero when `PhysicalMs` advances.
-	HlcLogical, u32
+	HlcLogical,
+	u32
 );
 
 impl_unit!(
 	/// Per-session monotonic write sequence number. Component of `ClientWriteId`.
 	/// Two writes from the same session with the same `SequenceNo` are duplicates.
-	SequenceNo, u64
+	SequenceNo,
+	u64
 );
 
 impl_unit!(
 	/// Vnode ordinal on the Unified Ring.
-	VnodeIndex, u32
+	VnodeIndex,
+	u32
 );
 
 impl_unit!(
@@ -579,12 +584,14 @@ impl_unit!(
 	/// locality by a fixed, membership-independent function, and stamped on the
 	/// record. The unit of both replica placement and record grouping: an
 	/// ownership boundary never falls inside one.
-	PartitionId, u64
+	PartitionId,
+	u64
 );
 
 impl_unit!(
 	/// Chunk ordinal within a slab. Encoded into the AEAD nonce per ADR 019.
-	ChunkIndex, u64
+	ChunkIndex,
+	u64
 );
 
 // ============================================================

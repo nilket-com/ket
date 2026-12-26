@@ -201,7 +201,8 @@ impl PersistentLocalIndex {
 					.get("page_number")
 					.map_err(redb_to_io)?
 					.map(|v| v.value())
-					.unwrap_or(0) + 1;
+					.unwrap_or(0)
+					+ 1;
 				let cursor = progress
 					.get("cursor_rows")
 					.map_err(redb_to_io)?
@@ -392,7 +393,8 @@ impl PersistentLocalIndex {
 					.get("page_number")
 					.map_err(redb_to_io)?
 					.map(|v| v.value())
-					.unwrap_or(0) + 1;
+					.unwrap_or(0)
+					+ 1;
 				let intents =
 					match tx.open_table(super::super::parent_intents::PARENT_INTENTS_TABLE) {
 						Ok(intents) => intents,
@@ -469,7 +471,8 @@ impl PersistentLocalIndex {
 					.get("page_number")
 					.map_err(redb_to_io)?
 					.map(|v| v.value())
-					.unwrap_or(0) + 1;
+					.unwrap_or(0)
+					+ 1;
 				if number != page.number {
 					return Err(Error::new(ErrorKind::WouldBlock, "retirement page moved"));
 				}
@@ -608,7 +611,8 @@ impl PersistentLocalIndex {
 					.get("page_number")
 					.map_err(redb_to_io)?
 					.map(|v| v.value())
-					.unwrap_or(0) + 1;
+					.unwrap_or(0)
+					+ 1;
 				let cursor = progress
 					.get("aged_cursor_rows")
 					.map_err(redb_to_io)?

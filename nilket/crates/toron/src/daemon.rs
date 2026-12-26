@@ -213,7 +213,8 @@ impl ToronDaemon {
 		let loopback_task_listener = config.worker.task_listener_bind.ip().is_loopback();
 		let (listener, quic_worker_endpoint) = if loopback_task_listener {
 			#[cfg(not(test))]
-			let (listener, endpoint) = bind_loopback_worker_pair(&config, WORKER_PAIR_ATTEMPTS).await?;
+			let (listener, endpoint) =
+				bind_loopback_worker_pair(&config, WORKER_PAIR_ATTEMPTS).await?;
 			#[cfg(test)]
 			let (listener, endpoint) =
 				bind_loopback_worker_pair(&config, WORKER_PAIR_ATTEMPTS, &mut |_| None).await?;
@@ -2602,16 +2603,19 @@ fn sql_plan_returns_rows(plan: &LogicalPlan) -> bool {
 			| LogicalPlan::Delete {
 				returning: Some(_),
 				..
-			} | LogicalPlan::Update {
-			returning: Some(_),
-			..
-		} | LogicalPlan::Insert {
-			returning: Some(_),
-			..
-		} | LogicalPlan::InsertSelect {
-			returning: Some(_),
-			..
-		}
+			}
+			| LogicalPlan::Update {
+				returning: Some(_),
+				..
+			}
+			| LogicalPlan::Insert {
+				returning: Some(_),
+				..
+			}
+			| LogicalPlan::InsertSelect {
+				returning: Some(_),
+				..
+			}
 	)
 }
 

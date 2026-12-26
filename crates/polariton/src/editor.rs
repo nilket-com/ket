@@ -1403,7 +1403,8 @@ impl CodeEditor {
 				.get(..cell.body_range.start.get() as usize)?
 				.bytes()
 				.filter(|b| *b == b'\n')
-				.count() + 1,
+				.count()
+				+ 1,
 		})
 	}
 	/// The executable fenced cell containing the focused source cursor, if that source has a
@@ -1447,7 +1448,8 @@ impl CodeEditor {
 			.get(..cell.body_range.start.get() as usize)?
 			.bytes()
 			.filter(|byte| *byte == b'\n')
-			.count() + 1;
+			.count()
+			+ 1;
 		Some(MarkdownCellExecution {
 			identity: cell.identity.clone(),
 			presentation: cell.presentation,
@@ -4528,7 +4530,8 @@ fn wrap_projected_lines(
 			starts.dedup();
 			let width = ((pane.rect.width.get() as f32 * metrics::CELL_WIDTH
 				- pane_gutter_width(pane)
-				- 8.0) / metrics::CELL_WIDTH)
+				- 8.0)
+				/ metrics::CELL_WIDTH)
 				.floor()
 				.max(1.0) as u64;
 			wrap_line_at_starts(line, &starts, width, window.is_some())
@@ -8971,7 +8974,8 @@ mod tests {
 				.panes
 				.iter()
 				.filter(|pane| pane.host_panel.is_some())
-				.count() < expected.len()
+				.count()
+				< expected.len()
 		}) && Instant::now() < deadline
 		{
 			editor.poll();
@@ -9527,7 +9531,8 @@ mod tests {
 				.panes
 				.iter()
 				.filter(|pane| pane.host_panel.is_some())
-				.count() < 2
+				.count()
+				< 2
 		}) && Instant::now() < deadline
 		{
 			editor.poll();
@@ -9583,7 +9588,8 @@ mod tests {
 				.panes
 				.iter()
 				.filter(|pane| pane.host_panel.is_some())
-				.count() < 3
+				.count()
+				< 3
 		}) && Instant::now() < deadline
 		{
 			editor.poll();
@@ -10276,7 +10282,8 @@ mod tests {
 		assert!((horizontal_affordance.height - 10.0).abs() < 0.001);
 		assert!(
 			(horizontal_affordance.y + horizontal_affordance.height - 10.0 * metrics::LINE_HEIGHT)
-				.abs() < 0.001,
+				.abs()
+				< 0.001,
 			"the horizontal affordance ends at the zero-height boundary"
 		);
 	}
@@ -10431,11 +10438,13 @@ mod tests {
 				SplitDirection::Vertical => iced::Point::new(
 					before_boundary as f32 * metrics::CELL_WIDTH - DIVIDER_GRAB_PROXIMITY_PX / 2.0,
 					(divider.visual_rect.screen_row.get() + divider.visual_rect.height.get() / 2)
-						as f32 * metrics::LINE_HEIGHT,
+						as f32
+						* metrics::LINE_HEIGHT,
 				),
 				SplitDirection::Horizontal => iced::Point::new(
 					(divider.visual_rect.screen_col.get() + divider.visual_rect.width.get() / 2)
-						as f32 * metrics::CELL_WIDTH,
+						as f32
+						* metrics::CELL_WIDTH,
 					before_boundary as f32 * metrics::LINE_HEIGHT - DIVIDER_GRAB_PROXIMITY_PX / 2.0,
 				),
 			};
@@ -11918,7 +11927,8 @@ mod tests {
 						browser.rect.screen_col.get() as f32 * metrics::CELL_WIDTH
 							+ metrics::CELL_WIDTH / 2.0,
 						browser.rect.screen_row.get() as f32 * metrics::LINE_HEIGHT
-							+ PANE_HEADER_HEIGHT + metrics::LINE_HEIGHT / 2.0,
+							+ PANE_HEADER_HEIGHT
+							+ metrics::LINE_HEIGHT / 2.0,
 					),
 				)
 			};
@@ -12027,7 +12037,8 @@ mod tests {
 						pane.rect.screen_col.get() as f32 * metrics::CELL_WIDTH
 							+ metrics::CELL_WIDTH / 2.0,
 						pane.rect.screen_row.get() as f32 * metrics::LINE_HEIGHT
-							+ PANE_HEADER_HEIGHT + (visible_row as f32 + 0.5) * metrics::LINE_HEIGHT,
+							+ PANE_HEADER_HEIGHT
+							+ (visible_row as f32 + 0.5) * metrics::LINE_HEIGHT,
 					),
 				)
 			};
@@ -12159,7 +12170,8 @@ mod tests {
 			.and_then(|viewport| viewport.focused_pane())
 			.is_none_or(|pane| {
 				pane.cursor_abs_pos.line.get() != 1 || pane.cursor_abs_pos.col.get() < 3
-			}) && Instant::now() < deadline
+			})
+			&& Instant::now() < deadline
 		{
 			editor.poll();
 			thread::sleep(Duration::from_millis(5));
@@ -12210,7 +12222,8 @@ mod tests {
 				pane.selection_ranges
 					.first()
 					.is_none_or(|(start, end)| end.get().saturating_sub(start.get()) < 1)
-			}) && Instant::now() < deadline
+			})
+			&& Instant::now() < deadline
 		{
 			editor.poll();
 			thread::sleep(Duration::from_millis(5));

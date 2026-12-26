@@ -1013,7 +1013,8 @@ impl RaftCommitter {
 			&& state_machine
 				.incarnation_registry(owner.node())
 				.await
-				.current != Some(owner.incarnation())
+				.current
+				!= Some(owner.incarnation())
 		{
 			return Err(slab_refused(
 				crate::consensus::SlabRefusal::NotCurrentOwner {

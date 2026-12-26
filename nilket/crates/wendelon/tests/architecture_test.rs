@@ -393,7 +393,8 @@ fn adr0095_async_drop_reclaim_has_one_admission_and_bounded_work_spine() {
 	assert!(
 		sweeper
 			.matches("acquire_slab_rewrite_exclusive_claim")
-			.count() >= 3
+			.count()
+			>= 3
 	);
 	assert!(data.contains("migration_records_without_logically_dropped_rows"));
 
@@ -3963,7 +3964,8 @@ fn adr080_local_lease_posture_is_guarded_at_each_ownership_boundary() {
 			.contains("DataRingLeaseTiming::try_from_duration(cfg.data_ring_lease_ttl)")
 			&& production_bootstrap
 				.matches("lease_timing.ttl_millis()")
-				.count() == 2
+				.count()
+				== 2
 			&& production_bootstrap.contains("lease_timing.renew_interval()"),
 		"ADR 080 requires both grant paths and the scheduler to consume one validated timing value; ttl uses={}, renew uses={}",
 		production_bootstrap
@@ -8386,7 +8388,8 @@ fn adr074_malformed_trace_carrier_is_fail_open_unsampled() {
 	assert!(
 		region
 			.matches("return TableQueryTraceCarrier::Unsampled")
-			.count() >= 4
+			.count()
+			>= 4
 	);
 }
 
@@ -11007,7 +11010,8 @@ fn pd25_constructor_spawns_stay_inside_typed_ownership_handoff() {
 						matches!(
 							name.as_str(),
 							"spawn_io_thread_named_for_class"
-								| "spawn_quic_server" | "spawn_tcp_tls_server"
+								| "spawn_quic_server"
+								| "spawn_tcp_tls_server"
 						),
 						"unowned constructor spawn: {name}"
 					);
@@ -12196,9 +12200,10 @@ fn snapshot_lease_scopes_exclude_remote_io_and_backoff() {
 	assert!(
 		worker
 			.find("self.retry_snapshot_comparison(&retry).await")
-			.unwrap() < worker
-			.find("sleep(next_transient_retry(&mut delay))")
 			.unwrap()
+			< worker
+				.find("sleep(next_transient_retry(&mut delay))")
+				.unwrap()
 	);
 	// Direct local callees are a reviewed census, not permission to fetch.
 	for name in [

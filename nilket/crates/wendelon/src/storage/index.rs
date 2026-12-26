@@ -2261,14 +2261,15 @@ impl PersistentLocalIndex {
 		#[cfg(test)]
 		let before_rows_hold = self.guarded_delta_before_rows_hold.lock().unwrap().take();
 		#[cfg(test)]
-		let progress_cut = (update.op_progress.is_some() || !update.promote_reservations.is_empty())
-			.then(|| self.take_op_txn_cut())
-			.flatten()
-			.or_else(|| {
-				(!update.put_lsm_runs.is_empty())
-					.then(|| self.run_publication_cut.lock().unwrap().take())
-					.flatten()
-			});
+		let progress_cut = (update.op_progress.is_some()
+			|| !update.promote_reservations.is_empty())
+		.then(|| self.take_op_txn_cut())
+		.flatten()
+		.or_else(|| {
+			(!update.put_lsm_runs.is_empty())
+				.then(|| self.run_publication_cut.lock().unwrap().take())
+				.flatten()
+		});
 		self.db
 			.run(move |db| {
 				let _publication = publication;
@@ -5335,7 +5336,8 @@ mod tests {
 			index
 				.begin_metadata_token(pointer.slab_id, MetadataKind::Supersession)
 				.await
-				.unwrap() > tombstone
+				.unwrap()
+				> tombstone
 		);
 	}
 

@@ -209,7 +209,8 @@ async fn a_paused_holders_real_step_keeps_the_in_time_evidence_when_a_later_pass
 		assert_eq!(
 			answer(&history(&time, t.holder), t, window.deadline)
 				.pass
-				.stop == "paused",
+				.stop
+				== "paused",
 			t.holder == holder
 		);
 	}

@@ -14283,7 +14283,8 @@ fn perf_baseline_is_recordable(summary_rows: &[serde_json::Value]) -> bool {
 					// cell whose dataset identity moved between runs.
 					.any(|flag| {
 						flag == "debug_build"
-							|| flag == "unstable" || flag == "dataset_verification_changed"
+							|| flag == "unstable"
+							|| flag == "dataset_verification_changed"
 					})
 		})
 }
@@ -17799,7 +17800,8 @@ mod tests {
 		assert!(
 			refusal["readings"]["at_entry"]["unix_ms_first"]
 				.as_f64()
-				.unwrap() > 0.0
+				.unwrap()
+				> 0.0
 		);
 		std::fs::remove_dir_all(&dir).unwrap();
 
@@ -18006,9 +18008,10 @@ mod tests {
 		assert!(
 			refusal["gate_settle"]["ended_monotonic_ns"]
 				.as_u64()
-				.unwrap() >= refusal["gate_settle"]["started_monotonic_ns"]
-				.as_u64()
 				.unwrap()
+				>= refusal["gate_settle"]["started_monotonic_ns"]
+					.as_u64()
+					.unwrap()
 		);
 		assert_eq!(refusal["gate_evidence"], "recorded");
 		assert_eq!(
@@ -18135,7 +18138,8 @@ mod tests {
 		assert!(
 			refusal["readings"]["at_entry"]["unix_ms_first"]
 				.as_f64()
-				.unwrap() > 0.0
+				.unwrap()
+				> 0.0
 		);
 		assert_eq!(refusal["launcher_verification"]["state"], "absent");
 		// The directory now exists: refused before anything is written, the file untouched.
@@ -18971,8 +18975,10 @@ mod tests {
 		assert!(
 			(summary["semi_coverage"]["estimated_coverage_ratio_median"]
 				.as_f64()
-				.unwrap() - 0.97)
-				.abs() < 1e-9
+				.unwrap()
+				- 0.97)
+				.abs()
+				< 1e-9
 		);
 	}
 
@@ -19681,7 +19687,8 @@ mod tests {
 		assert!(
 			summary["shared_source_removable_read_median_scaled_ms"]
 				.as_f64()
-				.unwrap() < 800.0
+				.unwrap()
+				< 800.0
 		);
 	}
 

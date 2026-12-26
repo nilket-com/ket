@@ -457,7 +457,8 @@ fn fingerprint_state(
 			slabs: found_slabs,
 			quarantine_fingerprint,
 			..
-		} = item && *found_operation == operation_code
+		} = item
+			&& *found_operation == operation_code
 			&& found_slabs == slabs
 		{
 			return if quarantine_fingerprint == expected {

@@ -2064,7 +2064,8 @@ pub(super) async fn persist_locked(
 			// DC-269 (test only): a pause after the last eligibility and authority
 			// checks, immediately before the intent is begun.
 			#[cfg(test)]
-			let probe = persist_pause::before_parent_intent(&slab, plan.descriptor.table_object_id).await;
+			let probe =
+				persist_pause::before_parent_intent(&slab, plan.descriptor.table_object_id).await;
 			let begun = index.begin_parent_intent(plan.intent.clone()).await;
 			#[cfg(test)]
 			if let Some(probe) = probe {

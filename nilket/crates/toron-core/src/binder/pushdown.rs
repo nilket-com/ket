@@ -2316,7 +2316,8 @@ pub(super) fn bound_subgraphs_structurally_equal_inner(
 							seen,
 						)
 					},
-				) && bound_subgraphs_structurally_equal_inner(source, *left_else, *right_else, seen)
+				)
+				&& bound_subgraphs_structurally_equal_inner(source, *left_else, *right_else, seen)
 		}
 		(
 			Some(BoundExprNode::ScalarFunction {

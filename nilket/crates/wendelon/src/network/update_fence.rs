@@ -107,7 +107,8 @@ impl Request {
 				&d.table_name,
 				table,
 				self.generation,
-			) || state.table_drop_blocks_admission(tenant, table)
+			)
+			|| state.table_drop_blocks_admission(tenant, table)
 			|| state.table_schema_unservable(tenant, table).is_some()
 		{
 			return Some(TableChanged);

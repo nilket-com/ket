@@ -178,14 +178,19 @@ fn is_forbidden_package(package: &str, boundary: ProductBoundary) -> bool {
 		ProductBoundary::Boson => {
 			analytics_or_connector
 				|| nilket_engine
-				|| editor || matches!(
-				package.as_str(),
-				"rune"
-					| "sqlparser" | "serde"
-					| "serde_json" | "postcard"
-					| "bincode" | "toml"
-					| "ron" | "ciborium"
-			)
+				|| editor
+				|| matches!(
+					package.as_str(),
+					"rune"
+						| "sqlparser"
+						| "serde"
+						| "serde_json"
+						| "postcard"
+						| "bincode"
+						| "toml"
+						| "ron"
+						| "ciborium"
+				)
 		}
 	}
 }

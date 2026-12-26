@@ -927,8 +927,8 @@ where
 			let visible_count = ((bounds.height() - header_h) / ROW_HEIGHT).ceil() as usize + 1;
 			let loaded = self.loaded_row_count();
 			let first_visible_y = bounds.y()
-				+ header_h + (first_visible as f64 * ROW_HEIGHT as f64 - v_scroll)
-				as f32;
+				+ header_h
+				+ (first_visible as f64 * ROW_HEIGHT as f64 - v_scroll) as f32;
 			let row_num_clip = Rectangle {
 				x: bounds.x(),
 				y: bounds.y() + header_h,

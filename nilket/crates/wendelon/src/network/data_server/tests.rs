@@ -9567,7 +9567,8 @@ async fn aggregate_retention_floor_reject_uses_retention_expired_code() {
 	assert!(
 		metrics()
 			.storage_table_retention_read_floor_rejects_total
-			.get() > floor_rejects_before,
+			.get()
+			> floor_rejects_before,
 		"aggregate retention admission should increment the read-floor reject metric"
 	);
 
@@ -10751,7 +10752,8 @@ async fn pending_finalization_replays_after_restart_when_control_branch_failed()
 		if recovered
 			.data_server
 			.pending_finalization_count_for_test()
-			.await == 0
+			.await
+			== 0
 			&& read_resp.status == ReadStatus::OK
 			&& batch.is_some()
 		{
@@ -10942,7 +10944,8 @@ async fn fresh_leader_recovers_peer_witness_before_duplicate_write_replays() {
 	// binary runs at the same time. No assertion depends on it.
 	let unconfirmed = crate::metrics::global()
 		.data_ring_orphan_witness_recovery_leadership_unconfirmed_total
-		.get() - unconfirmed_before;
+		.get()
+		- unconfirmed_before;
 	assert_eq!(
 		response.status,
 		WriteStatus::DUPLICATE,
@@ -15019,7 +15022,8 @@ async fn dispatcher_backpressures_cross_tenant_read_when_actor_limit_is_saturate
 	assert!(
 		metrics()
 			.data_ring_backpressure_rejections_actor_total
-			.get() >= before + 1
+			.get()
+			>= before + 1
 	);
 
 	shutdown_lease_node(node).await;
@@ -19829,7 +19833,8 @@ async fn dc259_case(
 		"leadership after the reopen",
 		reopened.raft.current_leader(),
 	)
-	.await? != Some(reopened.local_node.id)
+	.await?
+		!= Some(reopened.local_node.id)
 	{
 		dc259_within(
 			deadline,
@@ -24684,7 +24689,8 @@ async fn dc334_today_refresh_restarts_after_an_overdue_seed() {
 			assert!(
 				node.data_server
 					.refresh_leases_once(&node.ring, &*node.clock, 3000)
-					.await > 0
+					.await
+					> 0
 			);
 			if seed {
 				tokio::time::sleep(Duration::from_millis(1100)).await;

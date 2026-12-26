@@ -610,12 +610,14 @@ pub(crate) fn adr033_fragmenter_rejects_before_join_or_exchange() {
 	assert!(
 		fragment_plan
 			.find("ExecutionPlan::CreateTableAsSelect")
-			.unwrap() < fragment_plan.find("fragment_execution_plan").unwrap()
+			.unwrap()
+			< fragment_plan.find("fragment_execution_plan").unwrap()
 	);
 	assert!(
 		fragment_plan
 			.find("ExecutionPlan::CreateTableAsSelect")
-			.unwrap() < fragment_plan.find("fragment_execution_plan").unwrap()
+			.unwrap()
+			< fragment_plan.find("fragment_execution_plan").unwrap()
 	);
 }
 
@@ -1134,7 +1136,8 @@ pub(crate) fn adr038_coordinator_resolves_drop_identity_at_execution() {
 	assert!(
 		helper
 			.find("catalog.resolve_table_local(name).await")
-			.unwrap() < helper.find(".drop_table_storage").unwrap()
+			.unwrap()
+			< helper.find(".drop_table_storage").unwrap()
 	);
 }
 

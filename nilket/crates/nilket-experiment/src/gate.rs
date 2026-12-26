@@ -161,7 +161,8 @@ fn valid(params: &GateParams, x: &Value) -> Condition {
 	Condition {
 		name: "G1_valid",
 		pass: verdict_ok
-			&& rss_ok && non_rss.is_empty()
+			&& rss_ok
+			&& non_rss.is_empty()
 			&& empty_list(x, "invalid_reasons")
 			&& block_seal
 			&& record_seal,

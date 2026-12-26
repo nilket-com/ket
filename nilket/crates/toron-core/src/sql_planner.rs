@@ -9717,11 +9717,14 @@ pub(crate) fn expr_structural_eq(left: &Expr, right: &Expr) -> bool {
 						expr_structural_eq(left_condition, right_condition)
 							&& expr_structural_eq(left_result, right_result)
 					},
-				) && match (left_else, right_else) {
-				(Some(left_else), Some(right_else)) => expr_structural_eq(left_else, right_else),
-				(None, None) => true,
-				_ => false,
-			}
+				)
+				&& match (left_else, right_else) {
+					(Some(left_else), Some(right_else)) => {
+						expr_structural_eq(left_else, right_else)
+					}
+					(None, None) => true,
+					_ => false,
+				}
 		}
 		(
 			Expr::IsDistinctFrom {
@@ -10471,9 +10474,10 @@ fn expr_contains_aggregate_call(expr: &SqlExpr) -> bool {
 				|| conditions.iter().any(|case_when| {
 					expr_contains_aggregate_call(&case_when.condition)
 						|| expr_contains_aggregate_call(&case_when.result)
-				}) || else_result
-				.as_deref()
-				.is_some_and(expr_contains_aggregate_call)
+				})
+				|| else_result
+					.as_deref()
+					.is_some_and(expr_contains_aggregate_call)
 		}
 		SqlExpr::Cast { expr, .. } | SqlExpr::Extract { expr, .. } => {
 			expr_contains_aggregate_call(expr)
@@ -10531,7 +10535,8 @@ fn expr_contains_subquery(expr: &SqlExpr) -> bool {
 				|| conditions.iter().any(|case_when| {
 					expr_contains_subquery(&case_when.condition)
 						|| expr_contains_subquery(&case_when.result)
-				}) || else_result.as_deref().is_some_and(expr_contains_subquery)
+				})
+				|| else_result.as_deref().is_some_and(expr_contains_subquery)
 		}
 		SqlExpr::Cast { expr, .. } | SqlExpr::Extract { expr, .. } => expr_contains_subquery(expr),
 		SqlExpr::Substring {
@@ -10585,9 +10590,10 @@ fn expr_contains_window_function(expr: &SqlExpr) -> bool {
 				|| conditions.iter().any(|case_when| {
 					expr_contains_window_function(&case_when.condition)
 						|| expr_contains_window_function(&case_when.result)
-				}) || else_result
-				.as_deref()
-				.is_some_and(expr_contains_window_function)
+				})
+				|| else_result
+					.as_deref()
+					.is_some_and(expr_contains_window_function)
 		}
 		SqlExpr::Cast { expr, .. } | SqlExpr::Extract { expr, .. } => {
 			expr_contains_window_function(expr)
@@ -10691,9 +10697,10 @@ fn expr_contains_nonaggregate_column_reference(expr: &SqlExpr) -> bool {
 				|| conditions.iter().any(|case_when| {
 					expr_contains_nonaggregate_column_reference(&case_when.condition)
 						|| expr_contains_nonaggregate_column_reference(&case_when.result)
-				}) || else_result
-				.as_deref()
-				.is_some_and(expr_contains_nonaggregate_column_reference)
+				})
+				|| else_result
+					.as_deref()
+					.is_some_and(expr_contains_nonaggregate_column_reference)
 		}
 		SqlExpr::Cast { expr, .. } | SqlExpr::Extract { expr, .. } => {
 			expr_contains_nonaggregate_column_reference(expr)
@@ -12270,9 +12277,10 @@ fn sql_expr_references_outer_qualifier(
 			sql_expr_references_outer_qualifier(expr, outer_qualifiers, inner_qualifiers)
 				|| substring_from.as_deref().is_some_and(|expr| {
 					sql_expr_references_outer_qualifier(expr, outer_qualifiers, inner_qualifiers)
-				}) || substring_for.as_deref().is_some_and(|expr| {
-				sql_expr_references_outer_qualifier(expr, outer_qualifiers, inner_qualifiers)
-			})
+				})
+				|| substring_for.as_deref().is_some_and(|expr| {
+					sql_expr_references_outer_qualifier(expr, outer_qualifiers, inner_qualifiers)
+				})
 		}
 		SqlExpr::Case {
 			operand,

@@ -87,13 +87,14 @@ pub(super) async fn until_settled(node: &WendelonNode, table: Option<TableObject
 										.next_back()
 										.is_some_and(|(_, lineage)| {
 											segment.end <= lineage.range_end
-												&& lineage.holder.id == ONE && current
-												== Some(lineage.incarnation)
+												&& lineage.holder.id == ONE
+												&& current == Some(lineage.incarnation)
 										})
 								})
 							});
 					bound
-						&& covered && !decisions.lineages().is_empty()
+						&& covered
+						&& !decisions.lineages().is_empty()
 						&& state.tenants.contains_key(&TenantId::ZERO)
 						&& table.is_none_or(|table| {
 							state

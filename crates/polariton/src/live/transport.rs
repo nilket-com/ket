@@ -667,7 +667,8 @@ mod tests {
 			std::fs::metadata(&window.advertisement.socket)
 				.unwrap()
 				.permissions()
-				.mode() & 0o777,
+				.mode()
+				& 0o777,
 			0o600
 		);
 		let mut events = incoming(&server.worker);

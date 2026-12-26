@@ -415,8 +415,8 @@ async fn assert_generation_excludes_drop(observe_finalize: bool) {
 					key.table == entry.table
 						&& key.key_identity == entry.key_identity
 						&& key.hlc == entry.hlc
-						&& record.gid == 2 && record.source
-						== DebtSource::DisplacedBase { tombstone: false }
+						&& record.gid == 2
+						&& record.source == DebtSource::DisplacedBase { tombstone: false }
 				}),
 				"node {node}: T's entry is displaced debt"
 			);

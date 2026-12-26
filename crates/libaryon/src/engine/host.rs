@@ -931,7 +931,8 @@ mod tests {
 				.panes
 				.iter()
 				.filter(|pane| pane.host_panel.is_some())
-				.count() == 2
+				.count()
+				== 2
 		});
 
 		let exact = ApplicationCheckpointWitness::new([document], panels, [group]);
@@ -1140,7 +1141,8 @@ mod tests {
 				.iter()
 				.filter_map(|pane| pane.document_id)
 				.collect::<std::collections::BTreeSet<_>>()
-				.len() == 2
+				.len()
+				== 2
 		});
 		let documents = after_document
 			.panes

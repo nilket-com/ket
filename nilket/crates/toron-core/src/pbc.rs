@@ -103,7 +103,8 @@ impl PbcCompiler {
 					if matches!(
 						op,
 						BoundBinaryOp::Add
-							| BoundBinaryOp::Sub | BoundBinaryOp::Mul
+							| BoundBinaryOp::Sub
+							| BoundBinaryOp::Mul
 							| BoundBinaryOp::Div
 					) {
 						return Err(PushdownDeclineReason::ExpressionShapeUnsupported(

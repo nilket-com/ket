@@ -125,7 +125,8 @@ fn a_growing_node_fails_the_rss_predicate_and_the_verdict_matches_its_ticks() {
 	assert!(
 		verdict["detail"]["workload"]["measured_acked_rows"]
 			.as_f64()
-			.unwrap() > 0.0
+			.unwrap()
+			> 0.0
 	);
 }
 

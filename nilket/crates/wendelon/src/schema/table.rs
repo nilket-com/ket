@@ -5343,7 +5343,8 @@ pub(crate) fn repair_bounded_column(data_type: &arrow::datatypes::DataType) -> b
 		data_type,
 		T::Null
 			| T::Boolean
-			| T::Int8 | T::Int16
+			| T::Int8
+			| T::Int16
 			| T::Int32
 			| T::Int64
 			| T::UInt8
@@ -5366,7 +5367,8 @@ pub(crate) fn repair_bounded_column(data_type: &arrow::datatypes::DataType) -> b
 			| T::Interval(_)
 			| T::Binary
 			| T::LargeBinary
-			| T::Utf8 | T::LargeUtf8
+			| T::Utf8
+			| T::LargeUtf8
 			| T::FixedSizeBinary(_)
 	)
 }
@@ -5383,7 +5385,8 @@ pub(crate) fn parent_decisions_append_only_column(data_type: &arrow::datatypes::
 	matches!(
 		data_type,
 		T::Boolean
-			| T::Int8 | T::Int16
+			| T::Int8
+			| T::Int16
 			| T::Int32
 			| T::Int64
 			| T::UInt8
@@ -5403,7 +5406,8 @@ pub(crate) fn parent_decisions_append_only_column(data_type: &arrow::datatypes::
 			| T::Timestamp(..)
 			| T::Duration(_)
 			| T::Interval(_)
-			| T::Utf8 | T::LargeUtf8
+			| T::Utf8
+			| T::LargeUtf8
 			| T::Binary
 			| T::LargeBinary
 	) && repair_bounded_column(data_type)

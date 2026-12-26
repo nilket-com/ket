@@ -459,7 +459,8 @@ async fn dc283_case(
 		"leadership after the reopen",
 		reopened.raft.current_leader(),
 	)
-	.await? != Some(reopened.local_node.id)
+	.await?
+		!= Some(reopened.local_node.id)
 	{
 		dc259_within(
 			deadline,

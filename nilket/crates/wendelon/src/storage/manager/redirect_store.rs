@@ -232,7 +232,8 @@ impl RedirectStores {
 			.maps
 			.iter()
 			.filter(|(source, existing)| kept(source, existing))
-			.count() + 1;
+			.count()
+			+ 1;
 		let Ok(mut maps) = try_bounded_map(len) else {
 			return false;
 		};

@@ -445,7 +445,8 @@ async fn until_ready(cluster: &Cluster, table: Option<TableObjectId>) {
 				// ranges taken and holds none on return; every range still has
 				// a holder at its current incarnation.
 				bound
-					&& covered && !leased.is_empty()
+					&& covered
+					&& !leased.is_empty()
 					&& state.tenants.contains_key(&TenantId::ZERO)
 					&& table.is_none_or(|table| {
 						state
@@ -2726,7 +2727,8 @@ async fn a_generation_erases_its_cut_and_reads_stay_exact_from_the_certified_bas
 				.generations()
 				.current_gid()
 		})
-		.await < 3
+		.await
+		< 3
 	{
 		assert!(tokio::time::Instant::now() < deadline, "never applied");
 		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -4791,10 +4793,11 @@ async fn certified_tier_cleanup_workflow(cut_after_acceptance: bool) {
 		restarted
 			.version_locations(TenantId::ZERO, k1, v1[0])
 			.unwrap()
-			.len() + restarted
-			.version_locations(TenantId::ZERO, k2, v2[0])
-			.unwrap()
-			.len(),
+			.len()
+			+ restarted
+				.version_locations(TenantId::ZERO, k2, v2[0])
+				.unwrap()
+				.len(),
 		0,
 		"no resurrection"
 	);

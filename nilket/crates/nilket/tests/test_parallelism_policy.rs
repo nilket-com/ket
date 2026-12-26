@@ -345,7 +345,8 @@ fn in_serial_scope(file: &str, executable: bool) -> bool {
 			|| matches!(
 				name,
 				"Makefile" | "makefile" | "GNUmakefile" | "justfile" | "Justfile" | ".justfile"
-			) || name.starts_with("Containerfile")
+			)
+			|| name.starts_with("Containerfile")
 			|| name.starts_with("Dockerfile")
 			|| name.ends_with(".py")
 			|| name.ends_with("nextest.toml")

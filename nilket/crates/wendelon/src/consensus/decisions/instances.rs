@@ -272,7 +272,8 @@ impl InstanceState {
 			.replacements
 			.values()
 			.filter(|replacement| !matches!(replacement.phase, ReplacementPhase::Done { .. }))
-			.count() > 1
+			.count()
+			> 1
 		{
 			return Err("more than one open replacement".into());
 		}

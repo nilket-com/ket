@@ -2185,7 +2185,8 @@ impl PersistentLocalIndex {
 						&& matches!(
 							intent.command,
 							SlabCommand::GcRemove(_) | SlabCommand::Complete(_)
-						) && !matches!(intent.progress, Some(OpProgress::RunDropped(_)))
+						)
+						&& !matches!(intent.progress, Some(OpProgress::RunDropped(_)))
 					{
 						return Err(op_state_invalid(format!(
 							"removal {op_seq} cannot be submitted from {:?}",

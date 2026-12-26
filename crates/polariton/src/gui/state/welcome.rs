@@ -56,7 +56,8 @@ impl AppState {
 			&& matches!(
 				self.adapter_state.local_workspace,
 				Some(nilket_local::LocalWorkspace::Ready(_))
-			) && matches!(self.adapter_state.stage, AdapterStage::Connected)
+			)
+			&& matches!(self.adapter_state.stage, AdapterStage::Connected)
 		{
 			self.welcome.workspace_seeded = true;
 			self.reporting.emit(Step::WorkspaceStarted, None, false);

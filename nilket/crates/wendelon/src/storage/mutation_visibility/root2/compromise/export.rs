@@ -139,7 +139,8 @@ pub(super) fn export2(
 				&& rotation(&decoded) == Some((role, key))
 		});
 		if *at != activated
-			|| !own || command.len() > ROOT2_COMMAND_ENVELOPE_MAX1
+			|| !own
+			|| command.len() > ROOT2_COMMAND_ENVELOPE_MAX1
 			|| sidecar.len() != ROLE_PROOF_BYTES3
 		{
 			return Err("a successor's committed bytes are not its activation's rotation");

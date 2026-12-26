@@ -3895,7 +3895,9 @@ let x_field = "x";
 		let RuneViewIntent::Plot(RunePlotIntent {
 			body: RunePlotBody::StyledSingle(two_field_area),
 			..
-		}) = product_0058_only_intent("workspace.table(\"t\").views([area(\"x\", \"val\").percent()])")
+		}) = product_0058_only_intent(
+			"workspace.table(\"t\").views([area(\"x\", \"val\").percent()])",
+		)
 		else {
 			panic!("two-field percent area is accepted")
 		};

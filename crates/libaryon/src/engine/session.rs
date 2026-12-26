@@ -4117,11 +4117,12 @@ fn transfer_ratio_to_focused_until_size_change(
 			.enumerate()
 			.filter(|(index, ratio)| {
 				*index != focused_index
-					&& **ratio > 1 && child_sizes[*index]
-					> minimum_extents
-						.get(*index)
-						.copied()
-						.unwrap_or(MIN_PANE_EXTENT)
+					&& **ratio > 1
+					&& child_sizes[*index]
+						> minimum_extents
+							.get(*index)
+							.copied()
+							.unwrap_or(MIN_PANE_EXTENT)
 			})
 			.max_by_key(|(_, ratio)| **ratio)
 		else {

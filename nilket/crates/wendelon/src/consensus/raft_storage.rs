@@ -1990,7 +1990,8 @@ impl WendelonLogStore {
 		if resume {
 			if !discover_named_wal_segments(file_ops.as_ref(), &wal_path)
 				.await?
-				.is_empty() || backup.snapshot.is_empty() && snapshot_path.exists()
+				.is_empty()
+				|| backup.snapshot.is_empty() && snapshot_path.exists()
 			{
 				return Err(Error::new(
 					ErrorKind::InvalidData,
@@ -3497,10 +3498,11 @@ impl SmState {
 						descriptor.row_identity_policy,
 						RowIdentityPolicy::AppendOnly
 					)
-				}) && matches!(
-			self.table_lifecycle.retention_policy(tenant, table),
-			None | Some(TableRetentionPolicy::InheritCluster)
-		)
+				})
+			&& matches!(
+				self.table_lifecycle.retention_policy(tenant, table),
+				None | Some(TableRetentionPolicy::InheritCluster)
+			)
 	}
 
 	/// Wendelon ADR 0121 D2: the floor a statement validated at the current

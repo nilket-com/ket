@@ -720,7 +720,8 @@ fn historical_validation_and_terminals() {
 			.get(&id)
 			.unwrap()
 			.record()
-			.terminal == Some(refused)
+			.terminal
+			== Some(refused)
 	);
 }
 

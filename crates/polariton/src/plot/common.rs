@@ -6128,7 +6128,8 @@ impl<'a> Program<PlotMessage> for PlotWidget<'a> {
 			&& matches!(
 				event,
 				Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
-			) && let Some(point) = local_cursor
+			)
+			&& let Some(point) = local_cursor
 			&& let Some(geometry) = self.legend_hit_geometry(Rect::from_iced_frame(bounds))
 			&& geometry.bounds.contains(point)
 		{
@@ -7891,7 +7892,8 @@ mod product_0106_vertical_guide_band_oracles {
 		assert!(
 			(guides.bottom - old_bottom
 				+ (old_width - new_width) * settings.x_tick_rotation.radians().sin().abs())
-			.abs() < 0.001,
+			.abs()
+				< 0.001,
 			"PRODUCT-0117 guide geometry moves by exactly the rotated estimate delta"
 		);
 	}
@@ -7933,7 +7935,8 @@ mod product_0106_vertical_guide_band_oracles {
 						placement.alignment,
 						realized_width,
 					)
-					.abs() < 0.001,
+					.abs()
+						< 0.001,
 					"the chosen pivot has no negative vertical extent for any positive run width"
 				);
 			}

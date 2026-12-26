@@ -291,7 +291,8 @@ impl PersistentLocalIndex {
 					})
 					.map_err(redb_to_io)?;
 					#[cfg(test)]
-					let mut record = WriteTxRecord::new(if restage { "restage" } else { "stage" }, immediate);
+					let mut record =
+						WriteTxRecord::new(if restage { "restage" } else { "stage" }, immediate);
 					let definition = if writing_aged {
 						AGED_PROVISIONAL_TABLE
 					} else {
@@ -620,7 +621,8 @@ impl PersistentLocalIndex {
 					})
 					.map_err(redb_to_io)?;
 					#[cfg(test)]
-					let mut record = WriteTxRecord::new(if restage { "restage" } else { "stage" }, immediate);
+					let mut record =
+						WriteTxRecord::new(if restage { "restage" } else { "stage" }, immediate);
 					if table_exists(&tx, definition.name())? {
 						let mut table = guarded_stage_table(&tx, &_slot, definition)?;
 						for (key, _value) in &rows {

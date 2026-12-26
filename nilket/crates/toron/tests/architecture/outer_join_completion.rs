@@ -123,17 +123,20 @@ pub(crate) fn adr209_outer_demotion_runs_before_join_strategy_choice() {
 	assert!(
 		bind_with_trace
 			.find("demote_null_rejected_outer_joins(plan)")
-			.unwrap() < bind_with_trace.find("bind_plan_with_trace").unwrap()
+			.unwrap()
+			< bind_with_trace.find("bind_plan_with_trace").unwrap()
 	);
 	assert!(
 		bind_with_explain
 			.find("demote_null_rejected_outer_joins(plan)")
-			.unwrap() < bind_with_explain.find("bind_plan_with_trace").unwrap()
+			.unwrap()
+			< bind_with_explain.find("bind_plan_with_trace").unwrap()
 	);
 	assert!(
 		bind_with_explain
 			.find("outer_join_demotions\n\t\t\t.extend")
-			.unwrap() < bind_with_explain.find("bind_plan_with_trace").unwrap()
+			.unwrap()
+			< bind_with_explain.find("bind_plan_with_trace").unwrap()
 	);
 	assert!(bind_scoped_join.contains("choose_join_strategy("));
 	assert!(bind_scoped_join.contains("mirrored_broadcast_physical_kind("));

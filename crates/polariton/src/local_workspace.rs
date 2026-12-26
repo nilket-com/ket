@@ -554,7 +554,8 @@ while :; do sleep 0.02; done
 				.ok()
 				.and_then(|stat| stat.rsplit_once(')').map(|(_, fields)| fields.to_owned()))
 				.and_then(|fields| fields.split_ascii_whitespace().next().map(str::to_owned))
-				.as_deref() == Some("Z")
+				.as_deref()
+				== Some("Z")
 			{
 				let _ = waitpid(Pid::from_raw(pid as i32), Some(WaitPidFlag::WNOHANG));
 				return;

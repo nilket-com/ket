@@ -1072,7 +1072,8 @@ impl Executor {
 				handle,
 				"row_lookup_update",
 				Some("fold"),
-			) && let Some(census) = groups.growth_census_json(parent_micros)
+			)
+			&& let Some(census) = groups.growth_census_json(parent_micros)
 		{
 			node_attribution::record_growth_census(handle, census);
 		}
@@ -1725,7 +1726,8 @@ fn primitive_int64_count_spec(
 					.single_root()
 					.and_then(|root| call.args.node(root)),
 				Some(BoundExprNode::Literal(_))
-			) && call.args.root_nullable(0) == Some(false));
+			)
+			&& call.args.root_nullable(0) == Some(false));
 	if !count_rows
 		|| group.data_type != DataType::Int64
 		|| group.nullable

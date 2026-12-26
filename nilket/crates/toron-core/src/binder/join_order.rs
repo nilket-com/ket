@@ -4708,7 +4708,8 @@ impl<'a> Binder<'a> {
 		trace: &mut OptimizerTrace,
 		render_trace: &mut Option<OptimizerExplainRenderTrace>,
 		bound_inputs: &[ScopedExecutionPlan],
-	) -> Result<Option<(Vec<BoundStarDimension<'b>>, Vec<StarOrderRenderReceipt>)>, BindingError> {
+	) -> Result<Option<(Vec<BoundStarDimension<'b>>, Vec<StarOrderRenderReceipt>)>, BindingError>
+	{
 		let mut dimensions = Vec::with_capacity(tree.root_children.len());
 		let mut receipts = Vec::new();
 		for node_index in &tree.root_children {

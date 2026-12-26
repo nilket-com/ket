@@ -558,7 +558,8 @@ pub(super) fn apply_begin(
 		|| !matches!(
 			descriptor.row_identity_policy,
 			crate::schema::RowIdentityPolicy::AppendOnly
-		) || !crate::schema::table::parent_decisions_append_only_schema(descriptor)
+		)
+		|| !crate::schema::table::parent_decisions_append_only_schema(descriptor)
 		|| descriptor.validate().is_err()
 	{
 		return Err(CtasRefusal::Descriptor.into());

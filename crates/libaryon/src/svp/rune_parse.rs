@@ -88,7 +88,8 @@ fn is_rune_keyword(word: &[u8]) -> bool {
 		word,
 		b"abstract"
 			| b"alignof"
-			| b"as" | b"async"
+			| b"as"
+			| b"async"
 			| b"await"
 			| b"become"
 			| b"break"
@@ -96,32 +97,46 @@ fn is_rune_keyword(word: &[u8]) -> bool {
 			| b"continue"
 			| b"crate"
 			| b"default"
-			| b"do" | b"else"
-			| b"enum" | b"extern"
+			| b"do"
+			| b"else"
+			| b"enum"
+			| b"extern"
 			| b"false"
 			| b"final"
-			| b"fn" | b"for"
-			| b"if" | b"impl"
-			| b"in" | b"is"
-			| b"let" | b"loop"
+			| b"fn"
+			| b"for"
+			| b"if"
+			| b"impl"
+			| b"in"
+			| b"is"
+			| b"let"
+			| b"loop"
 			| b"macro"
 			| b"match"
-			| b"mod" | b"move"
-			| b"mut" | b"not"
+			| b"mod"
+			| b"move"
+			| b"mut"
+			| b"not"
 			| b"offsetof"
 			| b"override"
-			| b"priv" | b"proc"
-			| b"pub" | b"pure"
-			| b"ref" | b"return"
+			| b"priv"
+			| b"proc"
+			| b"pub"
+			| b"pure"
+			| b"ref"
+			| b"return"
 			| b"select"
-			| b"Self" | b"self"
+			| b"Self"
+			| b"self"
 			| b"sizeof"
 			| b"static"
 			| b"struct"
 			| b"super"
-			| b"true" | b"typeof"
+			| b"true"
+			| b"typeof"
 			| b"unsafe"
-			| b"use" | b"virtual"
+			| b"use"
+			| b"virtual"
 			| b"while"
 			| b"yield"
 	)
@@ -321,12 +336,18 @@ fn lex(bytes: &[u8]) -> Vec<RuneToken> {
 		if matches!(
 			b,
 			b'(' | b')'
-				| b'{' | b'}'
-				| b'[' | b']'
-				| b',' | b';'
-				| b':' | b'.'
-				| b'@' | b'?'
-				| b'#' | b'$'
+				| b'{'
+				| b'}'
+				| b'['
+				| b']'
+				| b','
+				| b';'
+				| b':'
+				| b'.'
+				| b'@'
+				| b'?'
+				| b'#'
+				| b'$'
 		) {
 			out.push(RuneToken {
 				start: i as u32,
@@ -342,11 +363,16 @@ fn lex(bytes: &[u8]) -> Vec<RuneToken> {
 		if matches!(
 			b,
 			b'+' | b'-'
-				| b'*' | b'/'
-				| b'%' | b'&'
-				| b'|' | b'^'
-				| b'~' | b'!'
-				| b'=' | b'<'
+				| b'*'
+				| b'/'
+				| b'%'
+				| b'&'
+				| b'|'
+				| b'^'
+				| b'~'
+				| b'!'
+				| b'='
+				| b'<'
 				| b'>'
 		) {
 			let s = i;
@@ -355,7 +381,8 @@ fn lex(bytes: &[u8]) -> Vec<RuneToken> {
 				&& matches!(
 					bytes[i],
 					b'=' | b'&' | b'|' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^'
-				) && (i - s) < 3
+				)
+				&& (i - s) < 3
 			{
 				i += 1;
 			}

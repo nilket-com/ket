@@ -223,11 +223,12 @@ fn scan_number_or_datetime(src: &[u8], start: usize) -> usize {
 	// Consume body — permissive on characters to cover hex, dates, times.
 	while i < len {
 		let b = src[i];
-		let is_body =
-			b.is_ascii_alphanumeric()
-				|| b == b'_' || b == b'.'
-				|| b == b':' || b == b'-'
-				|| b == b'+';
+		let is_body = b.is_ascii_alphanumeric()
+			|| b == b'_'
+			|| b == b'.'
+			|| b == b':'
+			|| b == b'-'
+			|| b == b'+';
 		if !is_body {
 			break;
 		}
@@ -245,8 +246,10 @@ fn scan_number_or_datetime(src: &[u8], start: usize) -> usize {
 			while i < len {
 				let b = src[i];
 				let is_body = b.is_ascii_alphanumeric()
-					|| b == b'_' || b == b'.'
-					|| b == b':' || b == b'-'
+					|| b == b'_'
+					|| b == b'.'
+					|| b == b':'
+					|| b == b'-'
 					|| b == b'+';
 				if !is_body {
 					break;

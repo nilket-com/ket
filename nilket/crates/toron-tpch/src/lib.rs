@@ -9323,14 +9323,16 @@ fn placement_attempt_from_row(row: &serde_json::Value) -> Result<PlacementAttemp
 		.and_then(|value| value.as_array())
 		.ok_or_else(|| format!("{query} pair {pair_index} lacks nodes"))?
 	{
-		let stage_id =
-			node.get("stage")
-				.and_then(|value| value.as_u64())
-				.ok_or_else(|| format!("{query} pair {pair_index} node lacks stage"))? as u32;
-		let task_id =
-			node.get("task")
-				.and_then(|value| value.as_u64())
-				.ok_or_else(|| format!("{query} pair {pair_index} node lacks task"))? as u32;
+		let stage_id = node
+			.get("stage")
+			.and_then(|value| value.as_u64())
+			.ok_or_else(|| format!("{query} pair {pair_index} node lacks stage"))?
+			as u32;
+		let task_id = node
+			.get("task")
+			.and_then(|value| value.as_u64())
+			.ok_or_else(|| format!("{query} pair {pair_index} node lacks task"))?
+			as u32;
 		let worker_id = node
 			.get("worker_id")
 			.and_then(|value| value.as_str())
@@ -9348,11 +9350,13 @@ fn placement_attempt_from_row(row: &serde_json::Value) -> Result<PlacementAttemp
 				let stage = values
 					.first()
 					.and_then(|value| value.as_u64())
-					.ok_or_else(|| "upstream stage missing".to_string())? as u32;
+					.ok_or_else(|| "upstream stage missing".to_string())?
+					as u32;
 				let task = values
 					.get(1)
 					.and_then(|value| value.as_u64())
-					.ok_or_else(|| "upstream task missing".to_string())? as u32;
+					.ok_or_else(|| "upstream task missing".to_string())?
+					as u32;
 				Ok((stage, task))
 			})
 			.collect::<Result<Vec<_>, String>>()?;
@@ -9569,8 +9573,8 @@ pub fn placement_ab_replay(journal: &str) -> PlacementAbReplay {
 				replay.host_end_quiescent = Some(
 					row.get("service_inactive")
 						.and_then(|value| value.as_bool())
-						== Some(true) && row.get("sql_port_free").and_then(|value| value.as_bool())
-						== Some(true),
+						== Some(true)
+						&& row.get("sql_port_free").and_then(|value| value.as_bool()) == Some(true),
 				);
 			}
 			PLACEMENT_AB_SEAL_KIND => {
@@ -9814,18 +9818,21 @@ pub fn timing_atlas_nodes_from_report(
 				components: timing_atlas_component_portions_ms(&record.telemetry.phases),
 				worker_id: record.worker_id.get().to_string(),
 				aggregate_accumulation_ms: record.telemetry.phases.aggregate_accumulation_micros
-					as f64 / 1000.0,
+					as f64
+					/ 1000.0,
 				input_processing_ms: record.telemetry.phases.input_processing_micros as f64
 					/ 1000.0,
 				join_input_materialization_ms: record
 					.telemetry
 					.phases
-					.join_input_materialization_micros as f64
+					.join_input_materialization_micros
+					as f64
 					/ 1000.0,
 				join_output_materialization_ms: record
 					.telemetry
 					.phases
-					.join_output_materialization_micros as f64
+					.join_output_materialization_micros
+					as f64
 					/ 1000.0,
 				join_output_left_slice_rows: record.telemetry.counters.join_output_left_slice_rows,
 				join_output_right_slice_rows: record
@@ -9841,28 +9848,34 @@ pub fn timing_atlas_nodes_from_report(
 					.counters
 					.join_output_index_rows_materialized,
 				join_output_left_take_ms: record.telemetry.phases.join_output_left_take_micros
-					as f64 / 1000.0,
+					as f64
+					/ 1000.0,
 				join_output_right_take_ms: record.telemetry.phases.join_output_right_take_micros
-					as f64 / 1000.0,
+					as f64
+					/ 1000.0,
 				join_input_left_single_batch_ms: record
 					.telemetry
 					.phases
-					.join_input_left_single_batch_micros as f64
+					.join_input_left_single_batch_micros
+					as f64
 					/ 1000.0,
 				join_input_left_multi_batch_ms: record
 					.telemetry
 					.phases
-					.join_input_left_multi_batch_micros as f64
+					.join_input_left_multi_batch_micros
+					as f64
 					/ 1000.0,
 				join_input_right_single_batch_ms: record
 					.telemetry
 					.phases
-					.join_input_right_single_batch_micros as f64
+					.join_input_right_single_batch_micros
+					as f64
 					/ 1000.0,
 				join_input_right_multi_batch_ms: record
 					.telemetry
 					.phases
-					.join_input_right_multi_batch_micros as f64
+					.join_input_right_multi_batch_micros
+					as f64
 					/ 1000.0,
 				join_input_shape: (record.telemetry.join_input_shape != Default::default())
 					.then(|| serde_json::to_value(record.telemetry.join_input_shape).ok())
@@ -9896,12 +9909,14 @@ pub fn timing_atlas_nodes_from_report(
 					.telemetry
 					.phases
 					.join_output_nonnull_index_build_micros
-					as f64 / 1000.0,
+					as f64
+					/ 1000.0,
 				join_output_nullable_index_build_ms: record
 					.telemetry
 					.phases
 					.join_output_nullable_index_build_micros
-					as f64 / 1000.0,
+					as f64
+					/ 1000.0,
 				join_selection_locality: (record.telemetry.join_selection_locality
 					!= Default::default())
 				.then(|| serde_json::to_value(record.telemetry.join_selection_locality).ok())
@@ -19893,7 +19908,8 @@ fn has_q19_lineitem_part_keyed_join(plan: &ExecutionPlan) -> bool {
 				&& schema_has_fields(
 					output_schema,
 					&["l_partkey", "p_partkey", "p_brand", "l_quantity"],
-				) && !schema_has_fields(output_schema, &["l_shipmode"])
+				)
+				&& !schema_has_fields(output_schema, &["l_shipmode"])
 				&& !schema_has_fields(output_schema, &["l_shipinstruct"])
 				&& (has_q19_probe_ship_filter(left) || has_q19_probe_ship_filter(right)))
 				|| has_q19_lineitem_part_keyed_join(left)
@@ -20227,7 +20243,8 @@ fn has_q15_supplier_revenue_keyed_join(plan: &ExecutionPlan) -> bool {
 				&& schema_has_fields(
 					output_schema,
 					&["s_suppkey", "s_name", "supplier_no", "total_revenue"],
-				)) || has_q15_supplier_revenue_keyed_join(left)
+				))
+				|| has_q15_supplier_revenue_keyed_join(left)
 				|| has_q15_supplier_revenue_keyed_join(right)
 		}
 		ExecutionPlan::Filter { input, .. }
@@ -22236,24 +22253,33 @@ pub fn status_rows() -> Vec<String> {
 	ALL_QUERY_IDS
 		.iter()
 		.map(|id| {
-			let state =
-				if *id == "q06"
-					|| *id == "q01" || *id == "q14"
-					|| *id == "q03" || *id == "q10"
-					|| *id == "q05" || *id == "q04"
-					|| *id == "q17" || *id == "q02"
-					|| *id == "q20" || *id == "q12"
-					|| *id == "q07" || *id == "q08"
-					|| *id == "q09" || *id == "q13"
-					|| *id == "q11" || *id == "q15"
-					|| *id == "q16" || *id == "q18"
-					|| *id == "q19" || *id == "q21"
-					|| *id == "q22"
-				{
-					"implemented"
-				} else {
-					"not_attempted"
-				};
+			let state = if *id == "q06"
+				|| *id == "q01"
+				|| *id == "q14"
+				|| *id == "q03"
+				|| *id == "q10"
+				|| *id == "q05"
+				|| *id == "q04"
+				|| *id == "q17"
+				|| *id == "q02"
+				|| *id == "q20"
+				|| *id == "q12"
+				|| *id == "q07"
+				|| *id == "q08"
+				|| *id == "q09"
+				|| *id == "q13"
+				|| *id == "q11"
+				|| *id == "q15"
+				|| *id == "q16"
+				|| *id == "q18"
+				|| *id == "q19"
+				|| *id == "q21"
+				|| *id == "q22"
+			{
+				"implemented"
+			} else {
+				"not_attempted"
+			};
 			format!("{id} dev={state} strict={state}")
 		})
 		.collect()
@@ -22664,9 +22690,10 @@ mod adr391_rune_perf_decomposition {
 						.contains("rune_join_order_rows_missing=true")
 					&& proof.optimizer_evidence_gap.contains(
 						"join_order_edge_fields=join_index,kind,probe,dim,left_keys,right_keys,rows,linearity"
-					) && proof
-					.optimizer_evidence_gap
-					.contains("missing_evidence=post_filter_cardinality,multi_relation_cost"),
+					)
+					&& proof
+						.optimizer_evidence_gap
+						.contains("missing_evidence=post_filter_cardinality,multi_relation_cost"),
 				"persisted q03 proof should compute the remaining optimizer evidence gap: {}",
 				proof.optimizer_evidence_gap
 			);
@@ -28522,7 +28549,8 @@ mod adr538_phase_component_wiring {
 		let named_remainder_micros = (phases.aggregate_accumulation_micros
 			+ phases.input_processing_micros
 			+ phases.join_input_materialization_micros
-			+ phases.join_output_materialization_micros) as f64;
+			+ phases.join_output_materialization_micros)
+			as f64;
 		assert_eq!(
 			mapped_micros + bookkeeping_micros + named_remainder_micros,
 			(2 + 3 + 5 + 7 + 11 + 13 + 17 + 19 + 23 + 29 + 31 + 37 + 41 + 43 + 47 + 53 + 59 + 61)

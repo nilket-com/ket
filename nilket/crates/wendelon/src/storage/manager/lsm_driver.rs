@@ -1037,17 +1037,19 @@ pub(super) async fn reconcile_completed_control_lsm_intent(
 		|| !inputs.is_disjoint(&outputs)
 		|| intent.local_input_runs.iter().any(|run| {
 			!run.state.is_live() || run.sidecar_coverage != crate::storage::SidecarCoverage::None
-		}) || intent
-		.commit
-		.slabs_to_add
-		.iter()
-		.any(|run| run.sidecar_coverage != crate::storage::SidecarCoverage::None)
+		})
+		|| intent
+			.commit
+			.slabs_to_add
+			.iter()
+			.any(|run| run.sidecar_coverage != crate::storage::SidecarCoverage::None)
 		|| snapshot.secondary_index_segments.iter().any(|row| {
 			inputs.contains(&row.key.source_slab_id) || outputs.contains(&row.key.source_slab_id)
-		}) || snapshot
-		.record_rows
-		.iter()
-		.any(|row| inputs.contains(&row.location.slab_id))
+		})
+		|| snapshot
+			.record_rows
+			.iter()
+			.any(|row| inputs.contains(&row.location.slab_id))
 		|| snapshot
 			.tiered_slabs
 			.iter()
@@ -1251,7 +1253,8 @@ impl SlabManager {
 			.ok_or(CompactionFailure::ManifestRace)?;
 		if self
 			.lsm_input_authority_locked(&plan.touched_slabs())
-			.await? != *expected
+			.await?
+			!= *expected
 		{
 			return Err(CompactionFailure::ManifestRace);
 		}
@@ -1749,7 +1752,8 @@ impl SlabManager {
 			.ok_or(CompactionFailure::ManifestRace)?;
 		if self
 			.lsm_input_authority_locked(&plan.touched_slabs())
-			.await? != *expected
+			.await?
+			!= *expected
 		{
 			return Err(CompactionFailure::ManifestRace);
 		}
@@ -1865,7 +1869,8 @@ impl SlabManager {
 			.ok_or(CompactionFailure::ManifestRace)?;
 		if self
 			.lsm_input_authority_locked(&plan.touched_slabs())
-			.await? != *inputs
+			.await?
+			!= *inputs
 		{
 			return Err(CompactionFailure::ManifestRace);
 		}
@@ -2916,7 +2921,8 @@ impl SlabManager {
 							if !lsm_multirow_index_entry_matches_version(old, record)
 								|| !lsm_multirow_index_entry_matches_version_ignoring_position(
 									new, record,
-								) || old.routing_locality != new.routing_locality
+								)
+								|| old.routing_locality != new.routing_locality
 								|| old.partition != new.partition
 								|| storage_row_table_object_id_at(
 									&source_batch,
@@ -2924,13 +2930,14 @@ impl SlabManager {
 								)? != storage_row_table_object_id_at(
 									&output_batch,
 									location.record_row_index,
-								)? || materialize_record_location_batch(
-								&source_batch,
-								record.record_row_index,
-							)? != materialize_record_location_batch(
-								&output_batch,
-								location.record_row_index,
-							)? {
+								)?
+								|| materialize_record_location_batch(
+									&source_batch,
+									record.record_row_index,
+								)? != materialize_record_location_batch(
+									&output_batch,
+									location.record_row_index,
+								)? {
 								return Err(CompactionFailure::VisibleDigestInvariance);
 							}
 						}

@@ -4489,11 +4489,12 @@ fn decode_table_delete_response_frame(
 				WriteRefusal::Recorded(_)
 					| WriteRefusal::BelowRequestedReplication
 					| WriteRefusal::PlacementBound
-			) || [
-			response.deleted_count,
-			response.already_deleted_count,
-			response.not_found_count,
-		] != [0; 3]
+			)
+			|| [
+				response.deleted_count,
+				response.already_deleted_count,
+				response.not_found_count,
+			] != [0; 3]
 		{
 			return Err(Error::new(
 				ErrorKind::InvalidData,
@@ -4570,11 +4571,12 @@ fn decode_mutation_outcome_response_frame(
 				response.operation_kind,
 				crate::schema::MutationOperationKind::WRITE
 					| crate::schema::MutationOperationKind::DELETE_UNCOUNTED
-			) || [
-			response.deleted_count,
-			response.already_deleted_count,
-			response.not_found_count,
-		] != [0; 3]
+			)
+			|| [
+				response.deleted_count,
+				response.already_deleted_count,
+				response.not_found_count,
+			] != [0; 3]
 		{
 			return Err(Error::new(
 				ErrorKind::InvalidData,

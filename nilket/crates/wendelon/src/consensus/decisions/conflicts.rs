@@ -21,10 +21,11 @@ pub fn eligible(descriptor: &TableSchemaDescriptor) -> bool {
 		&& matches!(
 			descriptor.row_identity_policy,
 			RowIdentityPolicy::PrimaryKey(_)
-		) && !matches!(
-		descriptor.locality_policy,
-		LocalityPolicy::ColumnProjection(_)
-	)
+		)
+		&& !matches!(
+			descriptor.locality_policy,
+			LocalityPolicy::ColumnProjection(_)
+		)
 }
 
 pub fn bucket(identity: &[u8; 32]) -> usize {

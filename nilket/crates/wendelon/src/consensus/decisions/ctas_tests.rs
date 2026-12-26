@@ -2038,21 +2038,22 @@ fn maintenance_proposes_only_what_conclude_can_decide_under_a_hold() {
 	let c1 = chunk(&state, late, object, 1, D1);
 	let reserved_rsv = reserved(&mut state, &c1);
 	// Past every chain's lease (each runs from the committed clock at its Begin).
-	let lapsed =
-		held.iter()
-			.chain([&late])
-			.map(|op| {
-				state
-					.decisions
-					.as_ref()
-					.unwrap()
-					.ctas()
-					.chain(TENANT, *op)
-					.unwrap()
-					.lease_until_ms
-			})
-			.max()
-			.unwrap() + 1;
+	let lapsed = held
+		.iter()
+		.chain([&late])
+		.map(|op| {
+			state
+				.decisions
+				.as_ref()
+				.unwrap()
+				.ctas()
+				.chain(TENANT, *op)
+				.unwrap()
+				.lease_until_ms
+		})
+		.max()
+		.unwrap()
+		+ 1;
 	for op in held.iter().copied().chain([late]) {
 		recover_op(&mut state, op, lapsed);
 	}

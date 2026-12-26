@@ -540,7 +540,8 @@ fn fake_body_padding_huge_metadata_prefix_refuses_before_arrow_construction() {
 	);
 	let table = meta + u32::from_le_bytes(d.frame[meta..meta + 4].try_into().unwrap()) as usize;
 	let vt = (table as i64
-		- i32::from_le_bytes(d.frame[table..table + 4].try_into().unwrap()) as i64) as usize;
+		- i32::from_le_bytes(d.frame[table..table + 4].try_into().unwrap()) as i64)
+		as usize;
 	let field = table + u16::from_le_bytes(d.frame[vt + 10..vt + 12].try_into().unwrap()) as usize;
 	d.frame[field..field + 8].copy_from_slice(&((body_len - 4) as i64).to_le_bytes());
 	d.frame.truncate(body_start + body_len - 4);

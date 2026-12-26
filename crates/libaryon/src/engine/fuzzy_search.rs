@@ -952,7 +952,8 @@ mod tests {
 				.expect("search result");
 			if let super::super::request::EngineRequest::Internal(InternalEvent::RepoSearchBatch(
 				batch,
-			)) = request && !batch.searching
+			)) = request
+				&& !batch.searching
 			{
 				break batch;
 			}

@@ -304,7 +304,8 @@ pub(crate) fn cancellation_source_with_downstream() -> String {
 	let read =
 		|rel: &str| std::fs::read_to_string(toron_crate_path(rel)).expect("read cancellation");
 	read("src/distributed/cancellation.rs")
-		+ "\n" + &read("src/distributed/downstream_cancellation.rs")
+		+ "\n"
+		+ &read("src/distributed/downstream_cancellation.rs")
 }
 
 pub(crate) fn source_files(root: &Path) -> Vec<PathBuf> {

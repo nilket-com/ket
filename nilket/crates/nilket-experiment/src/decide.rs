@@ -450,7 +450,8 @@ fn work_match(inputs: &DecisionInputs<'_>) -> bool {
 			.all(|path| {
 				let (large_d, large_t) = both(path);
 				close(large_d, large_t, p.large_windows_max_difference)
-			}) && within(pruned_d, pruned_t, p.rows_pruned_within_fraction)
+			})
+		&& within(pruned_d, pruned_t, p.rows_pruned_within_fraction)
 		&& within(rewritten_d, rewritten_t, p.rewritten_within_fraction)
 }
 
@@ -465,7 +466,8 @@ fn cost(inputs: &DecisionInputs<'_>) -> bool {
 		&& matches!(
 			(num(t, "cgroup.memory_peak"), num(t, "cgroup.memory_max")),
 			(Some(peak), Some(max)) if peak < max
-		) && zero(t, "work.errors")
+		)
+		&& zero(t, "work.errors")
 		&& zero(t, "work.incomplete")
 }
 

@@ -857,8 +857,10 @@ impl TemporalExtractField {
 				| Self::IsoYear
 				| Self::Quarter
 				| Self::Month
-				| Self::Week | Self::IsoWeek
-				| Self::Day | Self::DayOfWeek
+				| Self::Week
+				| Self::IsoWeek
+				| Self::Day
+				| Self::DayOfWeek
 				| Self::DayOfYear
 		)
 	}

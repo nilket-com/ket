@@ -1105,7 +1105,8 @@ fn decode_fsst_row_safe_bytes(
 		} else {
 			let length = *exception_lengths
 				.get(exc_idx)
-				.ok_or(EncodingRejectCode::DecodedLengthMismatch)? as usize;
+				.ok_or(EncodingRejectCode::DecodedLengthMismatch)?
+				as usize;
 			exc_idx += 1;
 			length
 		};
@@ -1897,7 +1898,8 @@ fn decode_fixed_width_dictionary_bytes(
 				RecordBodyByteLen::new(
 					value_count
 						.checked_mul(index_width_or_bits)
-						.ok_or(EncodingRejectCode::DecodedLengthMismatch)? as u64,
+						.ok_or(EncodingRejectCode::DecodedLengthMismatch)?
+						as u64,
 				),
 			)?;
 		}
@@ -2001,7 +2003,8 @@ fn decode_variable_width_dictionary_bytes(
 				RecordBodyByteLen::new(
 					value_count
 						.checked_mul(index_width_or_bits)
-						.ok_or(EncodingRejectCode::DecodedLengthMismatch)? as u64,
+						.ok_or(EncodingRejectCode::DecodedLengthMismatch)?
+						as u64,
 				),
 			)?;
 		}

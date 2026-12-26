@@ -272,7 +272,8 @@ impl EditorCommand {
 				| Self::RefreshHostPanel { .. }
 				| Self::OpenFileBrowser
 				| Self::OpenFileBrowserAt(_)
-				| Self::Quit | Self::WriteAndQuit
+				| Self::Quit
+				| Self::WriteAndQuit
 				| Self::SetTheme(_)
 				| Self::SetBackground(_)
 				| Self::MouseIntent { .. }

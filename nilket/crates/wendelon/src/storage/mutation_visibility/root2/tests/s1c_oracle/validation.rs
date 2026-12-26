@@ -142,18 +142,24 @@ pub(super) fn valid_claim(c: &ClaimProjection2) -> Result2<()> {
 		return Err(RootError2::Codec);
 	}
 	// Fixed structural maximum without recursive serialization or allocation.
-	let n =
-		2usize
-			+ 4 + m.validate().map_err(|_| RootError2::Codec)?
-			+ 32 + 257
-			+ 32 + 1 + 24
-			+ 2 + at * 24
-			+ 2 + c
-			.plans
+	let n = 2usize
+		+ 4
+		+ m.validate().map_err(|_| RootError2::Codec)?
+		+ 32
+		+ 257
+		+ 32
+		+ 1
+		+ 24
+		+ 2
+		+ at * 24
+		+ 2
+		+ c.plans
 			.iter()
 			.map(|p| 4 + 6 + 20 * p.nodes.len())
 			.sum::<usize>()
-			+ 8 + 32 + 64;
+		+ 8
+		+ 32
+		+ 64;
 	if n > CLAIM_BYTES2 {
 		return Err(RootError2::Limit);
 	}
@@ -549,7 +555,8 @@ pub(super) fn validate_state(s: &State2) -> Result2<()> {
 			!= (NodeRef2 {
 				node: c.original.lease.holder,
 				incarnation: c.original.incarnation,
-			}) || a.enrolled.index >= p.reservation.index
+			})
+			|| a.enrolled.index >= p.reservation.index
 		{
 			return Err(RootError2::RootInvariant);
 		}

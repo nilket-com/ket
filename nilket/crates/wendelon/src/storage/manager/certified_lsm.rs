@@ -1059,7 +1059,8 @@ mod tests {
 			floor
 				.iter()
 				.filter(|decision| matches!(decision, SurvivorOrDrop::Drop { .. }))
-				.count() > 1,
+				.count()
+				> 1,
 			"premise: the floor rule would drop more"
 		);
 		let certified = apply_elision(
@@ -1325,9 +1326,9 @@ mod tests {
 			(10, 10, 2, true, PrimaryKey, ft, t),
 			(11, 10, 1, false, PrimaryKey, ft, t), // one copy fails
 			(11, 10, 2, false, PrimaryKey, fo, t),
-			(12, 10, 1, false, PrimaryKey, ft, t),             // no debt
-			(13, 10, 1, true, MigratedRangeTombstone, ft, t),  // a migrated-range marker
-			(14, 10, 1, true, PrimaryKey, ft, t),              // debt tombstone: selected
+			(12, 10, 1, false, PrimaryKey, ft, t), // no debt
+			(13, 10, 1, true, MigratedRangeTombstone, ft, t), // a migrated-range marker
+			(14, 10, 1, true, PrimaryKey, ft, t),  // debt tombstone: selected
 			(14, 20, 1, false, AmbiguousTable, untyped, None), // its untyped successor
 			(15, 10, 1, false, AmbiguousTable, malformed, None), // malformed, never untyped
 		];

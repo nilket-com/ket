@@ -361,7 +361,8 @@ pub(super) fn renewal_witness(
 			let accepted = index > pre.applied
 				&& index <= post.applied
 				&& batch.stamp_ms() >= w
-				&& tenure && continues
+				&& tenure
+				&& continues
 				&& applied;
 			if accepted {
 				if after.lease_expiry.physical_ms <= w.saturating_add(margin_ms) {
@@ -2849,7 +2850,8 @@ mod controls {
 							.raft
 							.metrics()
 							.borrow()
-							.current_leader != Some(back.0)
+							.current_leader
+							!= Some(back.0)
 						{
 							assert!(
 								Instant::now() < bound,

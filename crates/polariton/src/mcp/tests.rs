@@ -99,7 +99,8 @@ impl Harness {
 			tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
 				.await
 				.unwrap()
-				.unwrap() > 0
+				.unwrap()
+				> 0
 		);
 		serde_json::from_str(&line).unwrap()
 	}

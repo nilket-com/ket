@@ -906,7 +906,8 @@ fn render_preview_image(
 			};
 			let core_bottom = if ink_bottom
 				.saturating_sub(core_top.boundary_before().get())
-				.get() > 1
+				.get()
+				> 1
 			{
 				ink_bottom.saturating_sub(1)
 			} else {

@@ -2144,7 +2144,8 @@ mod tests {
 					.state
 					.hasher
 					.hash_one([GroupValue::Int64(*candidate)].as_slice()) as usize)
-					& mask == first_bucket
+					& mask
+					== first_bucket
 			})
 			.expect("find a colliding test key");
 		groups

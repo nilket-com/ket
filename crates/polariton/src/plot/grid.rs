@@ -6555,9 +6555,10 @@ mod tests {
 			} else if fragment.starts_with("/g") {
 				clip_depth = clip_depth.saturating_sub(1);
 			} else if clip_depth == 0
-				&& !in_defs && (fragment.starts_with("path")
-				|| fragment.starts_with("rect")
-				|| fragment.starts_with("image"))
+				&& !in_defs
+				&& (fragment.starts_with("path")
+					|| fragment.starts_with("rect")
+					|| fragment.starts_with("image"))
 			{
 				panic!("draw operation outside every clip group at fragment {index}: <{fragment}");
 			}

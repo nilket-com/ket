@@ -232,7 +232,8 @@ pub(crate) fn validity_bitmap_body_range_for_page(
 		.and_then(|bits| bits.checked_add(7))
 		.ok_or_else(|| {
 			arrow::error::ArrowError::SchemaError("validity bitmap byte span overflow".into())
-		})?) / 8;
+		})?)
+		/ 8;
 	let byte_end = byte_start.checked_add(byte_len).ok_or_else(|| {
 		arrow::error::ArrowError::SchemaError("validity bitmap byte span overflow".into())
 	})?;

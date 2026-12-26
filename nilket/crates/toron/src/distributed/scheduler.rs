@@ -1589,7 +1589,8 @@ where
 		if streamable_both {
 			return self
 				.live_input_worker_for_all_shuffle_inputs(&task.spec, stages)
-				.is_some() || self.shuffle_inputs_fully_sealed(&task.spec, stages);
+				.is_some()
+				|| self.shuffle_inputs_fully_sealed(&task.spec, stages);
 		}
 
 		task.spec.inputs.iter().all(|input| {
@@ -1608,16 +1609,18 @@ where
 			if producers.len() != 1 {
 				return producers.iter().all(|producer| {
 					self.sealed_ref_for_producer(&producer.spec, *exchange_id, *partition_id)
-						.is_some() || self
-						.accepted_manifests
-						.contains_key(&TaskKey::from_identity(producer.spec.identity))
+						.is_some()
+						|| self
+							.accepted_manifests
+							.contains_key(&TaskKey::from_identity(producer.spec.identity))
 				});
 			}
 			producers.iter().all(|producer| {
 				self.sealed_ref_for_producer(&producer.spec, *exchange_id, *partition_id)
-					.is_some() || self
-					.accepted_manifests
-					.contains_key(&TaskKey::from_identity(producer.spec.identity))
+					.is_some()
+					|| self
+						.accepted_manifests
+						.contains_key(&TaskKey::from_identity(producer.spec.identity))
 					|| self
 						.live_ref_for_producer(&producer.spec, *exchange_id, *partition_id)
 						.is_some()
@@ -1639,9 +1642,10 @@ where
 			expected_producer_tasks(stages, *producer_stage_id).is_some_and(|producers| {
 				producers.iter().all(|producer| {
 					self.sealed_ref_for_producer(&producer.spec, *exchange_id, *partition_id)
-						.is_some() || self
-						.accepted_manifests
-						.contains_key(&TaskKey::from_identity(producer.spec.identity))
+						.is_some()
+						|| self
+							.accepted_manifests
+							.contains_key(&TaskKey::from_identity(producer.spec.identity))
 				})
 			})
 		})

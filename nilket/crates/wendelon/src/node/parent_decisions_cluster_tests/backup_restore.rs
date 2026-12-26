@@ -2362,7 +2362,8 @@ async fn a_backup_completes_while_a_replacement_is_control_only() {
 					.and_then(|decisions| decisions.instances().replacement(TOKEN))
 					.map(|record| matches!(record.phase, ReplacementPhase::Done { .. }))
 			})
-			.await == Some(true);
+			.await
+			== Some(true);
 		if done {
 			break;
 		}

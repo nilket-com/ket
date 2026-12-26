@@ -1070,7 +1070,8 @@ impl WendelonDataServer {
 				report.body.target_digest,
 				report.body.reporter.node,
 			)
-			.await || *maintenance.stop_signal().borrow()
+			.await
+			|| *maintenance.stop_signal().borrow()
 		{
 			return Ok(());
 		}

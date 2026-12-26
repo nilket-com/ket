@@ -183,7 +183,8 @@ impl Root2 {
 				self.state.generation,
 				self.state.cluster,
 				self.state.bootstrap,
-			) || k < b.index
+			)
+			|| k < b.index
 			|| k > self.state.covered.index
 		{
 			return Err(RootError2::TrustMismatch);
@@ -206,7 +207,8 @@ impl Root2 {
 				self.state.generation,
 				self.state.cluster,
 				self.state.bootstrap,
-			) || k < b.index
+			)
+			|| k < b.index
 			|| k > self.state.covered.index
 		{
 			return Err(RootError2::TrustMismatch);

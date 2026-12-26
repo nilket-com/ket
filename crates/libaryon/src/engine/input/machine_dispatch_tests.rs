@@ -203,7 +203,8 @@ fn operator_objects_and_cancellation_are_characterized() {
 					| (
 						"delete-around",
 						EditorCommand::DeleteAroundFunction { register: '"' }
-					) | ("change-around", EditorCommand::ChangeAroundFunction)
+					)
+					| ("change-around", EditorCommand::ChangeAroundFunction)
 			),
 			"sequence {sequence}"
 		);

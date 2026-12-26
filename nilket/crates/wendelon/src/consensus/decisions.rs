@@ -2726,7 +2726,8 @@ pub(crate) fn current_replacement(
 		&& replacement.promoted.map(|promotion| promotion.incarnation) == Some(store)
 		&& decisions.instances.record(r_new).is_some_and(|record| {
 			record.birth == birth && record.kind == instances::GrantKind::Replacement { token }
-		}) && instance_serves(state, decisions, r_new)
+		})
+		&& instance_serves(state, decisions, r_new)
 		&& current_incarnation(state, slot) == Some(store)
 }
 
@@ -3891,7 +3892,8 @@ fn validate_claim(
 				|| state
 					.table_schemas
 					.latest_by_id(claim.key.tenant, table)
-					.is_none() || state.table_drop_blocks_admission(claim.key.tenant, table)
+					.is_none()
+				|| state.table_drop_blocks_admission(claim.key.tenant, table)
 			{
 				return Err(TableUnavailable);
 			}

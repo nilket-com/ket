@@ -3704,7 +3704,8 @@ impl WendelonNode {
 		.with_decision_proposals(decision_proposals.clone())
 		.with_kv_presence(data_server.kv_presence());
 		#[cfg(feature = "test-support")]
-		let control_server = control_server.with_join_promotion_gate(cfg.join_promotion_gate.clone());
+		let control_server =
+			control_server.with_join_promotion_gate(cfg.join_promotion_gate.clone());
 		let control_server = Arc::new(control_server);
 		// Wendelon ADR 0108: the secondary-index lifecycle's receipt submitter.
 		let index_receipts = decision_proposals

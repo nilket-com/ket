@@ -435,7 +435,8 @@ impl UnresolvedTierCleanup {
 						RetainedObjectIntentState::Unresolved
 							| RetainedObjectIntentState::CandidateNotSubmitted
 					)
-			}) || intents.pending.iter().any(|(slab, _)| *slab == slab_id)
+			})
+			|| intents.pending.iter().any(|(slab, _)| *slab == slab_id)
 	}
 
 	fn published(&self, slab_id: SlabId, uri: &str, replacement: &str) -> bool {
@@ -614,10 +615,11 @@ impl SlabManager {
 							&& r.replacement_uri.as_deref() == Some(uri)
 							&& r.published_replacements.is_empty()
 							&& r.retirement_source.is_none()
-					}) || intents
-				.snapshot
-				.iter()
-				.any(|((slab, _), r)| *slab == slab_id && r.was_published(uri))
+					})
+				|| intents
+					.snapshot
+					.iter()
+					.any(|((slab, _), r)| *slab == slab_id && r.was_published(uri))
 			{
 				return Err(stale_location_error(slab_id, StaleLocationReason::Fenced));
 			}
@@ -764,7 +766,8 @@ impl SlabManager {
 					.iter()
 					.filter(|((slab, prior_uri), record)| {
 						*slab == slab_id
-							&& prior_uri != uri && record.replacement_uri.as_deref() == Some(uri)
+							&& prior_uri != uri
+							&& record.replacement_uri.as_deref() == Some(uri)
 					})
 					.find_map(|(_, record)| record.replacement_bytes)
 			})
@@ -1436,7 +1439,8 @@ impl SlabManager {
 						.iter()
 						.any(|((other_slab, other_uri), other)| {
 							other_slab == slab
-								&& other_uri != uri && other.replacement_uri.as_ref() == Some(uri)
+								&& other_uri != uri
+								&& other.replacement_uri.as_ref() == Some(uri)
 						});
 				let candidate_owned = candidates.contains(&(*slab, uri.clone()))
 					|| record.replacement_uri.as_ref().is_some_and(|replacement| {
@@ -2038,7 +2042,8 @@ impl SlabManager {
 			if cleanup_deferred.contains(&pointer.slab_id)
 				|| self
 					.refuse_proposal_over_unapplied_pointer(pointer.slab_id)
-					.is_err() || self.unresolved_tier_cleanup.contains(pointer.slab_id)
+					.is_err()
+				|| self.unresolved_tier_cleanup.contains(pointer.slab_id)
 			{
 				scan.blocked = Some(
 					scan.blocked
@@ -2625,7 +2630,8 @@ impl SlabManager {
 				.await;
 			if self
 				.refuse_proposal_over_unapplied_pointer(pointer.slab_id)
-				.is_err() || self.unresolved_tier_cleanup.contains(pointer.slab_id)
+				.is_err()
+				|| self.unresolved_tier_cleanup.contains(pointer.slab_id)
 			{
 				tracing::warn!(
 					slab_id = pointer.slab_id.get(),

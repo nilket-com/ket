@@ -1817,8 +1817,9 @@ impl NeqExistenceSummary {
 			(build.max.len() <= partition).then_some(partition + 1)
 		};
 		if let Some(needed) = partitions_needed {
-			let requested = summary_bytes::<Option<i64>>(needed)
-				.saturating_add(summary_bytes::<Vec<u32>>(needed));
+			let requested =
+				summary_bytes::<Option<i64>>(needed)
+					.saturating_add(summary_bytes::<Vec<u32>>(needed));
 			self.guard_allocation(baseline_bytes, requested, cap)?;
 			let accounted_before = self.accounted_bytes();
 			let build = self.ordered_build_mut();
@@ -22452,10 +22453,11 @@ impl Executor {
 			|| !matches!(
 				semi_runtime.existence,
 				StreamingSemiAntiExistence::RecognizedNeqSummary { .. }
-			) || !matches!(
-			anti_runtime.existence,
-			StreamingSemiAntiExistence::RecognizedNeqSummary { .. }
-		) {
+			)
+			|| !matches!(
+				anti_runtime.existence,
+				StreamingSemiAntiExistence::RecognizedNeqSummary { .. }
+			) {
 			return None;
 		}
 
@@ -23585,7 +23587,8 @@ impl Executor {
 					}
 
 					Ok(Some((raw_rows, right_batch)))
-				})();
+				})(
+				);
 
 				if let (Some(profile), Some(started)) = (stage_profile.as_mut(), base_started) {
 					profile.add_elapsed(ChainStage::BaseScan, started)?;
@@ -23913,7 +23916,8 @@ impl Executor {
 									}
 
 									Ok(filtered)
-								})();
+								})(
+								);
 
 								if let (Some(profile), Some(stage), Some(started)) =
 									(stage_profile.as_mut(), stage, started)
@@ -24399,7 +24403,8 @@ impl Executor {
 				projected_build_keys,
 				projected_schema,
 				projection,
-			)) = &projected_build
+			)) =
+				&projected_build
 			{
 				(
 					JoinKeyPlan::from_build_schema_and_probe_schema(
@@ -37710,7 +37715,8 @@ mod tests {
 		assert_eq!(
 			accounted,
 			(bucket_len * std::mem::size_of::<u32>()
-				+ entries_capacity * SpilledInnerJoinBuild::compact_int64_entry_size()) as u64
+				+ entries_capacity * SpilledInnerJoinBuild::compact_int64_entry_size())
+				as u64
 				+ overflow_heap_bytes,
 			"accounted bytes are the obtained bucket length and entry capacity times their sizes, plus the repeated keys' overflow heap"
 		);

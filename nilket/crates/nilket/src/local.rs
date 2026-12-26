@@ -1389,7 +1389,8 @@ mod tests {
 			fs::metadata(&pki.operator_key)
 				.unwrap()
 				.permissions()
-				.mode() & 0o777,
+				.mode()
+				& 0o777,
 			0o600
 		);
 		let retained = fs::read(&paths.toron_config).unwrap();

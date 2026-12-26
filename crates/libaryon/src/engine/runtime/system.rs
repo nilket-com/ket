@@ -4375,7 +4375,8 @@ mod tests {
 				.expect("sibling pane at limit")
 				.rect
 				.width
-				.get() >= 2,
+				.get()
+				>= 2,
 			"resizing must leave every leaf pane at least two cells wide"
 		);
 

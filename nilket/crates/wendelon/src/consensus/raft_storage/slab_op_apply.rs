@@ -506,7 +506,8 @@ pub(super) fn validate_op_tables(state: &SmState) -> Result<(), String> {
 					!= (OpKey {
 						owner: *owner,
 						op_seq: *seq,
-					}) || retirement.slab.owner() != *owner
+					})
+					|| retirement.slab.owner() != *owner
 					|| !matches!(entry.outcome, RecordedOutcome::Applied { .. }))
 			{
 				return Err(format!(

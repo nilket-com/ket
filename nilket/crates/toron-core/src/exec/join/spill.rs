@@ -6463,9 +6463,9 @@ mod tests {
 			4_194_304usize
 				.saturating_mul(std::mem::size_of::<u32>())
 				.saturating_add(
-					2_097_152usize
-						.saturating_mul(std::mem::size_of::<PrimitiveSpilledBatchIndexEntry<i64>>()),
-				),
+				2_097_152usize
+					.saturating_mul(std::mem::size_of::<PrimitiveSpilledBatchIndexEntry<i64>>()),
+			),
 			64 * 1024 * 1024,
 			"the ref-list entry consumes the full task budget before writer terms"
 		);

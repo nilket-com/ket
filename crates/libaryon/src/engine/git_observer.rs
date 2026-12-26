@@ -563,11 +563,13 @@ fn run_git_observer(
 					notify::event::CreateKind::Any
 						| notify::event::CreateKind::Folder
 						| notify::event::CreateKind::Other
-				) | EventKind::Remove(
-				notify::event::RemoveKind::Any
-					| notify::event::RemoveKind::Folder
-					| notify::event::RemoveKind::Other
-			) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+				)
+				| EventKind::Remove(
+					notify::event::RemoveKind::Any
+						| notify::event::RemoveKind::Folder
+						| notify::event::RemoveKind::Other
+				)
+				| EventKind::Modify(notify::event::ModifyKind::Name(_))
 		);
 		if !matches!(
 			&event.kind,

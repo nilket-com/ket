@@ -279,10 +279,11 @@ fn a_parse_failure_gives_its_position_and_nothing_the_file_holds() {
 	let extra = format!("{SECTION}sentinel_key = 1\n");
 	let (_root, path) = config_with("position", &extra);
 	let text = std::fs::read_to_string(&path).unwrap();
-	let line =
-		text.lines()
-			.position(|line| line.starts_with("sentinel_key"))
-			.unwrap() + 1;
+	let line = text
+		.lines()
+		.position(|line| line.starts_with("sentinel_key"))
+		.unwrap()
+		+ 1;
 	let message = load_node_bootstrap_config(&path).unwrap_err().to_string();
 	assert!(
 		message.contains(&format!("at line {line}, column 1:")),

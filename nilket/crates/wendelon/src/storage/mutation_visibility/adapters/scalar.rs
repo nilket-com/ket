@@ -97,7 +97,8 @@ impl ProofScalarType {
 				| Self::UInt16
 				| Self::UInt32
 				| Self::UInt64
-				| Self::Utf8 | Self::Binary
+				| Self::Utf8
+				| Self::Binary
 				| Self::TimestampMillis
 				| Self::UtcMillis
 		)

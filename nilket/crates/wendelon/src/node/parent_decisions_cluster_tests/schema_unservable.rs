@@ -962,7 +962,8 @@ async fn parent_decisions_admission_refuses_each_update_that_would_make_a_table_
 			state
 				.table_schemas
 				.generations_of(TenantId::ZERO, table)
-				.len() == 2
+				.len()
+				== 2
 		})
 		.await;
 	// (b) An index on the altered table.

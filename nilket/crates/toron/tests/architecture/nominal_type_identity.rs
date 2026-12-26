@@ -2299,7 +2299,8 @@ pub(crate) fn no_new_v1_suffixed_identifiers() {
 			for i in 0..bytes.len().saturating_sub(1) {
 				if bytes[i] == 'V'
 					&& bytes[i + 1] == '1'
-					&& i > 0 && is_ident(bytes[i - 1])
+					&& i > 0
+					&& is_ident(bytes[i - 1])
 					&& bytes.get(i + 2).is_none_or(|c| !is_ident(*c))
 				{
 					offenders.push((path.clone(), line_no, line.clone()));

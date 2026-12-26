@@ -4538,7 +4538,8 @@ mod leader_tests {
 			_commit_hlc: HybridTimestamp,
 			_epoch: u64,
 			phase: CounterReplicaPhase,
-		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ()>> + Send + '_>> {
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ()>> + Send + '_>>
+		{
 			self.replicates
 				.lock()
 				.unwrap()

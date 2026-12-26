@@ -212,10 +212,11 @@ fn obsolete_rf_tuning_key_is_rejected_instead_of_silently_defaulting() {
 	let config_path = write_config(&root, &body);
 	let err = load_node_bootstrap_config(&config_path).unwrap_err();
 	// A parse failure names the place, not the key or its value (ADR 0718).
-	let line =
-		body.lines()
-			.position(|line| line.starts_with("rf = 3"))
-			.unwrap() + 1;
+	let line = body
+		.lines()
+		.position(|line| line.starts_with("rf = 3"))
+		.unwrap()
+		+ 1;
 	let message = err.to_string();
 	assert_eq!(err.kind(), ErrorKind::InvalidData);
 	assert!(
@@ -1973,7 +1974,8 @@ fn write_example_config_refuses_to_overwrite() {
 			std::fs::metadata(&config_path)
 				.unwrap()
 				.permissions()
-				.mode() & 0o077,
+				.mode()
+				& 0o077,
 			0,
 			"fresh starter signing secrets must remain owner-private"
 		);
@@ -2359,7 +2361,8 @@ fn a_mistyped_or_non_integer_query_stall_bound_fails_by_position_only() {
 		let at = body
 			.lines()
 			.position(|candidate| candidate == line.trim_end())
-			.unwrap() + 1;
+			.unwrap()
+			+ 1;
 		let err = load_node_bootstrap_config(&config_path).unwrap_err();
 		let message = err.to_string();
 		assert_eq!(err.kind(), ErrorKind::InvalidData, "{tag}");
@@ -2403,7 +2406,8 @@ fn parent_decisions_config(
 		.replace(
 			"allow_dev_keys = false\n",
 			&format!("allow_dev_keys = false\n{identity}"),
-		) + tail;
+		)
+		+ tail;
 	let config_path = write_config(&root, &body);
 	(root, config_path)
 }

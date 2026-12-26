@@ -4086,10 +4086,11 @@ fn dispatch_command(
 						.get(view.buffer_id)
 						.is_some_and(|buffer| buffer.text().is_some());
 					if is_text_document
-						&& alt && matches!(
-						session.input.editor_mode(),
-						EditorMode::Normal | EditorMode::Insert
-					) {
+						&& alt
+						&& matches!(
+							session.input.editor_mode(),
+							EditorMode::Normal | EditorMode::Insert
+						) {
 						EditorCommand::AddCursorAt(target)
 					} else {
 						EditorCommand::ClickCursor(target)

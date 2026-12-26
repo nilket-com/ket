@@ -879,8 +879,10 @@ fn static_method_on_relation(
 			| "fill_between"
 			| "candlestick"
 			| "radial_dial"
-			| "pie" | "violin"
-			| "radar" | "parallel"
+			| "pie"
+			| "violin"
+			| "radar"
+			| "parallel"
 	) {
 		return invalid_view(
 			call.span(),
@@ -1025,7 +1027,8 @@ fn recognize_legacy_root(
 		&& matches!(
 			callee,
 			"plot.bar" | "plot.line" | "plot.scatter" | "plot.area"
-		) && !matches!(args.len(), 3 | 4)
+		)
+		&& !matches!(args.len(), 3 | 4)
 	{
 		return invalid_view(
 			call.span(),
@@ -2221,18 +2224,29 @@ fn is_keyword(name: &str) -> bool {
 	matches!(
 		name,
 		"as" | "async"
-			| "await" | "break"
-			| "const" | "continue"
-			| "else" | "enum"
-			| "false" | "fn"
-			| "for" | "if"
-			| "impl" | "in"
-			| "let" | "loop"
-			| "match" | "mod"
-			| "move" | "pub"
+			| "await"
+			| "break"
+			| "const"
+			| "continue"
+			| "else"
+			| "enum"
+			| "false"
+			| "fn"
+			| "for"
+			| "if"
+			| "impl"
+			| "in"
+			| "let"
+			| "loop"
+			| "match"
+			| "mod"
+			| "move"
+			| "pub"
 			| "return"
-			| "self" | "struct"
-			| "true" | "use"
+			| "self"
+			| "struct"
+			| "true"
+			| "use"
 			| "while"
 	)
 }

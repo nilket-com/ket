@@ -35533,7 +35533,8 @@ async fn gc_control_concurrent_tier_apply_refuses_stale_local_removal() {
 			.await
 			.unwrap()
 			.lsm_install_intents
-			.len() >= 1
+			.len()
+			>= 1
 	);
 	drop(committer);
 	let reopened = try_restart_tier_manager(manager, &dirs, &l2).await.unwrap();
@@ -37968,7 +37969,8 @@ async fn missing_cleanup_table_reopen_fences_manager() {
 	assert!(
 		metrics()
 			.storage_cleanup_unrecorded_supersessions_total
-			.get() > before
+			.get()
+			> before
 	);
 	let index = reopened.persistent_index.as_ref().unwrap();
 	assert_eq!(index.cleanup_authority_gap_count().await.unwrap(), 1);
@@ -38315,7 +38317,8 @@ async fn committed_tier_retirement_records_gap_when_cleanup_authority_is_missing
 	assert!(
 		metrics()
 			.storage_cleanup_unrecorded_supersessions_total
-			.get() > before
+			.get()
+			> before
 	);
 	mgr.persistent_index
 		.as_ref()
@@ -39486,7 +39489,8 @@ async fn metadata_pending_tokens_degrade_pointer_before_manager_reopen() {
 		index
 			.begin_metadata_token(old.slab_id, MetadataKind::Supersession)
 			.await
-			.unwrap() > token
+			.unwrap()
+			> token
 	);
 }
 
@@ -49201,7 +49205,8 @@ async fn recording_a_replayable_fence_wakes_the_parked_authority_worker() {
 		eventually(60, async || manager
 			.tier_pointer(old.slab_id)
 			.await
-			.as_ref() == Some(&replacement))
+			.as_ref()
+			== Some(&replacement))
 		.await,
 		"the worker, woken only by the recorded fence, publishes the replayed callback: {}",
 		replay_diagnostics(&manager, old.slab_id)
@@ -49267,7 +49272,8 @@ async fn a_replay_that_re_fences_on_the_budget_is_woken_by_a_release() {
 		eventually(30, async || manager
 			.tier_pointer(old.slab_id)
 			.await
-			.as_ref() == Some(&replacement))
+			.as_ref()
+			== Some(&replacement))
 		.await,
 		"the release wakes the replay, well before its hour-long backoff: {}",
 		replay_diagnostics(&manager, old.slab_id)
@@ -49331,7 +49337,8 @@ async fn a_release_before_the_worker_waits_still_wakes_the_replay() {
 		eventually(30, async || manager
 			.tier_pointer(old.slab_id)
 			.await
-			.as_ref() == Some(&replacement))
+			.as_ref()
+			== Some(&replacement))
 		.await,
 		"the release before the wait is seen, well before the hour-long backoff: {}",
 		replay_diagnostics(&manager, old.slab_id)
@@ -49381,7 +49388,8 @@ async fn a_release_during_a_failed_attempt_still_wakes_its_replay() {
 		eventually(30, async || manager
 			.tier_pointer(old.slab_id)
 			.await
-			.as_ref() == Some(&replacement))
+			.as_ref()
+			== Some(&replacement))
 		.await,
 		"the release during the attempt is seen, well before the hour-long backoff: {}",
 		replay_diagnostics(&manager, old.slab_id)
@@ -49457,7 +49465,8 @@ async fn a_successful_replay_freeing_held_capacity_wakes_another_budget_fenced_r
 		eventually(30, async || manager
 			.tier_pointer(a_old.slab_id)
 			.await
-			.as_ref() == Some(&a_new))
+			.as_ref()
+			== Some(&a_new))
 		.await,
 		"A's replay publishes: {}",
 		replay_diagnostics(&manager, a_old.slab_id)
@@ -49466,7 +49475,8 @@ async fn a_successful_replay_freeing_held_capacity_wakes_another_budget_fenced_r
 		eventually(30, async || manager
 			.tier_pointer(b_old.slab_id)
 			.await
-			.as_ref() == Some(&b_new))
+			.as_ref()
+			== Some(&b_new))
 		.await,
 		"the capacity A freed wakes B, well before its hour-long backoff: {}",
 		replay_diagnostics(&manager, b_old.slab_id)
@@ -50149,7 +50159,8 @@ async fn an_l2_outage_fences_the_committed_publication_until_l2_recovers() {
 		eventually(60, async || manager
 			.tier_pointer(old.slab_id)
 			.await
-			.as_ref() == Some(&replacement))
+			.as_ref()
+			== Some(&replacement))
 		.await,
 		"after L2 recovers the worker publishes the replayed callback: {}",
 		replay_diagnostics(&manager, old.slab_id)
@@ -56972,7 +56983,8 @@ async fn dc161_a_gc_accepted_before_leadership_loss_resolves_as_applied_on_regai
 	assert!(
 		cluster.state_machines[0]
 			.op_acked_through(mgr.owner_ref().unwrap())
-			.await >= 2,
+			.await
+			>= 2,
 		"the Ack is committed"
 	);
 }
@@ -61407,10 +61419,11 @@ async fn a_data_install_beside_the_interrupted_gc_keeps_the_whole_chain_check_at
 			&& durable.lsm_install_intents.iter().all(|intent| {
 				intent.kind == crate::storage::index::LsmInstallKind::Control
 					&& !intent.ops.is_empty()
-			}) && durable
-			.lsm_install_intents
-			.iter()
-			.any(|intent| intent.commit.is_lsm_gc_removal_commit())
+			})
+			&& durable
+				.lsm_install_intents
+				.iter()
+				.any(|intent| intent.commit.is_lsm_gc_removal_commit())
 			&& durable.lsm_install_intents.iter().any(|intent| {
 				*intent == data_intent
 					&& !intent.commit.is_lsm_gc_lifecycle_commit()
@@ -63816,14 +63829,15 @@ async fn a_cut_rejected_install_handoff_resumes_from_what_it_left() {
 			let _ = driver.drive_once().await;
 			assert!(
 				super::reservations::abandoned_output_path(&reopened.dir, reopened.output())
-					.exists() || reopened
-					.mgr
-					.require_op_index()
-					.unwrap()
-					.reserved_id_state(reopened.output())
-					.await
-					.unwrap()
-					.is_none(),
+					.exists()
+					|| reopened
+						.mgr
+						.require_op_index()
+						.unwrap()
+						.reserved_id_state(reopened.output())
+						.await
+						.unwrap()
+						.is_none(),
 				"{install:?} {cut:?}: its identity is somewhere"
 			);
 			reopened.assert_rejected_install_ends((install, cut)).await;
@@ -70678,7 +70692,8 @@ async fn a_certified_rewrite_delivered_before_its_hand_off_completes_as_already_
 	assert!(
 		store.cluster.state_machines[0]
 			.op_acked_through(op.owner)
-			.await >= op.op_seq,
+			.await
+			>= op.op_seq,
 		"pruned"
 	);
 	// Its certificate gone, a redelivery is already published (once the
@@ -76244,7 +76259,8 @@ async fn a_retarget_is_applied_or_replayed_only_against_its_own_durable_edge() {
 			&& !durable.values().any(|record| {
 				record.replacement_uri.as_deref() == Some(replacement.l2_uri.as_str())
 					|| record.was_published(&replacement.l2_uri)
-			}) && durable[&old.l2_uri].replacement_uri.as_deref() != Some(candidate.as_str()),
+			})
+			&& durable[&old.l2_uri].replacement_uri.as_deref() != Some(candidate.as_str()),
 		"nothing names the successor, and the cached candidate is not written: {durable:?}"
 	);
 	assert_eq!(mgr.tier_pointer(slab).await, Some(old.clone()));
@@ -77178,7 +77194,8 @@ impl AsyncFileOps for InstallerGateFileOps {
 			let name = path.to_string_lossy();
 			let mut failures = self.gate.open_failures.lock().unwrap();
 			if let Some((suffix, left)) = failures.as_mut()
-				&& *left > 0 && name.ends_with(suffix.as_str())
+				&& *left > 0
+				&& name.ends_with(suffix.as_str())
 			{
 				*left -= 1;
 				return Err(Error::other("injected open-time identity failure (test)"));
@@ -77189,7 +77206,8 @@ impl AsyncFileOps for InstallerGateFileOps {
 			let name = path.to_string_lossy();
 			let mut failures = self.gate.open_failures_after_creating.lock().unwrap();
 			if let Some((suffix, left)) = failures.as_mut()
-				&& *left > 0 && name.ends_with(suffix.as_str())
+				&& *left > 0
+				&& name.ends_with(suffix.as_str())
 			{
 				*left -= 1;
 				drop(handle);
@@ -77320,7 +77338,8 @@ impl AsyncFileOps for InstallerGateFileOps {
 		{
 			let mut failures = self.gate.file_len_failures.lock().unwrap();
 			if let Some((suffix, left)) = failures.as_mut()
-				&& *left > 0 && name.ends_with(suffix.as_str())
+				&& *left > 0
+				&& name.ends_with(suffix.as_str())
 			{
 				*left -= 1;
 				return Err(Error::other("injected length read failure (test)"));
@@ -77400,7 +77419,8 @@ impl AsyncFileOps for InstallerGateFileOps {
 		{
 			let mut failures = self.gate.unlink_failures.lock().unwrap();
 			if let Some((suffix, left)) = failures.as_mut()
-				&& *left > 0 && name.ends_with(suffix.as_str())
+				&& *left > 0
+				&& name.ends_with(suffix.as_str())
 			{
 				*left -= 1;
 				return Err(Error::new(

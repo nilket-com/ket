@@ -96,7 +96,8 @@ impl BarPlotKernel {
 						bars.push(BarRectangle {
 							rect: Rectangle {
 								x: category_left
-									+ category_inset + group_index as f32 * slot
+									+ category_inset
+									+ group_index as f32 * slot
 									+ padding,
 								y: top.y,
 								width: slot * width_fraction,
@@ -134,7 +135,8 @@ impl BarPlotKernel {
 							rect: Rectangle {
 								x: left.x,
 								y: category_top
-									+ category_inset + group_index as f32 * slot
+									+ category_inset
+									+ group_index as f32 * slot
 									+ padding,
 								width: (right.x - left.x).max(1.0),
 								height: slot * width_fraction,

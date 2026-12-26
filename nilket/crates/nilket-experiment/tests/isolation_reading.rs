@@ -166,8 +166,10 @@ fn window(variant: &Variant) -> Window {
 			"msg": "(root) CMD (command not recorded)"}),
 	];
 	match variant.journal {
-		Some("heavy unit") => journal.push(json!({"t": at(50), "scope": "system", "id": "systemd",
-			"unit": "fstrim.service", "msg": "Starting fstrim.service - Discard unused blocks..."})),
+		Some("heavy unit") => {
+			journal.push(json!({"t": at(50), "scope": "system", "id": "systemd",
+			"unit": "fstrim.service", "msg": "Starting fstrim.service - Discard unused blocks..."}))
+		}
 		Some("heavy message") => journal
 			.push(json!({"t": at(50), "scope": "system", "id": "systemd",
 			"unit": "other.service", "msg": "Started logrotate.service - Rotate log files."})),

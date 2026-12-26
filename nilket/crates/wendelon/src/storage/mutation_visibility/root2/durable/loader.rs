@@ -144,10 +144,13 @@ fn ipc_preflight_with(bytes: &[u8], mut boundary: impl FnMut(usize, usize)) -> R
 					check(matches!(
 						f.type_type(),
 						Type::Int
-							| Type::FloatingPoint | Type::Bool
-							| Type::Binary | Type::Utf8
+							| Type::FloatingPoint
+							| Type::Bool
+							| Type::Binary
+							| Type::Utf8
 							| Type::FixedSizeBinary
-							| Type::Decimal | Type::Timestamp
+							| Type::Decimal
+							| Type::Timestamp
 							| Type::Date
 					))?;
 				}

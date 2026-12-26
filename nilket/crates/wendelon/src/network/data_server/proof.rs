@@ -328,11 +328,13 @@ impl WendelonDataServer {
 								.get(usize::from(req.ordinal))
 								.is_some_and(|child| {
 									child.holder == holder && child.lineage == verdict.lineage
-								}) && ds.generations().current_gid() == gid
+								})
+							&& ds.generations().current_gid() == gid
 							&& state
 								.table_schemas
 								.latest_by_id(tenant, table)?
-								.schema_generation == generation
+								.schema_generation
+								== generation
 							&& d::lineage_is_open(state, verdict.lineage, holder),
 					)
 				})

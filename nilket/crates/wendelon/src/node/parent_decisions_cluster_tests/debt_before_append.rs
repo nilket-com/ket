@@ -624,10 +624,12 @@ async fn refused_version_across_activation_sweep_and_reopen(fail_publication: bo
 		async || {
 			slab.version_locations(tenant, identity, version.hlc)
 				.unwrap()
-				.is_empty() && index
-				.owned_version_copies(tenant, vec![version])
-				.await
-				.unwrap() == vec![0]
+				.is_empty()
+				&& index
+					.owned_version_copies(tenant, vec![version])
+					.await
+					.unwrap()
+					== vec![0]
 				&& evidence(index.clone()).await.2.is_empty()
 		},
 	)

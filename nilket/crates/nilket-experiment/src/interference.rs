@@ -276,10 +276,11 @@ fn foreign_journal_entry(params: &InterferenceParams, label: &str, entry: &Value
 				.heavy_messages
 				.iter()
 				.any(|heavy| job.starts_with(heavy.as_str()))
-		}) || (entry["id"] == "anacron"
-		&& message
-			.find("Job ")
-			.is_some_and(|at| message[at + 4..].contains(" started")))
+		})
+		|| (entry["id"] == "anacron"
+			&& message
+				.find("Job ")
+				.is_some_and(|at| message[at + 4..].contains(" started")))
 		|| (entry["scope"] == "user"
 			&& started.is_some()
 			&& !unit.starts_with(&format!("cap-{label}")))

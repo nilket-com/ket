@@ -74,11 +74,10 @@ pub fn observe_join_input_concat_for_diagnostic() {
 	if join_replay_input_diagnostic_enabled()
 		&& replay_concat_scope_depth().load(Ordering::Relaxed) > 0
 	{
-		let _ = replay_total_concat_slot().try_update(
-			Ordering::Relaxed,
-			Ordering::Relaxed,
-			|value| value.checked_add(1),
-		);
+		let _ =
+			replay_total_concat_slot().try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+				value.checked_add(1)
+			});
 	}
 }
 

@@ -1417,7 +1417,8 @@ fn findings(sources: Sources, listed: &[Row], adapter: &[&str]) -> Findings {
 			let inline = &scan.lines[index].inline;
 			if rel.as_str() == "lib.rs"
 				&& name == "fixture_file"
-				&& !unparsed && paths == [CORE_FIXTURE_FILE_PATH]
+				&& !unparsed
+				&& paths == [CORE_FIXTURE_FILE_PATH]
 				&& inline.is_empty()
 			{
 				continue;

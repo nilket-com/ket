@@ -657,7 +657,8 @@ fn s1_private_trust_tokens_and_fake_install_are_test_only() {
 						} else {
 							assert!(
 								f.sig.ident == "fields"
-									|| f.sig.ident == "matches" || f.sig.ident == "authorized"
+									|| f.sig.ident == "matches"
+									|| f.sig.ident == "authorized"
 									|| f.sig.ident == "historical"
 									|| f.sig.ident == "evidence"
 									|| f.sig.ident == "entry_fields"
@@ -2318,7 +2319,8 @@ fn admin_statement_is_pure_authentication() {
 					}
 					// `&mut` of authority or root state.
 					if n == "mut"
-						&& i > 0 && matches!(&ts[i - 1], proc_macro2::TokenTree::Punct(p) if p.as_char() == '&')
+						&& i > 0
+						&& matches!(&ts[i - 1], proc_macro2::TokenTree::Punct(p) if p.as_char() == '&')
 						&& matches!(next, Some(proc_macro2::TokenTree::Ident(t)) if ["Root2", "State2", "MutationAuthorityState2"].contains(&t.to_string().as_str()))
 					{
 						return Some("&mut state".into());
@@ -3694,7 +3696,8 @@ fn root2_constructors_preserve_capacity_invariant() {
 				let after = flat.get(i + 1);
 				let definition = matches!(before, Some(proc_macro2::TokenTree::Ident(b)) if ["struct", "impl", "for"].contains(&b.to_string().as_str()));
 				if id == "Root2"
-					&& !definition && matches!(after, Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Brace)
+					&& !definition
+					&& matches!(after, Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Brace)
 				{
 					literals.push(name.clone());
 				}
@@ -4032,7 +4035,8 @@ fn committed_prefix_acquisition_is_unminted_and_unwired() {
 		for (i, t) in flat.iter().enumerate() {
 			if let proc_macro2::TokenTree::Group(g) = t {
 				if g.delimiter() == proc_macro2::Delimiter::Parenthesis
-					&& i >= 2 && matches!(&flat[i - 2], proc_macro2::TokenTree::Ident(f) if f == "fn")
+					&& i >= 2
+					&& matches!(&flat[i - 2], proc_macro2::TokenTree::Ident(f) if f == "fn")
 					&& g.stream().to_string().contains("PrefixValidated2")
 				{
 					return true;
@@ -5702,15 +5706,18 @@ fn governance_command_envelope_is_pure_and_unwired() {
 							"GOVERNANCE_COMMAND_BYTES2",
 							"root2::governance_command",
 						]
-						.contains(&name)) || (shape
-						&& ["parse_governance_command2", "GOVERNANCE_COMMAND_BYTES2"]
-							.contains(&name)) || (audit
-						&& [
-							"parse_governance_command2",
-							"governance_command_preimage2",
-							"root2::governance_command",
-						]
-						.contains(&name)) || (view && name == "GovernanceAction2")
+						.contains(&name))
+						|| (shape
+							&& ["parse_governance_command2", "GOVERNANCE_COMMAND_BYTES2"]
+								.contains(&name))
+						|| (audit
+							&& [
+								"parse_governance_command2",
+								"governance_command_preimage2",
+								"root2::governance_command",
+							]
+							.contains(&name))
+						|| (view && name == "GovernanceAction2")
 						|| (facade
 							&& [
 								"check_governance_command2",

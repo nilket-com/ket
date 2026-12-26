@@ -3684,7 +3684,8 @@ fn product_0097_widget_hit_geometry_has_closed_typed_trust_boundaries() {
 	assert_eq!(
 		common_coordinate_boundary
 			.matches("widget_hit_geometry")
-			.count() + funnel.matches("widget_hit_geometry").count()
+			.count()
+			+ funnel.matches("widget_hit_geometry").count()
 			+ radial.matches("widget_hit_geometry").count()
 			+ pie.matches("widget_hit_geometry").count(),
 		4
@@ -4436,7 +4437,8 @@ fn product_0121_facet_gutter_member_reuses_the_existing_figure_grid_authority() 
 	assert!(
 		production_grid
 			.matches("grid_cell_bounds_with_settings(")
-			.count() >= 5,
+			.count()
+			>= 5,
 		"paint, overlay, hover, and shared extent must consume one resolved gutter"
 	);
 

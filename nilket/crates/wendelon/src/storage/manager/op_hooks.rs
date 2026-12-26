@@ -198,7 +198,8 @@ impl SlabManager {
 				self.unapplied_tier_pointers.get(&id).is_none()
 					&& self.tier_pointer(id).await.is_some_and(|pointer| {
 						TierGeneration::from(&pointer) == TierGeneration::from(&op.tier)
-					}) && self.local_postimage_is_exact(&op.tier)
+					})
+					&& self.local_postimage_is_exact(&op.tier)
 			}
 			SlabCommand::Retire(op) => {
 				let id = op.slab.local_id();

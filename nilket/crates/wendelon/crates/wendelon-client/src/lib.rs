@@ -1115,7 +1115,8 @@ impl Client {
 			let response = self.submit_ctas_decision_once(target, &payload).await?;
 			if let ProposalResponse::NotLeader {
 				leader_hint: Some(hint),
-			} = response && hint != target.id
+			} = response
+				&& hint != target.id
 				&& attempt + 1 < DATA_RETRY_BUDGET
 			{
 				preferred_target = Some(NodeId {

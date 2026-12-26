@@ -1372,7 +1372,8 @@ impl WendelonDataServer {
 			Err(refusal) => return refusal.plan(&range_meta, local),
 		};
 		#[cfg(test)]
-		let cut = super::tests::table_query_capture::apply_cut_override(local.id, meta.request_id, cut);
+		let cut =
+			super::tests::table_query_capture::apply_cut_override(local.id, meta.request_id, cut);
 		// Test-only (Wendelon ADR 0148): the member-wide form of the same substitution, which
 		// reaches a query no capture watches.
 		#[cfg(test)]

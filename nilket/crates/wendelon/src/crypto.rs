@@ -130,7 +130,8 @@ const LOCAL_SEALED_ROOT_KEK_SALT_BYTES: usize = 32;
 const LOCAL_SEALED_ROOT_KEK_NONCE_BYTES: usize = 12;
 const LOCAL_SEALED_ROOT_KEK_CIPHERTEXT_BYTES: usize = 32 + 16;
 const LOCAL_SEALED_ROOT_KEK_TOTAL_BYTES: usize = LOCAL_SEALED_ROOT_KEK_MAGIC.len()
-	+ 4 + LOCAL_SEALED_ROOT_KEK_SALT_BYTES
+	+ 4
+	+ LOCAL_SEALED_ROOT_KEK_SALT_BYTES
 	+ LOCAL_SEALED_ROOT_KEK_NONCE_BYTES
 	+ LOCAL_SEALED_ROOT_KEK_CIPHERTEXT_BYTES;
 const LOCAL_SEALED_ROOT_KEK_SCRYPT_LOG_N: u8 = 15;
@@ -375,125 +376,131 @@ impl<'de> Deserialize<'de> for RootKekProviderConfig {
 				key_label,
 				pin_env,
 				slot,
-			} => {
-				match kind.as_str() {
-					"dev-insecure" => {
-						if unlock_secret_env.is_some()
-							|| unlock_secret_file.is_some()
-							|| region.is_some() || key_id.is_some()
-							|| endpoint.is_some() || access_key_id_env.is_some()
-							|| secret_access_key_env.is_some()
-							|| session_token_env.is_some()
-							|| library_path.is_some()
-							|| token_label.is_some()
-							|| key_label.is_some()
-							|| pin_env.is_some() || slot.is_some()
-						{
-							return Err(serde::de::Error::custom(
-								"crypto.root_kek_provider kind=dev-insecure does not accept provider-specific fields",
-							));
-						}
-						Ok(Self::DevInsecure)
+			} => match kind.as_str() {
+				"dev-insecure" => {
+					if unlock_secret_env.is_some()
+						|| unlock_secret_file.is_some()
+						|| region.is_some()
+						|| key_id.is_some()
+						|| endpoint.is_some()
+						|| access_key_id_env.is_some()
+						|| secret_access_key_env.is_some()
+						|| session_token_env.is_some()
+						|| library_path.is_some()
+						|| token_label.is_some()
+						|| key_label.is_some()
+						|| pin_env.is_some()
+						|| slot.is_some()
+					{
+						return Err(serde::de::Error::custom(
+							"crypto.root_kek_provider kind=dev-insecure does not accept provider-specific fields",
+						));
 					}
-					"local-sealed" => {
-						if region.is_some()
-							|| key_id.is_some() || endpoint.is_some()
-							|| access_key_id_env.is_some()
-							|| secret_access_key_env.is_some()
-							|| session_token_env.is_some()
-							|| library_path.is_some()
-							|| token_label.is_some()
-							|| key_label.is_some()
-							|| pin_env.is_some() || slot.is_some()
-						{
-							return Err(serde::de::Error::custom(
-								"crypto.root_kek_provider kind=local-sealed does not accept aws-kms or pkcs11 fields",
-							));
-						}
-						Ok(Self::LocalSealed(LocalSealedRootKekConfig {
-							unlock_secret_env,
-							unlock_secret_file,
-						}))
-					}
-					"aws-kms" => {
-						if unlock_secret_env.is_some()
-							|| unlock_secret_file.is_some()
-							|| library_path.is_some()
-							|| token_label.is_some()
-							|| key_label.is_some()
-							|| pin_env.is_some() || slot.is_some()
-						{
-							return Err(serde::de::Error::custom(
-								"crypto.root_kek_provider kind=aws-kms does not accept local-sealed or pkcs11 fields",
-							));
-						}
-						let region = region.ok_or_else(|| {
-							serde::de::Error::custom(
-								"crypto.root_kek_provider kind=aws-kms requires region",
-							)
-						})?;
-						let key_id = key_id.ok_or_else(|| {
-							serde::de::Error::custom(
-								"crypto.root_kek_provider kind=aws-kms requires key_id",
-							)
-						})?;
-						Ok(Self::AwsKms(AwsKmsRootKekConfig {
-							region,
-							key_id,
-							endpoint,
-							access_key_id_env: access_key_id_env
-								.unwrap_or_else(default_aws_kms_access_key_id_env),
-							secret_access_key_env: secret_access_key_env
-								.unwrap_or_else(default_aws_kms_secret_access_key_env),
-							session_token_env: session_token_env
-								.unwrap_or_else(default_aws_kms_session_token_env),
-						}))
-					}
-					"pkcs11" => {
-						if unlock_secret_env.is_some()
-							|| unlock_secret_file.is_some()
-							|| region.is_some() || key_id.is_some()
-							|| endpoint.is_some() || access_key_id_env.is_some()
-							|| secret_access_key_env.is_some()
-							|| session_token_env.is_some()
-						{
-							return Err(serde::de::Error::custom(
-								"crypto.root_kek_provider kind=pkcs11 does not accept local-sealed or aws-kms fields",
-							));
-						}
-						let library_path = library_path.ok_or_else(|| {
-							serde::de::Error::custom(
-								"crypto.root_kek_provider kind=pkcs11 requires library_path",
-							)
-						})?;
-						let token_label = token_label.ok_or_else(|| {
-							serde::de::Error::custom(
-								"crypto.root_kek_provider kind=pkcs11 requires token_label",
-							)
-						})?;
-						let key_label = key_label.ok_or_else(|| {
-							serde::de::Error::custom(
-								"crypto.root_kek_provider kind=pkcs11 requires key_label",
-							)
-						})?;
-						let pin_env = pin_env.ok_or_else(|| {
-							serde::de::Error::custom(
-								"crypto.root_kek_provider kind=pkcs11 requires pin_env",
-							)
-						})?;
-						Ok(Self::Pkcs11(Pkcs11RootKekConfig {
-							library_path,
-							token_label,
-							key_label,
-							pin_env,
-							slot,
-						}))
-					}
-					other => Err(serde::de::Error::custom(format!(
-						"unknown crypto.root_kek_provider kind '{other}'"
-					))),
+					Ok(Self::DevInsecure)
 				}
-			}
+				"local-sealed" => {
+					if region.is_some()
+						|| key_id.is_some()
+						|| endpoint.is_some()
+						|| access_key_id_env.is_some()
+						|| secret_access_key_env.is_some()
+						|| session_token_env.is_some()
+						|| library_path.is_some()
+						|| token_label.is_some()
+						|| key_label.is_some()
+						|| pin_env.is_some()
+						|| slot.is_some()
+					{
+						return Err(serde::de::Error::custom(
+							"crypto.root_kek_provider kind=local-sealed does not accept aws-kms or pkcs11 fields",
+						));
+					}
+					Ok(Self::LocalSealed(LocalSealedRootKekConfig {
+						unlock_secret_env,
+						unlock_secret_file,
+					}))
+				}
+				"aws-kms" => {
+					if unlock_secret_env.is_some()
+						|| unlock_secret_file.is_some()
+						|| library_path.is_some()
+						|| token_label.is_some()
+						|| key_label.is_some()
+						|| pin_env.is_some()
+						|| slot.is_some()
+					{
+						return Err(serde::de::Error::custom(
+							"crypto.root_kek_provider kind=aws-kms does not accept local-sealed or pkcs11 fields",
+						));
+					}
+					let region = region.ok_or_else(|| {
+						serde::de::Error::custom(
+							"crypto.root_kek_provider kind=aws-kms requires region",
+						)
+					})?;
+					let key_id = key_id.ok_or_else(|| {
+						serde::de::Error::custom(
+							"crypto.root_kek_provider kind=aws-kms requires key_id",
+						)
+					})?;
+					Ok(Self::AwsKms(AwsKmsRootKekConfig {
+						region,
+						key_id,
+						endpoint,
+						access_key_id_env: access_key_id_env
+							.unwrap_or_else(default_aws_kms_access_key_id_env),
+						secret_access_key_env: secret_access_key_env
+							.unwrap_or_else(default_aws_kms_secret_access_key_env),
+						session_token_env: session_token_env
+							.unwrap_or_else(default_aws_kms_session_token_env),
+					}))
+				}
+				"pkcs11" => {
+					if unlock_secret_env.is_some()
+						|| unlock_secret_file.is_some()
+						|| region.is_some()
+						|| key_id.is_some()
+						|| endpoint.is_some()
+						|| access_key_id_env.is_some()
+						|| secret_access_key_env.is_some()
+						|| session_token_env.is_some()
+					{
+						return Err(serde::de::Error::custom(
+							"crypto.root_kek_provider kind=pkcs11 does not accept local-sealed or aws-kms fields",
+						));
+					}
+					let library_path = library_path.ok_or_else(|| {
+						serde::de::Error::custom(
+							"crypto.root_kek_provider kind=pkcs11 requires library_path",
+						)
+					})?;
+					let token_label = token_label.ok_or_else(|| {
+						serde::de::Error::custom(
+							"crypto.root_kek_provider kind=pkcs11 requires token_label",
+						)
+					})?;
+					let key_label = key_label.ok_or_else(|| {
+						serde::de::Error::custom(
+							"crypto.root_kek_provider kind=pkcs11 requires key_label",
+						)
+					})?;
+					let pin_env = pin_env.ok_or_else(|| {
+						serde::de::Error::custom(
+							"crypto.root_kek_provider kind=pkcs11 requires pin_env",
+						)
+					})?;
+					Ok(Self::Pkcs11(Pkcs11RootKekConfig {
+						library_path,
+						token_label,
+						key_label,
+						pin_env,
+						slot,
+					}))
+				}
+				other => Err(serde::de::Error::custom(format!(
+					"unknown crypto.root_kek_provider kind '{other}'"
+				))),
+			},
 		}
 	}
 }
@@ -3161,7 +3168,8 @@ impl Bound {
 
 	fn lock_slab_dek_cache(
 		&self,
-	) -> std::io::Result<std::sync::MutexGuard<'_, KeyCache<SlabDekCacheKey, PreparedSlabDek>>> {
+	) -> std::io::Result<std::sync::MutexGuard<'_, KeyCache<SlabDekCacheKey, PreparedSlabDek>>>
+	{
 		self.slab_dek_cache
 			.lock()
 			.map_err(|_| Error::other("slab DEK cache mutex poisoned"))
@@ -5709,8 +5717,11 @@ fn persist_new_aws_kms_root_kek_envelope(
 	})?;
 	let mut encoded = Vec::with_capacity(
 		AWS_KMS_ROOT_KEK_MAGIC.len()
-			+ 4 + 2 + 2
-			+ 4 + region_bytes.len()
+			+ 4
+			+ 2
+			+ 2
+			+ 4
+			+ region_bytes.len()
 			+ key_id_bytes.len()
 			+ envelope.ciphertext_blob.len(),
 	);

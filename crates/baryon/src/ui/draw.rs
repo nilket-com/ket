@@ -1656,14 +1656,16 @@ impl<B: Backend + io::Write> Frontend<B> {
 											.rect
 											.screen_row
 											.saturating_add(DOCTAB_BAR_ROWS.into())
-											.get() as u16,
+											.get()
+											as u16,
 										width: pane.rect.width.get().min(u16::MAX as u32) as u16,
 										height: pane
 											.rect
 											.height
 											.saturating_sub(DOCTAB_BAR_ROWS.into())
 											.get()
-											.min(u16::MAX as u32) as u16,
+											.min(u16::MAX as u32)
+											as u16,
 									},
 								));
 							}

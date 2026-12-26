@@ -26,7 +26,8 @@ fn displayed_pane_submit_value(
 			key,
 			crate::presentation_registry::SettingKey::XAxisBounds
 				| crate::presentation_registry::SettingKey::YAxisBounds
-		) && !has_draft)
+		)
+		&& !has_draft)
 		.then(|| value.to_owned())
 }
 

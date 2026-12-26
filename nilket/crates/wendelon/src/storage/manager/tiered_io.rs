@@ -1569,7 +1569,8 @@ impl SlabManager {
 				.get(&pointer.slab_id)
 				.is_some_and(|entry| !entry.value().fences(&pointer));
 			if self.index_authority_unavailable.load(Ordering::Acquire)
-				|| own_dirty || incompatible_refusal
+				|| own_dirty
+				|| incompatible_refusal
 			{
 				return Err(stale_location_error(
 					pointer.slab_id,

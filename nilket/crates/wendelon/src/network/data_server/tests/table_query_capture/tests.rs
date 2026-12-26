@@ -250,7 +250,8 @@ impl TableQueryCapture {
 					served: Ok(()),
 					status: Some(ReadStatus::BACKPRESSURED),
 					batches: 0,
-				}) && matches!(self.attribution(), Attribution::Cause { path: ResponsePath::Planned, by } if by.ends_with(r#" Transient("no cut")"#))
+				})
+			&& matches!(self.attribution(), Attribution::Cause { path: ResponsePath::Planned, by } if by.ends_with(r#" Transient("no cut")"#))
 	}
 
 	/// An invalid projection ends the plan before the read cut. This branch

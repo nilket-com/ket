@@ -290,7 +290,8 @@ fn retired_exact_replay_changed_fingerprint_and_gap() {
 	assert!(
 		super::super::retirement::consume(f.root(), &trusted, &c)
 			.unwrap()
-			.1 == ApplyResult2::AlreadyProcessed
+			.1
+			== ApplyResult2::AlreadyProcessed
 	);
 	let e = wire::carrier(&c, f.f.dep, wire::tip(&f.f.state).index + 2, None);
 	let ce = super::super::committed::committed_entry2(

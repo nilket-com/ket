@@ -515,7 +515,8 @@ impl WendelonDataServer {
 	) -> Result<Option<crate::schema::TableSchemaUnservable>, ()> {
 		let cut = proposals.cut().await;
 		#[cfg(test)]
-		let (cut, fault) = super::child_writes::faulted_cut(&self.decisions.mutation_cut_fault, cut);
+		let (cut, fault) =
+			super::child_writes::faulted_cut(&self.decisions.mutation_cut_fault, cut);
 		let CutResponse::Cut(k) = cut else {
 			return Err(());
 		};

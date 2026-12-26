@@ -303,7 +303,8 @@ pub fn parse_fsst_row_safe_frame(
 		} else {
 			let length = *exception_lengths
 				.get(exc_idx)
-				.ok_or(EncodingComputeRejectCode::KernelDecodedLengthMismatch)? as u64;
+				.ok_or(EncodingComputeRejectCode::KernelDecodedLengthMismatch)?
+				as u64;
 			exc_idx += 1;
 			length
 		};

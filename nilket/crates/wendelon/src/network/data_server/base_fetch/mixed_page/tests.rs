@@ -470,7 +470,8 @@ fn every_defect_of_a_mixed_page_refuses_it_whole() {
 				generations
 					.resolve(held.row.as_ref().unwrap(), held.entry.row_digest)
 					.unwrap()
-					.generation() == 4
+					.generation()
+					== 4
 			})
 			.cloned()
 			.collect();

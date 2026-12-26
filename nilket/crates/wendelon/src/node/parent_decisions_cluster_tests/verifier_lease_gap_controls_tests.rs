@@ -266,7 +266,8 @@ async fn classify_dense_lease_lapse(renew_same_generation: bool, expire_before_f
 				let (grant, _, floor) = applied_test_lease(&node).await;
 				let now = node.clock.now_ms();
 				if grant.lease_expiry > previous.lease_expiry
-					&& now > floor && grant.lease_start.physical_ms <= now
+					&& now > floor
+					&& grant.lease_start.physical_ms <= now
 					&& now < grant.lease_expiry.physical_ms
 				{
 					break;

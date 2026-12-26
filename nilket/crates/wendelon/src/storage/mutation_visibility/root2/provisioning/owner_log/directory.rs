@@ -100,7 +100,8 @@ impl OwnerDir2 {
 		if file
 			.metadata()
 			.map_err(io_err(IoStep2::FormatTempCreate))?
-			.mode() & 0o7777
+			.mode()
+			& 0o7777
 			!= 0o600
 		{
 			return Err(OwnerIoError2::MarkerCorrupt);

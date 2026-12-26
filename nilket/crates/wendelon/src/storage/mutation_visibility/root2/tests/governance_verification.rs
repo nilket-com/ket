@@ -150,7 +150,8 @@ pub(in crate::storage::mutation_visibility::root2) fn positive_chain() -> Fixtur
 	assert_eq!(
 		root.usage().unwrap().registry,
 		68 + 121
-			+ 81 + crate::storage::mutation_visibility::root2::admission_registry::PERMISSION_CHARGE2
+			+ 81
+			+ crate::storage::mutation_visibility::root2::admission_registry::PERMISSION_CHARGE2
 	);
 	assert_eq!(root.state.parents.len(), 1);
 	// apply_terminal retains the parent: 766 fixed-width claim bytes plus 111.

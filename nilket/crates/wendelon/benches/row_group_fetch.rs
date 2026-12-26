@@ -3466,7 +3466,11 @@ fn adr064_nullable_runtime_batch(
 							page_values,
 							projection_index,
 						))
-						.then_some(adr064_payload_value(row, projection_index, cascade))
+						.then_some(adr064_payload_value(
+							row,
+							projection_index,
+							cascade,
+						))
 					})
 					.collect::<Vec<_>>();
 				columns.push(Arc::new(UInt32Array::from(values)) as ArrayRef);
@@ -4250,10 +4254,11 @@ fn adr070_page_is_metadata_all_null(
 					TimeUnit::Millisecond | TimeUnit::Microsecond | TimeUnit::Nanosecond,
 					None,
 				)
-		) && encoding
-		.page_stats
-		.get(page.page_index.get() as usize)
-		.is_some_and(|stats| stats.null_count.get() == page.value_count.get())
+		)
+		&& encoding
+			.page_stats
+			.get(page.page_index.get() as usize)
+			.is_some_and(|stats| stats.null_count.get() == page.value_count.get())
 }
 
 fn adr070_drift_sentinel_for_fixture(fixture: &Adr064RuntimeFixture) -> std::io::Result<usize> {
@@ -6045,7 +6050,8 @@ fn bench_adr070_all_null_page_skip_matrix(config: &BenchConfig) -> std::io::Resu
 			}
 			let slab_id = SlabId::new(
 				70_000
-					+ rows as u64 + emitted as u64 * 1_000_000
+					+ rows as u64
+					+ emitted as u64 * 1_000_000
 					+ shape.projection_columns() as u64,
 			);
 			let crypto = seeded_dev_crypto_manager(TenantId::ZERO)?;

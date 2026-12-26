@@ -1145,7 +1145,8 @@ mod tests {
 			DeterministicReceipt::after_failure(None, 1, &format!("{widest_detail}y"))
 				.unwrap()
 				.encode()
-				.len() <= MAX_RECEIPT_VALUE_BYTES,
+				.len()
+				<= MAX_RECEIPT_VALUE_BYTES,
 			"detail truncation keeps every value under the bound"
 		);
 

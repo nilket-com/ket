@@ -1090,8 +1090,10 @@ async fn pd25_matrix(sites: &[&'static str], modes: &[FaultMode], force_rebind: 
 			if matches!(
 				site,
 				"epoch_reconcile"
-					| "root_check" | "root_check_established"
-					| "tenant_seed" | "set_pending_finalization_reconciler"
+					| "root_check"
+					| "root_check_established"
+					| "tenant_seed"
+					| "set_pending_finalization_reconciler"
 			) {
 				assert!(
 					reopened.recovered_after_unclean_shutdown(),

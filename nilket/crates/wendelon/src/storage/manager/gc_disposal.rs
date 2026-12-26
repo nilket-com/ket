@@ -342,7 +342,8 @@ impl SlabManager {
 			|| current.is_none()
 			|| pins != 0
 			|| !self.slab_pins.mark_delete_pending(slab_id)
-			|| frames || rows != 0
+			|| frames
+			|| rows != 0
 		{
 			return Err(Error::new(
 				ErrorKind::WouldBlock,
@@ -471,7 +472,8 @@ impl SlabManager {
 				.lsm_input_authority_locked(&[slab_id])
 				.await
 				.ok()
-				.as_ref() != Some(&expected)
+				.as_ref()
+				!= Some(&expected)
 				|| self.compaction_manifest_snapshot().run(slab_id) != Some(&expected_run)
 				|| crate::consensus::slab_ops::RunIdentity::of(&expected_run) != remove.expected_run
 				|| self.slab_pins.pin_count(slab_id) != 0
@@ -791,7 +793,8 @@ impl SlabManager {
 			.map_or(0, |revision| *revision);
 		if held
 			.require_at(&slab_path(&self.config.dir, slab_id))
-			.is_err() || revision != held.identity().revision
+			.is_err()
+			|| revision != held.identity().revision
 		{
 			return Err(Error::new(
 				ErrorKind::WouldBlock,

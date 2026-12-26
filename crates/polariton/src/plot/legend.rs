@@ -1502,7 +1502,8 @@ mod tests {
 						+ gradient
 							.labels
 							.estimated_width(settings.legend_size.pixels())
-						+ LEGEND_PADDING <= geometry.size.width
+						+ LEGEND_PADDING
+						<= geometry.size.width
 				);
 			}
 			LegendGeometryKind::Stacked { gradients, .. } => {
@@ -1512,7 +1513,8 @@ mod tests {
 							+ gradient
 								.labels
 								.estimated_width(settings.legend_size.pixels())
-							+ LEGEND_PADDING <= geometry.size.width
+							+ LEGEND_PADDING
+							<= geometry.size.width
 					);
 				}
 			}

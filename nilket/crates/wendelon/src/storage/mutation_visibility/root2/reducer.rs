@@ -560,12 +560,13 @@ fn apply_reserve(
 		!= (NodeRef2 {
 			node: c.original.lease.holder,
 			incarnation: c.original.incarnation,
-		}) || !s.selectors.contains_key(
-		&c.manifest
-			.binding()
-			.encode()
-			.map_err(|_| RootError2::Codec)?,
-	) {
+		})
+		|| !s.selectors.contains_key(
+			&c.manifest
+				.binding()
+				.encode()
+				.map_err(|_| RootError2::Codec)?,
+		) {
 		return Ok(denied(9, None));
 	}
 	if let Some((reason, reference)) = admission_permission(s, c, l.index)? {

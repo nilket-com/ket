@@ -3341,7 +3341,8 @@ async fn finish_ctas_after_rows_committed(
 								&entry.descriptor.namespace,
 								&entry.descriptor.table_name,
 							))
-							.await && winner.schema.as_ref() == result_schema.as_ref()
+							.await
+						&& winner.schema.as_ref() == result_schema.as_ref()
 					{
 						return Ok(Vec::new());
 					}
@@ -4057,9 +4058,10 @@ async fn execute_write_plan_with_source(
 							match writer.resolve_mutation(context.tenant_id, *write_id).await {
 								Ok(resolved) => {
 									let committed = resolved.resolution
-										== MutationResolution::Present && resolved
-										.commit_knowledge
-										== wendelon::schema::MutationCommitKnowledge::COMMITTED.0;
+										== MutationResolution::Present
+										&& resolved.commit_knowledge
+											== wendelon::schema::MutationCommitKnowledge::COMMITTED
+												.0;
 									let known_negative = resolved.resolution == MutationResolution::Present
 										&& resolved.commit_knowledge
 											== wendelon::schema::MutationCommitKnowledge::KNOWN_NOT_COMMITTED.0;

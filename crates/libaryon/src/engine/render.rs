@@ -1573,7 +1573,8 @@ fn render_pane_viewport(
 					semantic_revision,
 				);
 				if tab.view.cached_minimap.is_none()
-					|| path_changed || state_changed
+					|| path_changed
+					|| state_changed
 					|| semantic_changed
 					|| total_lines_changed
 				{

@@ -444,7 +444,8 @@ fn a_sealed_block_summarizes_to_the_facts_it_was_built_with() {
 	assert!(
 		pair["placement_check"]["node_threads_seen"]
 			.as_u64()
-			.unwrap() > 0
+			.unwrap()
+			> 0
 	);
 }
 

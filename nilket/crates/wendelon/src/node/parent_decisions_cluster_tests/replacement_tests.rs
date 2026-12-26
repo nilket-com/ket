@@ -3091,7 +3091,8 @@ async fn a_generation_committed_during_a_recovery_step_is_activated_and_recovery
 				.generations()
 				.current_gid()
 		})
-		.await < second.gid
+		.await
+		< second.gid
 	{
 		assert!(
 			tokio::time::Instant::now() < deadline,
@@ -3405,7 +3406,8 @@ async fn commit_during_restarted_validation<T>(
 				.generations()
 				.current_gid()
 		})
-		.await < second.gid
+		.await
+		< second.gid
 	{
 		assert!(
 			tokio::time::Instant::now() < deadline,
@@ -3523,7 +3525,8 @@ async fn a_moved_validation_still_stops_on_damaged_data_at_the_new_generation() 
 		slab,
 		second,
 		damaged,
-	) = commit_during_restarted_validation(async |slab| damage_first_inherited_row(slab).await).await;
+	) = commit_during_restarted_validation(async |slab| damage_first_inherited_row(slab).await)
+		.await;
 	let deadline = tokio::time::Instant::now() + BOUND;
 	while !control.preparation_ended() {
 		assert!(

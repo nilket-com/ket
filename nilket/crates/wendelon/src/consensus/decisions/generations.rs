@@ -279,7 +279,8 @@ pub(super) fn propose_target(
 			!= compose_survivor_policy(
 				state.survivor_policy_with(&decisions.ctas, target.t),
 				target.retention.floor_ms,
-			) || current_members(state).as_ref() != Some(&target.members)
+			)
+		|| current_members(state).as_ref() != Some(&target.members)
 	{
 		return Err(StaleGeneration);
 	}

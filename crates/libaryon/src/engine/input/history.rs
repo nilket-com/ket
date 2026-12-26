@@ -738,7 +738,8 @@ mod tests {
 		let mode = std::fs::metadata(dir.join("command_history"))
 			.expect("history metadata")
 			.permissions()
-			.mode() & 0o777;
+			.mode()
+			& 0o777;
 		assert_eq!(mode, 0o600);
 
 		let _ = std::fs::remove_dir_all(dir);

@@ -191,7 +191,8 @@ impl LiveCluster {
 						!in_decisions && !line.starts_with("decision_signing_secret =")
 					})
 					.collect::<Vec<_>>()
-					.join("\n") + "\n"
+					.join("\n")
+					+ "\n"
 			};
 			let config = dir.join("wendelon.toml");
 			write_private(&config, toml.as_bytes());
