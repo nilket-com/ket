@@ -21675,8 +21675,34 @@ mod recovery_tests {
 		);
 	}
 
+	/// Builds snapshots until the reader has seen the artifact at `index`, or has failed. On a
+	/// busy host each file step can end before its first poll, and then a build runs through
+	/// without giving the reader a turn.
+	async fn build_until_seen(
+		sm: &mut WendelonStateMachine,
+		reader: &tokio::task::JoinHandle<()>,
+		seen: &std::sync::atomic::AtomicU64,
+		index: u64,
+	) {
+		bounded(async {
+			loop {
+				let mut builder = <WendelonStateMachine as RaftStateMachine<
+					WendelonTypeConfig,
+				>>::get_snapshot_builder(sm)
+				.await;
+				builder.build_snapshot().await.unwrap();
+				if reader.is_finished() || seen.load(std::sync::atomic::Ordering::SeqCst) == index {
+					return;
+				}
+				tokio::task::yield_now().await;
+			}
+		})
+		.await;
+	}
+
 	/// While builds and an install publish, every current snapshot a reader obtains has
-	/// metadata and bytes naming the same artifact.
+	/// metadata and bytes naming the same artifact. The reader sees both artifacts: the build's
+	/// before the install, and the install's.
 	#[tokio::test]
 	async fn current_snapshot_metadata_and_bytes_agree_under_contention() {
 		let (_newer_dir, newer) = source_snapshot("contention-source", 3).await;
@@ -21687,8 +21713,9 @@ mod recovery_tests {
 		let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 		let mut reader_sm = sm.clone();
 		let reader_stop = stop.clone();
+		let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+		let reader_seen = seen.clone();
 		let reader = tokio::spawn(async move {
-			let mut observed = 0usize;
 			while !reader_stop.load(std::sync::atomic::Ordering::SeqCst) {
 				if let Some(current) = <WendelonStateMachine as RaftStateMachine<
 					WendelonTypeConfig,
@@ -21698,11 +21725,10 @@ mod recovery_tests {
 				{
 					let index = current.meta.last_log_id.map_or(0, |id| id.index);
 					assert_eq!(header_index(current.snapshot).await, index);
-					observed += 1;
+					reader_seen.store(index, std::sync::atomic::Ordering::SeqCst);
 				}
 				tokio::task::yield_now().await;
 			}
-			observed
 		});
 		for _ in 0..3 {
 			let mut builder =
@@ -21712,6 +21738,7 @@ mod recovery_tests {
 				.await;
 			builder.build_snapshot().await.unwrap();
 		}
+		build_until_seen(&mut sm, &reader, &seen, 1).await;
 		<WendelonStateMachine as RaftStateMachine<WendelonTypeConfig>>::install_snapshot(
 			&mut sm,
 			&newer.meta,
@@ -21719,14 +21746,10 @@ mod recovery_tests {
 		)
 		.await
 		.unwrap();
-		let mut builder =
-			<WendelonStateMachine as RaftStateMachine<WendelonTypeConfig>>::get_snapshot_builder(
-				&mut sm,
-			)
-			.await;
-		builder.build_snapshot().await.unwrap();
+		build_until_seen(&mut sm, &reader, &seen, 3).await;
 		stop.store(true, std::sync::atomic::Ordering::SeqCst);
-		assert!(bounded(reader).await.unwrap() > 0);
+		bounded(reader).await.unwrap();
+		assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
 		assert_current(&mut sm, 3, "final").await;
 	}
 

@@ -277,6 +277,8 @@ async fn a_dropped_caller_cancels_no_step_of_its_add() {
 				Ok(CounterAddResult::Applied(outcome(5, 6))),
 				"{point:?}: the next add's base includes the dropped add"
 			);
+			// An add lets the next one in just before its own gate entry goes.
+			wait_for_adds(&leader).await;
 			assert_eq!(leader.leader.write_gates.len(), 0, "{point:?}: gates");
 		}
 		let recovered = rig.restart().await;

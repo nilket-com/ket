@@ -89,48 +89,6 @@ pub(super) struct LeadershipWatch {
 }
 
 impl LeadershipWatch {
-	pub(super) fn start(cluster: &Cluster, lost: u32) -> Self {
-		let start = Instant::now();
-		let votes = cluster.node(lost).vote_observer.arm();
-		let mut tasks = JoinSet::new();
-		let mut views = Vec::new();
-		for node in &cluster.nodes {
-			let mut rx = node.raft.metrics();
-			let mut rows = History::default();
-			// Capture the initial sample synchronously, before the election is enqueued.
-			let begin = Instant::now();
-			let view = View::from(&*rx.borrow_and_update());
-			rows.push(Sample {
-				begin,
-				end: Instant::now(),
-				view,
-			});
-			let samples = Arc::new(Mutex::new(rows));
-			views.push((node.local_node.id, samples.clone()));
-			tasks.spawn(async move {
-				while rx.changed().await.is_ok() {
-					let begin = Instant::now();
-					let view = View::from(&*rx.borrow_and_update());
-					let end = Instant::now();
-					let mut samples = samples.lock().unwrap_or_else(|e| e.into_inner());
-					if !samples.rows.back().is_some_and(|s| s.view == view) {
-						samples.push(Sample { begin, end, view });
-					}
-				}
-			});
-		}
-		Self {
-			start,
-			lost,
-			replacement: ALLOCATED_BASE,
-			map_source: cluster.nodes[0].local_node.id,
-			tasks,
-			views,
-			polls: History::default(),
-			votes,
-		}
-	}
-
 	pub(super) fn poll(
 		&mut self,
 		begin: Instant,

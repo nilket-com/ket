@@ -2053,6 +2053,15 @@ async fn run_pending_successor(scenario: Scenario) {
 			.await
 			.expect("DC341_SURVIVOR_HOLD_REACHED");
 		until_base_reclaimed(&index).await;
+		// The pass that cleared the marker validates the base, then waits for the held worker.
+		// A validation revoked before that would only be made again, and rightly so.
+		tokio::time::timeout(BOUND, async {
+			while word.trace_for_test().last() != Some(&Step::CertifyActivate) {
+				tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("DC341_OWNER_WAITS_FOR_THE_HELD_WORKER");
 		assert_eq!(index.parked_cursor_for_test().await.unwrap(), None);
 		assert_eq!(successor(node, id).await, Some(target));
 		assert!(index.base_meta().await.unwrap().staged.is_none());

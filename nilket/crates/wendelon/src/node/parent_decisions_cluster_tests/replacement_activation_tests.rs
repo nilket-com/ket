@@ -174,30 +174,15 @@ async fn an_activated_replacement_hands_over_and_serves_as_a_full_member() {
 	let before = current_certificate(&cluster).await.map_or(0, |c| c.gid);
 	jump_floor(&cluster, now + 200_000).await;
 	until_active(&cluster, before + 1).await;
-	// Leadership moves to the replacement's instance, and the cluster commits.
-	{
-		let mut history = election_observation::LeadershipWatch::start(&cluster, lost);
-		let elect_start = tokio::time::Instant::now();
-		cluster.node(lost).raft.trigger().elect().await.unwrap();
-		let elect_return = tokio::time::Instant::now();
-		let deadline = elect_return + BOUND;
-		loop {
-			let began = tokio::time::Instant::now();
-			let own = cluster.node(lost).raft.current_leader().await;
-			let own_end = tokio::time::Instant::now();
-			let mapped = if own == Some(ALLOCATED_BASE) {
-				Some(cluster.leader().await)
-			} else {
-				None
-			};
-			history.poll(began, own_end, own, mapped);
-			if mapped == Some(lost) {
-				break;
-			}
-			history.check_deadline(deadline, (elect_start, elect_return));
-			tokio::time::sleep(TICK).await;
-		}
-	}
+	// Leadership moves to the replacement's instance, and the cluster commits. An election
+	// ordered once can be lost to a log one entry longer, so it is asked for until it is won.
+	crate::node::parent_decisions_cluster_tests::snapshot_catch_up::elect_source(&cluster, lost)
+		.await;
+	assert_eq!(
+		cluster.node(lost).raft.current_leader().await,
+		Some(ALLOCATED_BASE)
+	);
+	assert_eq!(cluster.leader().await, lost);
 	let (id, name) = write_current(&cluster, &descriptor, now + 240_000, 200, "led").await;
 	expected.insert(id, name);
 	assert_eq!(
