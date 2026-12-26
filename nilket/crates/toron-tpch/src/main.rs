@@ -5463,108 +5463,108 @@ const ADR587_LINE_CLASSES: [Adr587LineRange; 17] = [
 	Adr587LineRange {
 		class: "ordered",
 		start: 1801,
-		end: 1979,
+		end: 1980,
 		anchor: "fn insert_ordered<const INSTRUMENTED: bool>(",
 	},
 	// ADR 589: the once-built index (its own windows; classed here for samples outside them).
 	Adr587LineRange {
 		class: "finish",
-		start: 1980,
-		end: 2100,
+		start: 1981,
+		end: 2101,
 		anchor: "fn finish_index(",
 	},
 	// insert_with: entry, row count, last-key compare, cache-hit branch, the ordered route.
 	Adr587LineRange {
 		class: "shared",
-		start: 2125,
-		end: 2159,
+		start: 2126,
+		end: 2160,
 		anchor: "fn insert_with<const INSTRUMENTED: bool>(",
 	},
 	// insert_with: the lookup counters, the lookup, and the found path.
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2160,
-		end: 2182,
+		start: 2161,
+		end: 2183,
 		anchor: "if INSTRUMENTED {",
 	},
 	// insert_with: the capacity check that precedes growth (growth itself is a window).
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2183,
-		end: 2194,
+		start: 2184,
+		end: 2195,
 		anchor: "let grew = self.entries.len() == self.entry_limit;",
 	},
 	// insert_with: the second walk and the append.
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2195,
-		end: 2239,
+		start: 2196,
+		end: 2240,
 		anchor: "let entry_index =",
 	},
 	Adr587LineRange {
 		class: "shared",
-		start: 2240,
-		end: 2249,
+		start: 2241,
+		end: 2250,
 		anchor: "fn observe_value(&mut self, entry_index: usize, value: i64) {",
 	},
 	// write_batch_with: the column checks, the row loop, and the ADR 589 census around it.
 	Adr587LineRange {
 		class: "shared",
-		start: 2340,
-		end: 2464,
+		start: 2341,
+		end: 2465,
 		anchor: "fn write_batch_with<const INSTRUMENTED: bool>(",
 	},
 	Adr587LineRange {
 		class: "growth_other",
-		start: 2465,
-		end: 2505,
+		start: 2466,
+		end: 2506,
 		anchor: "fn grow(&mut self, baseline_bytes: u64, cap: u64) -> Result<(), ExecutionError> {",
 	},
 	Adr587LineRange {
 		class: "growth_other",
-		start: 2506,
-		end: 2598,
+		start: 2507,
+		end: 2599,
 		anchor: "fn resize_capacity(",
 	},
 	Adr587LineRange {
 		class: "rehash",
-		start: 2599,
-		end: 2605,
+		start: 2600,
+		end: 2606,
 		anchor: "for (entry_index, entry) in self.entries.iter().enumerate() {",
 	},
 	Adr587LineRange {
 		class: "growth_other",
-		start: 2606,
-		end: 2620,
+		start: 2607,
+		end: 2621,
 		anchor: "",
 	},
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2621,
-		end: 2651,
+		start: 2622,
+		end: 2652,
 		anchor: "fn lookup_entry_index(&self, key: i64) -> Option<usize> {",
 	},
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2652,
-		end: 2710,
+		start: 2653,
+		end: 2711,
 		anchor: "fn find_bucket(&self, key: i64) -> Result<usize, ExecutionError> {",
 	},
 	Adr587LineRange {
 		class: "shared",
-		start: 2711,
-		end: 2720,
+		start: 2712,
+		end: 2721,
 		anchor: "fn is_multi(&self, entry_index: usize) -> bool {",
 	},
 	Adr587LineRange {
 		class: "shared",
-		start: 2721,
-		end: 2728,
+		start: 2722,
+		end: 2729,
 		anchor: "fn set_multi(&mut self, entry_index: usize) {",
 	},
 ];
 /// Lines inside `resize_capacity` that copy or initialise the grown arrays.
-const ADR587_COPY_LINES: [u32; 4] = [2539, 2565, 2567, 2597];
+const ADR587_COPY_LINES: [u32; 4] = [2540, 2566, 2568, 2598];
 
 fn adr587_is_copy_symbol(symbol: &str) -> bool {
 	[
