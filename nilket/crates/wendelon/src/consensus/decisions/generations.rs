@@ -444,25 +444,115 @@ pub(super) fn commit_generation(
 	Ok(DecisionResult::GenerationCommitted { gid })
 }
 
+/// Wendelon ADR 0179: the highest cut at or below `last` that no record blocks, found in one
+/// walk from the oldest record. What blocks a cut:
+/// - a noop whose key is live blocks every cut at or above its decision;
+/// - a parent with no decision, or whose key is live, blocks every cut at or above its
+///   reservation;
+/// - any other parent blocks the cuts from its reservation up to the one before its decision.
+///
+/// A key is live in this sense only at window 0 ([`live_key_blocks`]).
+///
+/// So the walk stops at the first record that blocks for good, and the answer is the highest
+/// cut below it that lies at or above every earlier parent's decision.
+fn highest_closed_cut(decisions: &DecisionState, mut last: u64) -> Option<u64> {
+	// The first noop with a live key: no cut at or above it is closed.
+	for (dec, noop) in decisions.noops.range(..=last) {
+		#[cfg(test)]
+		record_read();
+		if live_key_blocks(decisions, &noop.body.key) {
+			last = dec.checked_sub(1)?;
+			break;
+		}
+	}
+	// The highest closed cut below the parents read so far, and the latest decision among them.
+	let (mut closed, mut decided) = (None, 0);
+	for (rsv, body) in decisions.bodies.range(..=last) {
+		#[cfg(test)]
+		record_read();
+		// The cut below this reservation sees only the parents before it.
+		if let Some(below) = rsv.checked_sub(1)
+			&& below >= decided
+		{
+			closed = Some(below);
+		}
+		match body.status.dec() {
+			Some(dec) if !live_key_blocks(decisions, &body.claim.key) => {
+				decided = decided.max(dec);
+			}
+			_ => return closed,
+		}
+	}
+	if last >= decided { Some(last) } else { closed }
+}
+
+#[cfg(test)]
+thread_local! {
+	/// The records the searches for a closed cut have read on this thread.
+	static RECORDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: one record read by a search for a closed cut.
+#[cfg(test)]
+fn record_read() {
+	RECORDS_READ.set(RECORDS_READ.get() + 1);
+}
+
+/// Test-only: `search`'s answer, and the records it read while it looked for a closed cut.
+#[cfg(test)]
+pub(crate) fn records_read_for_test<R>(search: impl FnOnce() -> R) -> (R, u64) {
+	let before = RECORDS_READ.get();
+	let answer = search();
+	(answer, RECORDS_READ.get() - before)
+}
+
+/// Test-only: [`highest_closed_cut`] on `state`.
+#[cfg(test)]
+pub(crate) fn highest_closed_cut_for_test(state: &SmState, last: u64) -> Option<u64> {
+	highest_closed_cut(state.decisions.as_ref()?, last)
+}
+
+/// Test-only: [`highest_closed_cut_by_search`] on `state`.
+#[cfg(test)]
+pub(crate) fn highest_closed_cut_by_search_for_test(state: &SmState, last: u64) -> Option<u64> {
+	highest_closed_cut_by_search(state.decisions.as_ref()?, last)
+}
+
+/// Test-only, the oracle of [`highest_closed_cut`]: the search it replaced. From `last` it
+/// asks for the highest record that blocks the cut and steps below it, until none does.
+#[cfg(test)]
+fn highest_closed_cut_by_search(decisions: &DecisionState, last: u64) -> Option<u64> {
+	let mut t = last;
+	loop {
+		match blocking_point(decisions, t) {
+			None => return Some(t),
+			Some(point) => t = point.checked_sub(1)?,
+		}
+	}
+}
+
 /// The highest record at or below `t` that keeps `t` from being closed: a body
 /// not terminal by `t` or whose key is not retired, or a noop whose key is not.
-/// Test-only (Codex 01a20253): the blocking point below cut `t`, as `next_target` reads it.
+/// Test-only (Codex 01a20253): the blocking point below cut `t`, as `next_target` read it
+/// before Wendelon ADR 0179.
 #[cfg(test)]
 pub(crate) fn blocking_point_for_test(state: &SmState, t: u64) -> Option<u64> {
 	blocking_point(state.decisions.as_ref()?, t)
 }
 
+#[cfg(test)]
 fn blocking_point(decisions: &DecisionState, t: u64) -> Option<u64> {
 	let bodies = decisions.bodies.range(..=t).filter_map(|(rsv, body)| {
+		record_read();
 		let closed = body.status.is_terminal()
 			&& body.status.dec().is_some_and(|dec| dec <= t)
 			&& !live_key_blocks(decisions, &body.claim.key);
 		(!closed).then_some(*rsv)
 	});
-	let noops = decisions
-		.noops
-		.range(..=t)
-		.filter_map(|(dec, noop)| live_key_blocks(decisions, &noop.body.key).then_some(*dec));
+	let noops = decisions.noops.range(..=t).filter_map(|(dec, noop)| {
+		record_read();
+		live_key_blocks(decisions, &noop.body.key).then_some(*dec)
+	});
 	bodies.chain(noops).max()
 }
 
@@ -734,15 +824,9 @@ pub(crate) fn next_target_with_reason(
 	{
 		return None;
 	}
-	let mut t = applied.checked_sub(1)?;
-	loop {
-		if t <= generations.fr() {
-			return None;
-		}
-		match blocking_point(decisions, t) {
-			None => break,
-			Some(point) => t = point.checked_sub(1)?,
-		}
+	let t = highest_closed_cut(decisions, applied.checked_sub(1)?)?;
+	if t <= generations.fr() {
+		return None;
 	}
 	// Something to erase, or (ADR 0115) a finalized drop no certificate excludes yet. (Wendelon ADR
 	// 0120: or a retired CTAS object.) Wendelon ADR 0121 D3: or a floor due by age, which the

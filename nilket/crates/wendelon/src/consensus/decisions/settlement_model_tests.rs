@@ -986,6 +986,25 @@ impl History<'_> {
 				));
 			}
 		}
+		// Wendelon ADR 0179: at every cut up to the last applied index, the one walk gives the
+		// answer of the search it replaced, and reads no record twice.
+		for last in 0..=self.index + 1 {
+			use crate::consensus::decisions::generations;
+			let (walked, read) = generations::records_read_for_test(|| {
+				generations::highest_closed_cut_for_test(&self.state, last)
+			});
+			let searched = generations::highest_closed_cut_by_search_for_test(&self.state, last);
+			if walked != searched {
+				return Err(format!(
+					"closed cut at or below {last}: the walk gives {walked:?}, the search {searched:?}"
+				));
+			}
+			if read > (decided.bodies().len() + decided.noops().len()) as u64 {
+				return Err(format!(
+					"closed cut at or below {last}: the walk read {read} records"
+				));
+			}
+		}
 		decided.validate().map_err(|e| e.to_string())
 	}
 

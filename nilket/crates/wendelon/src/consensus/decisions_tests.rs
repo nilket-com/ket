@@ -1624,6 +1624,204 @@ fn more_parents_than_the_old_lifetime_cap_are_admitted() {
 	decisions.validate().unwrap();
 }
 
+/// Wendelon ADR 0179 (DC-374). At window 0 every record whose retry key is live blocks its
+/// cut, and a key lives for about an hour. The search for the next target's cut must not read
+/// the records again for each one that blocks: with `PARENTS` accepted parents whose keys are
+/// all live, it reads no more records than there are.
+#[test]
+fn the_search_for_a_closed_cut_reads_no_record_twice() {
+	const PARENTS: u64 = 256;
+	let mut state = base(3);
+	grant_all(&mut state);
+	let one = children(&state, 1);
+	for sequence_no in 0..PARENTS {
+		let mut c = claim(key(T0, sequence_no), one.clone(), 0);
+		c.commit_hlc.logical = u32::try_from(sequence_no).unwrap();
+		let DecisionResult::Reserved { reservation } = reserve(&mut state, &c, T0) else {
+			panic!("parent {sequence_no} was not admitted");
+		};
+		let DecisionResult::Terminal {
+			status: ParentStatus::Accepted { .. },
+			..
+		} = finalize(&mut state, &c, quorum_acks(&c, reservation))
+		else {
+			panic!("parent {sequence_no} was not accepted");
+		};
+	}
+	let records = decisions(&state).retained_bodies() as u64;
+	assert_eq!(records, PARENTS);
+	let first = *decisions(&state).bodies().keys().next().unwrap();
+	let applied = peek_index();
+	let last = applied - 1;
+	// Every parent's key is live: the only closed cuts are those below the first reservation.
+	assert_eq!(
+		generations::highest_closed_cut_for_test(&state, last),
+		Some(first - 1)
+	);
+	assert_eq!(
+		generations::highest_closed_cut_by_search_for_test(&state, last),
+		Some(first - 1)
+	);
+	let (_, read) =
+		generations::records_read_for_test(|| generations::next_target(&state, applied, None));
+	println!("ADR 0179 search: the next target's cut read {read} records of {records}");
+	assert!(
+		read <= records,
+		"the search for the next target's cut read {read} records of {records}"
+	);
+}
+
+/// Wendelon ADR 0179: the walk on a history made by hand, with the cuts written out. Two
+/// settled parents leave closed cuts before, between and after them; a third, reserved inside
+/// the second and decided before it, adds none; a noop whose key has retired blocks nothing.
+/// On top of that, a parent with no decision closes nothing from its reservation up, and so
+/// does a noop whose key is live from its decision up. A parent with no decision that was
+/// reserved inside a decided one leaves the cut below itself blocked.
+#[test]
+fn the_closed_cut_of_a_history_made_by_hand() {
+	fn reserved(state: &mut SmState, claim: &Claim) -> u64 {
+		let DecisionResult::Reserved { reservation } = reserve(state, claim, T0) else {
+			panic!("reserve");
+		};
+		reservation
+	}
+	fn accepted(state: &mut SmState, claim: &Claim, reservation: u64) -> u64 {
+		match finalize(state, claim, quorum_acks(claim, reservation)) {
+			DecisionResult::Terminal {
+				status: ParentStatus::Accepted { dec },
+				..
+			} => dec,
+			other => panic!("finalize: {other:?}"),
+		}
+	}
+	// Aborted and not accepted: a parent accepted while an earlier one of its lineage is open
+	// needs that one's verdict.
+	fn aborted(state: &mut SmState, claim: &Claim, reservation: u64) -> u64 {
+		match abort(state, claim, reservation) {
+			DecisionResult::Terminal {
+				status: ParentStatus::Refused { dec, .. },
+				..
+			} => dec,
+			other => panic!("abort: {other:?}"),
+		}
+	}
+	// The floor at T0 retires every terminal key issued by then: those records stop blocking.
+	fn retire(state: &mut SmState) {
+		assert!(matches!(
+			floor(state, T0, T0 + DECISION_EXPIRY_MS + 10),
+			DecisionResult::FloorAdvanced { .. }
+		));
+	}
+	let mut state = base(3);
+	grant_all(&mut state);
+	let one = children(&state, 1);
+	let parent = |sequence_no: u64| {
+		let mut c = claim(key(T0, sequence_no), one.clone(), 0);
+		c.commit_hlc.logical = u32::try_from(sequence_no).unwrap();
+		c
+	};
+	let (a, b, c, d, e) = (parent(0), parent(1), parent(2), parent(3), parent(4));
+	let a_rsv = reserved(&mut state, &a);
+	let a_dec = accepted(&mut state, &a, a_rsv);
+	// A noop whose key the floor will retire, and an entry that leaves no record.
+	let retired_noop = peek_index();
+	assert!(matches!(
+		{
+			let body = noop_body(&state, 30, 1);
+			record_noop(&mut state, body)
+		},
+		DecisionResult::Terminal { .. }
+	));
+	assert_eq!(
+		floor(&mut state, T0, T0),
+		refused(DecisionRefusal::FloorTooRecent)
+	);
+	let b_rsv = reserved(&mut state, &b);
+	let c_rsv = reserved(&mut state, &c);
+	let c_dec = aborted(&mut state, &c, c_rsv);
+	let second_open = state.clone();
+	let b_dec = accepted(&mut state, &b, b_rsv);
+	assert!(a_rsv > 0 && a_dec < retired_noop && retired_noop + 1 < b_rsv);
+	assert!(b_rsv < c_rsv && c_rsv < c_dec && c_dec < b_dec);
+
+	// The cut for `last` when no cut at or above `blocked_from` is closed.
+	let expected = |last: u64, blocked_from: Option<u64>| {
+		let last = match blocked_from {
+			Some(from) if last >= from => from - 1,
+			_ => last,
+		};
+		Some(if last >= b_dec {
+			last
+		} else if last >= b_rsv {
+			b_rsv - 1
+		} else if last >= a_dec {
+			last
+		} else if last >= a_rsv {
+			a_rsv - 1
+		} else {
+			last
+		})
+	};
+	let check = |what: &str, state: &SmState, blocked_from: Option<u64>| {
+		for last in 0..=peek_index() + 1 {
+			assert_eq!(
+				generations::highest_closed_cut_for_test(state, last),
+				expected(last, blocked_from),
+				"{what}: the walk, at or below {last}"
+			);
+			assert_eq!(
+				generations::highest_closed_cut_by_search_for_test(state, last),
+				expected(last, blocked_from),
+				"{what}: the search, at or below {last}"
+			);
+		}
+	};
+
+	// Reserved right after the last decision: the cut at that decision is the closed one.
+	let mut open = state.clone();
+	let d_rsv = reserved(&mut open, &d);
+	assert_eq!(d_rsv, b_dec + 1);
+	retire(&mut open);
+	check("a parent with no decision", &open, Some(d_rsv));
+
+	let mut settled = state.clone();
+	retire(&mut settled);
+	check("settled parents", &settled, None);
+
+	// A noop issued after the floor's cutoff: its key stays live.
+	let mut noop = state.clone();
+	let live_noop = peek_index();
+	let mut body = noop_body(&noop, 31, 2);
+	body.key = key(T0 + 1, 31);
+	let coordinator = body.coordinator;
+	assert!(matches!(
+		decide(
+			&mut noop,
+			DecisionCommand::RecordNoop {
+				noop: sign_for_test(body, coordinator),
+				stamp_ms: T0 + 1,
+			},
+		),
+		DecisionResult::Terminal { .. }
+	));
+	retire(&mut noop);
+	assert_eq!(decisions(&noop).retry_keys(), 1);
+	check("a noop whose key is live", &noop, Some(live_noop));
+
+	// A parent with no decision, reserved before the second parent is decided: the cut below
+	// it lies inside the second parent, and is not closed either.
+	let mut inside = second_open;
+	let e_rsv = reserved(&mut inside, &e);
+	let decided_after = aborted(&mut inside, &b, b_rsv);
+	assert!(e_rsv < decided_after);
+	retire(&mut inside);
+	check(
+		"a parent with no decision inside a decided one",
+		&inside,
+		Some(b_rsv),
+	);
+}
+
 // ============================================================
 //  DECODE VALIDATION
 // ============================================================
