@@ -12115,12 +12115,16 @@ fn snapshot_lease_scopes_exclude_remote_io_and_backoff() {
 			.contains(".await")
 	);
 	assert!(verify.contains("let plaintext = self.plaintext(epoch, &pending.pointer, &mut cache).await?;\n\t\t\tlet canonical ="));
-	assert!(verify.contains("\n\t\t}\n\t\tlet groups = {"));
+	// The loop over the pointers ends, and with it the last lease. What follows asks whether
+	// that release woke a state writer (Wendelon ADR 0178).
+	let after_the_loop =
+		"\n\t\t}\n\t\t// Wendelon ADR 0178: the last lease of the loop above ended";
+	assert!(verify.contains(after_the_loop));
 	let per_pointer = verify
 		.split("let _canonical =")
 		.nth(1)
 		.unwrap()
-		.split("\n\t\t}\n\t\tlet groups = {")
+		.split(after_the_loop)
 		.next()
 		.unwrap();
 	let ready = verify.rsplit("let _canonical =").next().unwrap();
@@ -12204,8 +12208,11 @@ fn snapshot_lease_writers_do_not_await_local_publication_locks() {
 		.split_once("fn apply_entry_to_state(")
 		.unwrap()
 		.0;
-	// Twelve seeding helpers and two production writers.
-	assert_eq!(sm.matches("self.inner.write().await").count(), 14);
+	// Twelve seeding helpers, and two production writers, which take the guard through the one
+	// function whose waker tells the releasing reader (Wendelon ADR 0178).
+	assert_eq!(sm.matches("self.inner.write().await").count(), 12);
+	let through = "super::state_guard::write(&self.inner).await";
+	assert_eq!(sm.matches(through).count(), 2);
 	for (method, next, mutation) in [
 		(
 			"async fn apply<I>(",
@@ -12222,7 +12229,7 @@ fn snapshot_lease_writers_do_not_await_local_publication_locks() {
 		let after = sm.split_once(method).unwrap().1;
 		require_unique(after, next);
 		let body = after.split_once(next).unwrap().0;
-		let lock = "let mut guard = self.inner.write().await;";
+		let lock = "let mut guard = super::state_guard::write(&self.inner).await;";
 		require_unique(body, lock);
 		let guarded = body
 			.split_once(lock)
@@ -12251,9 +12258,10 @@ fn snapshot_lease_writers_do_not_await_local_publication_locks() {
 		.split("#[cfg(test)]")
 		.next()
 		.unwrap();
-	assert_eq!(builder.matches("self.inner.write().await").count(), 2);
+	assert_eq!(builder.matches("self.inner.write().await").count(), 0);
+	assert_eq!(builder.matches(through).count(), 2);
 	for guarded in builder
-		.split("let mut guard = self.inner.write().await;")
+		.split("let mut guard = super::state_guard::write(&self.inner).await;")
 		.skip(1)
 	{
 		let guarded = guarded
@@ -12264,6 +12272,58 @@ fn snapshot_lease_writers_do_not_await_local_publication_locks() {
 			.next()
 			.unwrap();
 		assert!(!guarded.contains(".await"));
+	}
+	// Wendelon ADR 0178: every read of the state that can wait goes through the one function,
+	// whose release gives the worker to a writer it woke. `read_state` and the held snapshot's
+	// read are the two; none is direct.
+	assert_eq!(
+		sm.matches("super::state_guard::read(&self.inner, ").count(),
+		2
+	);
+	for direct in [".read()", ".read_owned()", ".blocking_read()"] {
+		assert_eq!(sm.matches(direct).count(), 0, "a direct {direct}");
+		assert_eq!(builder.matches(direct).count(), 0, "a direct {direct}");
+	}
+	// The named exceptions. Guards that never wait: `try_tiered_slab`, and two test seams.
+	assert_eq!(sm.matches(".try_read()").count(), 3);
+	assert_eq!(builder.matches(".try_read()").count(), 0);
+	// The tier source: the lease, an owned guard its holder drops by scope, and two guards
+	// that never wait (`try_known_unclaimable`, and a test's `try_tiered_slab`).
+	let tier_start = "impl TierSnapshotSource {";
+	require_unique(&source, tier_start);
+	let tier = source
+		.split_once(tier_start)
+		.unwrap()
+		.1
+		.split_once("\n}\n")
+		.unwrap()
+		.0;
+	assert_eq!(tier.matches(".read_owned()").count(), 1);
+	assert_eq!(tier.matches(".try_read()").count(), 2);
+	assert_eq!(tier.matches(".read()").count(), 0);
+	// The lease's holders that go on into work over the store's size after the lease ended
+	// ask whether its release woke a state writer, before that work.
+	let asks = "crate::consensus::state_guard::after_release().await;\n";
+	for (file, before, work) in [
+		(
+			"src/storage/manager/gc_disposal.rs",
+			"\t\t\tdrop(lease);\n\t\t\t// Wendelon ADR 0178: a state writer this release woke runs before the runs are copied.\n\t\t\t",
+			"\t\t\tself.compaction_manifest_snapshot()\n",
+		),
+		(
+			"src/storage/manager/tier_authority.rs",
+			"// writer that release woke runs before every key's versions are walked.\n\t\t",
+			"\t\tlet groups = {\n",
+		),
+		(
+			"src/storage/manager/tiered_io.rs",
+			"\t) -> std::io::Result<PreparedTierDelivery> {\n\t\t// Wendelon ADR 0178: every caller comes here from the end of a canonical lease. A state\n\t\t// writer that release woke runs before the slab's rows are walked.\n\t\t",
+			"\t\tlet old_pointer = self.tier_pointer(pointer.slab_id).await;\n",
+		),
+	] {
+		let text = fs::read_to_string(root.join(file)).unwrap();
+		assert_eq!(text.matches(asks).count(), 1, "{file}");
+		require_unique(&text, &format!("{before}{asks}{work}"));
 	}
 	let sweeper = fs::read_to_string(root.join("src/storage/sweeper.rs")).unwrap();
 	let authority = fs::read_to_string(root.join("src/storage/manager/tier_authority.rs")).unwrap();

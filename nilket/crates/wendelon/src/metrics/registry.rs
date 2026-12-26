@@ -3234,6 +3234,12 @@ pub struct MetricsRegistry {
 	control_wal_store_poisoned: Gauge,
 	/// ADR 0096: settlements live-applied by this daemon process.
 	drop_reclaim_settlements_total: Counter,
+	/// Wendelon ADR 0178: writers of the applied state that waited for its guard.
+	state_write_waits_total: Counter,
+	/// Microseconds those writers owned the guard before they ran, summed.
+	state_write_handover_micros_total: Counter,
+	/// The longest such time of this process, in microseconds.
+	state_write_handover_micros_max: Gauge,
 	control_retention_full: Gauge,
 	control_retention_violated: Gauge,
 	control_retention_refusals: ControlRetentionRefusalCounters,
@@ -3581,6 +3587,9 @@ impl Default for MetricsRegistry {
 			control_wal_deferred_bytes: Gauge::default(),
 			control_wal_store_poisoned: Gauge::default(),
 			drop_reclaim_settlements_total: Counter::default(),
+			state_write_waits_total: Counter::default(),
+			state_write_handover_micros_total: Counter::default(),
+			state_write_handover_micros_max: Gauge::default(),
 			control_retention_full: Gauge::default(),
 			control_retention_violated: Gauge::default(),
 			control_retention_refusals: ControlRetentionRefusalCounters::default(),
@@ -3935,6 +3944,17 @@ impl MetricsRegistry {
 		self.drop_reclaim_settlements_total.inc();
 	}
 
+	/// Wendelon ADR 0178: one writer of the applied state waited for its guard, and owned it
+	/// for `handed` before it ran.
+	pub fn observe_state_write_wait(&self, handed: std::time::Duration) {
+		let micros = u64::try_from(handed.as_micros()).unwrap_or(u64::MAX);
+		self.state_write_waits_total.inc();
+		self.state_write_handover_micros_total.add(micros);
+		self.state_write_handover_micros_max
+			.0
+			.fetch_max(micros, Ordering::Relaxed);
+	}
+
 	pub fn set_control_retention_full(&self, full: bool) {
 		self.control_retention_full.set(u64::from(full));
 	}
@@ -3955,6 +3975,11 @@ impl MetricsRegistry {
 	#[cfg(test)]
 	pub fn drop_reclaim_settlements_for_test(&self) -> u64 {
 		self.drop_reclaim_settlements_total.get()
+	}
+
+	#[cfg(test)]
+	pub fn state_write_waits_for_test(&self) -> u64 {
+		self.state_write_waits_total.get()
 	}
 
 	pub fn observe_write_outcome(&self, status: WriteStatus) {
@@ -5553,6 +5578,24 @@ impl MetricsRegistry {
 			"wendelon_table_drop_settlements_total",
 			"Table DROP settlements live-applied by this daemon process.",
 			self.drop_reclaim_settlements_total.get(),
+		);
+		render_counter(
+			&mut out,
+			"wendelon_state_write_waits_total",
+			"Writers of the applied state that waited for its guard.",
+			self.state_write_waits_total.get(),
+		);
+		render_counter(
+			&mut out,
+			"wendelon_state_write_handover_micros_total",
+			"Microseconds that waiting writers of the applied state owned its guard before they ran.",
+			self.state_write_handover_micros_total.get(),
+		);
+		render_gauge(
+			&mut out,
+			"wendelon_state_write_handover_micros_max",
+			"The longest time a waiting writer of the applied state owned its guard before it ran, in microseconds.",
+			self.state_write_handover_micros_max.get(),
 		);
 		render_counter_family_header(
 			&mut out,
@@ -7732,6 +7775,19 @@ mod tests {
 				)
 			);
 		}
+	}
+
+	#[test]
+	fn a_state_writers_wait_renders_its_count_its_sum_and_its_longest() {
+		let registry = MetricsRegistry::default();
+		let rendered = registry.render_prometheus();
+		assert!(rendered.contains("wendelon_state_write_waits_total 0\n"));
+		registry.observe_state_write_wait(std::time::Duration::from_micros(70));
+		registry.observe_state_write_wait(std::time::Duration::from_micros(30));
+		let rendered = registry.render_prometheus();
+		assert!(rendered.contains("wendelon_state_write_waits_total 2\n"));
+		assert!(rendered.contains("wendelon_state_write_handover_micros_total 100\n"));
+		assert!(rendered.contains("wendelon_state_write_handover_micros_max 70\n"));
 	}
 
 	#[test]

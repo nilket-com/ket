@@ -717,6 +717,13 @@ pub(crate) fn child_facts(
 		claim.key.tenant,
 		&descriptor,
 	);
+	// Test only (Wendelon ADR 0178): row work follows this read.
+	#[cfg(test)]
+	super::row_work_pause::facts_read(
+		super::row_work_pause::Site::ChildAdmission,
+		local.node,
+		claim.key,
+	);
 	Ok(ChildFacts {
 		role,
 		meta: meta.clone(),

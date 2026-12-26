@@ -510,6 +510,8 @@ impl SlabManager {
 			self.gc_drop_run_locked(&remove, key, digest, intent, held.as_ref(), true)
 				.await?;
 			drop(lease);
+			// Wendelon ADR 0178: a state writer this release woke runs before the runs are copied.
+			crate::consensus::state_guard::after_release().await;
 			self.compaction_manifest_snapshot()
 		};
 		// The transaction above is durable: the scope this workflow held is done.

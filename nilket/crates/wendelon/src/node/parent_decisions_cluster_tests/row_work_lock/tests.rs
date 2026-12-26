@@ -1,10 +1,15 @@
 //! Wendelon ADR 0149: a lease apply on the same store does not wait for a dense write's row
 //! work. Each control holds one 4,096-row write at a row-work site and proposes one lease batch
 //! meanwhile; the store numbers its apply on the control's sequence.
+//!
+//! Wendelon ADR 0178: nor does a lease apply that was already waiting for the state's guard
+//! when the write read the facts of that row work.
 
 use super::*;
 use crate::consensus::decisions::{ParentRecord, ParentStatus, RefusalCause};
-use crate::network::data_server::row_work_pause::{self, Event, PauseHandle, Sequence, Site};
+use crate::network::data_server::row_work_pause::{
+	self, AtFacts, Event, PauseHandle, Sequence, Site,
+};
 use std::sync::Arc;
 
 const ROWS: usize = 4_096;
@@ -76,6 +81,20 @@ struct Held {
 /// `retry_reserve_gap`: the write retries only the traced Reserve refusal its own grant gap
 /// caused, as every other control of this store does; without it, one attempt.
 async fn held(site: Site, retry_reserve_gap: bool) -> Held {
+	held_with(site, retry_reserve_gap, |_, _, _| None).await
+}
+
+/// [`held`]; what `at_facts` returns runs once where the write has read the facts of its row
+/// work at `site`, under the state's read guard (Wendelon ADR 0178).
+async fn held_with(
+	site: Site,
+	retry_reserve_gap: bool,
+	at_facts: impl FnOnce(
+		&WendelonNode,
+		&crate::schema::LeaseDescriptor,
+		&Arc<Sequence>,
+	) -> Option<AtFacts>,
+) -> Held {
 	let (dir, node, descriptor) = store().await;
 	stop_test_task(&node.handles.lease_manager).await;
 	manual_grant(&node).await;
@@ -93,6 +112,9 @@ async fn held(site: Site, retry_reserve_gap: bool) -> Held {
 		.recorded;
 	let sequence = Sequence::new();
 	let pause = row_work_pause::arm(site, node.local_node.id, key, sequence.clone());
+	if let Some(run) = at_facts(&node, &granted, &sequence) {
+		row_work_pause::at_facts(site, node.local_node.id, key, run);
+	}
 	let server = node.data_server.clone();
 	let write = tokio::spawn(async move {
 		if retry_reserve_gap {
@@ -336,4 +358,204 @@ async fn a_claim_whose_lineage_closes_while_it_hashes_is_refused_at_reserve() {
 	assert!(is_reserve_lineage_closed(stalled), "{stalled:?}");
 	let Held { node, _dir, .. } = held;
 	close(node).await;
+}
+
+/// How long a held row work leaves a queued apply, and then a read, before it is released.
+/// Only when to release: both are well inside the grant's 6,000 ms TTL together.
+const QUEUED_WINDOW: Duration = Duration::from_millis(1_000);
+
+/// Wendelon ADR 0178. A same-generation renewal is proposed inside the write's read of the
+/// facts of its row work at `site`, and that read ends only when an apply waits in the state
+/// guard's queue. So the read's end hands that apply the guard, and wakes it, on the worker
+/// that goes on into the row work. While the row work is held the renewal's apply must
+/// answer and a read of the state must be answered; the write then commits.
+///
+/// The apply that waits is the renewal's, unless another entry's apply reached the guard
+/// first. The renewal's pass reads the state before it proposes, so it then waits behind
+/// that apply, and applies after it: still while the row work is held. A store proposes
+/// entries of its own, so that happens by itself now and then; with `another_entry_first`
+/// the control makes it happen.
+async fn a_renewal_queued_behind_the_facts_applies_while_row_work_is_held(
+	site: Site,
+	another_entry_first: bool,
+) {
+	let renewal = Arc::new(std::sync::Mutex::new(None));
+	let observed = Arc::new(std::sync::Mutex::new(None));
+	// Whether the apply that waited when the facts read ended was the renewal's.
+	let renewal_waited = Arc::new(std::sync::Mutex::new(None));
+	// The process's count: other tests only add to it.
+	let waits_before = crate::metrics::global().state_write_waits_for_test();
+	let held = {
+		let (renewal, observed, renewal_waited) =
+			(renewal.clone(), observed.clone(), renewal_waited.clone());
+		held_with(site, true, move |node, granted, sequence| {
+			*observed.lock().unwrap() = Some(
+				node.state_machine
+					.observe_next_lease_apply_for_test(granted.range_start, sequence.clone()),
+			);
+			let (server, ring, clock) = (
+				node.data_server.clone(),
+				node.ring.clone(),
+				node.clock.clone(),
+			);
+			let (state, sequence, runtime, raft) = (
+				node.state_machine.clone(),
+				sequence.clone(),
+				tokio::runtime::Handle::current(),
+				node.raft.clone(),
+			);
+			Some(Box::new(move || {
+				let until_an_apply_waits = |what: &str| {
+					let deadline = std::time::Instant::now() + BOUND;
+					while !state.state_writer_waits_for_test() {
+						assert!(
+							std::time::Instant::now() < deadline,
+							"control setup: {what}: {:?}",
+							sequence.events()
+						);
+						std::thread::sleep(Duration::from_millis(1));
+					}
+				};
+				// Each from a thread of its own: the proposal's task is not started on the
+				// worker that reads the facts.
+				if another_entry_first {
+					// An entry that changes nothing: a floor that is refused.
+					let runtime = runtime.clone();
+					std::thread::spawn(move || {
+						runtime.spawn(async move {
+							raft.client_write(crate::consensus::WendelonRequest::Decision(
+								crate::consensus::decisions::DecisionCommand::AdvanceFloor {
+									floor_ms: 0,
+									stamp_ms: 0,
+								},
+							))
+							.await
+						})
+					})
+					.join()
+					.unwrap();
+					until_an_apply_waits(
+						"the other entry's apply never waited behind the facts read",
+					);
+				}
+				let proposal = std::thread::spawn(move || {
+					runtime.spawn(
+						async move { server.refresh_leases_once(&ring, &*clock, 6_000).await },
+					)
+				})
+				.join()
+				.unwrap();
+				*renewal.lock().unwrap() = Some(proposal);
+				until_an_apply_waits("no apply waited behind the facts read");
+				*renewal_waited.lock().unwrap() = Some(at(&sequence, attempt).is_some());
+			}))
+		})
+		.await
+	};
+	let (node, sequence) = (&held.node, &held.sequence);
+	let renewal = renewal
+		.lock()
+		.unwrap()
+		.take()
+		.expect("control setup: no renewal was proposed in the facts read");
+	let answered = tokio::time::timeout(QUEUED_WINDOW, async {
+		while at(sequence, applied).is_none() {
+			tokio::time::sleep(Duration::from_millis(2)).await;
+		}
+	})
+	.await
+	.is_ok();
+	let read_answered = tokio::time::timeout(QUEUED_WINDOW, node.state_machine.read_state(|_| ()))
+		.await
+		.is_ok();
+	held.pause.release();
+	assert_eq!(
+		renewal.await.unwrap(),
+		1,
+		"control setup: the renewal applied"
+	);
+	let events = sequence.events();
+	let renewal_waited = renewal_waited
+		.lock()
+		.unwrap()
+		.expect("control setup: the facts read ended without its hook");
+	eprintln!(
+		"ADR 0178 {site:?}: the apply that waited behind the facts read was the renewal's: {renewal_waited}; while the row work was held, the renewal's apply answered: {answered}; a read was answered: {read_answered}; {events:?}"
+	);
+	let event = |name: &str, matches: fn(&Event) -> bool| {
+		at(sequence, matches)
+			.unwrap_or_else(|| panic!("control setup: no {name} event: {events:?}"))
+	};
+	let (attempted, held_at, took, answered_at, freed) = (
+		event("attempt", attempt),
+		event("announced", |event| matches!(event, Event::Announced)),
+		event("acquired", acquired),
+		event("applied", applied),
+		event("release", released),
+	);
+	let (lease, generation, _) = applied_test_lease(node).await;
+	assert_eq!(
+		generation, held.generation,
+		"control setup: a same-generation renewal"
+	);
+	let observation = observed.lock().unwrap().take().unwrap();
+	assert_eq!(
+		observation.grants.lock().unwrap().as_slice(),
+		[lease],
+		"control setup: the observed entry is the renewal"
+	);
+	assert_committed(&held.write.await.unwrap(), "the held write");
+	let Held { node, _dir, .. } = held;
+	close(node).await;
+	assert!(
+		!(another_entry_first && renewal_waited),
+		"control setup: the renewal's apply waited though another entry's came first: {events:?}"
+	);
+	assert!(
+		!renewal_waited || attempted < held_at,
+		"control setup: the apply reached the guard before the row work began: {events:?}"
+	);
+	assert!(
+		answered,
+		"an apply that waited where the facts read ended, or one behind it, waited for the row work: {events:?}"
+	);
+	assert!(
+		read_answered,
+		"a read of the state waited for the row work: {events:?}"
+	);
+	assert!(
+		crate::metrics::global().state_write_waits_for_test() > waits_before,
+		"the apply's wait for the guard was not counted"
+	);
+	assert!(
+		attempted < took && took < answered_at && answered_at < freed,
+		"attempt, acquired, applied, release: {events:?}"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_queued_behind_a_childs_facts_applies_while_it_hashes_its_rows() {
+	a_renewal_queued_behind_the_facts_applies_while_row_work_is_held(Site::ChildAdmission, false)
+		.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_behind_another_apply_at_a_childs_facts_applies_while_it_hashes_its_rows() {
+	a_renewal_queued_behind_the_facts_applies_while_row_work_is_held(Site::ChildAdmission, true)
+		.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_behind_another_apply_at_a_claims_facts_applies_while_it_hashes_its_rows() {
+	a_renewal_queued_behind_the_facts_applies_while_row_work_is_held(Site::ClaimConstruction, true)
+		.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_queued_behind_a_claims_facts_applies_while_it_hashes_its_rows() {
+	a_renewal_queued_behind_the_facts_applies_while_row_work_is_held(
+		Site::ClaimConstruction,
+		false,
+	)
+	.await;
 }

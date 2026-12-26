@@ -1641,6 +1641,9 @@ impl TierAuthority {
 				)
 				.await?;
 		}
+		// Wendelon ADR 0178: the last lease of the loop above ended with its iteration. A state
+		// writer that release woke runs before every key's versions are walked.
+		crate::consensus::state_guard::after_release().await;
 		let groups = {
 			let manager = self.upgrade(epoch).ok_or_else(obsolete_verification)?;
 			manager.conflicted_locations.clear();

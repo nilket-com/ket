@@ -345,6 +345,15 @@ pub(super) fn claim_facts(
 			plan,
 		});
 	}
+	// Test only (Wendelon ADR 0178): row work follows this read when a group passed.
+	#[cfg(test)]
+	if !passed.is_empty() {
+		super::row_work_pause::facts_read(
+			super::row_work_pause::Site::ClaimConstruction,
+			local.node,
+			key,
+		);
+	}
 	Ok(ClaimFacts {
 		first,
 		#[cfg(test)]

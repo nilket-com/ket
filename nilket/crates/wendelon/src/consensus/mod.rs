@@ -17,6 +17,7 @@ pub mod raft_storage;
 pub(crate) mod read_confirmation_witness;
 pub mod retention;
 pub mod slab_ops;
+pub(crate) mod state_guard;
 pub mod timing;
 pub(crate) mod wal_append_trace;
 // ADR 0092 versioned-replay shadows: replay machinery, never an API. Only the

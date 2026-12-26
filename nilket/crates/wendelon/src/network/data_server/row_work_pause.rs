@@ -5,6 +5,9 @@
 //! first row work that matches. It blocks the planning thread on a std primitive, because the
 //! site may run inside a synchronous `read_state` closure. Dropping its handle releases it, so
 //! an error, a timeout or a panic on the controlling side never leaves the thread blocked.
+//!
+//! Wendelon ADR 0178 (test only): what one control runs where the facts of that row work have
+//! been read, while the read still holds the state's guard.
 
 use crate::consensus::decisions::ParentKey;
 use std::sync::{Arc, Condvar, Mutex};
@@ -182,6 +185,34 @@ pub(crate) fn reached(site: Site, node: u32, key: ParentKey) {
 	pause.changed.notify_all();
 	while !held.released {
 		held = pause.changed.wait(held).unwrap_or_else(|e| e.into_inner());
+	}
+}
+
+/// What a control runs at the end of one facts read.
+pub(crate) type AtFacts = Box<dyn FnOnce() + Send>;
+
+static AT_FACTS: Mutex<Vec<(Site, u32, ParentKey, AtFacts)>> = Mutex::new(Vec::new());
+
+/// Arms `run` for the next read of the facts of the row work at `site`, for store `node` and
+/// parent `key`. It runs once, in that read, under the state's read guard.
+pub(crate) fn at_facts(site: Site, node: u32, key: ParentKey, run: AtFacts) {
+	AT_FACTS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.push((site, node, key, run));
+}
+
+/// Called where the facts of the row work at `site` have been read, under the state guard.
+pub(crate) fn facts_read(site: Site, node: u32, key: ParentKey) {
+	let run = {
+		let mut armed = AT_FACTS.lock().unwrap_or_else(|e| e.into_inner());
+		armed
+			.iter()
+			.position(|(at, store, parent, _)| *at == site && *store == node && *parent == key)
+			.map(|at| armed.remove(at).3)
+	};
+	if let Some(run) = run {
+		run();
 	}
 }
 

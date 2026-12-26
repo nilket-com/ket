@@ -1148,6 +1148,9 @@ impl SlabManager {
 		&self,
 		pointer: &TieredSlabPointer,
 	) -> std::io::Result<PreparedTierDelivery> {
+		// Wendelon ADR 0178: every caller comes here from the end of a canonical lease. A state
+		// writer that release woke runs before the slab's rows are walked.
+		crate::consensus::state_guard::after_release().await;
 		let old_pointer = self.tier_pointer(pointer.slab_id).await;
 		let plan = if self.tier_delivery_needs_row_plan(pointer, old_pointer.as_ref()) {
 			Some(

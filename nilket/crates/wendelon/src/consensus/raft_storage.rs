@@ -5154,6 +5154,14 @@ impl WendelonStateMachine {
 		self.inner.try_write().is_ok()
 	}
 
+	/// Wendelon ADR 0178 (test only): whether a writer waits in the state guard's queue. For a
+	/// caller that holds a read guard: the fair lock lets no further read in once a writer
+	/// waits.
+	#[cfg(test)]
+	pub(crate) fn state_writer_waits_for_test(&self) -> bool {
+		self.inner.try_read().is_err()
+	}
+
 	#[cfg(test)]
 	pub(crate) fn on_next_joint_membership_for_test(
 		&self,
@@ -5353,8 +5361,10 @@ impl WendelonStateMachine {
 		registry: &'static MetricsRegistry,
 	) -> Self {
 		self.observability_metrics = registry;
-		registry
-			.set_drop_reclaim_debts(self.inner.read().await.state.table_drop_reclaim_debts.len());
+		registry.set_drop_reclaim_debts(
+			self.read_state(|state| state.table_drop_reclaim_debts.len())
+				.await,
+		);
 		self
 	}
 
@@ -5419,15 +5429,16 @@ impl WendelonStateMachine {
 	pub(crate) async fn join_completion_snapshot(
 		&self,
 	) -> (StoredMembership<u32, BasicNode>, Option<(u64, EpochConfig)>) {
-		let guard = self.inner.read().await;
-		(
-			guard.state.last_membership.clone(),
-			guard
-				.state
-				.epoch_history
-				.last_key_value()
-				.map(|(key, epoch)| (*key, epoch.clone())),
-		)
+		self.read_state(|state| {
+			(
+				state.last_membership.clone(),
+				state
+					.epoch_history
+					.last_key_value()
+					.map(|(key, epoch)| (*key, epoch.clone())),
+			)
+		})
+		.await
 	}
 
 	/// Test / caller inspection hook — return a cloned snapshot
@@ -5452,7 +5463,7 @@ impl WendelonStateMachine {
 				"control replay belongs to another owner",
 			));
 		}
-		let applied = self.inner.read().await.state.last_applied_log_id;
+		let applied = self.read_state(|state| state.last_applied_log_id).await;
 		if applied != proof.applied {
 			return Err(Error::new(
 				ErrorKind::InvalidData,
@@ -5483,13 +5494,13 @@ impl WendelonStateMachine {
 	/// One node's incarnation registry (ADR 0697), read under the SM lock.
 	/// `owner`'s acknowledged prefix in this state machine's view.
 	pub(crate) async fn op_acked_through(&self, owner: OwnerRef) -> u64 {
-		self.inner
-			.read()
-			.await
-			.state
-			.op_tables
-			.get(&owner)
-			.map_or(0, |table| table.acked_through)
+		self.read_state(|state| {
+			state
+				.op_tables
+				.get(&owner)
+				.map_or(0, |table| table.acked_through)
+		})
+		.await
 	}
 
 	/// §6 step 1's coherent read. The caller has already passed a barrier.
@@ -5511,9 +5522,17 @@ impl WendelonStateMachine {
 		digest: [u8; 32],
 		slabs: Vec<SlabRef>,
 	) -> crate::consensus::slab_ops::OpView {
+		self.read_state(|state| Self::op_view_in(state, key, digest, slabs))
+			.await
+	}
+
+	fn op_view_in(
+		state: &SmState,
+		key: crate::consensus::slab_ops::OpKey,
+		digest: [u8; 32],
+		slabs: Vec<SlabRef>,
+	) -> crate::consensus::slab_ops::OpView {
 		use crate::consensus::slab_ops::{OpView, SlabStanding, ViewOutcome};
-		let guard = self.inner.read().await;
-		let state = &guard.state;
 		let table = state.op_tables.get(&key.owner);
 		let outcome = match table.and_then(|table| table.outcomes.get(&key.op_seq)) {
 			Some(entry) if entry.digest == digest => ViewOutcome::Recorded(entry.outcome.clone()),
@@ -5559,52 +5578,41 @@ impl WendelonStateMachine {
 	pub(crate) fn dc347_lock_id(&self) -> usize {
 		Arc::as_ptr(&self.inner) as usize
 	}
-	/// A read of the applied state under its lock, without cloning it.
+
+	/// A read of the applied state under its lock, without cloning it. Wendelon ADR 0178: if
+	/// the read's release hands the guard to a waiting writer, the caller's task ends its poll
+	/// once before this returns; a caller that is dropped there has run `read` and gets no
+	/// answer.
 	pub(crate) async fn read_state<R>(&self, read: impl FnOnce(&SmState) -> R) -> R {
-		read(&self.inner.read().await.state)
+		super::state_guard::read(&self.inner, |inner| read(&inner.state)).await
 	}
 
 	pub(crate) async fn incarnation_registry(&self, node: u32) -> IncarnationRegistry {
-		self.inner
-			.read()
+		self.read_state(|state| state.incarnations.get(&node).cloned().unwrap_or_default())
 			.await
-			.state
-			.incarnations
-			.get(&node)
-			.cloned()
-			.unwrap_or_default()
 	}
 
 	pub(crate) async fn tiered_slab(&self, slab: SlabRef) -> Option<TieredSlab> {
-		self.inner
-			.read()
+		self.read_state(|state| state.tiered_slabs.get(&slab).cloned())
 			.await
-			.state
-			.tiered_slabs
-			.get(&slab)
-			.cloned()
 	}
 
 	pub async fn state_snapshot(&self) -> SmState {
-		self.inner.read().await.state.clone()
+		self.read_state(SmState::clone).await
 	}
 
 	pub async fn tombstones_snapshot(&self) -> Vec<MigratedRangeTombstone> {
-		self.inner.read().await.state.tombstones.clone()
+		self.read_state(|state| state.tombstones.clone()).await
 	}
 
 	pub async fn checkpoint_observation(&self, force: bool) -> Option<CheckpointObservation> {
-		let guard = self.inner.read().await;
-		checkpoint_observation_from_state(&guard.state, force)
+		self.read_state(|state| checkpoint_observation_from_state(state, force))
+			.await
 	}
 
 	pub async fn last_applied_log_index(&self) -> Option<u64> {
-		self.inner
-			.read()
+		self.read_state(|state| state.last_applied_log_id.map(|id| id.index))
 			.await
-			.state
-			.last_applied_log_id
-			.map(|id| id.index)
 	}
 
 	/// Test-only hook to seed the E_safe watermark for an epoch
@@ -5711,11 +5719,9 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 	async fn applied_state(
 		&mut self,
 	) -> Result<(Option<LogId<u32>>, StoredMembership<u32, BasicNode>), StorageError<u32>> {
-		let guard = self.inner.read().await;
-		Ok((
-			guard.state.last_applied_log_id,
-			guard.state.last_membership.clone(),
-		))
+		Ok(self
+			.read_state(|state| (state.last_applied_log_id, state.last_membership.clone()))
+			.await)
 	}
 
 	async fn apply<I>(&mut self, entries: I) -> Result<Vec<WendelonResponse>, StorageError<u32>>
@@ -5825,7 +5831,7 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 			);
 			#[cfg(test)]
 			let mut guard = {
-				let write = self.inner.write();
+				let write = super::state_guard::write(&self.inner);
 				tokio::pin!(write);
 				std::future::poll_fn(|cx| {
 					let poll = std::future::Future::poll(write.as_mut(), cx);
@@ -5841,7 +5847,7 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 				.await
 			};
 			#[cfg(not(test))]
-			let mut guard = self.inner.write().await;
+			let mut guard = super::state_guard::write(&self.inner).await;
 			#[cfg(test)]
 			crate::network::data_server::certification::dc347_probe::apply(
 				"acquired",
@@ -6343,7 +6349,7 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 		}
 		let installed_key_authority: Option<crate::crypto::KeyAuthority>;
 		let pending_checkpoint = {
-			let mut guard = self.inner.write().await;
+			let mut guard = super::state_guard::write(&self.inner).await;
 			state.last_applied_log_id = meta.last_log_id;
 			state.last_membership = meta.last_membership.clone();
 			let drained: Result<(), StorageError<u32>> = (|| {
@@ -6487,10 +6493,7 @@ impl RaftStateMachine<WendelonTypeConfig> for WendelonStateMachine {
 		let publication = self.snapshot_runtime.publication.state.lock().await;
 		SnapshotPublication::healthy(&publication)
 			.map_err(|err| StorageIOError::read_snapshot(None, AnyError::new(&err)))?;
-		let snapshot = {
-			let guard = self.inner.read().await;
-			guard.snapshot.clone()
-		};
+		let snapshot = super::state_guard::read(&self.inner, |inner| inner.snapshot.clone()).await;
 		let Some(snapshot) = snapshot else {
 			return Ok(None);
 		};
@@ -10028,7 +10031,7 @@ impl RaftSnapshotBuilder<WendelonTypeConfig> for WendelonSnapshotBuilder {
 			.into());
 		}
 		let (state, meta, pending_checkpoint) = {
-			let mut guard = self.inner.write().await;
+			let mut guard = super::state_guard::write(&self.inner).await;
 			guard.snapshot_seq += 1;
 			let seq = guard.snapshot_seq;
 			let state = guard.state.clone();
@@ -10093,7 +10096,7 @@ impl RaftSnapshotBuilder<WendelonTypeConfig> for WendelonSnapshotBuilder {
 			return Err(write_err(err));
 		}
 		{
-			let mut guard = self.inner.write().await;
+			let mut guard = super::state_guard::write(&self.inner).await;
 			guard.snapshot = Some(HeldSnapshot {
 				meta: meta.clone(),
 				path: paths.current.clone(),
