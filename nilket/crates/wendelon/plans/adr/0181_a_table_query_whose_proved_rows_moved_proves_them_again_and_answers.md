@@ -110,3 +110,50 @@ instead of each slab; the limit of three removed; a projected read that fails in
 
 ## Open questions
 1. How often this happens in ordinary use: a counter of second proofs, if the implementation finds a cheap place for it.
+
+## As built (differences from the voted text, Fable, 2026-12-27)
+Where: `network/data_server/reader/proved_again.rs` (the second proof, the refusal's way out, the projected read's rule),
+`proved_rows.rs` (the row, taking and putting back rows), `scan_accounting.rs` (`HeldScanFrame::frame`, the one place).
+1. **Order (decision 1).** The rows of one second proof are answered next, before the rest of the range: the other rows of
+   the frame the row at hand is in now, then the later frames in frame order, then the earlier ones. They are not merged
+   into the frame order of the whole range. Each new frame is still read once by the execution. The row at hand is read in
+   place at its new location, so it is neither given nor counted a second time.
+   This replaces two sentences of the voted text: decision 1's "it puts the rows back at their new locations, in frame
+   order", and the Algebra's "Rows of a range stay in frame order after they are put back". It is safe because the order
+   of a range is storage's and not part of the answer (`proved_rows.rs`, `ProvedRows::new`: it differs between two
+   holders and before and after a compaction), and because the rows of one new frame stay together, which is all the
+   execution's one held frame needs.
+2. **Page (decision 1).** One second proof takes the row at hand and the unanswered rows of its slab that follow it in the
+   range, 8,192 at most. The other rows of that slab stay in the range and are taken when one of them is at hand. A row
+   proved again whose new slab leaves too is taken with the rows proved with it, never with rows of the rest of the range,
+   so the execution holds at most one second proof's rows beside the range.
+   By slab, over what: a range is in frame order, so in it the rows of a slab are one run and the run is all of them. The
+   rows put back are not one run by slab (item 1: the frames before the row at hand's come last, behind other slabs'),
+   so all of them are looked at and every one in the slab that left is taken: a slab that leaves again costs one proof,
+   not one for each run. What it does not do: take rows of that slab from the rest of the range together with rows put
+   back. Those are a piece of their own, proved when one of them is at hand, as the pieces of a page are.
+3. **Clocks.** Each read of a second proof runs under the execution's stall and deadline clocks, as the execution's own
+   frame read does. The first proof's reads are as they were.
+   A cancellation ends a second proof at its next await, as QUERY_CANCELLED: the execution looks for one between rows
+   only, and a second proof is up to 8,192 rows' reads, each of which is progress to the clocks. The token is the one
+   that ends the reads at a node's stop. The proof's future is dropped, and with it its frames and its pin.
+4. **The refusal's way out.** The Transient refusal ends the execution as an `Interrupted` error, which the stream already
+   answers BACKPRESSURED (table_query.rs, "a read authority lost mid-statement"). No new status path.
+5. **Decision 3 is narrower.** Only the projected read of a proved scan (data_server.rs:13000) answers "not served here"
+   on a place that left. The shared function and its two other callers are as they were, and so is a base scan.
+6. **Validation 5.** In ParentDecisions mode an ordinary tier retirement is refused, and a certified one retires a slab only
+   when every version in it is reclaimed. A proved row is in a retired slab only if a later generation made it obsolete
+   after the statement's read authority check. The statement's cut is then below that generation's: the test expects
+   BACKPRESSURED and no row, and a new statement's answer. Main answered status 19 (RED, 3 of 3). A certified tier step that
+   replaces a slab's object is not a failure on main (the listed place still reads): it stays as a control.
+7. **Validations by fault.** A place that really leaves four times cannot be set up, so 6 uses a test fault: the
+   execution's frame read answers "left" n times. 8 makes the second proof expect another digest than the stored copy has;
+   no stored byte is changed. 9 has a statement test where each projected read of a tiered row answers "left", and a unit
+   test of the rule. 7 holds the reclaim of the replaced base on its first page.
+8. **Validation 10** is a unit test (`a_second_proof_must_find_the_row_the_first_found`): a second proof lists a version by
+   its identity, and a stored version does not become a tombstone, so no statement reaches it.
+9. **Validation 11** is a count test of the range (`rows_whose_place_left_are_taken_by_slab_and_each_given_once`): a table
+   query's budget enforces no location total (`caller_totals` is false, data_server.rs:10971).
+10. **Row size.** 104 bytes a proved row before, 136 after (printed by `a_proved_row_is_its_key_locality_location_and_digest`):
+   the digest. The count of listings took padding.
+11. **Open question 1.** No production counter: the count exists for tests only (`second_proofs_for_test`).

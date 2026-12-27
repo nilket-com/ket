@@ -12811,7 +12811,8 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 		reader::ScanSource::Proved(rows, tails) => (Some(rows.ranges()), Some(tails)),
 	};
 	// Wendelon ADR 0180: a proved scan's one decoded frame; it ends with this call.
-	let mut held_frame = tails.map(|tails| HeldScanFrame::of(slab, tails));
+	let mut held_frame =
+		tails.map(|tails| HeldScanFrame::of(slab, tails, budget.max_locations, cancellation_token));
 	'ranges: for range in ranges {
 		if row_limit_satisfied(rows, row_limit) {
 			break;
@@ -12826,9 +12827,9 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 			}
 		}
 		let phase_started = phase_trace.started();
-		let scanned = proved_rows::RangeRows::next_range(proved.as_mut(), slab, meta, range)?;
+		let mut scanned = proved_rows::RangeRows::next_range(proved.as_mut(), slab, meta, range)?;
 		phase_trace.record(ScanPhase::IndexEntries, phase_started);
-		for (key_identity, locality, location, stored_at) in scanned {
+		while let Some((key_identity, locality, mut location, stored_at)) = scanned.next() {
 			// Examining a location is progress whatever its disposition — pruned,
 			// filtered, duplicate, mismatched and zero-result locations are work
 			// done, and a healthy large no-match scan must never read as a stall.
@@ -12996,7 +12997,7 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 					))
 					.await
 				{
-					Ok(read) => read?,
+					Ok(read) => reader::projected_or_unserved(read, held_frame.is_some())?,
 					Err(expired) => {
 						return Ok(query_plan_error(meta, expired, local_node));
 					}
@@ -13060,7 +13061,7 @@ async fn plan_query_execution_for_ranges_with_program_maybe_cancelled(
 			// per-entry — only the physical read is coalesced.
 			let phase_started = phase_trace.started();
 			let cached = match held_frame.as_mut() {
-				Some(held) => match clocks.bound(held.frame(slab, location)).await {
+				Some(held) => match held.frame(&mut location, &mut scanned, &mut clocks).await {
 					Ok(read) => {
 						Some(read?.noted(&mut decoded_records, &mut phase_trace, phase_started))
 					}

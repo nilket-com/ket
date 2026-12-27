@@ -65,6 +65,8 @@ pub(crate) struct QueryObservation {
 	executions_alive: std::sync::atomic::AtomicU64,
 	/// The frames the queries' proofs read, and what the last proof showed.
 	proof_frame_reads: std::sync::atomic::AtomicU64,
+	/// Wendelon ADR 0181: the second proofs of executions.
+	second_proofs: std::sync::atomic::AtomicU64,
 	last_proof: Mutex<crate::network::data_server::reader::ProofObserved>,
 	/// The proofs that hold their state now: their frame set and what it holds.
 	proofs_alive: std::sync::atomic::AtomicU64,
@@ -174,6 +176,27 @@ impl SlabManager {
 			.proof_frame_reads
 			.fetch_add(proof.frames, std::sync::atomic::Ordering::Relaxed);
 		*self.query_observation.last_proof.lock().unwrap() = proof;
+	}
+
+	/// Test seam (wendelon ADR 0181): the frame reads of one second proof, made by an
+	/// execution for rows that moved. They count as proof reads; the last proof stays the
+	/// statement's first.
+	#[cfg(test)]
+	pub(crate) fn note_second_proof_for_test(&self, frames: u64) {
+		self.query_observation
+			.proof_frame_reads
+			.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
+		self.query_observation
+			.second_proofs
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Test seam (wendelon ADR 0181): the second proofs made here.
+	#[cfg(test)]
+	pub(crate) fn second_proofs_for_test(&self) -> u64 {
+		self.query_observation
+			.second_proofs
+			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
 	/// A holder for one query's fetched tails, bound to this manager's object

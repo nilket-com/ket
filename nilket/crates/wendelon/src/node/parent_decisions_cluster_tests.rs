@@ -7728,6 +7728,9 @@ mod frame_reads;
 /// ADR 0733: the remote requests of one query.
 #[path = "parent_decisions_cluster_tests/lease_renewal.rs"]
 mod lease_renewal;
+/// Wendelon ADR 0181: rows that moved after a query's proof read them.
+#[path = "parent_decisions_cluster_tests/moved_after_proof.rs"]
+mod moved_after_proof;
 #[path = "parent_decisions_cluster_tests/query_tails.rs"]
 mod query_tails;
 /// Wendelon ADR 0177: the frames a source decodes to serve a child.

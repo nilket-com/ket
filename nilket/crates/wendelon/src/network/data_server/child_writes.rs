@@ -2487,6 +2487,8 @@ pub(crate) enum PauseStage {
 	/// Wendelon ADR 0174: in a reader, after its winners' locations are listed and before
 	/// the first of them is read.
 	ReaderAfterListing,
+	/// DC-362: in a table query, after its proof ended and before its execution reads.
+	ReaderAfterProof,
 	/// Wendelon ADR 0157: in a delete, after its lookup found the key absent and eligible,
 	/// before its evaluation's cut.
 	DeleteAfterAbsent,

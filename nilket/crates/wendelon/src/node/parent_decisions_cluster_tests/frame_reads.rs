@@ -640,6 +640,10 @@ async fn a_winner_whose_second_listing_is_empty_gets_todays_refusal_once() {
 /// Validation 2b. The node's own cleanup rewrites the sealed slab the query listed into a
 /// new slab between the listing and the read. The listed location still reads (the redirect,
 /// or the old backing kept for stale readers): the same rows, and no second listing.
+///
+/// Wendelon ADR 0181 (decision 4): that holds while the old slab is not disposed of, so the
+/// GC's disposal is held here until the query has answered. A slab disposed of first is
+/// `a_winner_disposed_of_before_the_proof_reads_it_is_listed_once_more`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_winner_rewritten_by_cleanup_after_the_listing_reads_as_it_was_listed() {
 	use std::sync::atomic::Ordering::Release;
@@ -669,6 +673,7 @@ async fn a_winner_rewritten_by_cleanup_after_the_listing_reads_as_it_was_listed(
 	assert_eq!(listed.len(), 1, "premise: the winner is stored once");
 	let listed = listed[0];
 
+	let (_, gc_release) = slab.hold_gc_disposal_entry_for_test();
 	let (_, reading, release) = listed_and_held(&cluster, leader, &descriptor, None).await;
 	pause_local.store(false, Release);
 	let bound = tokio::time::Instant::now() + BOUND;
@@ -690,6 +695,11 @@ async fn a_winner_rewritten_by_cleanup_after_the_listing_reads_as_it_was_listed(
 		.await
 		.expect("the released query ends")
 		.unwrap();
+	assert!(
+		!slab.disposed_for_test(listed.slab_id).await,
+		"premise: the listed slab was not disposed of while the query went on"
+	);
+	gc_release.add_permits(1_000);
 	let proof = slab.last_proof_for_test();
 	eprintln!(
 		"ADR0174 rewrite: listed {:?}@{}, now {:?}@{}; answer {:?}; proof {proof:?}",
@@ -703,6 +713,146 @@ async fn a_winner_rewritten_by_cleanup_after_the_listing_reads_as_it_was_listed(
 	assert_eq!(answered(&answer), expected);
 	assert_eq!(proof.listed_again, 0, "no second listing: {proof:?}");
 	assert_eq!(proof.frames, 1, "the winner's frame, once: {proof:?}");
+}
+
+/// Where a query is held while the cleanup works on the slab it listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldAt {
+	/// Its winners are listed and none is read.
+	Listing,
+	/// Its proof has ended and its execution has read nothing.
+	Proof,
+}
+
+/// DC-362. A query at the leader lists row 1's winner in a sealed slab and is held at `at`.
+/// The node's own cleanup then rewrites the winner into a new slab, and its GC disposes of the
+/// old one with its redirects; with `disposed` false the GC is held at the disposal's entry
+/// instead. Then the query goes on. Returns its answer, the rows it must give and what its
+/// proof did.
+async fn rewritten_while_held(
+	at: HeldAt,
+	disposed: bool,
+) -> (
+	crate::network::data_server::reader::TestQueryAnswer,
+	Expected,
+	crate::network::data_server::reader::ProofObserved,
+) {
+	use crate::network::data_server::child_writes::PauseStage;
+	use std::sync::atomic::Ordering::Release;
+	let (cluster, leader, descriptor) = ready().await;
+	let server = cluster.node(leader).data_server.clone();
+	let pause_local = server.decision_peer_for_test().pause_local_cleanup.clone();
+	pause_local.store(true, Release);
+	let (obsolete, expected, _) = overwritten_and_certified(&cluster, leader, &descriptor).await;
+	let slab = cluster.node(leader).slab.clone();
+	let one = obsolete[0].0;
+	let winner = slab
+		.persistent_index()
+		.unwrap()
+		.base_entries(false)
+		.await
+		.unwrap()
+		.iter()
+		.find(|entry| entry.key_identity == *one.as_bytes())
+		.expect("row 1's winner is a base entry")
+		.hlc;
+	let listed = slab.version_locations(TenantId::ZERO, one, winner).unwrap();
+	assert_eq!(listed.len(), 1, "premise: the winner is stored once");
+	let listed = listed[0];
+	assert!(
+		!slab.disposed_for_test(listed.slab_id).await,
+		"premise: the listed slab is here"
+	);
+	let gc = (!disposed).then(|| slab.hold_gc_disposal_entry_for_test());
+
+	let (held, release) = server.pause_coordinator_for_test(match at {
+		HeldAt::Listing => PauseStage::ReaderAfterListing,
+		HeldAt::Proof => PauseStage::ReaderAfterProof,
+	});
+	let meta = query_meta(&cluster, leader, &descriptor);
+	let reading = tokio::spawn(async move { server.table_query_for_test(meta).await.unwrap() });
+	tokio::time::timeout(BOUND, held.notified())
+		.await
+		.expect("the query is held");
+	pause_local.store(false, Release);
+	let bound = tokio::time::Instant::now() + BOUND;
+	loop {
+		let now = slab.version_locations(TenantId::ZERO, one, winner).unwrap();
+		let moved = matches!(now.as_slice(), [now] if now.slab_id != listed.slab_id);
+		let gone = slab.disposed_for_test(listed.slab_id).await;
+		if moved && gone == disposed {
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < bound,
+			"the cleanup never got there: listed {listed:?}, now {now:?}, disposed {gone}"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	}
+	release.notify_one();
+	let answer = tokio::time::timeout(BOUND, reading)
+		.await
+		.expect("the released query ends")
+		.unwrap();
+	assert_eq!(
+		slab.disposed_for_test(listed.slab_id).await,
+		disposed,
+		"premise: the listed slab stayed as it was while the query went on"
+	);
+	if let Some((_, release)) = gc {
+		release.add_permits(1_000);
+	}
+	let proof = slab.last_proof_for_test();
+	eprintln!(
+		"DC-362 {at:?}, disposed {disposed}: answer {:?}; proof {proof:?}",
+		answer.status
+	);
+	(answer, expected, proof)
+}
+
+/// DC-362. The listed slab is disposed of after the proof read the winner and before the
+/// execution reads it. The rows are stored here and proved: the query answers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_winner_disposed_of_between_the_proof_and_the_execution_is_answered() {
+	let (answer, expected, proof) = rewritten_while_held(HeldAt::Proof, true).await;
+	assert_eq!(
+		proof.listed_again, 0,
+		"premise: the proof was done: {proof:?}"
+	);
+	assert_eq!(
+		answer.status,
+		Some(crate::schema::ReadStatus::OK),
+		"{answer:?}"
+	);
+	assert_eq!(answered(&answer), expected);
+}
+
+/// DC-362's control: the same query and the same rewrite, with the old slab not yet disposed
+/// of. Its redirect stands, and the execution reads through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_winner_rewritten_between_the_proof_and_the_execution_is_answered() {
+	let (answer, expected, proof) = rewritten_while_held(HeldAt::Proof, false).await;
+	assert_eq!(proof.listed_again, 0, "{proof:?}");
+	assert_eq!(
+		answer.status,
+		Some(crate::schema::ReadStatus::OK),
+		"{answer:?}"
+	);
+	assert_eq!(answered(&answer), expected);
+}
+
+/// The listed slab is disposed of before the proof's first read: the winner is listed once
+/// more, and the query answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_winner_disposed_of_before_the_proof_reads_it_is_listed_once_more() {
+	let (answer, expected, proof) = rewritten_while_held(HeldAt::Listing, true).await;
+	assert_eq!(proof.listed_again, 1, "{proof:?}");
+	assert_eq!(
+		answer.status,
+		Some(crate::schema::ReadStatus::OK),
+		"{answer:?}"
+	);
+	assert_eq!(answered(&answer), expected);
 }
 
 /// Validation 2c. The active slab the query listed is sealed and offloaded to the object

@@ -3472,6 +3472,11 @@ impl SlabManager {
 		predicate: Option<&crate::schema::pbc::Program>,
 		selected_record_rows: Option<&[RecordRowIndex]>,
 	) -> std::io::Result<ProjectedL2RecordRead> {
+		#[cfg(test)]
+		if self.projected_read_left_for_test() {
+			let left = StaleLocationReason::Superseded;
+			return Err(stale_location_error(location.slab_id, left));
+		}
 		if !pointer.is_encrypted {
 			let plaintext = self
 				.fetch_full_tiered_plaintext(l2.as_ref(), pointer)

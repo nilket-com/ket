@@ -41,6 +41,21 @@ pub(crate) struct TestPauses {
 	pub(super) empty_secondary_reference_slab_removal_pause:
 		std::sync::Mutex<Option<EmptyKeyRemovalPause>>,
 	pub(super) migration_after_same_hlc_check_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
+	/// Wendelon ADR 0181: the rows left before a proved scan's execution pauses, and the pause.
+	pub(super) execution_row_pause: std::sync::Mutex<Option<(usize, IndexRelocationPause)>>,
+	/// Wendelon ADR 0181: the frame reads of a proved scan's execution to let by, then the
+	/// number of them to answer as a place that has left.
+	pub(super) execution_reads_left: std::sync::Mutex<(usize, usize)>,
+	/// Wendelon ADR 0181: the next second proof expects a digest its rows' copies do not have.
+	pub(super) second_proof_other_bytes: AtomicBool,
+	/// Wendelon ADR 0181: the row reads of proofs counted since the arming, and the ones of
+	/// them (counted from 1) that answer as a place that has left.
+	pub(super) proof_reads_left: std::sync::Mutex<(u64, Vec<u64>)>,
+	/// Wendelon ADR 0181: the one of those reads that waits first, and for how long.
+	pub(super) proof_read_waits: std::sync::Mutex<Option<(u64, std::time::Duration)>>,
+	/// Wendelon ADR 0181: the projected reads of a tiered record still to answer as a place
+	/// that has left.
+	pub(super) projected_reads_left: std::sync::atomic::AtomicUsize,
 }
 
 type ReplayStop = (
@@ -735,6 +750,125 @@ impl SlabManager {
 
 	pub(super) async fn read_backing_selection_pause_point(&self) {
 		Self::fire_async_pause(&self.test_pauses.read_backing_selection_pause).await;
+	}
+
+	/// Wendelon ADR 0181: arm a one-shot pause in a proved scan's execution, before the
+	/// `row`-th row it asks its held frame for (the first is 1). At 1 the proof has ended and
+	/// the statement's read authority was checked; later, earlier rows are already answered.
+	pub(crate) fn pause_execution_before_row_once(&self, row: usize) -> IndexRelocationPause {
+		let pause = IndexRelocationPause {
+			reached: Arc::new(tokio::sync::Notify::new()),
+			resume: Arc::new(tokio::sync::Notify::new()),
+		};
+		*self.test_pauses.execution_row_pause.lock().unwrap() = Some((row, pause.clone()));
+		pause
+	}
+
+	pub(crate) async fn execution_row_pause_point(&self) {
+		let pause = {
+			let mut slot = self.test_pauses.execution_row_pause.lock().unwrap();
+			match slot.as_mut() {
+				Some((left, _)) if *left > 1 => {
+					*left -= 1;
+					None
+				}
+				_ => slot.take().map(|(_, pause)| pause),
+			}
+		};
+		if let Some(pause) = pause {
+			pause.reached.notify_one();
+			pause.resume.notified().await;
+		}
+	}
+
+	/// After `let_by` more frame reads of a proved scan's execution, the next `times` of them
+	/// answer that their place has left, as a slab collected under them would.
+	pub(crate) fn answer_execution_reads_as_left_for_test(&self, let_by: usize, times: usize) {
+		*self.test_pauses.execution_reads_left.lock().unwrap() = (let_by, times);
+	}
+
+	pub(super) fn execution_read_left_for_test(&self) -> bool {
+		let mut fault = self.test_pauses.execution_reads_left.lock().unwrap();
+		match &mut *fault {
+			(0, 0) => false,
+			(0, times) => {
+				*times -= 1;
+				true
+			}
+			(let_by, _) => {
+				*let_by -= 1;
+				false
+			}
+		}
+	}
+
+	/// The next second proof of an execution expects, for each of its rows, a digest the
+	/// stored copy does not have: to that proof the copy has other bytes than those proved.
+	pub(crate) fn second_proof_finds_other_bytes_once_for_test(&self) {
+		self.test_pauses
+			.second_proof_other_bytes
+			.store(true, Ordering::Release);
+	}
+
+	pub(crate) fn second_proof_digest_for_test(&self, mut digest: [u8; 32]) -> [u8; 32] {
+		if self
+			.test_pauses
+			.second_proof_other_bytes
+			.load(Ordering::Acquire)
+		{
+			digest[0] ^= 1;
+		}
+		digest
+	}
+
+	pub(crate) fn second_proof_digests_taken_for_test(&self) {
+		self.test_pauses
+			.second_proof_other_bytes
+			.store(false, Ordering::Release);
+	}
+
+	/// The next `times` projected reads of a tiered record answer that their place has left.
+	pub(crate) fn answer_projected_reads_as_left_for_test(&self, times: usize) {
+		self.test_pauses
+			.projected_reads_left
+			.store(times, Ordering::Release);
+	}
+
+	/// The projected reads still to answer so.
+	pub(crate) fn projected_reads_to_answer_as_left_for_test(&self) -> usize {
+		self.test_pauses
+			.projected_reads_left
+			.load(Ordering::Acquire)
+	}
+
+	pub(super) fn projected_read_left_for_test(&self) -> bool {
+		self.test_pauses
+			.projected_reads_left
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+				left.checked_sub(1)
+			})
+			.is_ok()
+	}
+
+	/// Of the row reads that proofs make from now on, counted from 1, those in `reads` answer
+	/// that their place has left.
+	pub(crate) fn answer_proof_reads_as_left_for_test(&self, reads: &[u64]) {
+		*self.test_pauses.proof_reads_left.lock().unwrap() = (0, reads.to_vec());
+	}
+
+	/// Of those reads, the one counted `read` waits `wait` before it reads.
+	pub(crate) fn delay_proof_read_for_test(&self, read: u64, wait: std::time::Duration) {
+		*self.test_pauses.proof_read_waits.lock().unwrap() = Some((read, wait));
+	}
+
+	/// Whether this row read of a proof answers that its place left, and its wait before.
+	pub(super) fn proof_read_fault_for_test(&self) -> (bool, Option<std::time::Duration>) {
+		let mut fault = self.test_pauses.proof_reads_left.lock().unwrap();
+		fault.0 += 1;
+		let read = fault.0;
+		let mut waits = self.test_pauses.proof_read_waits.lock().unwrap();
+		let wait = waits.take_if(|(at, _)| *at == read).map(|(_, wait)| wait);
+		(fault.1.contains(&read), wait)
 	}
 
 	/// Arm a one-shot pause in the next rehydrated-copy eviction, after the

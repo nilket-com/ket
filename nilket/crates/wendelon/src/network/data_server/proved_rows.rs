@@ -25,11 +25,13 @@ use arrow::array::{
 };
 use arrow::datatypes::SchemaRef;
 
-/// One proved live row: its key, its locality, its stored location, and where the
-/// generation it was stored at is among the table's retained ones (newest first).
+/// One proved live row: its key, its locality, its stored location, where the generation it
+/// was stored at is among the table's retained ones (newest first), and its committed digest.
 ///
-/// The location is kept field by field, so that index takes padding and a row is no larger
-/// than its key, locality and location were.
+/// The location is kept field by field, so that the index and the count take padding.
+/// Wendelon ADR 0181: the digest is the one the proof checked the row's copies against. It is
+/// carried, 32 bytes a row, so that a row whose place left can be proved again from what the
+/// statement already holds.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ProvedRow {
 	key: Identity,
@@ -43,7 +45,18 @@ pub(super) struct ProvedRow {
 	placement: PlacementSemantics,
 	partition: Option<PartitionId>,
 	resolved_at: u32,
+	/// The times the execution listed this version again (Wendelon ADR 0181).
+	listed: u8,
+	row_digest: [u8; 32],
 }
+
+/// Wendelon ADR 0181: the most times the execution lists one version again. One more refuses
+/// the statement. After its first batch a refusal is the statement's visible failure, so the
+/// number is not one; it is small because each listing reads the version's frames again.
+pub(super) const LISTINGS_AGAIN: u8 = 3;
+
+/// Wendelon ADR 0181: the most rows one second proof takes.
+pub(super) const ROWS_PROVED_AGAIN: usize = 8_192;
 
 impl ProvedRow {
 	pub(super) fn new(
@@ -51,6 +64,7 @@ impl ProvedRow {
 		locality: Locality,
 		location: RecordLocation,
 		resolved_at: usize,
+		row_digest: [u8; 32],
 	) -> Self {
 		let RecordLocation {
 			slab_id,
@@ -75,7 +89,53 @@ impl ProvedRow {
 			partition,
 			// An index past u32 is past every list: `ProvedRows::new` refuses it.
 			resolved_at: u32::try_from(resolved_at).unwrap_or(u32::MAX),
+			listed: 0,
+			row_digest,
 		}
+	}
+
+	/// The row's key, its version's HLC and its committed digest: what a listing of the
+	/// version and a check of its copies need.
+	pub(super) fn version(&self) -> (Identity, HybridTimestamp, [u8; 32]) {
+		(self.key, self.hlc, self.row_digest)
+	}
+
+	/// How many more times the execution may list this version.
+	pub(super) fn listings_left(&self) -> u8 {
+		LISTINGS_AGAIN.saturating_sub(self.listed)
+	}
+
+	/// Wendelon ADR 0181: this row as a second proof found it, after `listings` more
+	/// listings. The second proof must find what the first found: a live row, at the same
+	/// generation and the same locality. Anything else refuses the statement: a row that was
+	/// proved is never dropped and never answered as another.
+	pub(super) fn proved_again(
+		&self,
+		locality: Locality,
+		location: RecordLocation,
+		resolved_at: Option<usize>,
+		listings: u8,
+	) -> Result<Self, ReadRefusal> {
+		let refuse = |why: &str| {
+			Err(ReadRefusal::Transient(format!(
+				"a proved row was not proved again where it is now: {why}"
+			)))
+		};
+		let Some(resolved_at) = resolved_at else {
+			return refuse("its version is a tombstone");
+		};
+		if location.is_tombstone {
+			return refuse("its copy is a tombstone");
+		}
+		if u32::try_from(resolved_at) != Ok(self.resolved_at) {
+			return refuse("it resolves at another generation");
+		}
+		if locality != self.locality {
+			return refuse("it has another locality");
+		}
+		let mut again = Self::new(self.key, locality, location, resolved_at, self.row_digest);
+		again.listed = self.listed.saturating_add(listings);
+		Ok(again)
 	}
 
 	/// Where the row is stored, as an order and never as an identity: the rows of one frame
@@ -105,10 +165,14 @@ impl ProvedRow {
 }
 
 /// A statement's proved rows, one list per scan range in frame order (Wendelon ADR 0180), with
-/// the plans that bring each row to the read's schema.
+/// the plans that bring each row to the read's schema, and what proving a moved row again
+/// needs (Wendelon ADR 0181): the tenant and the generations the proof resolved its rows
+/// among, kept until the execution ends.
 pub(super) struct ProvedRows {
 	buckets: Vec<Vec<ProvedRow>>,
 	projections: GenerationProjections,
+	tenant: TenantId,
+	generations: SchemaGenerations,
 }
 
 impl ProvedRows {
@@ -130,6 +194,8 @@ impl ProvedRows {
 	pub(super) fn new(
 		mut buckets: Vec<Vec<ProvedRow>>,
 		projections: GenerationProjections,
+		tenant: TenantId,
+		generations: SchemaGenerations,
 	) -> Result<Self, ReadRefusal> {
 		for bucket in &mut buckets {
 			bucket.sort_unstable_by_key(|row| (row.locality, row.key));
@@ -161,6 +227,8 @@ impl ProvedRows {
 		Ok(Self {
 			buckets,
 			projections,
+			tenant,
+			generations,
 		})
 	}
 
@@ -168,8 +236,15 @@ impl ProvedRows {
 	pub(super) fn ranges(&self) -> impl Iterator<Item = RangeRows<'_>> {
 		self.buckets.iter().map(|rows| RangeRows::Proved {
 			rows: rows.iter(),
-			projections: &self.projections,
+			proved: self,
+			again: std::collections::VecDeque::new(),
+			at_hand: None,
 		})
+	}
+
+	/// The tenant and the generations a second proof lists and resolves among.
+	pub(super) fn proof_context(&self) -> (TenantId, &SchemaGenerations) {
+		(self.tenant, &self.generations)
 	}
 }
 
@@ -179,7 +254,12 @@ pub(super) enum RangeRows<'a> {
 	Base(std::vec::IntoIter<(Identity, Locality, RecordLocation)>),
 	Proved {
 		rows: std::slice::Iter<'a, ProvedRow>,
-		projections: &'a GenerationProjections,
+		proved: &'a ProvedRows,
+		/// Wendelon ADR 0181: rows proved again, in the order they are answered, which is
+		/// before the rest of the range. Never more than [`ROWS_PROVED_AGAIN`].
+		again: std::collections::VecDeque<ProvedRow>,
+		/// The row given last, and whether it was one proved again.
+		at_hand: Option<(ProvedRow, bool)>,
 	},
 }
 
@@ -220,15 +300,110 @@ impl<'a> Iterator for RangeRows<'a> {
 			Self::Base(rows) => rows
 				.next()
 				.map(|(key, locality, location)| (key, locality, location, StoredAt::Unresolved)),
-			Self::Proved { rows, projections } => rows.next().map(|row| {
+			Self::Proved {
+				rows,
+				proved,
+				again,
+				at_hand,
+			} => {
+				// The row given last is the row at hand; at the range's end there is none.
+				*at_hand = match again.pop_front() {
+					Some(row) => Some((row, true)),
+					None => rows.next().map(|row| (*row, false)),
+				};
+				let (row, _) = (*at_hand)?;
+				let projections = &proved.projections;
 				let stored_at = StoredAt::Generation {
-					// In bounds: `ProvedRows::new` checked every row.
+					// In bounds: `ProvedRows::new` checked every row, and a row proved again
+					// keeps its generation.
 					plan: &projections.plans[row.resolved_at as usize],
 					projections,
 				};
-				(row.key, row.locality, row.location(), stored_at)
-			}),
+				Some((row.key, row.locality, row.location(), stored_at))
+			}
 		}
+	}
+}
+
+/// Wendelon ADR 0181: the rows a second proof takes, and what it needs to prove them.
+pub(super) struct MovedRows<'a> {
+	/// The row whose place left, first, then the unanswered rows of its slab.
+	pub(super) rows: Vec<ProvedRow>,
+	pub(super) proved: &'a ProvedRows,
+}
+
+impl<'a> RangeRows<'a> {
+	/// Wendelon ADR 0181: takes the row given last and the rows of this range that are not
+	/// answered yet and lie in its slab, at most [`ROWS_PROVED_AGAIN`] in all. `None` for a
+	/// base scan, which has no proof to repeat.
+	///
+	/// The rows of a range come in frame order, so the rows of one slab that are not answered
+	/// yet follow the row given last. A row proved again is taken with the rows put back
+	/// that lie in its slab, wherever they stand among them, and with none of the rest of
+	/// the range, so the rows held here never grow past one second proof's.
+	pub(super) fn take_moved(&mut self) -> Option<MovedRows<'a>> {
+		let Self::Proved {
+			rows,
+			proved,
+			again,
+			at_hand,
+		} = self
+		else {
+			return None;
+		};
+		let (first, proved_again) = at_hand.take()?;
+		let mut moved = vec![first];
+		if proved_again {
+			// Rows put back are not one run by slab: the frames before the first row's come
+			// last, behind other slabs' (`put_back`). So all of them are looked at, and a
+			// slab that leaves again costs one proof, not one for each run. They are the
+			// rows of second proofs that took this row, fewer than `ROWS_PROVED_AGAIN`.
+			let (same, rest): (Vec<ProvedRow>, Vec<ProvedRow>) = std::mem::take(again)
+				.into_iter()
+				.partition(|row| row.slab_id == first.slab_id);
+			moved.extend(same);
+			*again = rest.into();
+		} else {
+			let same = rows
+				.as_slice()
+				.iter()
+				.take(ROWS_PROVED_AGAIN - 1)
+				.take_while(|row| row.slab_id == first.slab_id)
+				.count();
+			moved.extend(rows.by_ref().take(same).copied());
+		}
+		Some(MovedRows {
+			rows: moved,
+			proved,
+		})
+	}
+
+	/// Wendelon ADR 0181: puts back the rows a second proof found, `first` being the row
+	/// whose place left, and gives where that row is now. The caller reads it there; the
+	/// others are answered next, before the rest of the range.
+	///
+	/// Their order: the other rows of `first`'s frame, then the later frames in frame order,
+	/// then the earlier ones. So the execution, which holds one frame, reads each of these
+	/// frames once: `first`'s is held when its other rows come.
+	pub(super) fn put_back(
+		&mut self,
+		first: ProvedRow,
+		mut others: Vec<ProvedRow>,
+	) -> RecordLocation {
+		if let Self::Proved { again, at_hand, .. } = self {
+			let frame = |row: &ProvedRow| (row.slab_id, row.offset);
+			others.sort_unstable_by_key(ProvedRow::frame_order);
+			let later = others.partition_point(|row| frame(row) < frame(&first));
+			// What was proved again before and is not answered yet stays behind these.
+			for row in others[..later].iter().rev() {
+				again.push_front(*row);
+			}
+			for row in others[later..].iter().rev() {
+				again.push_front(*row);
+			}
+			*at_hand = Some((first, true));
+		}
+		first.location()
 	}
 }
 

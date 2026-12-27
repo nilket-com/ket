@@ -48,7 +48,7 @@ async fn cluster_with_rows() -> (Cluster, u32, TableSchemaDescriptor, Vec<(i64, 
 }
 
 /// A public client that knows `members` and asks `first` first.
-fn client(cluster: &Cluster, first: u32, members: &[u32]) -> Arc<WendelonClient> {
+pub(super) fn client(cluster: &Cluster, first: u32, members: &[u32]) -> Arc<WendelonClient> {
 	let status = ClusterStatusWire {
 		epoch: cluster.node(first).ring.current_epoch(),
 		leader: Some(first),

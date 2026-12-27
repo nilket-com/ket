@@ -32,8 +32,11 @@ use crate::storage::manager::QueryTails;
 
 /// Wendelon ADR 0174: the proof's reads, each stored frame once.
 mod proof_reads;
+/// Wendelon ADR 0181: the execution proves rows that moved again.
+mod proved_again;
 #[cfg(test)]
 pub(crate) use proof_reads::ProofObserved;
+pub(super) use proved_again::{listed_location_left, projected_or_unserved, prove_again};
 // Codex 01a23abe: the TABLE_QUERY capture lives in test source; this is its crate path.
 #[cfg(test)]
 pub(crate) use super::tests::table_query_capture;
@@ -1277,7 +1280,7 @@ impl WendelonDataServer {
 				max_versions,
 				tails,
 				yield_every,
-				|key, _winner, locality, location, resolved_at| {
+				|key, winner, locality, location, resolved_at| {
 					// A tombstone wins its key and suppresses it.
 					let Some(resolved_at) = resolved_at else {
 						return;
@@ -1286,7 +1289,14 @@ impl WendelonDataServer {
 						.iter()
 						.position(|range| range.start <= locality && locality <= range.end)
 					{
-						buckets[bucket].push(ProvedRow::new(key, locality, location, resolved_at));
+						// Wendelon ADR 0181: with the digest its copies were checked against.
+						buckets[bucket].push(ProvedRow::new(
+							key,
+							locality,
+							location,
+							resolved_at,
+							winner.row_digest,
+						));
 					}
 				},
 			)
@@ -1297,7 +1307,7 @@ impl WendelonDataServer {
 		}
 		let projections =
 			GenerationProjections::new(&generations, descriptor).map_err(ReadRefusal::Final)?;
-		ProvedRows::new(buckets, projections)
+		ProvedRows::new(buckets, projections, tenant, generations)
 	}
 
 	/// A table query under ParentDecisions. Only a streamed LINEARIZABLE read
@@ -1613,6 +1623,10 @@ impl WendelonDataServer {
 			Ok(rows) => rows,
 			Err(refusal) => return refusal.plan(&range_meta, local),
 		};
+		#[cfg(test)]
+		self.decisions
+			.pause_at(super::child_writes::PauseStage::ReaderAfterProof)
+			.await;
 		if let Err(refusal) = bound.check() {
 			return refusal.plan(&range_meta, local);
 		}

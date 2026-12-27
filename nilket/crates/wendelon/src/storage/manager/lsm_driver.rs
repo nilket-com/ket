@@ -5561,6 +5561,17 @@ impl SlabManager {
 		reuse: &mut FrameReuse,
 		tails: &QueryTails,
 	) -> std::io::Result<RecordBatch> {
+		#[cfg(test)]
+		{
+			let (left, wait) = self.proof_read_fault_for_test();
+			if let Some(wait) = wait {
+				tokio::time::sleep(wait).await;
+			}
+			if left {
+				let left = StaleLocationReason::Superseded;
+				return Err(stale_location_error(location.slab_id, left));
+			}
+		}
 		self.stored_row_resolved(location, reuse, None, Some(tails))
 			.await
 	}
@@ -5576,6 +5587,11 @@ impl SlabManager {
 		reuse: &mut FrameReuse,
 		tails: &QueryTails,
 	) -> std::io::Result<ReusedFrame> {
+		#[cfg(test)]
+		if self.execution_read_left_for_test() {
+			let left = StaleLocationReason::Superseded;
+			return Err(stale_location_error(location.slab_id, left));
+		}
 		let frame = self
 			.stored_frame_resolved(location, reuse, None, Some(tails))
 			.await?;

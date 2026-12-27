@@ -151,4 +151,11 @@ impl super::SlabManager {
 	pub(super) async fn clear_disposal_evidence(&self) {
 		self.state.lock().await.disposal_evidence.clear();
 	}
+
+	/// Test-only (DC-362): whether `slab_id` was disposed of, its redirects removed and its
+	/// evidence recorded.
+	#[cfg(test)]
+	pub(crate) async fn disposed_for_test(&self, slab_id: SlabId) -> bool {
+		self.state.lock().await.disposal_evidence.contains(slab_id)
+	}
 }

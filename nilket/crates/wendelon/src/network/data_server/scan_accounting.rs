@@ -13,9 +13,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::record_batch::RecordBatch;
+use tokio_util::sync::CancellationToken;
 
+use super::proved_rows::RangeRows;
+use super::query_clocks::QueryClocks;
+use super::reader::{listed_location_left, prove_again};
 use crate::metrics::global as metrics;
-use crate::schema::SlabId;
+use crate::schema::{ReadStatus, SlabId};
 use crate::storage::core::RecordLocation;
 use crate::storage::manager::{FrameReuse, QueryTails, SlabManager};
 use crate::storage::multirow::{decode_batch, has_storage_synthetic_columns};
@@ -259,37 +263,84 @@ impl DecodedRecordCache {
 /// It ends with the execution on every path: an answer, a refusal, an error, or the caller
 /// dropping the query.
 pub(crate) struct HeldScanFrame<'a> {
+	slab: &'a SlabManager,
 	frames: FrameReuse,
 	tails: &'a QueryTails,
+	/// The rows after which a second proof gives the runtime its turn (Wendelon ADR 0181).
+	yield_every: usize,
+	/// The statement's cancellation, which is also the end of the reads at a node's stop.
+	cancel: Option<&'a CancellationToken>,
 	#[cfg(test)]
 	_alive: Box<dyn Send + 'a>,
 }
 
 impl<'a> HeldScanFrame<'a> {
-	pub(crate) fn of(slab: &'a SlabManager, tails: &'a QueryTails) -> Self {
-		#[cfg(not(test))]
-		let _ = slab;
+	pub(crate) fn of(
+		slab: &'a SlabManager,
+		tails: &'a QueryTails,
+		yield_every: usize,
+		cancel: Option<&'a CancellationToken>,
+	) -> Self {
 		Self {
+			slab,
 			frames: FrameReuse::default(),
 			tails,
+			yield_every,
+			cancel,
 			#[cfg(test)]
 			_alive: slab.execution_alive_for_test(),
 		}
 	}
 
-	/// The decoded frame that holds `location`'s row, read through the query's tails.
+	/// The decoded frame that holds `location`'s row, read through the query's tails and
+	/// under the statement's `clocks`: an expired clock is the outer error.
+	///
+	/// Wendelon ADR 0181: `location` is the place the proof listed. When it no longer reads
+	/// because the row moved, the row and the unanswered rows of its slab are taken from
+	/// `rows` and proved again where they are now, `location` becomes the row's new place,
+	/// and its frame is read there. The frame held from the old place answers none of them.
+	/// A version is listed again a bounded number of times, so this ends. The execution
+	/// looks for a cancellation between rows; a second proof is many reads, so it is
+	/// dropped at its next await when the statement is cancelled, as the first proof is.
 	pub(crate) async fn frame(
 		&mut self,
-		slab: &SlabManager,
-		location: RecordLocation,
-	) -> std::io::Result<ScanFrame> {
-		let read = slab
-			.stored_frame_reusing_in_query(location, &mut self.frames, self.tails)
-			.await?;
-		Ok(ScanFrame {
-			batch: Arc::new(read.batch),
-			fresh: read.fresh.map(|fresh| (fresh.bytes, fresh.decode)),
-		})
+		location: &mut RecordLocation,
+		rows: &mut RangeRows<'_>,
+		clocks: &mut QueryClocks,
+	) -> Result<std::io::Result<ScanFrame>, ReadStatus> {
+		let slab = self.slab;
+		#[cfg(test)]
+		slab.execution_row_pause_point().await;
+		loop {
+			let read = slab.stored_frame_reusing_in_query(*location, &mut self.frames, self.tails);
+			let left = match clocks.bound(read).await? {
+				Ok(read) => {
+					return Ok(Ok(ScanFrame {
+						batch: Arc::new(read.batch),
+						fresh: read.fresh.map(|fresh| (fresh.bytes, fresh.decode)),
+					}));
+				}
+				Err(error) if listed_location_left(&error) => error,
+				Err(error) => return Ok(Err(error)),
+			};
+			// A base scan has no proof to repeat: the error is its answer, as before.
+			let Some(moved) = rows.take_moved() else {
+				return Ok(Err(left));
+			};
+			let proving = prove_again(slab, self.tails, self.yield_every, clocks, moved);
+			let proved = match self.cancel {
+				Some(cancel) => tokio::select! {
+					biased;
+					() = cancel.cancelled() => return Err(ReadStatus::QUERY_CANCELLED),
+					proved = proving => proved,
+				},
+				None => proving.await,
+			};
+			match proved {
+				Ok((first, others)) => *location = rows.put_back(first, others),
+				Err(refusal) => return refusal.in_execution().map(Err),
+			}
+		}
 	}
 }
 

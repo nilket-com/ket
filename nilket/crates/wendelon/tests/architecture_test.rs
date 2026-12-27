@@ -7995,7 +7995,9 @@ fn adr073_table_query_checks_cancel_at_execution_boundaries() {
 	assert!(plan.contains("pull_migration_range"));
 	assert!(plan.contains("plan_table_query_execution_by_secondary_index"));
 	assert!(ranged.contains("for range in ranges"));
-	assert!(ranged.contains("for (key_identity, locality, location, stored_at) in scanned"));
+	assert!(ranged.contains(
+		"while let Some((key_identity, locality, mut location, stored_at)) = scanned.next()"
+	));
 	assert!(ranged.contains(".push(result, stream_writer.as_deref_mut(), &mut batches)"));
 }
 
@@ -8647,7 +8649,7 @@ fn adr118_wendelon_table_query_checks_cancellation_during_production() {
 	// production stay cancellation-bounded.
 	let scan_loop = source_region(
 		producer,
-		"for (key_identity, locality, location, stored_at) in scanned",
+		"while let Some((key_identity, locality, mut location, stored_at)) = scanned.next()",
 		"// 4. Empty result is a legitimate answer.",
 	);
 	assert!(
@@ -9853,6 +9855,9 @@ fn adr077_data_server_source_concatenates_submodules() {
 			// Wendelon ADR 0174: the reader's proof reads, each stored frame once
 			// (`reader/proof_reads.rs`, which sorts ahead of its parent's file).
 			"proof_reads.rs",
+			// Wendelon ADR 0181: the execution's second proof of rows that moved
+			// (`reader/proved_again.rs`).
+			"proved_again.rs",
 			// ADR 0699 S4: the reader of that mode, and the typed repair of an
 			// Accepted child it relies on.
 			"reader.rs",
@@ -10560,9 +10565,10 @@ fn adr0090_placement_is_resolved_centrally_never_from_the_index_alone() {
 	// its record from `DecodedRecordCache::decoded` (the one decode of
 	// `scan_accounting`) or, for a proved scan, decoded from the frame its
 	// execution holds. Both are the scan loop's one read-side decode site, and
-	// both reach the same resolver call.
+	// both reach the same resolver call. Wendelon ADR 0181: the held frame is asked
+	// with the row's location and the range, because it proves a moved row again.
 	const SCAN_DECODE: &str = "decoded_records.decoded(location, &bytes, &mut phase_trace)?";
-	const SCAN_FRAME: &str = "held.frame(slab, location)";
+	const SCAN_FRAME: &str = "held.frame(&mut location, &mut scanned, &mut clocks)";
 	let scan_accounting =
 		fs::read_to_string(manifest_dir.join("src/network/data_server/scan_accounting.rs"))
 			.unwrap();

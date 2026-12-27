@@ -20,6 +20,9 @@
 //!   costs does not grow with the rows it held.
 //! - The runtime gets its turn after each frame, inside a frame of many rows,
 //!   and while the winners are listed ([`Turns`]).
+//!
+//! Wendelon ADR 0181: the execution proves rows again through the same reads
+//! (`proved_again`), with its clocks around each of them.
 
 use super::*;
 use crate::storage::manager::{FrameReuse, StaleLocationReason, stale_location};
@@ -248,7 +251,7 @@ pub(crate) struct ProofObserved {
 /// index is moved before a slab may be collected, so one more listing finds the
 /// version where it is now. Every other error (a fence, a conflict, an I/O
 /// error) is what it was before: the listing would refuse or fail the same way.
-pub(super) fn listed_location_left(error: &std::io::Error) -> bool {
+pub(in crate::network::data_server) fn listed_location_left(error: &std::io::Error) -> bool {
 	error.kind() == std::io::ErrorKind::NotFound
 		|| matches!(
 			stale_location(error).map(|stale| stale.reason),
@@ -292,6 +295,10 @@ pub(super) struct ProofReads<'a, Each> {
 	/// Winners not proved stored here with their content.
 	pub(super) unproved: Vec<u32>,
 	turns: Turns,
+	/// Wendelon ADR 0181: the clocks of an execution that proves moved rows again. Each read
+	/// is then bounded by them, as the execution's own frame reads are. A statement's first
+	/// proof has none: it runs under the statement's deadline and cancellation alone.
+	clocks: Option<&'a mut QueryClocks>,
 	#[cfg(test)]
 	observed: ProofObserved,
 	/// Test seam: lives as long as this state, the frame set included.
@@ -327,11 +334,24 @@ where
 			left: Vec::new(),
 			unproved: Vec::new(),
 			turns: Turns::new(yield_every),
+			clocks: None,
 			#[cfg(test)]
 			observed: ProofObserved::default(),
 			#[cfg(test)]
 			_alive: slab.proof_alive_for_test(),
 		}
+	}
+
+	/// Wendelon ADR 0181: these reads, each bounded by an execution's clocks.
+	pub(super) fn under(mut self, clocks: &'a mut QueryClocks) -> Self {
+		self.clocks = Some(clocks);
+		self
+	}
+
+	/// Wendelon ADR 0181: `winner` is not listed a second time by these reads. Its listed
+	/// location failing to read is then the read's error at once.
+	pub(super) fn no_second_listing(&mut self, winner: u32) {
+		self.listed_again.insert(winner);
 	}
 
 	/// What a test sees of this proof.
@@ -459,11 +479,16 @@ where
 				}
 				tokio::task::yield_now().await;
 			}
-			let row = match self
-				.slab
-				.stored_row_reusing_frame_in_query(copy.location, &mut self.frames, self.tails)
-				.await
-			{
+			let read = self.slab.stored_row_reusing_frame_in_query(
+				copy.location,
+				&mut self.frames,
+				self.tails,
+			);
+			let read = match self.clocks.as_deref_mut() {
+				None => read.await,
+				Some(clocks) => clocks.bound(read).await.map_err(ReadRefusal::Status)?,
+			};
+			let row = match read {
 				Ok(row) => row,
 				Err(error)
 					if listed_location_left(&error) && self.listed_again.insert(copy.winner) =>

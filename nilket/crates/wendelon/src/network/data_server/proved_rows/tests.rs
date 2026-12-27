@@ -138,20 +138,22 @@ fn location() -> RecordLocation {
 	}
 }
 
-/// The generation's index takes padding: a proved row is no larger than the key, locality
-/// and location it carried before, and gives each of them back unchanged.
+/// The generation's index and the count of listings take padding: a proved row is its key,
+/// its locality, its location and its committed digest (Wendelon ADR 0181: 32 bytes more than
+/// before), and gives each of them back unchanged.
 #[test]
-fn a_proved_row_is_no_larger_than_its_key_locality_and_location() {
+fn a_proved_row_is_its_key_locality_location_and_digest() {
 	let (before, after) = (
 		std::mem::size_of::<(Identity, Locality, RecordLocation)>(),
 		std::mem::size_of::<ProvedRow>(),
 	);
-	eprintln!("ADR 0156 D2: {before} bytes per proved row before, {after} after");
-	assert_eq!(after, before);
+	eprintln!("ADR 0181: {before} bytes per proved row before, {after} after");
+	assert_eq!(after, before + 32);
 
 	let (key, locality) = (Identity::new([5; 32]), Locality::new(77));
-	let row = ProvedRow::new(key, locality, location(), 2);
+	let row = ProvedRow::new(key, locality, location(), 2, [6; 32]);
 	assert_eq!((row.key, row.locality, row.resolved_at), (key, locality, 2));
+	assert_eq!(row.version(), (key, location().hlc, [6; 32]));
 	let (kept, given) = (row.location(), location());
 	assert_eq!(kept, given);
 	// Placement is outside a location's equality.
@@ -581,6 +583,7 @@ fn proved_rows_are_ordered_and_a_repeated_or_unplanned_row_refuses() {
 			Locality::new(locality),
 			location(),
 			resolved_at,
+			[key; 32],
 		)
 	};
 	// A row stored at row `index` of the frame at `offset` of `slab`.
@@ -595,6 +598,7 @@ fn proved_rows_are_ordered_and_a_repeated_or_unplanned_row_refuses() {
 				..location()
 			},
 			resolved_at,
+			[key; 32],
 		)
 	};
 	let rows = ProvedRows::new(
@@ -609,6 +613,8 @@ fn proved_rows_are_ordered_and_a_repeated_or_unplanned_row_refuses() {
 			vec![row(4, 20, 1)],
 		],
 		at_latest(&generations),
+		TenantId::ZERO,
+		generations.clone(),
 	)
 	.expect("distinct rows");
 	let taken: Vec<Vec<(u8, u64, u64)>> = rows
@@ -637,6 +643,8 @@ fn proved_rows_are_ordered_and_a_repeated_or_unplanned_row_refuses() {
 		ProvedRows::new(
 			vec![Vec::new(), bucket],
 			GenerationProjections::new(&generations, read).unwrap(),
+			TenantId::ZERO,
+			generations.clone(),
 		)
 		.err()
 		.expect("refused")
@@ -904,4 +912,291 @@ fn a_rows_position_is_the_same_at_every_generation_of_one_width() {
 			assert_eq!(positions, vec![positions[0]; 3], "{what}: row {id}");
 		}
 	}
+}
+
+/// A row of key `key` at row `index` of the frame at `offset` of slab `slab`, at locality 1.
+fn row_at(key: u16, slab: u64, offset: u64, index: u32) -> ProvedRow {
+	let mut identity = [0u8; 32];
+	identity[..2].copy_from_slice(&key.to_be_bytes());
+	ProvedRow::new(
+		Identity::new(identity),
+		Locality::new(1),
+		RecordLocation {
+			slab_id: SlabId::new(slab),
+			offset,
+			record_row_index: RecordRowIndex::new(index),
+			..location()
+		},
+		0,
+		identity,
+	)
+}
+
+fn key_of(row: &(Identity, Locality, RecordLocation, StoredAt<'_>)) -> u16 {
+	u16::from_be_bytes([row.0.as_bytes()[0], row.0.as_bytes()[1]])
+}
+
+/// One range of `rows`, at one generation.
+fn one_range(rows: Vec<ProvedRow>) -> ProvedRows {
+	let generations = evolved(vec![at(1, vec![field("id", DataType::Int64, false)])]);
+	ProvedRows::new(
+		vec![rows],
+		at_latest(&generations),
+		TenantId::ZERO,
+		generations,
+	)
+	.expect("distinct rows")
+}
+
+/// `row` as a second proof found it at row `index` of the frame at `offset` of slab `slab`.
+fn found_at(row: &ProvedRow, slab: u64, offset: u64, index: u32) -> ProvedRow {
+	let location = RecordLocation {
+		slab_id: SlabId::new(slab),
+		offset,
+		record_row_index: RecordRowIndex::new(index),
+		..row.location()
+	};
+	row.proved_again(row.locality, location, Some(0), 1)
+		.expect("the same row")
+}
+
+/// Wendelon ADR 0181 (validations 4 and 11). The row whose place left is taken with the
+/// unanswered rows of its slab and no other. Put back, each is given once: the row at hand
+/// is not given again (the caller reads it where it is now), the other rows of its new frame
+/// come next, then the later frames in frame order, then the earlier ones, and then the rest
+/// of the range. So a range of n rows gives n rows, whatever moved, and one held frame
+/// reads each new frame once.
+#[test]
+fn rows_whose_place_left_are_taken_by_slab_and_each_given_once() {
+	// Slab 1: a frame of four rows and a frame of two. Slab 2: a frame of two.
+	let rows = one_range(vec![
+		row_at(10, 1, 0, 0),
+		row_at(11, 1, 0, 1),
+		row_at(12, 1, 0, 2),
+		row_at(13, 1, 0, 3),
+		row_at(14, 1, 4096, 0),
+		row_at(15, 1, 4096, 1),
+		row_at(20, 2, 0, 0),
+		row_at(21, 2, 0, 1),
+	]);
+	let mut range = rows.ranges().next().unwrap();
+	let mut given = Vec::new();
+	given.extend(range.next().as_ref().map(key_of));
+	given.extend(range.next().as_ref().map(key_of));
+	// Row 12 is at hand, in the middle of its frame, and its place has left.
+	given.extend(range.next().as_ref().map(key_of));
+	let moved = range.take_moved().expect("a proved range");
+	let taken: Vec<u16> = moved
+		.rows
+		.iter()
+		.map(|row| u16::from_be_bytes([row.key.as_bytes()[0], row.key.as_bytes()[1]]))
+		.collect();
+	assert_eq!(taken, [12, 13, 14, 15], "the row at hand, then its slab's");
+	// In slab 9 now: 14 and 15 in the frame at 0; 13, then 12, in the frame at 8192.
+	let first = found_at(&moved.rows[0], 9, 8192, 1);
+	let others = vec![
+		found_at(&moved.rows[3], 9, 0, 1),
+		found_at(&moved.rows[1], 9, 8192, 0),
+		found_at(&moved.rows[2], 9, 0, 0),
+	];
+	let now = range.put_back(first, others);
+	assert_eq!(
+		(now.slab_id, now.offset, now.record_row_index),
+		(SlabId::new(9), 8192, RecordRowIndex::new(1)),
+		"where the row at hand is now"
+	);
+	let after: Vec<(u16, u64, u64)> = range
+		.by_ref()
+		.map(|row| (key_of(&row), row.2.slab_id.get(), row.2.offset))
+		.collect();
+	assert_eq!(
+		after,
+		[
+			// The other row of the frame the row at hand is in, which the caller holds.
+			(13, 9, 8192),
+			// No later frame; then the earlier one.
+			(14, 9, 0),
+			(15, 9, 0),
+			// The rest of the range, where it was.
+			(20, 2, 0),
+			(21, 2, 0),
+		]
+	);
+	given.extend(after.iter().map(|row| row.0));
+	given.sort_unstable();
+	assert_eq!(given, [10, 11, 12, 13, 14, 15, 20, 21], "each row once");
+	assert!(range.take_moved().is_none(), "nothing at hand at the end");
+
+	// A base scan has no proof to repeat.
+	let mut base =
+		RangeRows::Base(vec![(Identity::new([1; 32]), Locality::new(1), location())].into_iter());
+	assert!(base.next().is_some());
+	assert!(base.take_moved().is_none());
+}
+
+/// Wendelon ADR 0181. Rows put back stand by frame from the row at hand's on, so a slab's
+/// rows among them can be two runs with another slab's between. When that slab leaves again
+/// all of its rows are taken, from both runs: one proof for the slab. The other slab's rows
+/// keep their order, and no row of the rest of the range is taken.
+#[test]
+fn rows_put_back_are_taken_by_slab_wherever_they_stand() {
+	let rows = one_range(vec![
+		row_at(10, 1, 0, 0),
+		row_at(11, 1, 0, 1),
+		row_at(12, 1, 0, 2),
+		row_at(13, 1, 0, 3),
+		row_at(14, 1, 0, 4),
+		row_at(15, 1, 0, 5),
+		// The rest of the range, in slab 8.
+		row_at(30, 8, 0, 0),
+	]);
+	let mut range = rows.ranges().next().unwrap();
+	assert_eq!(range.next().as_ref().map(key_of), Some(10));
+	let moved = range.take_moved().unwrap();
+	assert_eq!(moved.rows.len(), 6);
+	// Now: 10 and 11 in slab 8 at 8192; 12 in slab 8 at 4096; 13 and 14 in slab 9; 15 in
+	// slab 8 at 12288. Put back from 10's frame on: 11; 15; slab 9's 13, 14; then 12.
+	let first = found_at(&moved.rows[0], 8, 8192, 0);
+	let others = vec![
+		found_at(&moved.rows[1], 8, 8192, 1),
+		found_at(&moved.rows[2], 8, 4096, 0),
+		found_at(&moved.rows[3], 9, 0, 0),
+		found_at(&moved.rows[4], 9, 0, 1),
+		found_at(&moved.rows[5], 8, 12288, 0),
+	];
+	range.put_back(first, others);
+	// Slab 8 leaves while 10 is at hand.
+	let again = range.take_moved().unwrap();
+	let taken: Vec<u16> = again
+		.rows
+		.iter()
+		.map(|row| u16::from_be_bytes([row.key.as_bytes()[0], row.key.as_bytes()[1]]))
+		.collect();
+	assert_eq!(
+		taken,
+		[10, 11, 15, 12],
+		"every row put back in slab 8, and not row 30 of the rest of the range"
+	);
+	let mut found: Vec<ProvedRow> = again
+		.rows
+		.iter()
+		.enumerate()
+		.map(|(at, row)| found_at(row, 7, 0, at as u32))
+		.collect();
+	let first = found.remove(0);
+	range.put_back(first, found);
+	let after: Vec<(u16, u64)> = range
+		.map(|row| (key_of(&row), row.2.slab_id.get()))
+		.collect();
+	assert_eq!(
+		after,
+		[(11, 7), (15, 7), (12, 7), (13, 9), (14, 9), (30, 8)],
+		"the rows proved again, slab 9's in their order, then the rest of the range"
+	);
+}
+
+/// Wendelon ADR 0181. One second proof takes at most `ROWS_PROVED_AGAIN` rows; the rest of
+/// the slab's rows stay where they are in the range and are taken when one of them is at
+/// hand. A row proved again whose new slab leaves too is taken with the rows proved with it
+/// that lie in that slab, and with no row of the rest of the range: the rows held never
+/// grow past one second proof's.
+#[test]
+fn a_second_proof_takes_a_bounded_number_of_rows() {
+	let many = ROWS_PROVED_AGAIN + 100;
+	let rows = one_range(
+		(0..many)
+			.map(|at| row_at(at as u16, 1, (at as u64 / 64) * 4096, at as u32 % 64))
+			.chain([row_at(u16::MAX, 5, 0, 0)])
+			.collect(),
+	);
+	let mut range = rows.ranges().next().unwrap();
+	assert!(range.next().is_some());
+	let moved = range.take_moved().unwrap();
+	assert_eq!(moved.rows.len(), ROWS_PROVED_AGAIN);
+	// All of them are in slab 5 now, where a row of the rest of the range is too.
+	let mut found: Vec<ProvedRow> = moved
+		.rows
+		.iter()
+		.enumerate()
+		.map(|(at, row)| found_at(row, 5, 4096, at as u32))
+		.collect();
+	let first = found.remove(0);
+	range.put_back(first, found);
+	// The row at hand's new slab leaves as well: only rows proved again are taken with it.
+	let again = range.take_moved().unwrap();
+	assert_eq!(again.rows.len(), ROWS_PROVED_AGAIN);
+	assert!(again.rows.iter().all(|row| row.slab_id == SlabId::new(5)));
+	assert_eq!(again.rows[0].listings_left(), LISTINGS_AGAIN - 1);
+	let mut found: Vec<ProvedRow> = again
+		.rows
+		.iter()
+		.enumerate()
+		.map(|(at, row)| found_at(row, 6, 0, at as u32))
+		.collect();
+	let first = found.remove(0);
+	range.put_back(first, found);
+	// The rows put back, then the hundred left of slab 1, then slab 5's own row.
+	let rest: Vec<u64> = range.map(|row| row.2.slab_id.get()).collect();
+	assert_eq!(rest.len(), ROWS_PROVED_AGAIN - 1 + 100 + 1);
+	assert!(rest[..ROWS_PROVED_AGAIN - 1].iter().all(|slab| *slab == 6));
+	assert!(
+		rest[ROWS_PROVED_AGAIN - 1..many - 1]
+			.iter()
+			.all(|slab| *slab == 1)
+	);
+	assert_eq!(rest[many - 1], 5);
+}
+
+/// Wendelon ADR 0181 (validation 10, and the limit of validation 6). A second proof must
+/// find what the first found: a live row at the same generation and locality. A tombstone,
+/// another generation or another locality refuses, with the Transient refusal; nothing is
+/// dropped. Each listing is counted on the row, and after `LISTINGS_AGAIN` none is left.
+#[test]
+fn a_second_proof_must_find_the_row_the_first_found() {
+	let row = row_at(7, 1, 0, 0);
+	let elsewhere = RecordLocation {
+		slab_id: SlabId::new(2),
+		..row.location()
+	};
+	let refused = |found: Result<ProvedRow, ReadRefusal>, why: &str| match found {
+		Err(ReadRefusal::Transient(text)) => assert!(text.ends_with(why), "{text}"),
+		other => panic!("not the Transient refusal: {other:?}"),
+	};
+	refused(
+		row.proved_again(row.locality, elsewhere, None, 1),
+		"its version is a tombstone",
+	);
+	let tombstone = RecordLocation {
+		is_tombstone: true,
+		..elsewhere
+	};
+	refused(
+		row.proved_again(row.locality, tombstone, Some(0), 1),
+		"its copy is a tombstone",
+	);
+	refused(
+		row.proved_again(row.locality, elsewhere, Some(1), 1),
+		"it resolves at another generation",
+	);
+	refused(
+		row.proved_again(Locality::new(2), elsewhere, Some(0), 1),
+		"it has another locality",
+	);
+
+	assert_eq!(row.listings_left(), LISTINGS_AGAIN);
+	let once = row
+		.proved_again(row.locality, elsewhere, Some(0), 1)
+		.unwrap();
+	assert_eq!(once.location(), elsewhere);
+	assert_eq!(
+		(once.version(), once.locality, once.resolved_at),
+		(row.version(), row.locality, row.resolved_at),
+		"the same version"
+	);
+	assert_eq!(once.listings_left(), LISTINGS_AGAIN - 1);
+	// A second proof that listed the version twice counts two.
+	let thrice = once
+		.proved_again(row.locality, elsewhere, Some(0), 2)
+		.unwrap();
+	assert_eq!(thrice.listings_left(), 0, "the limit is {LISTINGS_AGAIN}");
 }
