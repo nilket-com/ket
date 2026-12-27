@@ -732,3 +732,47 @@ async fn changed_descriptor_refuses_stale_write_and_leaves_the_sql_id_free() {
 	);
 	finish(cluster, true);
 }
+
+/// DC-358: no port the kernel could give to another socket, none twice, and none in use.
+#[test]
+fn reserved_ports_lie_below_the_automatic_range_and_are_free() {
+	use parent_decisions_e2e::config::{
+		automatic_ports_start, claim_port, pick_port, reserve_shared_port, reserve_tcp_port,
+		reserve_udp_port,
+	};
+	let automatic = automatic_ports_start();
+	let mut seen = std::collections::BTreeSet::new();
+	for reserve in [reserve_shared_port, reserve_tcp_port, reserve_udp_port] {
+		for _ in 0..50 {
+			let port = reserve();
+			assert!(
+				port < automatic,
+				"port {port} is in the automatic range from {automatic}"
+			);
+			assert!(seen.insert(port), "port {port} was handed out twice");
+		}
+	}
+	// A port that is in use, over either protocol, or claimed by another process is passed over.
+	let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+	for held in [
+		tcp.local_addr().unwrap().port(),
+		udp.local_addr().unwrap().port(),
+	] {
+		let asked = std::cell::Cell::new(0u32);
+		let port = pick_port(|port| {
+			asked.set(asked.get() + 1);
+			let port = if asked.get() == 1 { held } else { port };
+			let _udp = std::net::UdpSocket::bind(("127.0.0.1", port))?;
+			std::net::TcpListener::bind(("127.0.0.1", port)).map(drop)
+		});
+		assert!(
+			asked.get() > 1 && port != held,
+			"a port in use was handed out"
+		);
+	}
+	for port in seen {
+		let error = claim_port(port).expect_err("a port handed out is claimed");
+		assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "port {port}");
+	}
+}

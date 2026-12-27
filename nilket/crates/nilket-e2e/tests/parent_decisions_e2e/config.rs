@@ -1,9 +1,11 @@
-//! Config renderers, ephemeral port reservation, and fail-closed binary resolution (ADR 0769 D2-D4).
+//! Config renderers, port reservation, and fail-closed binary resolution (ADR 0769 D2-D4).
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Read as _;
+use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
@@ -65,54 +67,72 @@ pub fn hex32(bytes: [u8; 32]) -> String {
 	})
 }
 
-/// A port from `pick` that this process has not handed out before. Each is released before its
-/// daemon binds it, so the kernel may offer it again for the next one.
-fn never_twice(pick: impl Fn() -> u16) -> u16 {
-	static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
-		std::sync::Mutex::new(std::collections::BTreeSet::new());
-	loop {
-		let port = pick();
-		if HANDED_OUT.lock().unwrap().insert(port) {
-			return port;
+/// A port for which `free` succeeds and which no test process has claimed. The caller's daemon
+/// binds it later, and until then two others could take it:
+/// - The kernel gives any socket bound to port 0, and any outgoing connection, a port of its
+///   automatic range. The ports here lie below that range.
+/// - Another test process could choose the same one. So each is claimed by an abstract socket
+///   of its name, which one process can hold, for as long as this process lives.
+pub fn pick_port(free: impl Fn(u16) -> std::io::Result<()>) -> u16 {
+	static CLAIMS: std::sync::Mutex<Vec<UnixListener>> = std::sync::Mutex::new(Vec::new());
+	const FIRST: u16 = 20_000;
+	let end = automatic_ports_start().min(32_000);
+	assert!(
+		end > FIRST,
+		"no fixture ports below the automatic range at {end}"
+	);
+	let width = end - FIRST;
+	let random = random32();
+	let start = u16::from_le_bytes([random[0], random[1]]) % width;
+	for offset in 0..width {
+		let port = FIRST + (start + offset) % width;
+		let taken = claim_port(port).and_then(|claim| free(port).map(|()| claim));
+		match taken {
+			Ok(claim) => {
+				CLAIMS.lock().unwrap().push(claim);
+				return port;
+			}
+			Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+			Err(error) => panic!("reserve port {port}: {error}"),
 		}
 	}
+	panic!("no free fixture port from {FIRST} to {end}");
+}
+
+/// Claims `port` among all test processes, until the claim is dropped or the process ends.
+pub fn claim_port(port: u16) -> std::io::Result<UnixListener> {
+	UnixListener::bind_addr(&SocketAddr::from_abstract_name(format!(
+		"nilket-e2e-port-{port}"
+	))?)
+}
+
+/// The first port of the range from which the kernel gives ports by itself.
+pub fn automatic_ports_start() -> u16 {
+	std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+		.expect("read the automatic port range")
+		.split_whitespace()
+		.next()
+		.expect("the automatic port range has a start")
+		.parse()
+		.expect("the automatic port range starts with a port")
 }
 
 /// Reserves one loopback port unused on both UDP and TCP (Wendelon QUIC + TCP-TLS listeners
 /// share the node's advertised port). Released immediately before daemon spawn.
 pub fn reserve_shared_port() -> u16 {
-	never_twice(|| {
-		loop {
-			let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve UDP loopback port");
-			let port = udp.local_addr().unwrap().port();
-			match std::net::TcpListener::bind(("127.0.0.1", port)) {
-				Ok(_) => break port,
-				// The kernel chose it for UDP alone; a TCP socket may have that number.
-				Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
-				Err(error) => panic!("TCP port {port} unavailable beside UDP port: {error}"),
-			}
-		}
+	pick_port(|port| {
+		let _udp = std::net::UdpSocket::bind(("127.0.0.1", port))?;
+		std::net::TcpListener::bind(("127.0.0.1", port)).map(drop)
 	})
 }
 
 pub fn reserve_tcp_port() -> u16 {
-	never_twice(|| {
-		std::net::TcpListener::bind("127.0.0.1:0")
-			.expect("reserve TCP loopback port")
-			.local_addr()
-			.unwrap()
-			.port()
-	})
+	pick_port(|port| std::net::TcpListener::bind(("127.0.0.1", port)).map(drop))
 }
 
+/// Free on every address: Toron's SQL listener binds all of them.
 pub fn reserve_udp_port() -> u16 {
-	never_twice(|| {
-		std::net::UdpSocket::bind("127.0.0.1:0")
-			.expect("reserve UDP loopback port")
-			.local_addr()
-			.unwrap()
-			.port()
-	})
+	pick_port(|port| std::net::UdpSocket::bind(("0.0.0.0", port)).map(drop))
 }
 
 #[derive(Clone)]
