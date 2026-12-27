@@ -116,44 +116,6 @@ pub mod adr0093_test_support {
 	}
 }
 
-/// Wendelon ADR 0118 (test only): a one-shot pause of the next schema drop of a
-/// table right after its state snapshot, so a test interleaves another attempt
-/// at the same operation deterministically.
-#[cfg(test)]
-pub(crate) mod adr0118_test_support {
-	use crate::schema::TableObjectId;
-	use std::collections::BTreeMap;
-	use std::sync::{Arc, Mutex, OnceLock};
-	use tokio::sync::Notify;
-
-	type Gate = (Arc<Notify>, Arc<Notify>);
-
-	fn gates() -> &'static Mutex<BTreeMap<TableObjectId, Gate>> {
-		static GATES: OnceLock<Mutex<BTreeMap<TableObjectId, Gate>>> = OnceLock::new();
-		GATES.get_or_init(Default::default)
-	}
-
-	/// Arms the pause; returns (reached, release).
-	pub(crate) fn pause_next_drop_after_snapshot(
-		table_object_id: TableObjectId,
-	) -> (Arc<Notify>, Arc<Notify>) {
-		let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-		gates()
-			.lock()
-			.unwrap()
-			.insert(table_object_id, gate.clone());
-		gate
-	}
-
-	pub(super) async fn pause_if_armed(table_object_id: TableObjectId) {
-		let gate = gates().lock().unwrap().remove(&table_object_id);
-		if let Some((reached, release)) = gate {
-			reached.notify_one();
-			release.notified().await;
-		}
-	}
-}
-
 pub const CONTROL_REASON_GRANTED: u8 = 0;
 pub const CONTROL_REASON_NOT_LEADER: u8 = 1;
 pub const CONTROL_REASON_EPOCH_STALE: u8 = 2;
@@ -3427,7 +3389,9 @@ impl WendelonControlServer {
 
 		let snapshot = self.state_machine.state_snapshot().await;
 		#[cfg(test)]
-		adr0118_test_support::pause_if_armed(table_object_id).await;
+		if let Some(storage) = &self.storage_manager {
+			storage.drop_after_snapshot_pause_point().await;
+		}
 		if let Some(outcome) = snapshot.table_drop_outcomes.get(tenant_id, table_object_id) {
 			return if outcome.operation_id == operation_id {
 				Ok(())

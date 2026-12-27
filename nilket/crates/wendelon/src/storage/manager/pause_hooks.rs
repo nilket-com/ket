@@ -22,6 +22,9 @@ pub(crate) struct TestPauses {
 	pub(super) metadata_token_committed_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
 	pub(super) metadata_pointer_committed_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
 	pub(super) table_drop_after_upload_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
+	/// Wendelon ADR 0118: the pause of a schema DROP right after its state snapshot, shared by
+	/// the nodes of one cluster: the first DROP at any of them takes it.
+	pub(super) drop_after_snapshot_pause: std::sync::Mutex<Option<SharedPause>>,
 	pub(super) cleanup_reconcile_claim_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
 	pub(super) tier_observer_before_gate_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
 	pub(super) snapshot_before_marker_clear_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
@@ -114,6 +117,9 @@ impl ReplayControl {
 		}
 	}
 }
+
+/// One one-shot pause that several managers hold.
+pub(crate) type SharedPause = Arc<std::sync::Mutex<Option<IndexRelocationPause>>>;
 
 /// Handles for a one-shot pause inside an install's in-memory index
 /// relocation. The install notifies `reached` and waits for `resume`.
@@ -548,6 +554,37 @@ impl SlabManager {
 		if let Some(pause) = pause {
 			pause.reached.notify_one();
 			pause.resume.notified().await;
+		}
+	}
+
+	/// Wendelon ADR 0118: arm a one-shot pause of the next schema DROP at any of `managers`,
+	/// right after its state snapshot, so that a test interleaves another attempt at the same
+	/// operation. The managers are one cluster's: a DROP in another cluster of the process
+	/// does not take it, whatever its table's id (DC-384).
+	pub(crate) fn pause_next_drop_after_snapshot<'a>(
+		managers: impl IntoIterator<Item = &'a SlabManager>,
+	) -> IndexRelocationPause {
+		let shared = SharedPause::default();
+		let pause = Self::arm_async_pause(&shared);
+		for manager in managers {
+			*manager
+				.test_pauses
+				.drop_after_snapshot_pause
+				.lock()
+				.unwrap() = Some(shared.clone());
+		}
+		pause
+	}
+
+	pub(crate) async fn drop_after_snapshot_pause_point(&self) {
+		let shared = self
+			.test_pauses
+			.drop_after_snapshot_pause
+			.lock()
+			.unwrap()
+			.clone();
+		if let Some(shared) = shared {
+			Self::fire_async_pause(&shared).await;
 		}
 	}
 

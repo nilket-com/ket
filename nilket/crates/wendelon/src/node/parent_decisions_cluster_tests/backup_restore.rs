@@ -1722,6 +1722,14 @@ async fn recorded_fence(cluster: &Cluster, descriptor: &TableSchemaDescriptor) -
 		.await
 }
 
+/// Arms the pause of the cluster's next DROP after its unfenced snapshot: (reached, release).
+fn arm_drop_pause(cluster: &Cluster) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+	let pause = crate::storage::SlabManager::pause_next_drop_after_snapshot(
+		cluster.nodes.iter().map(|node| &*node.slab),
+	);
+	(pause.reached, pause.resume)
+}
+
 /// Attempt B, started and held after its unfenced snapshot.
 async fn held_attempt(
 	cluster: &Arc<Cluster>,
@@ -1731,10 +1739,20 @@ async fn held_attempt(
 	tokio::task::JoinHandle<Result<(), WendelonAdminError>>,
 	Arc<tokio::sync::Notify>,
 ) {
-	let (reached, release) =
-		crate::network::control_server::adr0118_test_support::pause_next_drop_after_snapshot(
-			descriptor.table_object_id,
-		);
+	let pause = arm_drop_pause(cluster);
+	held_at(cluster, clients, descriptor, pause).await
+}
+
+/// Attempt B of `held_attempt`, its pause already armed.
+async fn held_at(
+	cluster: &Arc<Cluster>,
+	clients: &Arc<Clients>,
+	descriptor: &TableSchemaDescriptor,
+	(reached, release): (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>),
+) -> (
+	tokio::task::JoinHandle<Result<(), WendelonAdminError>>,
+	Arc<tokio::sync::Notify>,
+) {
 	let attempt = tokio::spawn({
 		let (cluster, clients, descriptor) = (cluster.clone(), clients.clone(), descriptor.clone());
 		async move { drop_through_control(&cluster, &clients, &descriptor).await }
@@ -1743,6 +1761,30 @@ async fn held_attempt(
 		.await
 		.expect("attempt B reached its snapshot");
 	(attempt, release)
+}
+
+/// DC-384. A pause armed for one cluster is not taken by a DROP in another cluster of the
+/// same process, though both drop a table of the same id, as every test here does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_armed_drop_pause_is_not_taken_by_another_cluster() {
+	let (cluster, clients, descriptor) = source_with_table().await;
+	let (cluster, clients) = (Arc::new(cluster), Arc::new(clients));
+	let (other, other_clients, same) = source_with_table().await;
+	assert_eq!(
+		same.table_object_id, descriptor.table_object_id,
+		"premise: one id in both clusters"
+	);
+	let pause = arm_drop_pause(&cluster);
+	let elsewhere = tokio::time::timeout(
+		std::time::Duration::from_secs(20),
+		drop_through_control(&other, &other_clients, &same),
+	)
+	.await
+	.expect("the other cluster's DROP is not held here");
+	assert_eq!(elsewhere, Ok(()), "the other cluster's DROP");
+	let (attempt, release) = held_at(&cluster, &clients, &descriptor, pause).await;
+	release.notify_one();
+	assert_eq!(attempt.await.unwrap(), Ok(()), "this cluster's DROP");
 }
 
 /// A finishes the whole DROP while B is held: B, released, succeeds (the same
