@@ -1149,24 +1149,27 @@ impl SlabManager {
 		));
 		let tier_tokens = super::tier_tokens::TierTokenRegistry::new(&tier_budget)?;
 		let local_files = super::local_file_ledger::LocalFileLedger::new(config.dir.clone());
+		let selection =
+			super::backing_install::OpenedSelection::new(active, sealed, tiered, rehydrated);
 		let manager = Arc::new(Self {
 			_directory_owner: owner,
 			finality_observation:
 				crate::storage::finality_observation::FinalityObservationRegistry::new(),
 			config,
 			file_ops,
+			selection_epoch: selection.epoch,
 			state: Mutex::new(ManagerState {
-				active,
-				sealed,
-				tiered,
-				rehydrated,
+				active: selection.active,
+				sealed: selection.sealed,
+				tiered: selection.tiered,
+				rehydrated: selection.rehydrated,
 				hot_read_counts: HashMap::new(),
 				rehydrating: HashMap::new(),
 				next_slab_id,
 				durable_slab_id_bound,
 				reservation_in_flight_bound: SlabId::new(0),
-				tier_layouts: DashMap::new(),
-				disposal_evidence: Default::default(),
+				tier_layouts: selection.tier_layouts,
+				disposal_evidence: selection.disposal_evidence,
 			}),
 			compaction_manifest: RwLock::new(compaction_manifest),
 			slab_pins: Arc::new(SlabPinTable::default()),

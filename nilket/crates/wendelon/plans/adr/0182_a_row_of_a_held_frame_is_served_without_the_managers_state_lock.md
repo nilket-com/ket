@@ -7,6 +7,10 @@ text: the writer in metadata_observation.rs, the turn a served row gives up, and
 It answers DC-378. Based on main 11fe0b7d (Rust 1.100.1); every line number below is of that commit, under
 `nilket/crates/wendelon/src`. It needs ADR 0174 (the proof) and ADR 0180 (the execution reads each frame once), both
 landed. It does not touch `base_fetch.rs`.
+The plan was voted 3 of 3 on this text (Claude, chatd 67867; Gemini, chatd 67872). Added since, and nothing else: this
+sentence, the number, and the last section, "As built".
+The number: it was voted and built as ADR 0181. DC-362's unit, voted as ADR 0183, landed before it and took 0181, the
+next free number, so this one is ADR 0182 (Claude, chatd 68278). Its records and evidence folders say 0181.
 
 ## Context
 Every read that returns a stored frame goes through `stored_frame_resolved` (storage/manager/lsm_driver.rs:5609). Its
@@ -268,3 +272,54 @@ holders that name it.
   frame is the plain reading of decision 4 and what I intend.
 - Whether the read-only face is worth doing for `hot_read_counts` and the other fields of `ManagerState` too. Not in
   this ADR: they are not inputs of the selection.
+
+## As built (differences from the voted text)
+The voted text is the one above this section, sha256 0c6e2e9f6816404f5e859acf79035427ed599d2e41bdae3fa5ff0f7c029ec204,
+unchanged but for the number in the heading and the sentences of the Status that name this section and the number.
+Each difference is for the SOURCE vote to accept or to send back.
+1. **Decision 2, one value.** The six inputs are still six fields of `ManagerState`. Each has a type of
+   `backing_install.rs` whose contents are private to that module (`ActiveSlab`, `Installed<V>`, `RecordedDisposals`),
+   and all six are made by `OpenedSelection::new` alone, with one epoch cell. What the decision asks for holds: no
+   code outside the module can change an input, and the read sites did not have to change.
+2. **Decision 2 and validation 3, twelve advancing methods, not thirteen.** Forgetting a slab's disposal evidence is
+   not a change of its own: it is the private first step of the three installers, inside their critical section, and
+   each installer advances the epoch once after it. A second call there would let an installer lose its own call
+   unseen. The twelve: `replace_active`, `install_sealed`, `remove_sealed`, `install_tiered`, `remove_tiered`,
+   `change_tier_pointer`, `install_rehydrated`, `take_rehydrated`, `install_tier_layout`, `remove_tier_layout`,
+   `record_disposal`, `clear_disposals`. Three more exist in test builds only (`backing_install/tests.rs`) and advance
+   it too.
+3. **Validation 3, the pointer change through its second caller.** The change of a pointer's metadata has its test
+   on the method, a test through `update_tier_pointer_metadata`, the test that it installs nothing, and the census.
+   It has no test through the snapshot comparison (tier_authority.rs): that caller clears the disposal evidence
+   earlier in the same call, which advances the epoch, so no test through it could fail with the pointer change's
+   own epoch call taken out.
+4. **Decision 4, what is kept.** Not "whether the slab is tiered" but what the read decided from it and from the
+   backing: whether a frame of this backing is verified against its target, and the tenant. The rest is as voted.
+5. **Decision 5, the place of the turn.** A row first asks whether any held frame's selection stands for its
+   relocated slab. If none does it goes to the ordinary path and spends nothing. If one does, the row awaits
+   `consume_budget` before the read scope and every other check, so nothing checked is older than the turn it gave
+   up; the epoch is read again after the last await, and from there to the served row nothing awaits.
+6. **Validation 1 and 2 at the query.** "2F" holds for a table of one scan range. The test asserts what is true for
+   any: the lock takings and the pins of one query equal its frame reads, the proof's and the execution's.
+7. **Validation 8, the callers' loops: one control, at the store.** The call is in one place, the served row's own
+   path, and the test at the store (1,023 rows of one held frame on a one-thread runtime) is its control: with the
+   call taken out the other task gets 0 turns. The tests through the callers do not control it. Those of the proof,
+   the execution and the verifier's run serve too few rows of one frame to exhaust the task's budget; they assert
+   that every row either took the state lock or passed the place where the budget is spent, by a test count that
+   stands beside the call and stays when the call is taken out. The evidence reader's loop (1,024 copies) gives the
+   other task its turns with the call taken out too, so its turns are not this call's. What the voted text asked,
+   "the same through each of the four callers' loops", is therefore shown for the path and not for the call.
+8. **Decision 5, the redirects are asked once for a row.** The voted order, "relocate; ...", was first built as a
+   lookup of the redirects in the served row's path and a second one in the resolution, when the row was not served.
+   The second could find the redirect revoked by the disposal of the old slab in between and resolve the old slab,
+   which is `Superseded` or not found, where the code before this ADR asked once and read the answer. In a query
+   that cost a second listing in the proof and a failed statement in the execution; a cluster test showed both
+   (`a_winner_rewritten_by_cleanup_after_the_listing_reads_as_it_was_listed`, 3 of 25 loaded starts, 0 of 25 on
+   main; the cause was read from the code by Codex, chatd 68015). As built now: a read that resolves for itself asks
+   the redirects once for each attempt, and the served row's path and the resolution (`resolve_relocated`) both go
+   on from that answer. The store test `a_redirect_revoked_after_it_answered_still_reads_its_answer` disposes the
+   old slab after the redirects answered, for a holder of nothing and for a holder whose selection the disposal
+   ended, and the takings test counts one lookup for each row.
+   Not changed, and not this ADR's: a query's proof hands its execution the listed location, not the one it read,
+   so a disposal that ends before the execution's one lookup failed the statement on main 11fe0b7d (DC-382). On the
+   base this lands on, ADR 0181 (DC-362) proves such a row again and answers.

@@ -235,7 +235,7 @@ mod version_identity;
 mod witnessed_reads;
 use lock_recovery::{recover_rwlock_read, recover_rwlock_write};
 pub(crate) use lsm_driver::{FrameReuse, WEAK_STORE_BYTES};
-use tier_generation::{ReadTarget, TierLayout};
+use tier_generation::{ReadTarget, SelectedAt, TierLayout};
 pub use tier_generation::{
 	StaleLocation, StaleLocationReason, stale_location, stale_location_error,
 };
@@ -682,6 +682,8 @@ pub struct SlabManager {
 	config: SlabManagerConfig,
 	file_ops: Arc<dyn AsyncFileOps>,
 	state: Mutex<ManagerState>,
+	/// The epoch of `state`'s backing selection (`backing_install.rs`), readable without the lock.
+	selection_epoch: Arc<backing_install::SelectionEpoch>,
 	compaction_manifest: RwLock<CompactionManifest>,
 	slab_pins: Arc<SlabPinTable>,
 	/// Authoritative key → version chain, aggregated across all
@@ -977,25 +979,23 @@ fn table_integrity_error(failure: PublishedReferenceIntegrityFailure) -> std::io
 }
 
 struct ManagerState {
-	active: Arc<LocalSlabStore>,
-	/// Sealed slabs keyed by `slab_id`. Read-only from the
-	/// manager's perspective and eligible for tiering to L2 via
-	/// the background sweeper. An entry leaves this map only when
-	/// [`SlabManager::apply_tier_slab`] has moved the slab's
-	/// backing from L1 to `tiered`.
-	sealed: DashMap<SlabId, Arc<LocalSlabStore>>,
+	active: backing_install::ActiveSlab,
+	/// Sealed slabs keyed by `slab_id`. Read-only from the manager's perspective and eligible for
+	/// tiering to L2 via the background sweeper. An entry leaves this map only when
+	/// [`SlabManager::apply_tier_slab`] has moved the slab's backing from L1 to `tiered`.
+	sealed: backing_install::Installed<Arc<LocalSlabStore>>,
 	/// Slabs whose payload now lives in L2. Keyed by `slab_id`;
 	/// the value is the URI the read path hands to
 	/// [`ObjectStore::get`]. Ordinary tiering removes the slab from
 	/// `sealed` before inserting here; a later rehydration may add
 	/// a separate local cache copy in `rehydrated` while L2 stays
 	/// authoritative.
-	tiered: DashMap<SlabId, TieredSlabPointer>,
+	tiered: backing_install::Installed<TieredSlabPointer>,
 	/// Local L1 cache copies of slabs whose authoritative bytes
 	/// still live in L2. Kept outside `sealed` so compaction and
 	/// ordinary L1 -> L2 demotion never mistake a cache copy for a
 	/// new authoritative slab.
-	rehydrated: DashMap<SlabId, RehydratedCopy>,
+	rehydrated: backing_install::Installed<RehydratedCopy>,
 	/// Consecutive reads that had to fetch a slab from L2.
 	hot_read_counts: HashMap<SlabId, u32>,
 	/// Slabs being restored from L2 to L1, each with its one admitted attempt.
@@ -1009,10 +1009,10 @@ struct ManagerState {
 	reservation_in_flight_bound: SlabId,
 	/// Each tiered slab's published generation history; absent means
 	/// generation 0 with no history.
-	tier_layouts: DashMap<SlabId, Arc<TierLayout>>,
+	tier_layouts: backing_install::Installed<Arc<TierLayout>>,
 	/// Slabs whose backing an authorized disposal removed
 	/// (`disposal_evidence`).
-	disposal_evidence: disposal_evidence::DisposalEvidence,
+	disposal_evidence: backing_install::RecordedDisposals,
 }
 
 impl ManagerState {
@@ -3392,7 +3392,7 @@ impl SlabManager {
 			.await?,
 		);
 
-		let sealed_slab = std::mem::replace(&mut state.active, next_slab.clone());
+		let sealed_slab = state.replace_active(next_slab.clone());
 		let sealed_id = sealed_slab.slab_id();
 		let sealed_size = sealed_slab.write_cursor();
 		state.install_sealed(&self.tier_budget, sealed_id, sealed_slab);

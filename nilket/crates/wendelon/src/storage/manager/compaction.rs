@@ -1619,7 +1619,7 @@ impl SlabManager {
 		if release_locally {
 			{
 				let state = self.state.lock().await;
-				if let Some((_, slab)) = state.sealed.remove(&slab_id) {
+				if let Some(slab) = state.remove_sealed(slab_id) {
 					let identity = slab.cached_file_identity();
 					self.release_slab_file(slab_id, identity, ReleaseOrigin::Backing);
 				}

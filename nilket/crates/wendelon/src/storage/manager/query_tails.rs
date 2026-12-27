@@ -70,6 +70,16 @@ pub(crate) struct QueryObservation {
 	last_proof: Mutex<crate::network::data_server::reader::ProofObserved>,
 	/// The proofs that hold their state now: their frame set and what it holds.
 	proofs_alive: std::sync::atomic::AtomicU64,
+	/// The backing selections reads made under the manager's state lock, and the pins reads
+	/// took on the pin table (wendelon ADR 0182).
+	read_selections: std::sync::atomic::AtomicU64,
+	read_pins: std::sync::atomic::AtomicU64,
+	/// The times a read's resolution asked the redirects for its location: a frame read
+	/// resolving for itself, and `resolve_read_target` (wendelon ADR 0182).
+	read_relocations: std::sync::atomic::AtomicU64,
+	/// The rows that spent the task's budget in place of the lock, on their way to being
+	/// served from a held frame (wendelon ADR 0182).
+	read_budget_spent: std::sync::atomic::AtomicU64,
 }
 
 /// Test seam (wendelon ADR 0174): held by a proof for as long as its state lives.
@@ -102,6 +112,26 @@ impl Drop for ExecutionAlive<'_> {
 impl QueryObservation {
 	pub(super) fn execution_frame_read(&self) {
 		self.execution_frame_reads
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	pub(super) fn read_selected(&self) {
+		self.read_selections
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	pub(super) fn read_pinned(&self) {
+		self.read_pins
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	pub(super) fn read_relocated(&self) {
+		self.read_relocations
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	pub(super) fn read_spent_budget(&self) {
+		self.read_budget_spent
 			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	}
 }
@@ -139,6 +169,37 @@ impl SlabManager {
 	pub(crate) fn proofs_alive_for_test(&self) -> u64 {
 		self.query_observation
 			.proofs_alive
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Test seam (wendelon ADR 0182): how often reads took the manager's state lock for a
+	/// backing selection, and how often they took a pin, as `(selections, pins)`.
+	#[cfg(test)]
+	pub(crate) fn read_selections_and_pins_for_test(&self) -> (u64, u64) {
+		(
+			self.query_observation
+				.read_selections
+				.load(std::sync::atomic::Ordering::Relaxed),
+			self.query_observation
+				.read_pins
+				.load(std::sync::atomic::Ordering::Relaxed),
+		)
+	}
+
+	/// Test seam (wendelon ADR 0182): how often a read's resolution asked the redirects.
+	#[cfg(test)]
+	pub(crate) fn read_relocations_for_test(&self) -> u64 {
+		self.query_observation
+			.read_relocations
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Test seam (wendelon ADR 0182): the rows that spent the task's budget where the state
+	/// lock used to spend it, before any of their checks.
+	#[cfg(test)]
+	pub(crate) fn read_budget_spent_for_test(&self) -> u64 {
+		self.query_observation
+			.read_budget_spent
 			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 

@@ -226,6 +226,8 @@ async fn holder_flushes_bounded_runs_and_reservation_failure_falls_back() {
 		verifier_calls::watch(allowance);
 		let wait =
 			RetirementWait::until(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+		let taken_before = slab.read_selections_and_pins_for_test();
+		let spent_before = slab.read_budget_spent_for_test();
 		verify_in_runs(
 			&slab,
 			&index,
@@ -246,6 +248,21 @@ async fn holder_flushes_bounded_runs_and_reservation_failure_falls_back() {
 			(expected * size_of::<(RecordLocation, usize)>()) as u64
 		);
 		assert_eq!(stats.reads + stats.reused, 48);
+		// Wendelon ADR 0182: the state lock and a pin once for each frame read, and every
+		// other row spent the task's budget where the lock used to spend it.
+		let taken = slab.read_selections_and_pins_for_test();
+		let spent = slab.read_budget_spent_for_test();
+		assert_eq!(
+			(taken.0 - taken_before.0, taken.1 - taken_before.1),
+			(stats.reads, stats.reads),
+			"entries={entries}: {stats:?}"
+		);
+		// A row whose frame is not the one held spends it too, before it is resolved.
+		assert!(
+			(stats.reused..=stats.reused + stats.reads).contains(&(spent - spent_before)),
+			"entries={entries}: {} budget spends, {stats:?}",
+			spent - spent_before
+		);
 		assert_eq!(stats.not_kept, 0);
 		assert!(allowance.peak() > 0);
 		assert_eq!(allowance.used(), 0);

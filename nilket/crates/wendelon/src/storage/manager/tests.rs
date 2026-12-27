@@ -2112,7 +2112,7 @@ async fn missing_published_reference_fences_the_referencing_typed_table_before_w
 		.unwrap()
 		.unwrap();
 	assert_ne!(unrelated_location.slab_id, slab_id);
-	manager.state.lock().await.sealed.remove(&slab_id);
+	manager.state.lock().await.remove_sealed(slab_id);
 
 	let read_error = manager.read(location).await.unwrap_err();
 	assert_eq!(read_error.kind(), std::io::ErrorKind::NotFound);
@@ -5096,8 +5096,8 @@ async fn force_seal_active(manager: &Arc<SlabManager>) -> SlabId {
 		.await
 		.unwrap(),
 	);
-	state.active = next;
-	state.sealed.insert(sealed_id, sealed);
+	let _replaced = state.replace_active(next);
+	state.insert_sealed_for_test(sealed_id, sealed);
 	state.next_slab_id = next_id.saturating_add(1);
 	sealed_id
 }
@@ -14889,8 +14889,8 @@ async fn migrated_range_tombstone_marks_tiered_slab_visibility_incomplete() {
 	let sealed_id = force_seal_active(&manager).await;
 	{
 		let state = manager.state.lock().await;
-		state.sealed.remove(&sealed_id);
-		state.tiered.insert(
+		state.remove_sealed(sealed_id);
+		state.insert_tiered_for_test(
 			sealed_id,
 			TieredSlabPointer {
 				slab_id: sealed_id,
@@ -15268,8 +15268,8 @@ impl SlabManager {
 			.await
 			.expect("force_seal_active_for_test should open next slab"),
 		);
-		state.active = next;
-		state.sealed.insert(sealed_id, sealed);
+		let _replaced = state.replace_active(next);
+		state.insert_sealed_for_test(sealed_id, sealed);
 		state.next_slab_id = next_id.saturating_add(1);
 		self.record_l0_compaction_run(sealed_id, sealed_size);
 		sealed_id
@@ -15479,8 +15479,8 @@ async fn prune_compaction_must_not_orphan_secondary_index_sources() {
 	// builds a replacement and retires the source.
 	let _slab = {
 		let state = manager.state.lock().await;
-		let (_, slab) = state.sealed.remove(&slab_id).expect("sealed slab present");
-		state.sealed.insert(slab_id, slab.clone());
+		let slab = state.remove_sealed(slab_id).expect("sealed slab present");
+		state.insert_sealed_for_test(slab_id, slab.clone());
 		slab
 	};
 	let mut catalog_tables = TableSchemaCatalog::default();
@@ -15575,8 +15575,8 @@ async fn recluster_refuses_retirement_without_reconciliation_proof() {
 	let catalog_indexes = SecondaryIndexCatalog::default();
 	let slab = {
 		let state = manager.state.lock().await;
-		let (_, slab) = state.sealed.remove(&slab_id).expect("sealed slab present");
-		state.sealed.insert(slab_id, slab.clone());
+		let slab = state.remove_sealed(slab_id).expect("sealed slab present");
+		state.insert_sealed_for_test(slab_id, slab.clone());
 		slab
 	};
 	let outcome = manager
@@ -17297,7 +17297,7 @@ async fn missing_compaction_source_read_records_compaction_origin() {
 	// the published reference remains.
 	let removed = {
 		let state = mgr.state.lock().await;
-		state.sealed.remove(&sealed_slab)
+		state.remove_sealed(sealed_slab)
 	};
 	assert!(removed.is_some(), "sealed backing removed for the probe");
 
@@ -20108,7 +20108,7 @@ async fn a_run_held_across_a_restart_is_finished_when_its_install_resolves() {
 		)
 		.await
 		.unwrap();
-	mgr.state.lock().await.sealed.remove(&held);
+	mgr.state.lock().await.remove_sealed(held);
 	std::fs::remove_file(slab_path(&reopened.dir, held)).unwrap();
 
 	// Its commit may still need it: nothing may discard it yet.
@@ -20385,9 +20385,9 @@ async fn a_held_retirement_ends_only_with_its_own_effect() {
 	};
 
 	// Absent from memory, the same generation on disk.
-	let kept = mgr.state.lock().await.tiered.remove(&slab).unwrap().1;
+	let kept = mgr.state.lock().await.remove_tiered(slab).unwrap();
 	owed("absent from memory").await;
-	mgr.state.lock().await.tiered.insert(slab, kept);
+	mgr.state.lock().await.insert_tiered_for_test(slab, kept);
 
 	// Another generation on disk.
 	let mut other = pointer.clone();
@@ -24923,8 +24923,7 @@ async fn tier_row_refresh_removes_a_pruned_version_and_indexes_its_slot_neighbou
 	mgr.state
 		.lock()
 		.await
-		.tiered
-		.insert(slab_id, fixture.based.clone());
+		.insert_tiered_for_test(slab_id, fixture.based.clone());
 	// The replaced generation, as production passes it to the refresh.
 	let plan = mgr
 		.build_tiered_row_refresh_plan(&fixture.based, Some(&fixture.pointer))
@@ -25137,8 +25136,8 @@ async fn a_tiered_frame_that_cannot_be_decoded_is_an_error() {
 	{
 		// Installed below the publication, which would refuse to index it.
 		let state = mgr.state.lock().await;
-		state.sealed.remove(&slab_id);
-		state.tiered.insert(slab_id, pointer);
+		state.remove_sealed(slab_id);
+		state.insert_tiered_for_test(slab_id, pointer);
 	}
 	match mgr.read(location).await {
 		Ok(bytes) => panic!("an undecodable tiered frame was served: {bytes:?}"),
@@ -27839,7 +27838,7 @@ async fn retired_tier_during_verification_does_not_keep_authority_pending() {
 			last_control_log_index: None,
 		},
 	);
-	f.manager.state.lock().await.tiered.remove(&slab_id);
+	f.manager.state.lock().await.remove_tiered(slab_id);
 	f.manager.retired_tier_slabs.insert(slab_id);
 	f.store.release();
 	tokio::time::timeout(Duration::from_secs(5), async {
@@ -47705,8 +47704,8 @@ async fn tiered_rewrite_refuses_a_historical_damaged_object(form: HistoricalObje
 		.unwrap();
 	{
 		let state = mgr.state.lock().await;
-		state.sealed.remove(&slab_id);
-		state.tiered.insert(
+		state.remove_sealed(slab_id);
+		state.insert_tiered_for_test(
 			slab_id,
 			TieredSlabPointer {
 				slab_id,
@@ -49974,7 +49973,7 @@ async fn reinstalling_a_disposed_slab_forgets_its_disposal_evidence() {
 		let active = state.active.clone();
 		state.install_sealed(&manager.tier_budget, slab_id, active);
 		assert!(!state.disposal_evidence.contains(slab_id));
-		state.sealed.remove(&slab_id);
+		state.remove_sealed(slab_id);
 	}
 	let read = manager.read(old).await;
 	assert!(!is_superseded(&read), "{read:?}");
@@ -71719,8 +71718,9 @@ async fn a_rehydrated_based_object_reads_through_its_layout_and_serves_only_its_
 	// A copy of another generation is never selected: reads go to L2.
 	{
 		let state = mgr.state.lock().await;
-		let mut copy = state.rehydrated.get_mut(&pointer.slab_id).unwrap();
-		copy.generation = crate::consensus::slab_ops::TierGeneration::from(&pointer);
+		assert!(state.change_rehydrated_for_test(pointer.slab_id, |copy| {
+			copy.generation = crate::consensus::slab_ops::TierGeneration::from(&pointer);
+		}));
 	}
 	assert!(matches!(
 		mgr.resolve_backing(pointer.slab_id).await,
@@ -74325,6 +74325,9 @@ fn indexed_evidence_membership_equals_the_existential_rule() {
 
 #[path = "verifier_frames/tests.rs"]
 mod verifier_frames_tests;
+
+#[path = "held_selection/tests.rs"]
+mod held_selection_tests;
 
 #[path = "survivor_check/tests.rs"]
 mod survivor_check_tests;

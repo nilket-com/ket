@@ -12639,28 +12639,54 @@ fn every_tier_proposer_holds_a_history_token() {
 #[test]
 fn every_backing_install_forgets_disposal_evidence() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+	// Wendelon ADR 0182: read with white space removed, so a write spread over lines counts.
+	let compact = |source: &str| source.split_whitespace().collect::<String>();
+	let source =
+		fs::read_to_string(manifest_dir.join("src/storage/manager/backing_install.rs")).unwrap();
 	for map in ["sealed", "tiered", "rehydrated"] {
-		let needle = format!(".{map}.insert(");
-		let found = manager_occurrences(manifest_dir, |source| source.matches(&needle).count());
+		// The map behind the read-only face is a private field of that module: the write
+		// is written `.{map}.map.insert(` there and cannot be written anywhere else.
+		let needle = format!(".{map}.map.insert(");
+		let found = manager_occurrences(manifest_dir, |source| {
+			compact(source).matches(&needle).count()
+		});
 		assert_eq!(
 			found,
 			vec![("backing_install.rs".to_string(), 1)],
 			"`{needle}` only inside ManagerState::install_{map}"
 		);
-		let source =
-			fs::read_to_string(manifest_dir.join("src/storage/manager/backing_install.rs"))
-				.unwrap();
+		let bare = format!(".{map}.insert(");
+		assert!(
+			manager_occurrences(manifest_dir, |source| compact(source)
+				.matches(&bare)
+				.count())
+			.is_empty(),
+			"no `{bare}` on the manager's state"
+		);
 		let helper = format!("fn install_{map}(");
 		let start = source.find(&helper).expect("the install helper exists");
-		let body = &source[start..start + source[start..].find("\n\t}").unwrap()];
+		let body = compact(&source[start..start + source[start..].find("\n\t}").unwrap()]);
 		let forget = body
-			.find("disposal_evidence.forget(")
+			.find("self.forget_disposal(")
 			.expect("it forgets evidence");
 		assert!(
 			forget < body.find(&needle).unwrap(),
 			"install_{map} forgets the evidence before it installs"
 		);
 	}
+	let start = source
+		.find("fn forget_disposal(")
+		.expect("the forgetting step exists");
+	let body = compact(&source[start..start + source[start..].find("\n\t}").unwrap()]);
+	assert!(
+		body.contains("self.disposal_evidence.evidence.forget(budget,slab_id);"),
+		"the forgetting step forgets the slab's evidence"
+	);
+	assert_eq!(
+		compact(&source).matches("self.forget_disposal(").count(),
+		3,
+		"the three installations and nothing else"
+	);
 }
 
 /// ADR 0696 (0692 §8, plan r3 F): the lineage census counts one sample per
@@ -12670,11 +12696,15 @@ fn every_backing_install_forgets_disposal_evidence() {
 #[test]
 fn every_published_layout_transition_updates_the_lineage_census() {
 	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+	// Wendelon ADR 0182: read with white space removed, so a write spread over lines counts.
+	let compact = |source: &str| source.split_whitespace().collect::<String>();
 	for (write, helper) in [
-		(".tier_layouts.insert(", "fn install_tier_layout("),
-		(".tier_layouts.remove(", "fn remove_tier_layout("),
+		(".tier_layouts.map.insert(", "fn install_tier_layout("),
+		(".tier_layouts.map.remove(", "fn remove_tier_layout("),
 	] {
-		let found = manager_occurrences(manifest_dir, |source| source.matches(write).count());
+		let found = manager_occurrences(manifest_dir, |source| {
+			compact(source).matches(write).count()
+		});
 		assert_eq!(
 			found,
 			vec![("backing_install.rs".to_string(), 1)],
@@ -12684,20 +12714,233 @@ fn every_published_layout_transition_updates_the_lineage_census() {
 			fs::read_to_string(manifest_dir.join("src/storage/manager/backing_install.rs"))
 				.unwrap();
 		let start = source.find(helper).expect("the helper exists");
-		let body = &source[start..start + source[start..].find("\n\t}").unwrap()];
+		let body = compact(&source[start..start + source[start..].find("\n\t}").unwrap()]);
 		assert!(body.contains(write), "{helper} performs the write");
 		assert!(
 			body.contains("census().replace("),
 			"{helper} updates the census"
 		);
 	}
-	for forbidden in [".tier_layouts.clear(", ".tier_layouts.retain("] {
+	for forbidden in [
+		".tier_layouts.insert(",
+		".tier_layouts.remove(",
+		".tier_layouts.clear(",
+		".tier_layouts.retain(",
+		".tier_layouts.map.clear(",
+		".tier_layouts.map.retain(",
+	] {
 		assert!(
-			manager_occurrences(manifest_dir, |source| source.matches(forbidden).count())
-				.is_empty(),
+			manager_occurrences(manifest_dir, |source| compact(source)
+				.matches(forbidden)
+				.count())
+			.is_empty(),
 			"no `{forbidden}` bypasses the census"
 		);
 	}
+}
+
+/// Wendelon ADR 0182: a holder of a frame asks the selection epoch, and not the manager's
+/// state lock, whether the backing selection its frame was resolved under still stands. That
+/// is sound only if every change of an input of the selection advances the epoch.
+/// - The six inputs `select_in_snapshot` reads are the six the selection module holds.
+/// - Their contents are private fields of that module: the rest of the manager reads them and
+///   has no text that changes them, in one line or spread over several.
+/// - Each changing method there makes its change and then advances the epoch, once.
+#[test]
+fn every_change_of_the_backing_selection_advances_its_epoch() {
+	let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+	let compact = |source: &str| source.split_whitespace().collect::<String>();
+	let inputs = [
+		"active",
+		"sealed",
+		"tiered",
+		"rehydrated",
+		"tier_layouts",
+		"disposal_evidence",
+	];
+
+	// What the selection reads.
+	let generation =
+		fs::read_to_string(manifest_dir.join("src/storage/manager/tier_generation.rs")).unwrap();
+	let start = generation
+		.find("fn select_in_snapshot(")
+		.expect("the selection exists");
+	let selection = compact(&generation[start..start + generation[start..].find("\n}").unwrap()]);
+	let mut read = std::collections::BTreeSet::new();
+	for rest in selection.split("state.").skip(1) {
+		let field: String = rest
+			.chars()
+			.take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+			.collect();
+		read.insert(field);
+	}
+	assert_eq!(
+		read,
+		inputs.iter().map(|input| input.to_string()).collect(),
+		"the selection reads exactly the six inputs"
+	);
+
+	// The fields that hold them are private to the module.
+	let module =
+		fs::read_to_string(manifest_dir.join("src/storage/manager/backing_install.rs")).unwrap();
+	for private in [
+		"\n\tmap: DashMap<SlabId, V>,",
+		"\n\tstore: Arc<LocalSlabStore>,",
+		"\n\tevidence: DisposalEvidence,",
+		"\n\tepoch: Arc<SelectionEpoch>,",
+		"\n\tfn advance(&self) {",
+	] {
+		assert!(
+			module.contains(private),
+			"private in the module: {private:?}"
+		);
+	}
+	let manager = fs::read_to_string(manifest_dir.join("src/storage/manager.rs")).unwrap();
+	let state = brace_body(&manager, "struct ManagerState");
+	for (input, face) in [
+		("active", "backing_install::ActiveSlab"),
+		("sealed", "backing_install::Installed<Arc<LocalSlabStore>>"),
+		("tiered", "backing_install::Installed<TieredSlabPointer>"),
+		("rehydrated", "backing_install::Installed<RehydratedCopy>"),
+		(
+			"tier_layouts",
+			"backing_install::Installed<Arc<TierLayout>>",
+		),
+		("disposal_evidence", "backing_install::RecordedDisposals"),
+	] {
+		assert!(
+			state.contains(&format!("\n\t{input}: {face},")),
+			"the manager's state holds `{input}` as a value it cannot change"
+		);
+	}
+
+	// Outside the module nothing reaches behind the read-only face, and nothing advances
+	// the epoch.
+	let mut behind = vec![
+		".active.store".to_string(),
+		".disposal_evidence.evidence".to_string(),
+		"epoch.advance(".to_string(),
+	];
+	for map in ["sealed", "tiered", "rehydrated", "tier_layouts"] {
+		behind.push(format!(".{map}.map."));
+	}
+	for needle in &behind {
+		let found = manager_occurrences(manifest_dir, |source| {
+			compact(source).matches(needle.as_str()).count()
+		});
+		assert!(
+			found.iter().all(|(file, _)| file == "backing_install.rs"),
+			"`{needle}` outside the selection module: {found:?}"
+		);
+	}
+	// The forms a change had before the module held the inputs: gone everywhere, however
+	// they are laid out.
+	let mut bare = vec![
+		".active=".to_string(),
+		"replace(&mutstate.active".to_string(),
+		"replace(&mutself.active,".to_string(),
+		".disposal_evidence.record(".to_string(),
+		".disposal_evidence.forget(".to_string(),
+		".disposal_evidence.clear(".to_string(),
+	];
+	for map in ["sealed", "tiered", "rehydrated", "tier_layouts"] {
+		for change in [
+			"insert",
+			"remove",
+			"clear",
+			"retain",
+			"entry",
+			"alter",
+			"get_mut",
+			"remove_if",
+			"iter_mut",
+			"shrink_to_fit",
+		] {
+			bare.push(format!(".{map}.{change}("));
+		}
+	}
+	for needle in &bare {
+		let found = manager_occurrences(manifest_dir, |source| {
+			compact(source)
+				.match_indices(needle.as_str())
+				// `.active==` is a comparison.
+				.filter(|(at, found)| {
+					!(found.ends_with('=') && compact(source)[at + found.len()..].starts_with('='))
+				})
+				.count()
+		});
+		assert!(
+			found.is_empty(),
+			"`{needle}` changes an input of the selection: {found:?}"
+		);
+	}
+
+	// Inside it: each changing method makes its change, then advances the epoch, once.
+	let changing = [
+		("fn install_sealed(", ".sealed.map.insert("),
+		("fn install_tiered(", ".tiered.map.insert("),
+		("fn install_rehydrated(", ".rehydrated.map.insert("),
+		("fn take_rehydrated(", ".rehydrated.map.remove("),
+		("fn install_tier_layout(", ".tier_layouts.map.insert("),
+		("fn remove_tier_layout(", ".tier_layouts.map.remove("),
+		("fn replace_active(", "replace(&mutself.active.store,"),
+		("fn remove_sealed(", ".sealed.map.remove("),
+		("fn remove_tiered(", ".tiered.map.remove("),
+		("fn change_tier_pointer(", ".tiered.map.get_mut("),
+		("fn record_disposal(", ".disposal_evidence.evidence.record("),
+		("fn clear_disposals(", ".disposal_evidence.evidence.clear("),
+	];
+	let whole = compact(&module);
+	for (method, change) in changing {
+		let start = module
+			.find(method)
+			.unwrap_or_else(|| panic!("{method} exists"));
+		let body = compact(&module[start..start + module[start..].find("\n\t}").unwrap()]);
+		let changed = body
+			.find(change)
+			.unwrap_or_else(|| panic!("{method} makes its change: {change}"));
+		assert_eq!(
+			body.matches("epoch.advance();").count(),
+			1,
+			"{method} advances the epoch once"
+		);
+		assert!(
+			changed < body.find("epoch.advance();").unwrap(),
+			"{method} advances the epoch after its change"
+		);
+		assert_eq!(
+			whole.matches(change).count(),
+			1,
+			"`{change}` is written once, in {method}"
+		);
+	}
+	assert_eq!(
+		whole.matches("epoch.advance();").count(),
+		changing.len(),
+		"no other epoch call hides the loss of one of these"
+	);
+	// Every reach behind a face in the module is one of the changes above, the read-only
+	// face itself, or the forgetting step of the three installations.
+	let reaches: usize = [".map.", ".active.store", ".evidence."]
+		.iter()
+		.map(|reach| whole.matches(reach).count())
+		.sum();
+	let faces = [
+		"self.map.contains_key(",
+		"self.map.get(",
+		"self.map.iter(",
+		"self.map.len(",
+		"self.evidence.contains(",
+		"self.evidence.len_for_test(",
+		"self.disposal_evidence.evidence.forget(",
+	];
+	let read_only: usize = faces.iter().map(|face| whole.matches(face).count()).sum();
+	assert_eq!(
+		reaches,
+		changing.len() + read_only,
+		"a reach behind a face that is neither a named change nor a read"
+	);
+	assert_eq!(read_only, faces.len(), "each read-only reach once");
 }
 
 /// The body of `item` (`pub struct Name` or `pub enum Name`) in `source`.
@@ -13707,12 +13950,12 @@ fn every_rehydrated_change_updates_the_local_file_ledger() {
 		fs::read_to_string(manifest_dir.join("src/storage/manager/backing_install.rs")).unwrap();
 	for (write, helper, ledger) in [
 		(
-			".rehydrated.insert(",
+			".rehydrated.map.insert(",
 			"fn install_rehydrated(",
 			"ledger.register(",
 		),
 		(
-			".rehydrated.remove(",
+			".rehydrated.map.remove(",
 			"fn take_rehydrated(",
 			"ledger.unregister(",
 		),
@@ -13726,13 +13969,21 @@ fn every_rehydrated_change_updates_the_local_file_ledger() {
 			"`{write}` only inside ManagerState::{helper}"
 		);
 		let start = install.find(helper).expect("the helper exists");
-		let body = &install[start..start + install[start..].find("\n\t}").unwrap()];
+		let body = compact(&install[start..start + install[start..].find("\n\t}").unwrap()]);
 		assert!(
 			body.contains(write) && body.contains(ledger),
 			"{helper} updates the ledger"
 		);
 	}
 	for forbidden in [
+		".rehydrated.insert(",
+		".rehydrated.remove(",
+		".rehydrated.map.clear(",
+		".rehydrated.map.retain(",
+		".rehydrated.map.entry(",
+		".rehydrated.map.get_mut(",
+		".rehydrated.map.alter(",
+		".rehydrated.map.remove_if(",
 		".rehydrated.clear(",
 		".rehydrated.retain(",
 		".rehydrated.entry(",

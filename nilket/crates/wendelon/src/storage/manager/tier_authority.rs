@@ -2974,12 +2974,12 @@ impl SlabManager {
 		{
 			let state = self.state.lock().await;
 			for pointer in degraded_pointers {
-				if let Some(mut live) = state.tiered.get_mut(&pointer.slab_id) {
+				state.change_tier_pointer(pointer.slab_id, |live| {
 					if live.l2_uri == pointer.l2_uri {
 						live.supersession_metadata = pointer.supersession_metadata;
 						live.tombstone_metadata = pointer.tombstone_metadata;
 					}
-				}
+				});
 			}
 		}
 		if let Some(index) = index {
@@ -3326,10 +3326,10 @@ impl SlabManager {
 					bytes,
 					reason: DisagreeingSlabFileReason::TierPointer,
 				});
-			state.sealed.remove(&id);
+			state.remove_sealed(id);
 			state.take_rehydrated(&self.local_files, id, CopyDisposition::Evidence);
 			if let Some(replacement) = replacement {
-				state.active = replacement;
+				let _replaced = state.replace_active(replacement);
 			}
 		}
 		Ok(())

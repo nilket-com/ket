@@ -250,7 +250,7 @@ impl SlabManager {
 						"GC slab path identity changed",
 					));
 				}
-				state.sealed.remove(&slab_id);
+				state.remove_sealed(slab_id);
 				state.take_rehydrated(&self.local_files, slab_id, CopyDisposition::Release);
 				let origin = match sealed {
 					Some(_) => ReleaseOrigin::Backing,

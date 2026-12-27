@@ -336,11 +336,18 @@ impl SlabManager {
 				return Err(error);
 			}
 		} else {
-			self.state
+			// A replacement of the pointer read above: this method holds the slab's
+			// publication lock since then, and retirement takes it too. Were the
+			// pointer gone all the same, nothing is installed and nothing is written.
+			let replaced = self
+				.state
 				.lock()
 				.await
-				.tiered
-				.insert(slab_id, pointer.clone());
+				.change_tier_pointer(slab_id, |live| *live = pointer.clone());
+			if !replaced {
+				publication.complete();
+				return Ok(false);
+			}
 		}
 		// The pointer and its applied-control index are one durable update;
 		// this does not claim the unverified row mirror is complete.

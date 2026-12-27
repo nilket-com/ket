@@ -34,6 +34,7 @@ pub(crate) struct TestPauses {
 	pub(super) snapshot_before_retirement_apply_pause:
 		std::sync::Mutex<Option<IndexRelocationPause>>,
 	pub(super) read_backing_selection_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
+	pub(super) read_relocated_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
 	pub(super) rehydrated_copy_eviction_pause: std::sync::Mutex<Option<IndexRelocationPause>>,
 	pub(super) empty_reference_slab_removal_pause: std::sync::Mutex<Option<EmptyKeyRemovalPause>>,
 	pub(super) reference_reassignment_pause: std::sync::Mutex<Option<EmptyKeyRemovalPause>>,
@@ -869,6 +870,16 @@ impl SlabManager {
 		let mut waits = self.test_pauses.proof_read_waits.lock().unwrap();
 		let wait = waits.take_if(|(at, _)| *at == read).map(|(_, wait)| wait);
 		(fault.1.contains(&read), wait)
+	}
+
+	/// Arm a one-shot pause in the next frame read that resolves for itself, after the
+	/// redirects answered for its location and before anything else.
+	pub(crate) fn pause_read_after_relocation_once(&self) -> IndexRelocationPause {
+		Self::arm_async_pause(&self.test_pauses.read_relocated_pause)
+	}
+
+	pub(super) async fn read_relocated_pause_point(&self) {
+		Self::fire_async_pause(&self.test_pauses.read_relocated_pause).await;
 	}
 
 	/// Arm a one-shot pause in the next rehydrated-copy eviction, after the

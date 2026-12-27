@@ -409,7 +409,7 @@ impl SlabManager {
 				)
 				.await?,
 			);
-			state.active = next;
+			let _replaced = state.replace_active(next);
 			state.install_sealed(&self.tier_budget, sealed_id, sealed);
 			state.advance_slab_allocator(next_end)?;
 			self.record_l0_compaction_run(sealed_id, sealed_size);

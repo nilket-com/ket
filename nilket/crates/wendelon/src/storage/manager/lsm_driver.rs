@@ -3463,7 +3463,7 @@ impl SlabManager {
 			)
 			.await?,
 		);
-		let sealed_slab = std::mem::replace(&mut state.active, next_slab);
+		let sealed_slab = state.replace_active(next_slab);
 		let sealed_id = sealed_slab.slab_id();
 		let sealed_size = sealed_slab.write_cursor();
 		if sealed_size == 0 {
@@ -3916,6 +3916,7 @@ impl SlabManager {
 				location: target,
 				tiered,
 				_pin,
+				..
 			} = self.resolve_read_target(location, true).await?;
 			let expected = ExpectedVersion {
 				tenant_id: named.map(|(tenant_id, _)| tenant_id),
@@ -5050,10 +5051,8 @@ impl SlabManager {
 		CompactionJobId::new(value)
 	}
 
-	pub(super) fn pin_lsm_read_location(
-		&self,
-		location: RecordLocation,
-	) -> std::io::Result<SlabPinGuard> {
+	/// Reads stop while a maintenance publication needs restart reconciliation.
+	pub(super) fn refuse_reads_owing_restart(&self) -> std::io::Result<()> {
 		if self
 			.maintenance_publication_restart_required
 			.load(Ordering::Acquire)
@@ -5063,6 +5062,16 @@ impl SlabManager {
 				"maintenance publication requires restart reconciliation before reads may resume",
 			));
 		}
+		Ok(())
+	}
+
+	pub(super) fn pin_lsm_read_location(
+		&self,
+		location: RecordLocation,
+	) -> std::io::Result<SlabPinGuard> {
+		self.refuse_reads_owing_restart()?;
+		#[cfg(test)]
+		self.query_observation.read_pinned();
 		self.slab_pins.acquire(&[location.slab_id]).map_err(|_| {
 			Error::new(
 				ErrorKind::NotFound,
@@ -5353,6 +5362,8 @@ impl FrameReuseStats {
 
 struct HeldFrame {
 	backing: HeldBacking,
+	/// The selection this frame was last resolved under (Wendelon ADR 0182).
+	selection: HeldSelection,
 	target: RecordLocation,
 	header: SlabRecordHeader,
 	frame: Vec<u8>,
@@ -5384,11 +5395,13 @@ pub(crate) struct FrameCharge {
 	pub(crate) batch: u64,
 	pub(crate) index: u64,
 	pub(crate) backing: u64,
+	/// What the frame's kept selection can keep allocated ([`WEAK_SELECTION_BYTES`]).
+	pub(crate) selection: u64,
 }
 
 impl FrameCharge {
 	pub(crate) fn total(&self) -> u64 {
-		self.record + self.frame + self.batch + self.index + self.backing
+		self.record + self.frame + self.batch + self.index + self.backing + self.selection
 	}
 }
 
@@ -5407,6 +5420,7 @@ impl HeldFrame {
 			batch: self.batch_bytes,
 			index: index as u64,
 			backing: self.backing.heap_bytes() as u64,
+			selection: WEAK_SELECTION_BYTES as u64,
 		}
 	}
 }
@@ -5527,6 +5541,135 @@ impl HeldBacking {
 	}
 }
 
+/// Wendelon ADR 0182: the selection a held frame was resolved under, kept with the frame so
+/// that a later row of it needs no new selection while the manager's selection epoch stands.
+/// It owns nothing: the epoch cell and the layout are named by weak pointers, as the store is
+/// in [`HeldBacking`]. Two holders' selections are equal only for one manager (the cell's
+/// address, which a live weak pointer keeps from being given to another cell), one slab and
+/// one epoch; then the manager would select the same backing generation and the same layout.
+struct HeldSelection {
+	cell: std::sync::Weak<super::backing_install::SelectionEpoch>,
+	epoch: u64,
+	/// The slab the row's location was relocated to, which the selection was made for.
+	slab_id: SlabId,
+	/// Whether a frame of this backing is verified against its target, and the tenant its
+	/// backing names: what the read decided from the backing it selected.
+	verify: bool,
+	tenant_id: Option<TenantId>,
+	layout: HeldLayout,
+}
+
+/// The layout a target was computed with. `Absent` is a selection that used none (the target
+/// is the location itself); a kept layout that is gone is not that, and resolves again.
+enum HeldLayout {
+	Absent,
+	Kept(std::sync::Weak<TierLayout>),
+}
+
+/// What a kept selection keeps allocated after the manager's epoch cell and the layout are
+/// dropped: for each, the emptied record a weak pointer holds and its two counts. Counted for
+/// every frame, with or without a layout, so a frame's charge does not change when its
+/// selection is made again.
+pub(crate) const WEAK_SELECTION_BYTES: usize = std::mem::size_of::<
+	super::backing_install::SelectionEpoch,
+>() + std::mem::size_of::<TierLayout>()
+	+ 4 * std::mem::size_of::<usize>();
+
+impl HeldSelection {
+	fn of(
+		cell: &Arc<super::backing_install::SelectionEpoch>,
+		selected: SelectedAt,
+		verify: bool,
+		tenant_id: Option<TenantId>,
+	) -> Self {
+		Self {
+			cell: Arc::downgrade(cell),
+			epoch: selected.epoch,
+			slab_id: selected.slab_id,
+			verify,
+			tenant_id,
+			layout: match &selected.layout {
+				Some(layout) => HeldLayout::Kept(Arc::downgrade(layout)),
+				None => HeldLayout::Absent,
+			},
+		}
+	}
+
+	/// Whether this is the selection `cell`'s manager would make now for `slab_id`.
+	fn stands(
+		&self,
+		cell: &Arc<super::backing_install::SelectionEpoch>,
+		epoch: u64,
+		slab_id: SlabId,
+	) -> bool {
+		self.slab_id == slab_id
+			&& self.epoch == epoch
+			&& std::ptr::eq(self.cell.as_ptr(), Arc::as_ptr(cell))
+	}
+}
+
+impl FrameReuse {
+	/// Serve `row` of the frame held at `at`, which `target` resolves to: verified against
+	/// `target` when `verify`, its row checked to lie inside it.
+	fn serve_held(
+		&mut self,
+		at: usize,
+		verify: bool,
+		expected: ExpectedVersion,
+		target: RecordLocation,
+		row: usize,
+	) -> std::io::Result<ReusedFrame> {
+		let reuse = self;
+		let clock = reuse.clock;
+		// Wendelon ADR 0128: a charged frame whose index entries are parsed now grows; a
+		// growth that cannot be reserved serves this copy and then leaves the set.
+		let mut leave = false;
+		let frame = reuse.held[at].as_deref_mut().expect("an occupied slot");
+		frame.used = clock;
+		if verify && frame.entries.is_none() {
+			// A parse that fails keeps nothing new.
+			frame.entries = Some(storage_multirow_index_entries_from_frame(&frame.frame)?);
+			reuse.stats.index_parses += 1;
+			reuse.stats.note_held(frame);
+			if let Some((_, allowance)) = &reuse.charged {
+				let grown = frame.charge().total().saturating_sub(frame.charged);
+				if allowance.try_reserve(grown) {
+					frame.charged += grown;
+				} else {
+					leave = true;
+				}
+			}
+		}
+		let served = (|| {
+			if verify {
+				let entries = frame.entries.as_ref().expect("parsed").as_deref();
+				verify_entries_name_version(&frame.header, entries, target, expected)?;
+			}
+			if row >= frame.batch.num_rows() {
+				return Err(Error::new(
+					ErrorKind::InvalidData,
+					"a stored version's record index is outside its frame",
+				));
+			}
+			Ok(ReusedFrame {
+				batch: frame.batch.clone(),
+				row,
+				fresh: None,
+			})
+		})();
+		// On every outcome, a refusal included: a frame holding more than it is charged
+		// leaves the set before this call returns.
+		if leave {
+			reuse.release(at);
+			reuse.stats.evicted += 1;
+		}
+		if served.is_ok() {
+			reuse.stats.reused += 1;
+		}
+		served
+	}
+}
+
 impl HeldFrame {
 	/// Whether this frame is the one `target` resolves to on `backing`.
 	fn serves(&self, backing: &SlabBacking, target: RecordLocation) -> bool {
@@ -5620,6 +5763,99 @@ impl SlabManager {
 		Ok(frame.batch.slice(frame.row, 1))
 	}
 
+	/// Wendelon ADR 0182: `location`'s row, when its frame is held in `reuse` and the selection
+	/// that frame was resolved under still stands. The checks a resolution makes for every row
+	/// are made here in the same order (the redirects, the read scope, the restart refusal,
+	/// then for the target the read scope, the conflict set and the row index); what is left
+	/// out is the pin, because no byte of the backing is read, and the selection under the
+	/// state lock, because the epoch says it would select the same. `None` sends the row on
+	/// to the ordinary resolution, which makes every check again but the redirects':
+	/// `relocated` is the caller's one answer from them, used here and there.
+	async fn held_row(
+		&self,
+		location: RecordLocation,
+		relocated: RecordLocation,
+		reuse: &mut FrameReuse,
+	) -> std::io::Result<Option<ReusedFrame>> {
+		let stands_now = |reuse: &FrameReuse| {
+			let epoch = self.selection_epoch.current();
+			reuse.held.iter().flatten().any(|held| {
+				held.selection
+					.stands(&self.selection_epoch, epoch, relocated.slab_id)
+			})
+		};
+		if !stands_now(reuse) {
+			return Ok(None);
+		}
+		// The state lock spent the task's budget for every row; so does this, and a loop
+		// over the rows of one held frame still gives up its turn as often as before. It
+		// comes before every check, so that nothing checked is older than this turn.
+		tokio::task::consume_budget().await;
+		#[cfg(test)]
+		self.query_observation.read_spent_budget();
+		self.wait_tier_read_scope(&[location.slab_id, relocated.slab_id])
+			.await?;
+		self.refuse_reads_owing_restart()?;
+		// From here to the served row nothing awaits.
+		let epoch = self.selection_epoch.current();
+		let Some(standing) = reuse
+			.held
+			.iter()
+			.flatten()
+			.map(|held| &held.selection)
+			.find(|kept| kept.stands(&self.selection_epoch, epoch, relocated.slab_id))
+		else {
+			return Ok(None);
+		};
+		let target = match &standing.layout {
+			HeldLayout::Absent => relocated,
+			HeldLayout::Kept(layout) => match layout.upgrade() {
+				Some(layout) => layout.resolve(relocated.slab_id, relocated)?,
+				None => return Ok(None),
+			},
+		};
+		let (verify, tenant_id) = (standing.verify, standing.tenant_id);
+		// Every frame held under one standing selection is of the backing generation that
+		// selection names, so the frame's place decides.
+		let Some(at) = reuse.held.iter().position(|slot| {
+			slot.as_ref().is_some_and(|held| {
+				held.selection
+					.stands(&self.selection_epoch, epoch, relocated.slab_id)
+					&& held.target.slab_id == target.slab_id
+					&& held.target.offset == target.offset
+					&& held.target.length == target.length
+			})
+		}) else {
+			return Ok(None);
+		};
+		self.require_tier_read_scope(&[target.slab_id])?;
+		if self.conflicted_locations.contains(&target) {
+			return Err(stale_location_error(
+				target.slab_id,
+				StaleLocationReason::ConflictingVersion,
+			));
+		}
+		if target.record_row_index != location.record_row_index {
+			return Err(stale_location_error(
+				relocated.slab_id,
+				StaleLocationReason::RowIndexMoved,
+			));
+		}
+		reuse.clock += 1;
+		reuse
+			.serve_held(
+				at,
+				verify,
+				ExpectedVersion {
+					tenant_id,
+					key_identity: None,
+				},
+				target,
+				location.record_row_index.get() as usize,
+			)
+			.map(Some)
+	}
+
 	/// The frame behind [`Self::stored_row_resolved`]: resolved, pinned, verified against its
 	/// target and its row checked to lie inside it, as there; the batch is the whole frame's.
 	async fn stored_frame_resolved(
@@ -5636,10 +5872,28 @@ impl SlabManager {
 				backing,
 				location: target,
 				tiered,
+				selected,
 				_pin,
 			} = match resolved.take() {
 				Some(resolved) => resolved,
-				None => self.resolve_read_target(location, true).await?,
+				None => {
+					// The redirects are asked once for this attempt; the held row and
+					// the resolution both go on from this answer.
+					let relocated = self.relocate_read_location(location);
+					#[cfg(test)]
+					self.query_observation.read_relocated();
+					#[cfg(test)]
+					self.read_relocated_pause_point().await;
+					// Wendelon ADR 0182: a row of a frame already held, whose selection
+					// stands, takes neither the state lock nor a pin. Only a read that
+					// resolves for itself: a caller's own resolution is used as it is.
+					if attempts == 1
+						&& let Some(served) = self.held_row(location, relocated, reuse).await?
+					{
+						return Ok(served);
+					}
+					self.resolve_relocated(location, relocated, true).await?
+				}
 			};
 			// As `read_expected_version_once` with no named version: a local frame is verified
 			// when its slab is tiered; a rehydrated or L2 frame always, against its tenant.
@@ -5675,6 +5929,8 @@ impl SlabManager {
 					}));
 				}
 			};
+			let selection =
+				HeldSelection::of(&self.selection_epoch, selected, verify, expected.tenant_id);
 			reuse.clock += 1;
 			let clock = reuse.clock;
 			let row = location.record_row_index.get() as usize;
@@ -5689,49 +5945,13 @@ impl SlabManager {
 					.is_some_and(|held| held.serves(&backing, target))
 			});
 			if let Some(at) = held {
-				// Wendelon ADR 0128: a charged frame whose index entries are parsed now grows; a
-				// growth that cannot be reserved serves this copy and then leaves the set.
-				let mut leave = false;
-				let frame = reuse.held[at].as_deref_mut().expect("an occupied slot");
-				frame.used = clock;
-				if verify && frame.entries.is_none() {
-					// A parse that fails keeps nothing new.
-					frame.entries = Some(storage_multirow_index_entries_from_frame(&frame.frame)?);
-					reuse.stats.index_parses += 1;
-					reuse.stats.note_held(frame);
-					if let Some((_, allowance)) = &reuse.charged {
-						let grown = frame.charge().total().saturating_sub(frame.charged);
-						if allowance.try_reserve(grown) {
-							frame.charged += grown;
-						} else {
-							leave = true;
-						}
-					}
-				}
-				let served = (|| {
-					if verify {
-						let entries = frame.entries.as_ref().expect("parsed").as_deref();
-						verify_entries_name_version(&frame.header, entries, target, expected)?;
-					}
-					if row >= frame.batch.num_rows() {
-						return Err(outside());
-					}
-					Ok(ReusedFrame {
-						batch: frame.batch.clone(),
-						row,
-						fresh: None,
-					})
-				})();
-				// On every outcome, a refusal included: a frame holding more than it is charged
-				// leaves the set before this call returns.
-				if leave {
-					reuse.release(at);
-					reuse.stats.evicted += 1;
-				}
-				if served.is_ok() {
-					reuse.stats.reused += 1;
-				}
-				return served;
+				// The frame serves under the selection just made: a later row of it asks
+				// the epoch, not the lock, whether that selection stands.
+				reuse.held[at]
+					.as_deref_mut()
+					.expect("an occupied slot")
+					.selection = selection;
+				return reuse.serve_held(at, verify, expected, target, row);
 			} else {
 				// An uncharged holder releases its frame before the next is read, parsed and
 				// decoded. A charged set keeps its frames until the new one asks for room.
@@ -5796,6 +6016,7 @@ impl SlabManager {
 				}
 				let mut frame = Box::new(HeldFrame {
 					backing: HeldBacking::of(&backing).expect("not missing"),
+					selection,
 					target,
 					header,
 					frame,

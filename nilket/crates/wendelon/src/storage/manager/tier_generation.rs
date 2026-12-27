@@ -364,7 +364,18 @@ pub(super) struct ReadTarget {
 	/// The slab is tiered: its locations move between generations, so a
 	/// frame read for one is verified to hold its version.
 	pub(super) tiered: bool,
+	/// What the selection was made from, for a holder that keeps the frame.
+	pub(super) selected: SelectedAt,
 	pub(super) _pin: SlabPinGuard,
+}
+
+/// The slab a read was selected for, the selection epoch it was selected at,
+/// and the layout the target was computed with (`None`: the selection used no
+/// layout, the target is the location itself).
+pub(super) struct SelectedAt {
+	pub(super) slab_id: SlabId,
+	pub(super) epoch: u64,
+	pub(super) layout: Option<Arc<TierLayout>>,
 }
 
 /// Map `location` through its slab's current generation and select that
@@ -372,15 +383,19 @@ pub(super) struct ReadTarget {
 fn select_in_snapshot(
 	state: &ManagerState,
 	location: RecordLocation,
-) -> std::io::Result<(SlabBacking, RecordLocation)> {
+) -> std::io::Result<(SlabBacking, RecordLocation, Option<Arc<TierLayout>>)> {
 	if state.active.slab_id() == location.slab_id {
-		return Ok((SlabBacking::Local(state.active.clone()), location));
+		return Ok((SlabBacking::Local(state.active.clone()), location, None));
 	}
 	if let Some(slab) = state.sealed.get(&location.slab_id) {
-		return Ok((SlabBacking::Local(slab.clone()), location));
+		return Ok((SlabBacking::Local(slab.clone()), location, None));
 	}
 	if let Some(pointer) = state.tiered.get(&location.slab_id) {
-		let target = match state.tier_layouts.get(&location.slab_id) {
+		let layout = state
+			.tier_layouts
+			.get(&location.slab_id)
+			.map(|layout| layout.value().clone());
+		let target = match &layout {
 			Some(layout) => layout.resolve(location.slab_id, location)?,
 			None => location,
 		};
@@ -390,7 +405,7 @@ fn select_in_snapshot(
 			Some(copy) if copy.serves(pointer.value()) => SlabBacking::Rehydrated(copy.clone()),
 			_ => SlabBacking::L2(pointer.clone()),
 		};
-		return Ok((backing, target));
+		return Ok((backing, target, layout));
 	}
 	// Missing in this snapshot. Only evidence of an authorized disposal,
 	// read in the same snapshot, makes it a typed `Superseded`; otherwise the
@@ -401,7 +416,7 @@ fn select_in_snapshot(
 			StaleLocationReason::Superseded,
 		));
 	}
-	Ok((SlabBacking::Missing, location))
+	Ok((SlabBacking::Missing, location, None))
 }
 
 impl SlabManager {
@@ -414,7 +429,7 @@ impl SlabManager {
 		let location = self.relocate_read_location(requested);
 		let pin = self.pin_lsm_read_location(location)?;
 		let state = self.state.lock().await;
-		let (backing, target) = select_in_snapshot(&state, location)?;
+		let (backing, target, _layout) = select_in_snapshot(&state, location)?;
 		Ok((backing, target, pin))
 	}
 	/// Resolve `requested` to the location and backing that serve its version.
@@ -430,18 +445,44 @@ impl SlabManager {
 		caller_decodes_row: bool,
 	) -> std::io::Result<ReadTarget> {
 		let location = self.relocate_read_location(requested);
+		#[cfg(test)]
+		self.query_observation.read_relocated();
+		self.resolve_relocated(requested, location, caller_decodes_row)
+			.await
+	}
+
+	/// [`Self::resolve_read_target`] from `location`, the answer the redirects already gave
+	/// for `requested`. The redirects are asked once for one resolution: a caller that has
+	/// asked hands its answer on. Asking again could find the redirect revoked by the old
+	/// slab's disposal, and resolve the old slab, where the first answer still reads.
+	pub(super) async fn resolve_relocated(
+		&self,
+		requested: RecordLocation,
+		location: RecordLocation,
+		caller_decodes_row: bool,
+	) -> std::io::Result<ReadTarget> {
 		self.wait_tier_read_scope(&[requested.slab_id, location.slab_id])
 			.await?;
 		let pin = self.pin_lsm_read_location(location)?;
 		#[cfg(test)]
 		self.read_backing_selection_pause_point().await;
-		let (backing, target, tiered) = {
+		#[cfg(test)]
+		self.query_observation.read_selected();
+		let (backing, target, tiered, selected) = {
 			let state = self.state.lock().await;
-			let (backing, target) = select_in_snapshot(&state, location)?;
+			// The epoch is read under the guard every change is made under: this
+			// selection was made at exactly this value.
+			let epoch = state.selection_epoch();
+			let (backing, target, layout) = select_in_snapshot(&state, location)?;
 			(
 				backing,
 				target,
 				state.tiered.contains_key(&location.slab_id),
+				SelectedAt {
+					slab_id: location.slab_id,
+					epoch,
+					layout,
+				},
 			)
 		};
 		self.require_tier_read_scope(&[target.slab_id])?;
@@ -461,6 +502,7 @@ impl SlabManager {
 			backing,
 			location: target,
 			tiered,
+			selected,
 			_pin: pin,
 		})
 	}
@@ -490,7 +532,7 @@ impl SlabManager {
 		let mut backing = None;
 		let mut targets = Vec::with_capacity(relocated.len());
 		for location in relocated {
-			let (selected, target) = select_in_snapshot(&state, location)?;
+			let (selected, target, _layout) = select_in_snapshot(&state, location)?;
 			self.require_tier_read_scope(&[target.slab_id])?;
 			if self.conflicted_locations.contains(&target) {
 				return Err(stale_location_error(

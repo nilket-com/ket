@@ -1928,7 +1928,7 @@ impl SlabManager {
 		{
 			// The pointer and its generation history are published together.
 			let mut state = self.state.lock().await;
-			let released_sealed = state.sealed.remove(&pointer.slab_id).map(|(_, slab)| slab);
+			let released_sealed = state.remove_sealed(pointer.slab_id);
 			// ADR 0744: a delivery of the pointer already installed (the sweeper's
 			// own apply after the state machine's, or any duplicate) publishes no
 			// new generation, so nothing counted or admitted against it is stale.
@@ -2330,14 +2330,14 @@ impl SlabManager {
 			.await?;
 		{
 			let mut state = self.state.lock().await;
-			let released_sealed = state.sealed.remove(&slab_id).map(|(_, slab)| slab);
+			let released_sealed = state.remove_sealed(slab_id);
 			let released_copy = state
 				.take_rehydrated(&self.local_files, slab_id, CopyDisposition::Release)
 				.map(|copy| copy.store);
 			if let Some((released, origin)) = released_backing(released_sealed, released_copy) {
 				self.release_slab_file(slab_id, released.cached_file_identity(), origin);
 			}
-			let _old = state.tiered.remove(&slab_id);
+			let _old = state.remove_tiered(slab_id);
 			let _old = state.remove_tier_layout(&self.tier_budget, slab_id);
 			state.hot_read_counts.remove(&slab_id);
 			state.rehydrating.remove(&slab_id);
@@ -2489,14 +2489,14 @@ impl SlabManager {
 		};
 		{
 			let mut state = self.state.lock().await;
-			let released_sealed = state.sealed.remove(&slab_id).map(|(_, slab)| slab);
+			let released_sealed = state.remove_sealed(slab_id);
 			let released_copy = state
 				.take_rehydrated(&self.local_files, slab_id, CopyDisposition::Release)
 				.map(|copy| copy.store);
 			if let Some((released, origin)) = released_backing(released_sealed, released_copy) {
 				self.release_slab_file(slab_id, released.cached_file_identity(), origin);
 			}
-			state.tiered.remove(&slab_id);
+			state.remove_tiered(slab_id);
 			state.remove_tier_layout(&self.tier_budget, slab_id);
 			state.hot_read_counts.remove(&slab_id);
 			state.rehydrating.remove(&slab_id);

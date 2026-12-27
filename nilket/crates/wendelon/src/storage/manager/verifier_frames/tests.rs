@@ -9,8 +9,8 @@
 //!   keeps no store alive, and a frame whose index cannot be charged leaves on every outcome.
 
 use super::super::lsm_driver::{
-	BUFFER_OWNER_BYTES, FrameAllowance, FrameReuse, VERIFIER_FRAME_ENTRIES, WEAK_STORE_BYTES,
-	batch_retained_bytes,
+	BUFFER_OWNER_BYTES, FrameAllowance, FrameReuse, VERIFIER_FRAME_ENTRIES, WEAK_SELECTION_BYTES,
+	WEAK_STORE_BYTES, batch_retained_bytes,
 };
 use super::*;
 
@@ -18,7 +18,7 @@ const LIMIT: u64 = 8 * 1024 * 1024;
 
 /// `frames` multi-row frames of `rows` rows each in one sealed slab: the store, its slab, each
 /// frame's stored bytes and each frame's row locations.
-async fn frames_in_one_slab(
+pub(super) async fn frames_in_one_slab(
 	tag: &str,
 	frames: u64,
 	rows: u64,
@@ -74,7 +74,7 @@ async fn frames_in_one_slab(
 }
 
 /// Tiers `slab_id` to an object named `name`: the pointer applied.
-async fn tier(
+pub(super) async fn tier(
 	mgr: &Arc<SlabManager>,
 	l2: &Arc<dyn ObjectStore>,
 	slab_id: SlabId,
@@ -259,6 +259,16 @@ async fn a_kept_local_frames_charge_is_its_parts_against_known_costs() {
 		parts.backing, WEAK_STORE_BYTES as u64,
 		"a local store is not the frame's: only a weak pointer's emptied record"
 	);
+	// Wendelon ADR 0182: the selection kept with the frame owns neither the manager's epoch
+	// cell nor the layout; it is charged what two weak pointers can keep allocated.
+	assert_eq!(
+		parts.selection,
+		(std::mem::size_of::<std::sync::atomic::AtomicU64>()
+			+ std::mem::size_of::<super::super::tier_generation::TierLayout>()
+			+ 4 * std::mem::size_of::<usize>()) as u64,
+		"an emptied epoch cell and an emptied layout record, each with its two counts"
+	);
+	assert_eq!(parts.selection, WEAK_SELECTION_BYTES as u64);
 	// Every other copy is a hit: nothing read, nothing more charged.
 	for location in &locations[0][1..] {
 		mgr.stored_row_reusing_frame(*location, &mut set)
@@ -332,7 +342,7 @@ async fn evictions_and_frames_not_kept_leave_the_allowance_at_the_held_sum() {
 
 /// Gives a slab a tier pointer while its local file stays the backing: the object is never read.
 async fn mark_tiered(mgr: &Arc<SlabManager>, slab_id: SlabId) {
-	mgr.state.lock().await.tiered.insert(
+	mgr.state.lock().await.insert_tiered_for_test(
 		slab_id,
 		TieredSlabPointer {
 			slab_id,

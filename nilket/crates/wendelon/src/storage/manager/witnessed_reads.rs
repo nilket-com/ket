@@ -141,6 +141,7 @@ impl SlabManager {
 				location: target,
 				tiered,
 				_pin,
+				..
 			} = self.resolve_read_target(*location, true).await?;
 			let SlabBacking::Local(store) = &backing else {
 				return Ok(false);
@@ -174,6 +175,6 @@ impl SlabManager {
 	/// Test-only: a sealed slab's local store leaves the backing map, with every index entry
 	/// that names it left as it is.
 	pub(crate) async fn drop_sealed_store_for_test(&self, slab_id: SlabId) -> bool {
-		self.state.lock().await.sealed.remove(&slab_id).is_some()
+		self.state.lock().await.remove_sealed(slab_id).is_some()
 	}
 }

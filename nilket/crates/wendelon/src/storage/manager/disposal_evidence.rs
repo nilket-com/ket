@@ -139,7 +139,7 @@ impl super::SlabManager {
 			&& !state.sealed.contains_key(&slab_id)
 			&& !state.tiered.contains_key(&slab_id)
 			&& !state.rehydrated.contains_key(&slab_id);
-		if missing && !state.disposal_evidence.record(&self.tier_budget, slab_id) {
+		if missing && !state.record_disposal(&self.tier_budget, slab_id) {
 			tracing::debug!(
 				slab_id = slab_id.get(),
 				"no budget for disposal evidence; a stale holder gets the integrity failure"
@@ -149,7 +149,7 @@ impl super::SlabManager {
 
 	/// A bulk authority event: forget every disposal.
 	pub(super) async fn clear_disposal_evidence(&self) {
-		self.state.lock().await.disposal_evidence.clear();
+		self.state.lock().await.clear_disposals();
 	}
 
 	/// Test-only (DC-362): whether `slab_id` was disposed of, its redirects removed and its

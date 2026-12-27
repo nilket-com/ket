@@ -43,6 +43,12 @@ struct Counted {
 	stored: Stored,
 	proof_reads: u64,
 	execution_reads: u64,
+	/// The state lock takings and the pins the query's read resolutions made (Wendelon ADR
+	/// 0182).
+	selections: u64,
+	pins: u64,
+	/// The rows that spent the task's budget in place of the lock.
+	budget_spent: u64,
 	proof: crate::network::data_server::reader::ProofObserved,
 }
 
@@ -171,8 +177,12 @@ async fn one_counted_query(table: Table) -> Counted {
 
 	let slab = &cluster.node(leader).slab;
 	let before = slab.query_frame_reads_for_test();
+	let taken_before = slab.read_selections_and_pins_for_test();
+	let spent_before = slab.read_budget_spent_for_test();
 	let answer = read_at(&cluster, leader, &descriptor).await;
 	let after = slab.query_frame_reads_for_test();
+	let taken_after = slab.read_selections_and_pins_for_test();
+	let spent_after = slab.read_budget_spent_for_test();
 	assert_eq!(
 		answer.status,
 		Some(crate::schema::ReadStatus::OK),
@@ -183,8 +193,19 @@ async fn one_counted_query(table: Table) -> Counted {
 		stored,
 		proof_reads: after.0 - before.0,
 		execution_reads: after.1 - before.1,
+		selections: taken_after.0 - taken_before.0,
+		pins: taken_after.1 - taken_before.1,
+		budget_spent: spent_after - spent_before,
 		proof: slab.last_proof_for_test(),
 	};
+	eprintln!(
+		"ADR0182 one query: {} rows in {} frames took the state lock {} times and {} pins for its reads, and {} rows spent the budget in its place",
+		counted.stored.rows,
+		counted.stored.frames,
+		counted.selections,
+		counted.pins,
+		counted.budget_spent
+	);
 	eprintln!(
 		"DC359 one query: {} rows in {} frames, {:?} by range; proof {} frame reads, execution {} frame reads; {:?}",
 		counted.stored.rows,
@@ -253,6 +274,41 @@ async fn the_execution_reads_each_frame_once() {
 		"the execution's {} frame reads were counted for {} frames",
 		counted.execution_reads,
 		counted.stored.frames
+	);
+}
+
+/// Wendelon ADR 0182, validation 1 and 2 at the query. The proof and the execution each read
+/// the rows of a frame through one holder, and a row of a held frame takes neither the
+/// manager's state lock nor a pin: the query takes each once for each frame it reads, not
+/// once for each row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_query_takes_the_state_lock_and_a_pin_for_each_frame_it_reads() {
+	let counted = one_counted_query(COUNTED).await;
+	let frame_reads = counted.proof_reads + counted.execution_reads;
+	assert!(
+		2 * counted.stored.rows >= 8 * frame_reads,
+		"not the counted case: {} rows, {frame_reads} frame reads",
+		counted.stored.rows
+	);
+	assert_eq!(
+		(counted.selections, counted.pins),
+		(frame_reads, frame_reads),
+		"the proof read {} frames and the execution {}; {} rows",
+		counted.proof_reads,
+		counted.execution_reads,
+		counted.stored.rows
+	);
+	// Validation 8, through the proof's loop and the execution's: each reads every row
+	// once, and a row that did not take the lock spent the task's budget in its place.
+	// (The first row of a frame may do both: it spends the budget while another frame of its
+	// slab is held, and is then resolved.)
+	assert!(
+		(2 * counted.stored.rows - counted.selections..=2 * counted.stored.rows)
+			.contains(&counted.budget_spent),
+		"{} lock takings and {} budget spends for {} rows, read by the proof and by the execution",
+		counted.selections,
+		counted.budget_spent,
+		counted.stored.rows
 	);
 }
 
