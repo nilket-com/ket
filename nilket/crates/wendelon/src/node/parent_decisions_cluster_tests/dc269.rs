@@ -8,6 +8,132 @@
 use super::*;
 use crate::network::data_server::child_writes::persist_pause;
 
+pub(super) async fn accepted_with_held_replica() -> (Cluster, TableSchemaDescriptor, u32, HeldChild)
+{
+	let (cluster, descriptor, peer, hold, _, _) = accepted_with_held_replica_and_plan().await;
+	(cluster, descriptor, peer, hold)
+}
+
+pub(super) async fn accepted_with_held_replica_and_plan() -> (
+	Cluster,
+	TableSchemaDescriptor,
+	u32,
+	HeldChild,
+	crate::network::data_server::child_writes::ChildPlan,
+	crate::consensus::raft_storage::SmState,
+) {
+	use crate::network::data_server::child_writes::ChildRole;
+	let (cluster, leader, descriptor) = ready().await;
+	let (id, holder) = row_off_the_leader(&cluster, leader, &descriptor, 1).await;
+	let mut replicas = NODES.iter().copied().filter(|n| *n != holder);
+	let peer = replicas.next().unwrap();
+	let hold = hold_child(&cluster, peer, holder, ChildRole::Replica);
+	let second = hold_child(
+		&cluster,
+		replicas.next().unwrap(),
+		holder,
+		ChildRole::Replica,
+	);
+	let meta = write_meta(&descriptor, 1, uuid_v7());
+	let mut write = spawn_attempt(
+		&cluster,
+		holder,
+		meta,
+		named_rows(&descriptor, &[(id, "late")]),
+	);
+	until_child_reached("late replica", &hold, &mut write).await;
+	drop(second);
+	let child = hold.meta().unwrap();
+	let (reply, _) = tokio::time::timeout(std::time::Duration::from_secs(4), write)
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert_committed(&reply, "holder majority");
+	until_replica_accepted(&cluster, peer, child.rsv).await;
+	let store = cluster.node(peer);
+	let accepted = store.state_machine.read_state(|state| state.clone()).await;
+	let plan = crate::network::data_server::child_writes::plan_child(
+		&accepted,
+		store.data_server.decision_signer_for_test(),
+		holder,
+		ChildRole::Replica,
+		&child,
+		named_rows(&descriptor, &[(id, "late")]),
+		|_, _| true,
+	)
+	.unwrap();
+	(cluster, descriptor, peer, hold, plan, accepted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn dc380_late_accepted_replica_cannot_cross_the_drop_cut() {
+	use crate::storage::index::parent_intents::IntentRefusal;
+	let (cluster, descriptor, peer, hold) = accepted_with_held_replica().await;
+	let child = hold.meta().unwrap();
+	let store = cluster.node(peer);
+	let index = store.slab.persistent_index().unwrap();
+	let probe = persist_pause::arm(&store.slab, descriptor.table_object_id);
+	drop(hold);
+	tokio::time::timeout(BOUND, probe.reached.notified())
+		.await
+		.expect("late copy passed eligibility");
+	assert!(
+		index
+			.parent_intent(child.rsv, child.ordinal)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	let (_, finalized) = drop_exclusion::drop_logically(&cluster, &descriptor).await;
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	jump_floor(&cluster, now + 60_000).await;
+	until_active(&cluster, 1).await;
+	let crate::storage::index::certified_base::CutState::Current(cut) =
+		index.installed_cut().await.unwrap()
+	else {
+		panic!("missing installed cut")
+	};
+	assert!(cut.t >= finalized && finalized > child.rsv);
+	probe.release.notify_one();
+	tokio::time::timeout(BOUND, probe.begun.notified())
+		.await
+		.unwrap();
+	let begun = probe.outcome().unwrap();
+	assert_eq!(begun.result, Ok(Err(IntentRefusal::ErasedByInstalledCut)));
+	assert!(
+		index
+			.parent_intent(child.rsv, child.ordinal)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(begun.manifest.len(), 1);
+	assert_eq!(
+		index
+			.version_owner(TenantId::ZERO, begun.manifest[0])
+			.await
+			.unwrap(),
+		None
+	);
+	assert_eq!(
+		index
+			.owned_version_copies(TenantId::ZERO, begun.manifest)
+			.await
+			.unwrap(),
+		vec![0]
+	);
+	for node in cluster.nodes {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
+	}
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_persist_resumed_after_activation_writes_no_intent_at_or_below_the_cut() {
 	use crate::network::data_server::child_writes::PauseStage;

@@ -15,6 +15,8 @@ use crate::schema::ClientWriteId;
 use crate::storage::index::parent_intents::OwnedVersion;
 use crate::storage::manager::tier_authority::RetirementWait;
 
+mod replication;
+
 /// Stripes of the per-parent lock. A fixed set: no entry is created or freed
 /// per request, so nothing leaks and one `rsv` always maps to one mutex.
 pub(super) const PARENT_LOCK_STRIPES: usize = 256;
@@ -495,6 +497,8 @@ impl ChildRefusal {
 /// A child write checked against replicated state, ready for the storage step.
 #[derive(Clone, Debug)]
 pub(crate) struct ChildPlan {
+	/// On Replicate, admission matched the authenticated sender to this holder.
+	holder: crate::consensus::decisions::Signer,
 	pub(crate) intent: crate::storage::index::parent_intents::ParentIntent,
 	pub(crate) descriptor: TableSchemaDescriptor,
 	pub(crate) secondary_indexes: Vec<SecondaryIndexDescriptor>,
@@ -855,6 +859,7 @@ pub(crate) fn plan_child_rows(
 		return Err(ChildRefusal::ContentMismatch);
 	}
 	Ok(ChildPlan {
+		holder: child.holder,
 		intent: crate::storage::index::parent_intents::ParentIntent {
 			tenant: claim.key.tenant,
 			rsv: meta.rsv,
@@ -1940,7 +1945,8 @@ async fn decision_allows(
 /// versions are appended; the stored rows are verified against the manifest and
 /// owners before Complete and before any retry acknowledgement; the decision is
 /// read once more; and only then is the acknowledgement signed.
-pub(crate) async fn persist_child(
+#[cfg(test)]
+async fn persist_child(
 	slab: Arc<SlabManager>,
 	state_machine: WendelonStateMachine,
 	locks: Arc<ParentLocks>,
@@ -1963,7 +1969,8 @@ pub(crate) async fn persist_child(
 
 /// [`persist_child`], a holder's own reads waiting out a logged retirement fence until `wait`'s
 /// end (wendelon ADR 0126 D3). Every other role ignores the wait.
-pub(crate) async fn persist_child_waiting(
+#[cfg(test)]
+async fn persist_child_waiting(
 	slab: Arc<SlabManager>,
 	state_machine: WendelonStateMachine,
 	locks: Arc<ParentLocks>,
@@ -1982,8 +1989,62 @@ pub(crate) async fn persist_child_waiting(
 		.ok_or(ChildRefusal::WrongSender)
 }
 
-/// The persistence of [`persist_child`], shared with the typed repair, which
-/// signs nothing.
+/// A late Replicate keeps its original row-key decoding and exact sender binding.
+/// Check again under the reservation stripe before using those rows for repair.
+fn allow_late_copy(
+	state: &SmState,
+	plan: &ChildPlan,
+	authority: &ChildAuthority,
+) -> Result<(), ChildRefusal> {
+	use crate::consensus::decisions::{ParentStatus, lineage_is_open};
+	let ack = &plan.ack;
+	let local = authority.signer.signer;
+	let body = state
+		.decisions
+		.as_ref()
+		.and_then(|d| d.body(ack.reservation))
+		.ok_or(ChildRefusal::UnknownReservation)?;
+	if !matches!(body.status, ParentStatus::Accepted { .. }) {
+		return Err(ChildRefusal::NotAccepted);
+	}
+	let child = body
+		.claim
+		.children
+		.get(usize::from(ack.ordinal))
+		.ok_or(ChildRefusal::ClaimMismatch)?;
+	if child.holder != plan.holder
+		|| child.holder.node == local.node
+		|| !ack.binds(body.claim.key, body.rsv, body.claim_digest, child)
+	{
+		return Err(ChildRefusal::ClaimMismatch);
+	}
+	if ack.acker != local
+		|| state
+			.incarnations
+			.get(&local.node)
+			.and_then(|slot| slot.current)
+			!= Some(local.incarnation)
+	{
+		return Err(ChildRefusal::NotInPlan);
+	}
+	if !lineage_is_open(state, child.lineage, child.holder) {
+		return Err(ChildRefusal::LineageClosed);
+	}
+	let tenant = ack.key.tenant;
+	let table = parent_table(ack.key.namespace);
+	// All recorded exclusions in this applied snapshot, including retired CTAS objects.
+	if state.table_drop_blocks_admission(tenant, table)
+		|| state.pd_excluded_at(tenant, table, u64::MAX)
+		|| recorded_table_descriptor(state, tenant, table, plan.descriptor.schema_generation)
+			.as_ref()
+			!= Some(&plan.descriptor)
+	{
+		return Err(ChildRefusal::SchemaUnknown);
+	}
+	Ok(())
+}
+
+/// Repair and a replica arriving after acceptance store without signing.
 pub(super) async fn persist_locked(
 	slab: Arc<SlabManager>,
 	state_machine: WendelonStateMachine,
@@ -2023,19 +2084,24 @@ pub(super) async fn persist_locked(
 		let recorded_complete = existing.as_ref().is_some_and(|existing| {
 			existing.state == Complete && existing.manifest == plan.intent.manifest
 		});
-		// A repair re-checks a complete intent's stored versions and appends any
-		// that are missing; every other role takes a complete intent as written.
-		let complete = recorded_complete && authority.role != ChildRole::Repair;
 		let accepted = matches!(status, ParentStatus::Accepted { .. });
-		// A fresh write of an Accepted child is refused; only the typed repair
-		// of an Accepted child persists one, and repair needs Accepted.
-		if authority.role == ChildRole::Repair && !accepted {
-			return Err(ChildRefusal::NotAccepted);
-		}
-		if accepted && !complete && authority.role != ChildRole::Repair {
-			return Err(ChildRefusal::ParentAccepted);
-		}
-		if !complete {
+		let repair = match authority.role {
+			ChildRole::Repair if !accepted => return Err(ChildRefusal::NotAccepted),
+			ChildRole::Repair => true,
+			ChildRole::Replica if accepted => {
+				state_machine
+					.read_state(|state| allow_late_copy(state, &plan, &authority))
+					.await?;
+				true
+			}
+			ChildRole::Holder if accepted && !recorded_complete => {
+				return Err(ChildRefusal::ParentAccepted);
+			}
+			_ => false,
+		};
+		// Both repair inputs must pass the transactional cut check in begin_parent_intent,
+		// even when a physical Complete entry still exists below the cut.
+		if !recorded_complete || repair {
 			holder_authority(&state_machine, &plan, &authority).await?;
 			// Every record lands inside the child range before anything is recorded.
 			if let Some(targets) = &plan.tombstone {
@@ -2154,7 +2220,7 @@ pub(super) async fn persist_locked(
 		}
 		// No acknowledgement after an observed refusal.
 		decision_allows(&state_machine, &index, rsv, ordinal).await?;
-		Ok((authority.role != ChildRole::Repair).then(|| {
+		Ok((!repair).then(|| {
 			crate::consensus::decisions::evidence::sign(
 				&authority.signer.key,
 				plan.ack.clone(),
@@ -2215,6 +2281,7 @@ async fn refuse_recorded_intents_after_result_guard(
 /// store's signer. One field in the bounded root.
 #[derive(Clone)]
 pub(crate) struct DecisionPeer {
+	pub(super) outstanding: Arc<replication::Outstanding>,
 	pub(crate) locks: Arc<ParentLocks>,
 	pub(crate) signer: Option<Arc<DecisionSigner>>,
 	/// ADR 0699 S3c: this node's path to the leader for decisions.
@@ -2425,6 +2492,7 @@ pub(crate) struct ChildHold {
 	pub(crate) reached: Arc<tokio::sync::Notify>,
 	pub(crate) release: Arc<tokio::sync::Notify>,
 	pub(crate) held: Arc<std::sync::Mutex<Option<ChildWriteMeta>>>,
+	pub(crate) reply: tokio::sync::oneshot::Sender<ChildWriteResponse>,
 }
 
 /// Test-only (Wendelon ADR 0156): how a fresh mutation's unservable-schema cut fails.
@@ -2584,7 +2652,12 @@ impl DecisionPeer {
 
 	/// Test-only (DC-207): a child frame's handler pauses here if a queued hold
 	/// matches it.
-	async fn pause_child(&self, sender: u32, role: ChildRole, meta: &ChildWriteMeta) {
+	async fn pause_child(
+		&self,
+		sender: u32,
+		role: ChildRole,
+		meta: &ChildWriteMeta,
+	) -> Option<tokio::sync::oneshot::Sender<ChildWriteResponse>> {
 		let hold = {
 			let mut slot = self.child_hold.lock().unwrap();
 			match slot.as_ref() {
@@ -2596,13 +2669,16 @@ impl DecisionPeer {
 			*hold.held.lock().unwrap() = Some(meta.clone());
 			hold.reached.notify_one();
 			hold.release.notified().await;
+			return Some(hold.reply);
 		}
+		None
 	}
 }
 
 impl Default for DecisionPeer {
 	fn default() -> Self {
 		Self {
+			outstanding: Default::default(),
 			locks: Arc::new(ParentLocks::new()),
 			signer: None,
 			proposals: None,
@@ -3071,11 +3147,8 @@ impl WendelonDataServer {
 			)
 			.await
 		{
-			Ok(own) => {
-				let mut acks = vec![own];
-				acks.extend(self.fan_out_child(&meta, rows, trailing).await);
-				Ok(acks)
-			}
+			Ok(Some(own)) => Ok(self.fan_out_child(&meta, rows, trailing, own).await),
+			Ok(None) => Err(ChildRefusal::WrongSender),
 			Err(refusal) => {
 				#[cfg(test)]
 				eprintln!("COORD holder write: {refusal:?}");
@@ -3386,8 +3459,7 @@ impl WendelonDataServer {
 		))
 	}
 
-	/// One child write at this store: checked against applied state, persisted
-	/// under the parent's lock, and acknowledged with this store's signature.
+	/// Check and persist a child. Only a late replica may succeed without signing.
 	/// A child write with the row keys its frame carried (wendelon ADR 0119).
 	pub(crate) async fn child_write_keyed(
 		&self,
@@ -3399,9 +3471,12 @@ impl WendelonDataServer {
 		wait: RetirementWait,
 		lease_evidence: Option<Arc<super::lease_evidence::LeaseEvidenceSink>>,
 	) -> Result<
-		crate::consensus::decisions::Signed<crate::consensus::decisions::ChildAckBody>,
+		Option<crate::consensus::decisions::Signed<crate::consensus::decisions::ChildAckBody>>,
 		ChildRefusal,
 	> {
+		if role == ChildRole::Repair {
+			return Err(ChildRefusal::WrongSender);
+		}
 		if self.decision_mode != crate::consensus::decision_mode::DecisionMode::ParentDecisions {
 			return Err(ChildRefusal::ModeToday);
 		}
@@ -3492,7 +3567,7 @@ impl WendelonDataServer {
 			}
 			other => other?,
 		};
-		persist_child_waiting(
+		persist_locked(
 			self.slab.clone(),
 			self.state_machine.clone(),
 			self.decisions.locks.clone(),
@@ -3508,59 +3583,6 @@ impl WendelonDataServer {
 			wait,
 		)
 		.await
-	}
-
-	/// The holder forwards the same rows to each other plan member and gathers
-	/// their signed acknowledgements; failures are left for the coordinator to
-	/// count, since quorum is the reducer's to judge.
-	async fn fan_out_child(
-		&self,
-		meta: &ChildWriteMeta,
-		rows: Arc<Vec<u8>>,
-		trailing: Arc<Vec<u8>>,
-	) -> Vec<crate::consensus::decisions::Signed<crate::consensus::decisions::ChildAckBody>> {
-		let local = self.local_node.id;
-		let rsv = meta.rsv;
-		let ordinal = usize::from(meta.ordinal);
-		let members: Vec<u32> = self
-			.state_machine
-			.read_state(move |state| {
-				state
-					.decisions
-					.as_ref()
-					.and_then(|decisions| decisions.body(rsv))
-					.and_then(|body| body.claim.children.get(ordinal))
-					.map(|child| child.plan.iter().map(|member| member.node).collect())
-					.unwrap_or_default()
-			})
-			.await;
-		let Ok(meta_bytes) = postcard::to_stdvec(meta) else {
-			return Vec::new();
-		};
-		// The set owns every send: each ends by its replicate deadline, and
-		// dropping the set (this future cancelled) aborts the rest.
-		let mut sends = tokio::task::JoinSet::new();
-		for member in members.into_iter().filter(|member| *member != local) {
-			sends.spawn(send_child_frame_with_trailing(
-				self.factory.clone(),
-				self.pool.clone(),
-				NodeId {
-					id: member,
-					_reserved: 0,
-				},
-				ChildRpc::Replicate,
-				meta_bytes.clone(),
-				rows.clone(),
-				trailing.clone(),
-			));
-		}
-		let mut acks = Vec::new();
-		while let Some(response) = sends.join_next().await {
-			if let Ok(Ok(ChildWriteResponse::Acked(member_acks))) = response {
-				acks.extend(member_acks);
-			}
-		}
-		acks
 	}
 
 	/// A child write or child replicate frame from an authenticated sender.
@@ -3581,9 +3603,10 @@ impl WendelonDataServer {
 		);
 		let decoded = decode_child_frame(frame.meta.as_ref(), rows);
 		#[cfg(test)]
-		if let Ok((meta, _)) = &decoded {
-			self.decisions.pause_child(sender, role, meta).await;
-		}
+		let probe = match &decoded {
+			Ok((meta, _)) => self.decisions.pause_child(sender, role, meta).await,
+			Err(_) => None,
+		};
 		let response = match decoded {
 			Err(reason) => ChildWriteResponse::Refused(reason),
 			Ok((meta, batch)) if role == ChildRole::Holder => {
@@ -3619,7 +3642,7 @@ impl WendelonDataServer {
 				.await
 			{
 				Err(refusal) => ChildWriteResponse::Refused(format!("{refusal:?}")),
-				Ok(own) => ChildWriteResponse::Acked(vec![own]),
+				Ok(own) => ChildWriteResponse::Acked(own.into_iter().collect()),
 			},
 		};
 		let msg_type = match role {
@@ -3627,7 +3650,12 @@ impl WendelonDataServer {
 			ChildRole::Replica => MsgType::TABLE_CHILD_REPLICATE_RESP,
 			ChildRole::Repair => MsgType::TABLE_CHILD_FETCH_RESP,
 		};
-		self.child_response(frame.header.stream_id, msg_type, response)
+		let reply = self.child_response(frame.header.stream_id, msg_type, response)?;
+		#[cfg(test)]
+		if let Some(probe) = probe {
+			let _ = probe.send(postcard::from_bytes(reply.meta.as_ref()).unwrap());
+		}
+		Ok(reply)
 	}
 	fn child_response(
 		&self,

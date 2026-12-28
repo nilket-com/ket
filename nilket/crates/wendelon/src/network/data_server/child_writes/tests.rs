@@ -177,6 +177,33 @@ use crate::storage::index::parent_intents::{IntentRefusal, ParentIntent, ParentI
 
 const TENANT: TenantId = TenantId(7);
 
+impl WendelonDataServer {
+	/// D6 index fixture: keep the decoded original plan, independently vary the
+	/// applied decision view, and run the real Replica persistence transaction.
+	pub(crate) async fn dc380_copy_plan_in_state_for_test(
+		&self,
+		plan: ChildPlan,
+		state: SmState,
+	) -> Result<bool, ChildRefusal> {
+		persist_locked(
+			self.slab.clone(),
+			machine(&state).await,
+			self.decisions.locks.clone(),
+			AdmittedPlan::for_test(&self.slab, plan).await,
+			ChildAuthority {
+				signer: self.decisions.signer.clone().unwrap(),
+				role: ChildRole::Replica,
+				leases: Some(self.lease_source()),
+				lease_evidence: None,
+				before_sign: None,
+			},
+			RetirementWait::NONE,
+		)
+		.await
+		.map(|ack| ack.is_none())
+	}
+}
+
 /// One reserved single-child table parent whose rows share one ring position.
 struct Reserved {
 	state: SmState,
@@ -1222,6 +1249,300 @@ async fn ownership_is_by_version_and_another_parent_cannot_adopt_it() {
 		Err(ChildRefusal::Intent(IntentRefusal::ForeignOwner))
 	);
 	assert_eq!(copies(&slab, &planned).await, vec![0]);
+}
+
+#[tokio::test]
+async fn dc380_late_replica_completes_accepted_child_without_signing() {
+	let r = reserved(&[(1, "a")], 1);
+	let (_dir, slab) = manager().await;
+	let replica = authority(&r, ChildRole::Replica);
+	let planned = plan(&r, replica.signer.signer, r.holder.node, ChildRole::Replica).unwrap();
+	let mut accepted = r.state.clone();
+	// Only the holder and the other replica have stored this child at Finalize.
+	let acks = r.claim.children[0]
+		.plan
+		.iter()
+		.filter(|member| **member != replica.signer.signer)
+		.map(|member| fixture::ack(&r.claim, r.rsv, 0, member.node))
+		.collect();
+	assert!(matches!(
+		fixture::finalize(&mut accepted, &r.claim, acks),
+		DecisionResult::Terminal {
+			status: ParentStatus::Accepted { .. },
+			..
+		}
+	));
+	assert_eq!(intent_state(&slab, r.rsv).await, None);
+	let result = persist_locked(
+		slab.clone(),
+		machine(&accepted).await,
+		Arc::new(ParentLocks::new()),
+		admitted(&slab, planned.clone()).await,
+		replica,
+		RetirementWait::NONE,
+	)
+	.await;
+	assert_eq!(
+		result,
+		Ok(None),
+		"the original replicate must persist without an ACK"
+	);
+	assert_eq!(
+		intent_state(&slab, r.rsv).await,
+		Some(ParentIntentState::Complete)
+	);
+	assert_eq!(copies(&slab, &planned).await, vec![1]);
+}
+
+#[tokio::test]
+async fn dc380_replica_complete_before_acceptance_keeps_its_delayed_ack() {
+	let r = reserved(&[(1, "a")], 1);
+	let (_dir, slab) = manager().await;
+	let mut replica = authority(&r, ChildRole::Replica);
+	let signer = replica.signer.signer;
+	let planned = plan(&r, signer, r.holder.node, ChildRole::Replica).unwrap();
+	let state_machine = machine(&r.state).await;
+	let locks = Arc::new(ParentLocks::new());
+	let reached = Arc::new(tokio::sync::Notify::new());
+	let release = Arc::new(tokio::sync::Notify::new());
+	replica.before_sign = Some((reached.clone(), release.clone()));
+	let work = tokio::spawn(persist_locked(
+		slab.clone(),
+		state_machine.clone(),
+		locks.clone(),
+		admitted(&slab, planned.clone()).await,
+		replica,
+		RetirementWait::NONE,
+	));
+	tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified())
+		.await
+		.unwrap();
+	assert_eq!(
+		intent_state(&slab, r.rsv).await,
+		Some(ParentIntentState::Complete)
+	);
+	assert_eq!(copies(&slab, &planned).await, vec![1]);
+	assert!(!work.is_finished(), "only the ACK is still held");
+	let mut accepted = r.state.clone();
+	let acks = r.claim.children[0]
+		.plan
+		.iter()
+		.filter(|member| **member != signer)
+		.map(|member| fixture::ack(&r.claim, r.rsv, 0, member.node))
+		.collect();
+	assert!(matches!(
+		fixture::finalize(&mut accepted, &r.claim, acks),
+		DecisionResult::Terminal {
+			status: ParentStatus::Accepted { .. },
+			..
+		}
+	));
+	state_machine
+		.seed_complete_snapshot_state_for_test(accepted)
+		.await;
+	release.notify_one();
+	let ack = tokio::time::timeout(std::time::Duration::from_secs(5), work)
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap()
+		.expect("Reserved persistence earned an ACK");
+	assert_eq!(ack, fixture::ack(&r.claim, r.rsv, 0, signer.node));
+	assert_eq!(
+		persist_locked(
+			slab.clone(),
+			state_machine,
+			locks,
+			admitted(&slab, planned.clone()).await,
+			authority(&r, ChildRole::Replica),
+			RetirementWait::NONE
+		)
+		.await,
+		Ok(None)
+	);
+	assert_eq!(copies(&slab, &planned).await, vec![1]);
+}
+
+#[tokio::test]
+async fn dc380_complete_replica_rechecks_the_cut_and_object_exclusion() {
+	use crate::storage::index::certified_base::{Activation, StagedCandidate, chunk_sums};
+	let r = reserved(&[(1, "a")], 1);
+	let table = r.descriptor.table_object_id;
+	let replica = authority(&r, ChildRole::Replica);
+	let planned = plan(&r, replica.signer.signer, r.holder.node, ChildRole::Replica).unwrap();
+	let mut accepted = r.state.clone();
+	assert!(matches!(
+		fixture::finalize(
+			&mut accepted,
+			&r.claim,
+			fixture::quorum_acks(&r.claim, r.rsv)
+		),
+		DecisionResult::Terminal {
+			status: ParentStatus::Accepted { .. },
+			..
+		}
+	));
+	let (_dir, slab) = manager().await;
+	let index = slab.persistent_index().unwrap();
+	let locks = Arc::new(ParentLocks::new());
+	let copy = async |state: &SmState| {
+		persist_locked(
+			slab.clone(),
+			machine(state).await,
+			locks.clone(),
+			admitted(&slab, planned.clone()).await,
+			authority(&r, ChildRole::Replica),
+			RetirementWait::NONE,
+		)
+		.await
+	};
+	assert_eq!(copy(&accepted).await, Ok(None));
+	assert_eq!(
+		intent_state(&slab, r.rsv).await,
+		Some(ParentIntentState::Complete)
+	);
+
+	// Isolate the permanent outcome from the admission tombstone and schema lookup.
+	let mut excluded = accepted.clone();
+	fixture::finalize_drop_of(&mut excluded, table);
+	excluded.table_drop_tombstones = accepted.table_drop_tombstones.clone();
+	excluded.table_schemas = accepted.table_schemas.clone();
+	assert!(!excluded.table_drop_blocks_admission(TENANT, table));
+	assert!(excluded.pd_excluded_at(TENANT, table, u64::MAX));
+	assert_eq!(
+		copy(&excluded).await,
+		Err(ChildRefusal::SchemaUnknown),
+		"excluded object accepted a copy"
+	);
+
+	let staged = StagedCandidate {
+		gid: 1,
+		target_digest: [1; 32],
+		predecessor_gid: 0,
+		chunks: chunk_sums(&[]),
+		oldest_visible: None,
+		aged: None,
+	};
+	index
+		.stage_base(staged.clone(), Vec::new(), Vec::new())
+		.await
+		.unwrap()
+		.unwrap();
+	let activation = Activation {
+		gid: 1,
+		target_digest: staged.target_digest,
+		predecessor_gid: 0,
+		chunks: staged.chunks,
+		t: r.rsv,
+	};
+	let verified = index
+		.preverify_activation(&activation)
+		.await
+		.unwrap()
+		.unwrap();
+	let barrier = index
+		.raise_cut_barrier(&verified, &activation)
+		.await
+		.unwrap();
+	assert_eq!(
+		copy(&accepted).await,
+		Err(ChildRefusal::Intent(IntentRefusal::ErasedByInstalledCut)),
+		"a matching Complete bypassed the admission barrier"
+	);
+	drop(barrier);
+	assert_eq!(copy(&accepted).await, Ok(None));
+	assert_eq!(copies(&slab, &planned).await, vec![1]);
+}
+
+#[tokio::test]
+async fn dc380_duplicate_late_copies_serialize_with_repair_and_recheck_authority() {
+	for append_only in [false, true] {
+		let r = if append_only {
+			reserved_append_only(&[(1, "a")], 1)
+		} else {
+			reserved(&[(1, "a")], 1)
+		};
+		let replica = authority(&r, ChildRole::Replica);
+		let local = replica.signer.signer;
+		let planned = if append_only {
+			plan_child_keyed(
+				&r.state,
+				local,
+				r.holder.node,
+				ChildRole::Replica,
+				&r.meta,
+				r.batch.clone(),
+				section(encode_ordinals(&[0])),
+				|_, _| true,
+			)
+			.unwrap()
+		} else {
+			plan(&r, local, r.holder.node, ChildRole::Replica).unwrap()
+		};
+		let mut accepted = r.state.clone();
+		assert!(matches!(
+			fixture::finalize(
+				&mut accepted,
+				&r.claim,
+				fixture::quorum_acks(&r.claim, r.rsv)
+			),
+			DecisionResult::Terminal {
+				status: ParentStatus::Accepted { .. },
+				..
+			}
+		));
+		assert_eq!(allow_late_copy(&accepted, &planned, &replica), Ok(()));
+		let mut changed = planned.clone();
+		changed.holder = local;
+		assert_eq!(
+			allow_late_copy(&accepted, &changed, &replica),
+			Err(ChildRefusal::ClaimMismatch)
+		);
+		let mut changed = planned.clone();
+		changed.descriptor.schema_generation += 1;
+		assert_eq!(
+			allow_late_copy(&accepted, &changed, &replica),
+			Err(ChildRefusal::SchemaUnknown)
+		);
+		for who in [local, r.holder] {
+			let mut changed = accepted.clone();
+			changed.incarnations.get_mut(&who.node).unwrap().current = Some(fixture::inc(99));
+			assert_eq!(
+				allow_late_copy(&changed, &planned, &replica),
+				Err(if who == local {
+					ChildRefusal::NotInPlan
+				} else {
+					ChildRefusal::LineageClosed
+				})
+			);
+		}
+		for (a, b) in [
+			(ChildRole::Replica, ChildRole::Repair),
+			(ChildRole::Repair, ChildRole::Replica),
+		] {
+			let (_dir, slab) = manager().await;
+			let machine = machine(&accepted).await;
+			let locks = Arc::new(ParentLocks::new());
+			let run = async |role| {
+				persist_locked(
+					slab.clone(),
+					machine.clone(),
+					locks.clone(),
+					admitted(&slab, planned.clone()).await,
+					authority(&r, role),
+					RetirementWait::NONE,
+				)
+				.await
+			};
+			assert_eq!(tokio::join!(biased; run(a),run(b)), (Ok(None), Ok(None)));
+			assert_eq!(run(ChildRole::Replica).await, Ok(None));
+			assert_eq!(
+				intent_state(&slab, r.rsv).await,
+				Some(ParentIntentState::Complete)
+			);
+			assert_eq!(copies(&slab, &planned).await, vec![1]);
+		}
+	}
 }
 
 #[tokio::test]

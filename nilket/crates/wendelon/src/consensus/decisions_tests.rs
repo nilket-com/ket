@@ -1202,6 +1202,54 @@ fn unverifiable_or_misbound_signatures_change_nothing() {
 }
 
 #[test]
+fn dc380_quorum_threshold_and_captured_evidence_agree_with_finalize() {
+	let (mut state, claim, rsv) = reserved_parent(1);
+	let mut child = claim.children[0].clone();
+	for width in 1..=5 {
+		child.holder = signer(1);
+		child.plan = (1..=width).map(signer).collect();
+		for count in 0..=width {
+			assert_eq!(
+				child.majority(&(1..=count).collect::<Vec<_>>()),
+				count > width / 2
+			);
+		}
+		assert!(!child.majority(&(2..=width).collect::<Vec<_>>()));
+	}
+	let plan = ReplicationPlan::capture(&state, rsv, 0).unwrap();
+	let mut acks = quorum_acks(&claim, rsv);
+	assert!(plan.sufficient(&acks[..2]));
+	assert!(!plan.sufficient(&acks[..1]));
+	assert!(!plan.sufficient(&acks[2..]));
+	assert!(!plan.sufficient(&[acks[0].clone(), acks[0].clone()]));
+	let others: Vec<_> = plan
+		.members()
+		.iter()
+		.filter(|m| **m != acks[0].signer)
+		.map(|m| ack(&claim, rsv, 0, m.node))
+		.collect();
+	assert!(!plan.sufficient(&others));
+	let mut bad = acks[1].body.clone();
+	bad.claim_digest[0] ^= 1;
+	assert!(!plan.sufficient(&[acks[0].clone(), sign_for_test(bad, acks[1].signer)]));
+	let peer = acks[1].signer.node;
+	state.incarnations.get_mut(&peer).unwrap().current = Some(inc(99));
+	assert!(
+		!ReplicationPlan::capture(&state, rsv, 0)
+			.unwrap()
+			.sufficient(&acks[..2])
+	);
+	assert!(plan.sufficient(&acks[..2]));
+	assert!(!matches!(
+		finalize(&mut state, &claim, std::mem::take(&mut acks)),
+		DecisionResult::Terminal {
+			status: ParentStatus::Accepted { .. },
+			..
+		}
+	));
+}
+
+#[test]
 fn acknowledgements_bind_one_reservation_of_one_claim() {
 	let (mut state, a, rsv_a) = reserved_parent(1);
 	// Same children and content, another key: another reservation.

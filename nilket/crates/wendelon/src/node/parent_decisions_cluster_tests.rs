@@ -7214,6 +7214,9 @@ const CHILD_REPLICATE_ANSWER_BOUND: std::time::Duration =
 /// One child frame's handling held at a peer (see `ChildHold`); dropping it
 /// releases the handler, so no failure path leaves it parked.
 struct HeldChild {
+	reply: tokio::sync::oneshot::Receiver<
+		crate::network::data_server::child_writes::ChildWriteResponse,
+	>,
 	reached: Arc<tokio::sync::Notify>,
 	release: Arc<tokio::sync::Notify>,
 	held: Arc<std::sync::Mutex<Option<crate::network::data_server::child_writes::ChildWriteMeta>>>,
@@ -7238,7 +7241,9 @@ fn hold_child(
 	sender: u32,
 	role: crate::network::data_server::child_writes::ChildRole,
 ) -> HeldChild {
+	let (reply, response) = tokio::sync::oneshot::channel();
 	let held = HeldChild {
+		reply: response,
 		reached: Arc::new(tokio::sync::Notify::new()),
 		release: Arc::new(tokio::sync::Notify::new()),
 		held: Arc::new(std::sync::Mutex::new(None)),
@@ -7248,6 +7253,7 @@ fn hold_child(
 		.data_server
 		.decision_peer_for_test()
 		.hold_child_for_test(crate::network::data_server::child_writes::ChildHold {
+			reply,
 			sender,
 			role,
 			reached: held.reached.clone(),
@@ -7255,6 +7261,27 @@ fn hold_child(
 			held: held.held.clone(),
 		});
 	held
+}
+
+async fn until_replica_accepted(cluster: &Cluster, peer: u32, rsv: u64) {
+	tokio::time::timeout(BOUND, async {
+		while !cluster
+			.node(peer)
+			.state_machine
+			.read_state(|state| {
+				state
+					.decisions
+					.as_ref()
+					.and_then(|d| d.body(rsv))
+					.is_some_and(|body| matches!(body.status, ParentStatus::Accepted { .. }))
+			})
+			.await
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+		}
+	})
+	.await
+	.expect("the slow replica has applied Accepted");
 }
 
 type SpawnedWrite = tokio::task::JoinHandle<
@@ -7390,12 +7417,25 @@ async fn a_held_remote_holder_answers_unknown_and_its_retry_reaches_the_one_reco
 	let key = key_of(&descriptor, &meta);
 	let batch = named_rows(&descriptor, &[(first_row, "a"), (second_row, "b")]);
 	let hold = hold_child(&cluster, holder, coordinator, ChildRole::Holder);
+	let spare = *NODES
+		.iter()
+		.find(|node| **node != holder && **node != coordinator)
+		.unwrap();
+	let first_surplus = hold_child(&cluster, spare, coordinator, ChildRole::Replica);
 	let mut write = spawn_attempt(&cluster, coordinator, meta, batch.clone());
 	until_child_reached("held holder", &hold, &mut write).await;
+	assert!(
+		cluster
+			.node(coordinator)
+			.data_server
+			.sending_to_for_test(spare),
+		"the first child's verified majority returned with its surplus still held"
+	);
 	let held = hold.meta();
 
 	let first = tokio::time::timeout(CHILD_WRITE_ANSWER_BOUND, &mut write).await;
 	let at_answer = records_of(&cluster, key).await;
+	drop(first_surplus);
 	drop(hold);
 	let original = original_after_release(&first, &mut write).await;
 	let retried = write_through(&cluster, coordinator, meta, batch).await;
@@ -7465,10 +7505,51 @@ async fn a_held_remote_holder_answers_unknown_and_its_retry_reaches_the_one_reco
 /// DC-207 (acceptance 2): a holder's replicate to one plan member is held at
 /// that member, so it never answers. The holder's own acknowledgement and the
 /// other member's are a majority of the three-member plan including the
-/// holder, so the first attempt commits from that evidence within
-/// [`CHILD_REPLICATE_ANSWER_BOUND`], and every node reads the row exactly.
+/// holder. The first attempt must commit before the replicate deadline
+/// even while the held peer cannot answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_held_replica_leaves_a_quorum_that_commits_after_its_deadline() {
+async fn dc380_remote_holder_returns_a_majority_for_its_child() {
+	use crate::network::data_server::child_writes::ChildRole;
+	let (cluster, leader, descriptor) = ready().await;
+	let (a, b, coordinator, holder) =
+		rows_with_a_remote_holder(&cluster, leader, &descriptor).await;
+	let meta = write_meta(&descriptor, 2, uuid_v7());
+	let batch = named_rows(&descriptor, &[(a, "a"), (b, "b")]);
+	let peer = *NODES
+		.iter()
+		.find(|n| **n != coordinator && **n != holder)
+		.unwrap();
+	let slow = hold_child(&cluster, peer, holder, ChildRole::Replica);
+	let fast = hold_child(&cluster, coordinator, holder, ChildRole::Replica);
+	let mut write = spawn_attempt(&cluster, coordinator, meta, batch);
+	until_child_reached("remote holder's replica", &slow, &mut write).await;
+	drop(fast);
+	let (reply, _) = tokio::time::timeout(std::time::Duration::from_secs(4), write)
+		.await
+		.expect("DC380_REMOTE_MAJORITY_RETURN: the remote holder waited for its held surplus")
+		.unwrap()
+		.unwrap();
+	assert_committed(&reply, "a remote child has a holder majority");
+	assert!(cluster.node(holder).data_server.sending_to_for_test(peer));
+	drop(slow);
+	assert_reads(
+		"both children",
+		reads_everywhere(&cluster, &descriptor).await,
+		&[(a, "a".to_owned()), (b, "b".to_owned())].into(),
+	);
+	let clone = cluster.node(holder).data_server.clone();
+	cluster.node(holder).begin_drain();
+	clone.assert_surplus_sealed_for_test().await;
+	for node in cluster.nodes {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn dc380_a_held_replica_leaves_a_quorum_that_commits_before_its_deadline() {
 	use crate::network::data_server::child_writes::ChildRole;
 	let (cluster, leader, descriptor) = ready().await;
 	let (id, holder) = row_off_the_leader(&cluster, leader, &descriptor, 1).await;
@@ -7476,15 +7557,66 @@ async fn a_held_replica_leaves_a_quorum_that_commits_after_its_deadline() {
 	let meta = write_meta(&descriptor, 1, uuid_v7());
 	let key = key_of(&descriptor, &meta);
 	let batch = named_rows(&descriptor, &[(id, "a")]);
-	let hold = hold_child(&cluster, held_member, holder, ChildRole::Replica);
+	let mut hold = hold_child(&cluster, held_member, holder, ChildRole::Replica);
+	let other = *NODES
+		.iter()
+		.find(|node| **node != holder && **node != held_member)
+		.unwrap();
+	let second = hold_child(&cluster, other, holder, ChildRole::Replica);
+	let bound = crate::network::data_server::child_writes::CHILD_REPLICATE_DEADLINE
+		- std::time::Duration::from_secs(1);
+	let started = tokio::time::Instant::now();
 	let mut write = spawn_attempt(&cluster, holder, meta, batch.clone());
 	until_child_reached("held replica", &hold, &mut write).await;
+	drop(second);
 	let held = hold.meta();
 
-	let first = tokio::time::timeout(CHILD_REPLICATE_ANSWER_BOUND, &mut write).await;
+	let first = tokio::time::timeout_at(started + bound, &mut write).await;
+	let elapsed = started.elapsed();
 	let at_answer = records_of(&cluster, key).await;
-	drop(hold);
+	let owned = cluster
+		.node(holder)
+		.data_server
+		.sending_to_for_test(held_member);
+	let child = held.as_ref().unwrap();
+	if first.is_ok() {
+		until_replica_accepted(&cluster, held_member, child.rsv).await;
+	}
+	crate::network::data_server::repair::arm_served_fetch(child.claim_digest, child.ordinal);
+	hold.release.notify_one();
 	let original = original_after_release(&first, &mut write).await;
+	if first.is_ok() {
+		assert!(
+			owned,
+			"the same pending replicate is still owned at the answer"
+		);
+		let index = cluster.node(held_member).slab.persistent_index().unwrap();
+		let reply = tokio::time::timeout(BOUND, &mut hold.reply)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			reply,
+			crate::network::data_server::child_writes::ChildWriteResponse::Acked(Vec::new())
+		);
+		let intent = complete_intents(&index)
+			.await
+			.into_iter()
+			.find(|i| (i.rsv, i.ordinal) == (child.rsv, child.ordinal))
+			.unwrap();
+		assert_eq!(
+			index
+				.owned_version_copies(TenantId::ZERO, intent.manifest)
+				.await
+				.unwrap(),
+			vec![1]
+		);
+	}
+	assert!(
+		crate::network::data_server::repair::take_served_fetch(child.claim_digest, child.ordinal)
+			.is_empty()
+	);
+	drop(hold);
 	let retried = write_through(&cluster, holder, meta, batch).await;
 	let reads = reads_everywhere(&cluster, &descriptor).await;
 	for node in cluster.nodes {
@@ -7494,11 +7626,15 @@ async fn a_held_replica_leaves_a_quorum_that_commits_after_its_deadline() {
 	let first_text = first_answer_text(&first);
 	let Ok(Ok(Ok((first, _)))) = first else {
 		panic!(
-			"no answer within {CHILD_REPLICATE_ANSWER_BOUND:?} while one replica held the \
+			"no answer within {bound:?} while one replica held the \
 			 holder's replicate: {first_text}; after the release the original attempt gave \
 			 {original:?}"
 		);
 	};
+	assert!(
+		elapsed < bound,
+		"holder waited {elapsed:?} for a surplus replica"
+	);
 	assert_committed(&first, "the first attempt, from the other acknowledgements");
 	assert_eq!(at_answer.len(), 1, "one parent: {at_answer:?}");
 	assert_eq!(
@@ -7666,8 +7802,11 @@ mod crossgen;
 mod ctas;
 #[path = "parent_decisions_cluster_tests/dc269.rs"]
 mod dc269;
+
 #[path = "parent_decisions_cluster_tests/dc351.rs"]
 mod dc351;
+#[path = "parent_decisions_cluster_tests/dc380_d6.rs"]
+mod dc380_d6;
 #[path = "parent_decisions_cluster_tests/debt_before_append.rs"]
 mod debt_before_append;
 #[path = "parent_decisions_cluster_tests/delete_update_across_generations.rs"]

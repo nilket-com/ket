@@ -414,6 +414,73 @@ async fn begun(cluster: &Cluster, leader: u32, descriptor: &TableSchemaDescripto
 	op
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn dc380_late_ctas_chunk_replica_stores_before_any_publication_or_read() {
+	use crate::network::data_server::child_writes::PauseStage;
+	let (cluster, leader, _) = ready().await;
+	pause_ctas_maintenance(&cluster);
+	let descriptor = target(0x38, "dc380_late_chunk");
+	let op = uuid_v7();
+	let data = [(380, "original chunk")];
+	assert!(matches!(
+		decided(
+			ctas_command(&cluster, leader, &begin_chunks(&descriptor, op, &[&data])).await,
+			"Begin"
+		),
+		DecisionResult::CtasBegun {
+			replayed: false,
+			..
+		}
+	));
+	let meta = write_meta(&descriptor, data.len(), op);
+	let key = key_of(&descriptor, &meta);
+	let batch = named_rows(&descriptor, &data);
+	let (releases, mut reached) = arm_everywhere(&cluster, PauseStage::BeforeChildren);
+	let held = ReleaseAllOnDrop(releases);
+	let mut entry = leader;
+	let (mut write, coordinator) = loop {
+		let mut write = chunk_stream(&cluster, entry, meta, &batch, op, SECRET).await;
+		let pool = cluster.node(entry).pool.clone();
+		tokio::select! {
+			Some(node) = reached.recv() => break (write, node),
+			response = write.response(&pool) => {
+				let response = response.unwrap();
+				assert_eq!(response.write.status, WriteStatus::NOT_LEADER);
+				entry = response.write.leader_hint.id;
+			}
+		}
+	};
+	let record = record_of(&cluster, key).await.unwrap();
+	assert_eq!(
+		record.admission,
+		crate::consensus::decisions::Admission::CtasChunk
+	);
+	assert_eq!(record.claim.children.len(), 1);
+	let holder = record.claim.children[0].holder.node;
+	let (peer, mut slow, fast) = dc380_d6::holds(&cluster, holder);
+	drop(held);
+	dc380_d6::arrived(&slow).await;
+	drop(fast);
+	let pool = cluster.node(coordinator).pool.clone();
+	let response = tokio::time::timeout(std::time::Duration::from_secs(4), write.response(&pool))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_committed(
+		&response,
+		"first CTAS chunk while the original replica is held",
+	);
+	dc380_d6::finish_late(&cluster, holder, peer, &mut slow, false).await;
+	drop(slow);
+	assert!(matches!(
+		chain_at(&cluster, leader, op).await.unwrap().phase,
+		CtasPhase::Dispatching
+	));
+	for node in cluster.nodes {
+		node.shutdown().await.unwrap();
+	}
+}
+
 /// D6 at the coordinator and the receivers. Ordinary public traffic cannot
 /// reach the provisional table; a wrong credential and a wrong digest create no
 /// reservation and no evidence; the owner's chunk commits through receivers that

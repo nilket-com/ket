@@ -33,6 +33,11 @@ use crate::simulator::network::{SimulatedTransportNetwork, SimulatedTransportPro
 use arrow::datatypes::{DataType, Field, Schema};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+	pin::Pin,
+	task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const TIER: TransportTier = TransportTier::QuicIoUring;
 /// A caller's deadline is taken from the real clock, which runs on a little.
@@ -279,6 +284,35 @@ impl HrftService for Node {
 			})
 		};
 		let cut = || std::io::Error::other("scripted: no answer");
+		if msg_type == MsgType::UPDATE_FENCE_REQ {
+			use crate::network::update_fence as fence;
+			let request: fence::Request = fence::decode(&received, msg_type)?;
+			note(Got::Read);
+			let step = self
+				.script
+				.reads
+				.lock()
+				.unwrap()
+				.get_mut(&self.id)
+				.and_then(VecDeque::pop_front)
+				.unwrap_or(ANSWER);
+			match step {
+				Read::Silence => return std::future::pending().await,
+				Read::AnswerAfter(delay) => tokio::time::sleep(delay).await,
+				Read::Cut => return Err(cut()),
+				Read::Stopping => {}
+				Read::Malformed => {
+					return Ok(Some(frame(MsgType::STATUS_RESP, 0, Vec::new(), None)));
+				}
+				_ => panic!("unexpected fence script {step:?}"),
+			}
+			let answer =
+				(!matches!(step, Read::Stopping)).then_some(fence::UpdateFenceOutcome::Retired);
+			let meta = fence::encode((request, answer))?;
+			let mut reply = frame(MsgType::UPDATE_FENCE_RESP, 0, meta, None);
+			reply.header = fence::header(MsgType::UPDATE_FENCE_RESP, 0, reply.meta.len());
+			return Ok(Some(reply));
+		}
 		if msg_type == MsgType::STATUS_REQ {
 			note(Got::Status);
 			let status = {
@@ -401,6 +435,7 @@ struct Setup {
 	cancels: Option<TableQueryCancelStatus>,
 	/// This node resets the second stream of every connection, and only that one.
 	refuses_second_stream: Option<u32>,
+	denies_stream: Option<u32>,
 }
 
 fn both() -> NodeRoleSet {
@@ -423,6 +458,7 @@ impl Default for Setup {
 			statuses: Vec::new(),
 			cancels: Some(TableQueryCancelStatus::ACCEPTED),
 			refuses_second_stream: None,
+			denies_stream: None,
 		}
 	}
 }
@@ -442,9 +478,100 @@ impl Setup {
 	}
 }
 
+#[test]
+fn dc380_silent_lowest_fence_target_does_not_consume_its_whole_share() {
+	paused(async {
+		let fixture = start(Setup::silent_first(Some(2)));
+		let id = crate::schema::ClientWriteId {
+			client_uuid: [3; 16],
+			sequence_no: 1,
+			idempotency_ttl_ms: 1000,
+			_pad: 0,
+		};
+		let answer = fixture
+			.client
+			.update_fence(TenantId::ZERO, TableObjectId::new([4; 16]), 1, id)
+			.await
+			.unwrap();
+		assert_eq!(answer, crate::client::UpdateFenceOutcome::Retired);
+		assert_eq!(fixture.nodes(Got::Read), [1, 2]);
+		let elapsed = fixture.script.started.elapsed();
+		assert!(
+			(ms(25)..ms(100)).contains(&elapsed),
+			"silent first target cost {elapsed:?}"
+		);
+	});
+}
+
+#[test]
+fn dc380_fence_limits_concurrency_and_refills_only_retryable_attempts() {
+	for (steps, nodes, error, lower, upper) in [
+		(vec![ANSWER], vec![1], None, 0, 25),
+		(
+			vec![Read::Stopping, Read::Stopping],
+			vec![1, 2, 3],
+			None,
+			0,
+			25,
+		),
+		(vec![Read::Cut, Read::Silence], vec![1, 2, 3], None, 25, 100),
+		(
+			vec![Read::Silence, Read::Malformed],
+			vec![1, 2],
+			Some(ErrorKind::InvalidData),
+			25,
+			100,
+		),
+		(
+			vec![Read::AnswerAfter(ms(60)), Read::Silence],
+			vec![1, 2],
+			None,
+			60,
+			100,
+		),
+		(vec![Read::Silence; 2], vec![1, 2, 3], None, 3333, 3400),
+		(
+			vec![Read::Silence; 3],
+			vec![1, 2, 3],
+			Some(ErrorKind::TimedOut),
+			10000,
+			10005,
+		),
+	] {
+		paused(async {
+			let fixture = start(Setup {
+				reads: steps
+					.into_iter()
+					.enumerate()
+					.map(|(i, step)| (i as u32 + 1, vec![step]))
+					.collect(),
+				..Setup::default()
+			});
+			let id = crate::schema::ClientWriteId {
+				client_uuid: [3; 16],
+				sequence_no: 1,
+				idempotency_ttl_ms: 1000,
+				_pad: 0,
+			};
+			let result = fixture
+				.client
+				.update_fence(TenantId::ZERO, TableObjectId::new([4; 16]), 1, id)
+				.await;
+			assert_eq!(fixture.nodes(Got::Read), nodes);
+			assert_eq!(result.as_ref().err().map(|e| e.kind()), error);
+			let elapsed = fixture.script.started.elapsed();
+			assert!(
+				(ms(lower)..ms(upper)).contains(&elapsed),
+				"targets {nodes:?} took {elapsed:?}"
+			);
+		});
+	}
+}
+
 struct Fixture {
 	script: Arc<Script>,
 	client: Arc<WendelonClient>,
+	active_streams: Arc<AtomicUsize>,
 }
 
 fn start(setup: Setup) -> Fixture {
@@ -480,6 +607,7 @@ fn start(setup: Setup) -> Fixture {
 			network.publish(node(*id), &format!("node-{id}"), service);
 		}
 	}
+	let active_streams = Arc::new(AtomicUsize::new(0));
 	let provider: Arc<dyn TransportProvider> = Arc::new(RefusingProvider {
 		inner: SimulatedTransportProvider::new(
 			node(99),
@@ -488,6 +616,8 @@ fn start(setup: Setup) -> Fixture {
 			TIER,
 		),
 		refuses: setup.refuses_second_stream,
+		denies: setup.denies_stream,
+		active_streams: active_streams.clone(),
 	});
 	let source = setup.source.unwrap_or_else(|| {
 		let mut seed = script.status_wire(None, None);
@@ -516,13 +646,19 @@ fn start(setup: Setup) -> Fixture {
 		pool_max_retained: 64,
 		pool_max_cap_bytes: 1024 * 1024,
 	});
-	Fixture { script, client }
+	Fixture {
+		script,
+		client,
+		active_streams,
+	}
 }
 
 /// The simulated transport, on which one node refuses a stream as a QUIC peer does.
 struct RefusingProvider {
 	inner: SimulatedTransportProvider,
 	refuses: Option<u32>,
+	denies: Option<u32>,
+	active_streams: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
@@ -545,7 +681,9 @@ impl TransportProvider for RefusingProvider {
 		Ok(Arc::new(RefusingConnection {
 			inner,
 			refuses: self.refuses == Some(target.id),
+			denies: self.denies == Some(target.id),
 			opened: AtomicUsize::new(0),
+			active_streams: self.active_streams.clone(),
 		}))
 	}
 }
@@ -553,16 +691,29 @@ impl TransportProvider for RefusingProvider {
 struct RefusingConnection {
 	inner: Arc<dyn TransportConnection>,
 	refuses: bool,
+	denies: bool,
 	opened: AtomicUsize,
+	active_streams: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
 impl TransportConnection for RefusingConnection {
 	async fn open_bi(&self) -> std::io::Result<Box<dyn TransportStream>> {
+		if self.denies {
+			return Err(std::io::Error::new(
+				ErrorKind::PermissionDenied,
+				"scripted stream admission",
+			));
+		}
 		if self.opened.fetch_add(1, Ordering::SeqCst) == 1 && self.refuses {
 			return Err(quinn::ReadError::Reset(0u32.into()).into());
 		}
-		self.inner.open_bi().await
+		let inner = self.inner.open_bi().await?;
+		self.active_streams.fetch_add(1, Ordering::SeqCst);
+		Ok(Box::new(CountedStream {
+			inner,
+			active: self.active_streams.clone(),
+		}))
 	}
 
 	async fn accept_bi(&self) -> std::io::Result<Box<dyn TransportStream>> {
@@ -584,6 +735,121 @@ impl TransportConnection for RefusingConnection {
 	fn is_closed(&self) -> bool {
 		self.inner.is_closed()
 	}
+}
+
+struct CountedStream {
+	inner: Box<dyn TransportStream>,
+	active: Arc<AtomicUsize>,
+}
+
+impl Drop for CountedStream {
+	fn drop(&mut self) {
+		assert!(self.active.fetch_sub(1, Ordering::SeqCst) > 0);
+	}
+}
+
+impl AsyncRead for CountedStream {
+	fn poll_read(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &mut ReadBuf<'_>,
+	) -> Poll<std::io::Result<()>> {
+		Pin::new(&mut self.inner).poll_read(cx, buf)
+	}
+}
+
+impl AsyncWrite for CountedStream {
+	fn poll_write(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<std::io::Result<usize>> {
+		Pin::new(&mut self.inner).poll_write(cx, buf)
+	}
+	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		Pin::new(&mut self.inner).poll_flush(cx)
+	}
+	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		Pin::new(&mut self.inner).poll_shutdown(cx)
+	}
+}
+
+#[async_trait::async_trait]
+impl TransportStream for CountedStream {
+	fn stream_id(&self) -> u64 {
+		self.inner.stream_id()
+	}
+	async fn finish(&mut self) -> std::io::Result<()> {
+		self.inner.finish().await
+	}
+	async fn reject(&mut self) -> std::io::Result<()> {
+		self.inner.reject().await
+	}
+}
+
+#[test]
+fn dc380_fence_permission_failure_is_fatal_while_another_attempt_waits() {
+	paused(async {
+		let fixture = start(Setup {
+			reads: vec![(1, vec![Read::Silence])],
+			denies_stream: Some(2),
+			..Setup::default()
+		});
+		let id = crate::schema::ClientWriteId {
+			client_uuid: [3; 16],
+			sequence_no: 1,
+			idempotency_ttl_ms: 1000,
+			_pad: 0,
+		};
+		let result = fixture
+			.client
+			.update_fence(TenantId::ZERO, TableObjectId::new([4; 16]), 1, id)
+			.await;
+		assert!(
+			matches!(&result, Err(error) if error.kind() == ErrorKind::PermissionDenied),
+			"DC380_PERMISSION_FATAL: the fence must preserve the fatal permission result: {result:?}"
+		);
+		let error = result.unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+		assert_eq!(fixture.nodes(Got::Read), [1]);
+		assert_eq!(fixture.active_streams.load(Ordering::SeqCst), 0);
+		assert!((ms(25)..ms(100)).contains(&fixture.script.started.elapsed()));
+		assert!(fixture.nodes(Got::Status).is_empty());
+	});
+}
+
+#[test]
+fn dc380_cancelling_a_fence_drops_both_live_attempts_without_a_fallback() {
+	paused(async {
+		let fixture = start(Setup {
+			reads: vec![(1, vec![Read::Silence]), (2, vec![Read::Silence])],
+			..Setup::default()
+		});
+		let id = crate::schema::ClientWriteId {
+			client_uuid: [3; 16],
+			sequence_no: 1,
+			idempotency_ttl_ms: 1000,
+			_pad: 0,
+		};
+		let mut call = Box::pin(fixture.client.update_fence(
+			TenantId::ZERO,
+			TableObjectId::new([4; 16]),
+			1,
+			id,
+		));
+		tokio::select! {
+			biased;
+			answer = &mut call => panic!("silent attempts answered: {answer:?}"),
+			_ = tokio::time::sleep(ms(50)) => {}
+		}
+		assert_eq!(fixture.nodes(Got::Read), [1, 2]);
+		assert_eq!(fixture.active_streams.load(Ordering::SeqCst), 2);
+		drop(call);
+		assert_eq!(fixture.active_streams.load(Ordering::SeqCst), 0);
+		tokio::time::advance(ms(10_000)).await;
+		assert_eq!(fixture.nodes(Got::Read), [1, 2]);
+		assert!(fixture.nodes(Got::Status).is_empty());
+	});
 }
 
 /// A source that cannot bound itself: it hangs, or fails at once.

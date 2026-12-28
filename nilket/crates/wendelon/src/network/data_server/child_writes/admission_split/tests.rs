@@ -179,6 +179,7 @@ fn old_plan_child_keyed(
 		&descriptor,
 	);
 	Ok(ChildPlan {
+		holder: child.holder,
 		intent: crate::storage::index::parent_intents::ParentIntent {
 			tenant: claim.key.tenant,
 			rsv: meta.rsv,

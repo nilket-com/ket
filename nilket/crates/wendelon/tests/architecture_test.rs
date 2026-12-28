@@ -9811,6 +9811,8 @@ fn adr077_data_server_source_concatenates_submodules() {
 			"survivor_proofs.rs",
 			// ADR 0699 S5a: a store's part in certified generations.
 			"certification.rs",
+			// Holder fan-out and ownership of the remaining replicate attempts.
+			"replication.rs",
 			// ADR 0699 S3b: child writes under the ParentDecisions authority, kept
 			// out of the bounded root.
 			"child_writes.rs",
@@ -13300,8 +13302,17 @@ fn parent_decisions_have_no_producer_and_one_codec() {
 	);
 	assert!(decisions.contains("Ok(Verified(signed.body.clone()))"));
 	let verify = source_region(&decisions, "pub(crate) fn verify<T: Evidence>(", "\n\t}\n");
-	assert!(verify.contains(".signer_key(signed.signer)"));
-	assert!(verify.contains("key.verify_strict("));
+	assert!(verify.contains(
+		"check_signature(signed, decisions.signer_key(signed.signer))?;\n\t\tOk(Verified(signed.body.clone()))"
+	));
+	let check = source_region(
+		&decisions,
+		"pub(super) fn check_signature<T: Evidence>(",
+		"\n\t}\n",
+	);
+	assert!(check.contains("signed.body.bound_signer() != Some(signed.signer)"));
+	assert!(check.contains("key.verify_strict("));
+	assert!(check.contains("&signed_payload(&signed.body, signed.signer)"));
 	assert!(
 		!decisions.contains("synthetic"),
 		"no stand-in signature remains"

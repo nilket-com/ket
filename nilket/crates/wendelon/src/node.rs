@@ -4382,7 +4382,10 @@ impl WendelonNode {
 	}
 
 	pub async fn wait_for_drain(&self) {
-		self.lifecycle.wait_for_quiescence().await;
+		tokio::join!(
+			self.lifecycle.wait_for_quiescence(),
+			self.data_server.drain_replicates()
+		);
 	}
 
 	pub async fn shutdown(self) -> std::io::Result<()> {
@@ -4432,12 +4435,20 @@ impl WendelonNode {
 		// ADR 0160: the table reads get half of the bound to finish and the other
 		// half to unwind. Nothing after this step waits for open work again.
 		let data_server = self.data_server.clone();
-		if let Err(error) = quiesce_within(&lifecycle, self.storage_shutdown_timeout, move || {
-			data_server.end_reads_for_drain()
-		})
-		.await
-		{
+		let end = tokio::time::Instant::now() + self.storage_shutdown_timeout;
+		let (requests, replicates) = tokio::join!(
+			quiesce_within(&lifecycle, self.storage_shutdown_timeout, move || {
+				data_server.end_reads_for_drain()
+			}),
+			tokio::time::timeout_at(end, self.data_server.drain_replicates()),
+		);
+		if let Err(error) = requests {
 			first_error.get_or_insert(error);
+		}
+		if replicates.is_err() {
+			first_error.get_or_insert_with(|| {
+				Error::new(ErrorKind::TimedOut, "replicate sends did not quiesce")
+			});
 		}
 		close_step!(complete, "request quiescence");
 		close_step!(enter, "transport servers");

@@ -51,6 +51,188 @@ async fn wait_for(what: &str, mut ready: impl AsyncFnMut() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn dc380_excluding_activation_waits_for_a_begun_late_replica_then_reclaims_it() {
+	use crate::network::data_server::child_writes::PauseStage;
+	use std::sync::atomic::Ordering::{Acquire, Release};
+	let (cluster, descriptor, peer, hold, original_plan, accepted) =
+		dc269::accepted_with_held_replica_and_plan().await;
+	let child = hold.meta().unwrap();
+	let store = cluster.node(peer);
+	let decisions = store.data_server.decision_peer_for_test();
+	let index = store.slab.persistent_index().unwrap();
+	let eligible = persist_pause::arm(&store.slab, descriptor.table_object_id);
+	let after = persist_pause::arm_after_begin(&store.slab, descriptor.table_object_id);
+	drop(hold);
+	tokio::time::timeout(BOUND, eligible.reached.notified())
+		.await
+		.unwrap();
+	// A sweep would itself wait on an already recorded intent. As in the
+	// DC-272 schedule below, let this pass finish its sweep before begin.
+	decisions.hold_activation.store(true, Release);
+	drop_exclusion::drop_logically(&cluster, &descriptor).await;
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	jump_floor(&cluster, now + 60_000).await;
+	cluster
+		.until("excluding generation committed", |state| {
+			state
+				.decisions
+				.as_ref()
+				.is_some_and(|d| d.generations().current_gid() >= 1)
+		})
+		.await;
+	let (reached, resume) = store
+		.data_server
+		.pause_coordinator_for_test(PauseStage::CertificationStep);
+	tokio::time::timeout(BOUND, reached.notified())
+		.await
+		.unwrap();
+	eligible.release.notify_one();
+	tokio::time::timeout(BOUND, after.reached.notified())
+		.await
+		.unwrap();
+	let manifest = after.manifest();
+	assert_eq!(manifest.len(), 1);
+	let intent = index
+		.parent_intent(child.rsv, child.ordinal)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(intent.manifest, manifest);
+	decisions.pause_cleanup.store(true, Release);
+	let waits = &decisions.locks.fence_waits;
+	let before = waits.load(Acquire);
+	decisions.hold_activation.store(false, Release);
+	resume.notify_one();
+	wait_for("activation waits on the late producer", async || {
+		waits.load(Acquire) > before
+	})
+	.await;
+	assert_eq!(index.base_meta().await.unwrap().active_gid, 0);
+	after.release.notify_one();
+	tokio::time::timeout(BOUND, after.ended.notified())
+		.await
+		.unwrap();
+	until_active(&cluster, 1).await;
+	wait_for("exact retired intent debt", async || {
+		let debt = named(&index.debt_page(None, 1 << 20).await.unwrap(), &manifest);
+		debt.len() == 1
+			&& debt[0].1.source
+				== DebtSource::RetiredIntent {
+					rsv: child.rsv,
+					ordinal: child.ordinal,
+				}
+	})
+	.await;
+	assert_eq!(
+		index
+			.owned_version_copies(TenantId::ZERO, manifest.clone())
+			.await
+			.unwrap(),
+		vec![1]
+	);
+	let locations = store
+		.slab
+		.version_locations(
+			TenantId::ZERO,
+			crate::schema::Identity::new(manifest[0].key_identity),
+			manifest[0].hlc,
+		)
+		.unwrap();
+	assert_eq!(locations.len(), 1);
+	let backing = store
+		.slab
+		.data_dir()
+		.join(format!("slab_{:016x}.wnd", locations[0].slab_id));
+	assert!(backing.is_file());
+	store.slab.force_seal_active_for_test().await;
+	decisions.pause_cleanup.store(false, Release);
+	wait_for("the late copy and its debt disappear", async || {
+		index
+			.owned_version_copies(TenantId::ZERO, manifest.clone())
+			.await
+			.unwrap()
+			== vec![0]
+			&& named(&index.debt_page(None, 1 << 20).await.unwrap(), &manifest).is_empty()
+	})
+	.await;
+	wait_for("the retired backing is disposed", async || {
+		!backing.exists()
+	})
+	.await;
+	// Isolate the permanent index cut using the captured Accepted decision and
+	// decoded original plan. Even after debt and backing disappear, the real
+	// late Replica path must run begin_parent_intent and reject without a write.
+	let replay_probe = persist_pause::arm(&store.slab, descriptor.table_object_id);
+	let replay_server = store.data_server.clone();
+	let replay_plan = original_plan.clone();
+	let replay = tokio::spawn(async move {
+		replay_server
+			.dc380_copy_plan_in_state_for_test(replay_plan, accepted)
+			.await
+	});
+	tokio::time::timeout(BOUND, replay_probe.reached.notified())
+		.await
+		.unwrap();
+	replay_probe.release.notify_one();
+	tokio::time::timeout(BOUND, replay_probe.begun.notified())
+		.await
+		.unwrap();
+	assert_eq!(
+		replay_probe.outcome().unwrap().result,
+		Ok(Err(
+			crate::storage::index::parent_intents::IntentRefusal::ErasedByInstalledCut
+		)),
+		"DC380_DISPOSED_BEGIN: the permanent cut rejected the replay transaction after disposal"
+	);
+	assert_eq!(
+		tokio::time::timeout(BOUND, replay).await.unwrap().unwrap(),
+		Err(
+			crate::network::data_server::child_writes::ChildRefusal::Intent(
+				crate::storage::index::parent_intents::IntentRefusal::ErasedByInstalledCut
+			)
+		)
+	);
+	let erased = store.state_machine.read_state(|state| state.clone()).await;
+	assert!(erased.decisions.as_ref().unwrap().body(child.rsv).is_none());
+	assert_eq!(
+		store
+			.data_server
+			.dc380_copy_plan_in_state_for_test(original_plan, erased)
+			.await,
+		Err(crate::network::data_server::child_writes::ChildRefusal::UnknownReservation)
+	);
+	assert!(!backing.exists());
+	assert_eq!(
+		index
+			.owned_version_copies(TenantId::ZERO, manifest.clone())
+			.await
+			.unwrap(),
+		vec![0]
+	);
+	assert!(named(&index.debt_page(None, 1 << 20).await.unwrap(), &manifest).is_empty());
+	assert_eq!(
+		index
+			.version_owner(TenantId::ZERO, manifest[0])
+			.await
+			.unwrap(),
+		None
+	);
+	assert_eq!(
+		index.begin_parent_intent(intent).await.unwrap(),
+		Err(crate::storage::index::parent_intents::IntentRefusal::ErasedByInstalledCut)
+	);
+	for node in cluster.nodes {
+		tokio::time::timeout(BOUND, node.shutdown())
+			.await
+			.unwrap()
+			.unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_worker_begun_after_the_sweep_is_fenced_by_activation() {
 	use crate::network::data_server::child_writes::PauseStage;
 	use std::sync::atomic::Ordering::{Acquire, Release};

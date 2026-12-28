@@ -146,6 +146,9 @@ pub(crate) const MUTATION_CANDIDATE_BUDGET: Duration = Duration::from_secs(1);
 /// comes, so one that withholds its answer does not keep the next from being asked.
 pub(crate) const MUTATION_RESOLVE_BUDGET: Duration = Duration::from_secs(10);
 
+/// Give a prompt fence reply time to arrive without spending a silent node's full share.
+const UPDATE_FENCE_HEDGE_DELAY: Duration = Duration::from_millis(25);
+
 /// The time that the client's waits run on.
 fn now() -> Instant {
 	tokio::time::Instant::now().into_std()
@@ -1199,30 +1202,58 @@ impl WendelonClient {
 		let deadline = tokio::time::Instant::now() + MUTATION_RESOLVE_BUDGET;
 		let request = fence::Request::new(tenant, table, generation, operation_id);
 		let meta = fence::encode(request)?;
-		let targets = self.mutation_resolution_targets();
+		let mut targets = self.mutation_resolution_targets().into_iter();
 		let mut failure = Error::new(ErrorKind::NotConnected, "no Data node for UPDATE fence");
-		for (target, left) in targets
-			.iter()
-			.copied()
-			.zip((1..=targets.len() as u32).rev())
-		{
+		// Own both attempts here. Returning or cancelling drops only their streams.
+		let mut pending = Vec::with_capacity(2);
+		let mut hedge = None;
+		loop {
 			let now = tokio::time::Instant::now();
-			let share = deadline.saturating_duration_since(now) / left;
-			if share.is_zero() {
-				break;
+			if now >= deadline {
+				return Err(Error::new(ErrorKind::TimedOut, "UPDATE fence deadline"));
 			}
-			let receive = async {
-				let conn = self.factory.get_connection(target).await?;
-				let mut stream = conn.open_bi().await?;
-				let header = fence::header(MsgType::UPDATE_FENCE_REQ, 0, meta.len());
-				write_frame(&mut *stream, &header, &meta, None, None).await?;
-				stream
-					.finish()
-					.await
-					.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-				read_frame(&mut *stream, &self.pool).await
+			if pending.len() < 2 && targets.len() > 0 && hedge.is_none() {
+				let share = deadline.saturating_duration_since(now) / targets.len() as u32;
+				let target = targets.next().expect("remaining target");
+				let meta = &meta;
+				let receive = async move {
+					let conn = self.factory.get_connection(target).await?;
+					let mut stream = conn.open_bi().await?;
+					let header = fence::header(MsgType::UPDATE_FENCE_REQ, 0, meta.len());
+					write_frame(&mut *stream, &header, meta, None, None).await?;
+					stream
+						.finish()
+						.await
+						.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
+					read_frame(&mut *stream, &self.pool).await
+				};
+				pending.push(Box::pin(tokio::time::timeout_at(now + share, receive)));
+				if pending.len() == 1 && targets.len() > 0 {
+					hedge = Some(now + UPDATE_FENCE_HEDGE_DELAY);
+				}
+			}
+			if pending.is_empty() {
+				return Err(failure);
+			}
+			let next = std::future::poll_fn(|cx| {
+				for (i, attempt) in pending.iter_mut().enumerate() {
+					if let std::task::Poll::Ready(reply) = attempt.as_mut().poll(cx) {
+						return std::task::Poll::Ready((i, reply));
+					}
+				}
+				std::task::Poll::Pending
+			});
+			let (i, reply) = tokio::select! {
+				biased;
+				ready = next => ready,
+				_ = tokio::time::sleep_until(hedge.unwrap_or(deadline)), if hedge.is_some() => {
+					hedge = None;
+					continue;
+				}
 			};
-			match tokio::time::timeout_at(now + share, receive).await {
+			drop(pending.swap_remove(i));
+			hedge = None;
+			match reply {
 				Ok(Ok(frame)) => {
 					if frame.header.stream_id != 0 {
 						return Err(Error::new(
@@ -1247,7 +1278,6 @@ impl WendelonClient {
 				Err(_) => failure = Error::new(ErrorKind::TimedOut, "UPDATE fence deadline"),
 			}
 		}
-		Err(failure)
 	}
 
 	/// Resolve a table mutation by its caller-minted operation identity without

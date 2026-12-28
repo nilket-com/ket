@@ -3173,12 +3173,19 @@ pub(crate) mod evidence {
 		decisions: &DecisionState,
 		signed: &Signed<T>,
 	) -> Result<Verified<T>, DecisionRefusal> {
+		check_signature(signed, decisions.signer_key(signed.signer))?;
+		Ok(Verified(signed.body.clone()))
+	}
+
+	/// Checking an in-flight reply against a captured key cannot mint reducer evidence.
+	pub(super) fn check_signature<T: Evidence>(
+		signed: &Signed<T>,
+		key: Option<[u8; 32]>,
+	) -> Result<(), DecisionRefusal> {
 		if signed.body.bound_signer() != Some(signed.signer) {
 			return Err(DecisionRefusal::SignerMismatch);
 		}
-		let key = decisions
-			.signer_key(signed.signer)
-			.ok_or(DecisionRefusal::Unverifiable)?;
+		let key = key.ok_or(DecisionRefusal::Unverifiable)?;
 		let key = VerifyingKey::from_bytes(&key).map_err(|_| DecisionRefusal::Unverifiable)?;
 		let signature: [u8; 64] = signed
 			.signature
@@ -3189,8 +3196,7 @@ pub(crate) mod evidence {
 			&signed_payload(&signed.body, signed.signer),
 			&Signature::from_bytes(&signature),
 		)
-		.map_err(|_| DecisionRefusal::Unverifiable)?;
-		Ok(Verified(signed.body.clone()))
+		.map_err(|_| DecisionRefusal::Unverifiable)
 	}
 }
 
@@ -4127,6 +4133,105 @@ fn finalize(
 	}
 }
 
+impl ChildAckBody {
+	pub(crate) fn binds(
+		&self,
+		key: ParentKey,
+		reservation: u64,
+		digest: [u8; 32],
+		child: &ChildClaim,
+	) -> bool {
+		self.key == key
+			&& self.reservation == reservation
+			&& self.claim_digest == digest
+			&& self.range_start == child.range_start
+			&& self.range_end == child.range_end
+			&& self.lineage == child.lineage
+			&& self.holder_incarnation == child.holder.incarnation
+			&& self.rows == child.rows
+			&& self.content == child.content
+			&& child.plan.contains(&self.acker)
+	}
+}
+
+impl ChildClaim {
+	fn majority(&self, seen: &[u32]) -> bool {
+		seen.contains(&self.holder.node) && seen.len() > self.plan.len() / 2
+	}
+}
+
+/// A holder's advisory check only. Finalize always verifies again at apply.
+pub(crate) struct ReplicationPlan {
+	key: ParentKey,
+	reservation: u64,
+	digest: [u8; 32],
+	ordinal: u16,
+	child: ChildClaim,
+	keys: Vec<Option<[u8; 32]>>,
+}
+
+impl ReplicationPlan {
+	pub(crate) fn capture(state: &SmState, reservation: u64, ordinal: u16) -> Option<Self> {
+		let decisions = state.decisions.as_ref()?;
+		let body = decisions.body(reservation)?;
+		let child = body.claim.children.get(usize::from(ordinal))?;
+		let keys = child
+			.plan
+			.iter()
+			.map(|&member| {
+				if current_incarnation(state, member.node) != Some(member.incarnation) {
+					return None;
+				}
+				decisions.signer_key(member)
+			})
+			.collect();
+		Some(Self {
+			key: body.claim.key,
+			reservation,
+			digest: body.claim_digest,
+			ordinal,
+			child: child.clone(),
+			keys,
+		})
+	}
+
+	pub(crate) fn members(&self) -> &[Signer] {
+		&self.child.plan
+	}
+
+	/// The first signature is the holder's. The caller also binds each reply to its destination.
+	pub(crate) fn sufficient(&self, acks: &[Signed<ChildAckBody>]) -> bool {
+		let members = self.members();
+		if members.len() > MAX_PLAN_MEMBERS
+			|| acks.len() <= members.len() / 2
+			|| acks.len() > members.len()
+			|| acks.first().map(|ack| ack.signer) != Some(self.child.holder)
+			|| members
+				.iter()
+				.enumerate()
+				.any(|(i, m)| members[..i].iter().any(|other| other.node == m.node))
+		{
+			return false;
+		}
+		let mut seen = Vec::with_capacity(acks.len());
+		for signed in acks {
+			let ack = &signed.body;
+			let Some(index) = members.iter().position(|m| *m == signed.signer) else {
+				return false;
+			};
+			if ack.ordinal != self.ordinal
+				|| !ack.binds(self.key, self.reservation, self.digest, &self.child)
+				|| seen.contains(&ack.acker.node)
+				|| evidence::check_signature(signed, self.keys[index]).is_err()
+			{
+				return false;
+			}
+			seen.push(ack.acker.node);
+		}
+		self.child.majority(&seen)
+	}
+}
+
 /// Whether verified acknowledgements bind this reservation's claim and reach,
 /// for every child, a majority of its plan that includes its holder.
 fn acks_reach_quorum(
@@ -4143,16 +4248,7 @@ fn acks_reach_quorum(
 		let child = children
 			.get(usize::from(ack.ordinal))
 			.ok_or(DecisionRefusal::EvidenceMismatch)?;
-		let binds = ack.key == *key
-			&& ack.reservation == reservation
-			&& ack.claim_digest == body.claim_digest
-			&& ack.range_start == child.range_start
-			&& ack.range_end == child.range_end
-			&& ack.lineage == child.lineage
-			&& ack.holder_incarnation == child.holder.incarnation
-			&& ack.rows == child.rows
-			&& ack.content == child.content
-			&& child.plan.contains(&ack.acker)
+		let binds = ack.binds(*key, reservation, body.claim_digest, child)
 			&& current_incarnation(state, ack.acker.node) == Some(ack.acker.incarnation);
 		if !binds {
 			return Err(DecisionRefusal::EvidenceMismatch);
@@ -4163,9 +4259,10 @@ fn acks_reach_quorum(
 		}
 		seen.push(ack.acker.node);
 	}
-	Ok(children.iter().zip(&ackers).all(|(child, seen)| {
-		seen.contains(&child.holder.node) && seen.len() > child.plan.len() / 2
-	}))
+	Ok(children
+		.iter()
+		.zip(&ackers)
+		.all(|(child, seen)| child.majority(seen)))
 }
 
 fn resolve(

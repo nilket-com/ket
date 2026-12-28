@@ -113,6 +113,11 @@ impl WendelonDataServer {
 	/// ADR 0160: the node has begun to drain. Its table reads may go on for now.
 	pub(crate) fn begin_drain(&self) {
 		self.table_query_cancellation.begin_drain();
+		self.decisions.outstanding.seal();
+	}
+
+	pub(crate) async fn drain_replicates(&self) {
+		self.decisions.outstanding.drain().await;
 	}
 
 	/// ADR 0160: ends the table reads that still run. Each answers NODE_DRAINING.
