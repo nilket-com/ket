@@ -1059,6 +1059,22 @@ async fn write_through(
 	}
 }
 
+/// Waits until every member's sends of a child's copies have ended. A write answers at a majority
+/// and its last copy may arrive later, so a setup that seals or inspects one fixed store waits
+/// here first. A send may also end without a copy: what the store holds is the caller's to check.
+async fn until_copies_sent(cluster: &Cluster) {
+	let deadline = tokio::time::Instant::now() + BOUND;
+	for node in &cluster.nodes {
+		while node.data_server.sends_surplus_for_test() {
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"a send of a copy never ended"
+			);
+			tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+		}
+	}
+}
+
 /// Refuses a Reserved parent with its coordinator's own signed abort.
 async fn abort(cluster: &Cluster, record: &crate::consensus::decisions::ParentRecord) {
 	use crate::consensus::decisions::{AbortBody, dev_decision_signing_secret, evidence};
@@ -1509,6 +1525,7 @@ async fn the_selected_version_routes_by_its_own_locality() {
 		.pause_coordinator_for_test(PauseStage::BeforeFinalize);
 	let pending = spawn_write(&cluster, newer_primary, meta, newer);
 	reached.notified().await;
+	until_copies_sent(&cluster).await;
 	let reserved = record_of(&cluster, key_of(&located, &meta)).await.unwrap();
 	assert_eq!(reserved.status, ParentStatus::Reserved);
 	// The hazard is live: on every node the key's current routing locality is
@@ -3004,6 +3021,7 @@ async fn a_report_proves_every_survivor_stored_repairing_or_refusing() {
 	expected.remove(&2);
 	expect_everywhere(&cluster, &descriptor, &expected, "before any generation").await;
 
+	until_copies_sent(&cluster).await;
 	// The follower loses every stored copy its complete intents own.
 	let follower = *NODES.iter().find(|node| **node != leader).unwrap();
 	let index = cluster.node(follower).slab.persistent_index().unwrap();
@@ -3540,6 +3558,7 @@ async fn overwritten_and_certified(
 	};
 	let deleted = delete_through(cluster, leader, delete_meta(descriptor), vec![row_of(2)]).await;
 	assert_eq!(counts(&deleted), [1, 0, 0], "{deleted:?}");
+	until_copies_sent(cluster).await;
 	expect_everywhere(cluster, descriptor, &expected, "before any generation").await;
 	// The obsolete versions: row 1's first two, and row 2's written row (its
 	// tombstone wins and stays).
@@ -3703,6 +3722,7 @@ async fn certified_cleanup_reclaims_obsolete_kv_versions() {
 		let response = kv_write_through(&cluster, leader, meta, payload).await;
 		assert_eq!(response.status, WriteStatus::OK, "{response:?}");
 	}
+	until_copies_sent(&cluster).await;
 	kv_expect_everywhere(&cluster, b"alpha", Some(b"three"), "before any generation").await;
 	// The KV versions, oldest first: the two older are obsolete.
 	let index = cluster.node(leader).slab.persistent_index().unwrap();
@@ -4260,6 +4280,7 @@ async fn certified_lsm_elides_the_obsolete_versions_on_the_leader() {
 			.await,
 			"an overwrite",
 		);
+		until_copies_sent(&cluster).await;
 		slab.force_seal_active_for_test().await;
 	}
 	expected.insert(1, "c".into());
@@ -4273,6 +4294,7 @@ async fn certified_lsm_elides_the_obsolete_versions_on_the_leader() {
 		.await,
 		"a row to delete",
 	);
+	until_copies_sent(&cluster).await;
 	slab.force_seal_active_for_test().await;
 	let row_of = |id: i64| {
 		server
@@ -4285,6 +4307,7 @@ async fn certified_lsm_elides_the_obsolete_versions_on_the_leader() {
 	};
 	let deleted = delete_through(&cluster, leader, delete_meta(&descriptor), vec![row_of(2)]).await;
 	assert_eq!(counts(&deleted), [1, 0, 0], "{deleted:?}");
+	until_copies_sent(&cluster).await;
 	slab.force_seal_active_for_test().await;
 	expect_everywhere(&cluster, &descriptor, &expected, "before any generation").await;
 	let (one, two) = (row_of(1), row_of(2));
@@ -4454,6 +4477,7 @@ async fn certified_tier_cleanup_workflow(cut_after_acceptance: bool) {
 			.await,
 			what,
 		);
+		until_copies_sent(&cluster).await;
 	};
 	// Row 3 is its own write (its own HLC): a survivor written in one parent
 	// with a reclaimed row of the same length would take that row's exact
@@ -4883,6 +4907,7 @@ async fn a_certified_rewrite_never_reissues_a_pruned_rows_location() {
 			.await,
 			what,
 		);
+		until_copies_sent(&cluster).await;
 		seal.push(slab.force_seal_active_for_test().await);
 	}
 	let mut expected = Expected::new();
@@ -5122,6 +5147,7 @@ async fn an_orderly_close_waits_for_a_held_certified_tier_step_and_records_clean
 			.await,
 			what,
 		);
+		until_copies_sent(&cluster).await;
 	};
 	write(&[(3, "x")], "S0").await;
 	let s0 = slab.force_seal_active_for_test().await;
@@ -5316,6 +5342,7 @@ async fn an_orderly_close_waits_for_a_held_certified_lsm_step_and_records_clean(
 			.await,
 			"an overwrite",
 		);
+		until_copies_sent(&cluster).await;
 		slab.force_seal_active_for_test().await;
 		first_run.get_or_insert_with(tokio::time::Instant::now);
 	}
@@ -5329,6 +5356,7 @@ async fn an_orderly_close_waits_for_a_held_certified_lsm_step_and_records_clean(
 		.await,
 		"a row to delete",
 	);
+	until_copies_sent(&cluster).await;
 	slab.force_seal_active_for_test().await;
 	let row_of = |id: i64| {
 		server
@@ -5341,6 +5369,7 @@ async fn an_orderly_close_waits_for_a_held_certified_lsm_step_and_records_clean(
 	};
 	let deleted = delete_through(&cluster, leader, delete_meta(&descriptor), vec![row_of(2)]).await;
 	assert_eq!(counts(&deleted), [1, 0, 0], "{deleted:?}");
+	until_copies_sent(&cluster).await;
 	slab.force_seal_active_for_test().await;
 	let expected = Expected::from([(1, "c".to_string())]);
 	expect_everywhere(&cluster, &descriptor, &expected, "before any generation").await;
@@ -5444,6 +5473,7 @@ async fn close_with_the_leaders_gc_held() -> HeldGcClose {
 			.await,
 			"an overwrite",
 		);
+		until_copies_sent(&cluster).await;
 		slab.force_seal_active_for_test().await;
 		first_run.get_or_insert_with(tokio::time::Instant::now);
 	}
@@ -5457,6 +5487,7 @@ async fn close_with_the_leaders_gc_held() -> HeldGcClose {
 		.await,
 		"a row to delete",
 	);
+	until_copies_sent(&cluster).await;
 	slab.force_seal_active_for_test().await;
 	let row_of = |id: i64| {
 		server
@@ -5469,6 +5500,7 @@ async fn close_with_the_leaders_gc_held() -> HeldGcClose {
 	};
 	let deleted = delete_through(&cluster, leader, delete_meta(&descriptor), vec![row_of(2)]).await;
 	assert_eq!(counts(&deleted), [1, 0, 0], "{deleted:?}");
+	until_copies_sent(&cluster).await;
 	slab.force_seal_active_for_test().await;
 	let expected = Expected::from([(1, "c".to_string())]);
 	expect_everywhere(&cluster, &descriptor, &expected, "before any generation").await;
@@ -8268,6 +8300,7 @@ async fn handoff_fixture(tag: &str) -> HandoffFixture {
 			.await,
 			what,
 		);
+		until_copies_sent(&cluster).await;
 	};
 	write(&[(3, "x")], "S0").await;
 	let s0 = slab.force_seal_active_for_test().await;

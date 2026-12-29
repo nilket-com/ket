@@ -254,6 +254,7 @@ async fn cleanup_reclaims_superseded_rows_of_every_generation() {
 		newest,
 		row([Some("5"), Some("newer"), Some("g2"), Some("-7")]),
 	];
+	until_copies_sent(&cluster).await;
 	expect_rows(&cluster, &g3, &expected, "before cleanup").await;
 
 	let mut obsolete = Vec::new();

@@ -164,6 +164,7 @@ async fn rows_moved_in_the_middle_of_a_frame_are_proved_again_and_each_answered_
 		"an overwrite",
 	);
 	expected.insert(last, "again".into());
+	until_copies_sent(&cluster).await;
 	for node in NODES {
 		cluster.node(node).slab.force_seal_active_for_test().await;
 	}
@@ -313,6 +314,7 @@ async fn write_at(
 		.await,
 		"a write",
 	);
+	until_copies_sent(cluster).await;
 }
 
 /// Waits until the leader's sweeper has tiered `slabs` and their local files are gone.

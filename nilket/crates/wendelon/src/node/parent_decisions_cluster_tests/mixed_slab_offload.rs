@@ -54,6 +54,7 @@ async fn delete_rows(
 		"{what}: {response:?}"
 	);
 	assert_eq!(counts(&response), [ids.len() as u32, 0, 0], "{what}");
+	until_copies_sent(cluster).await;
 }
 
 /// Seals every node's active slab and waits until each is offloaded; whether each node's

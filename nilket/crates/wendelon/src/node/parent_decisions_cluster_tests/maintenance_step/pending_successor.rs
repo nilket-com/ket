@@ -1369,6 +1369,7 @@ async fn run_pending_successor(scenario: Scenario) {
 		.await,
 		"successor",
 	);
+	until_copies_sent(&cluster).await;
 	let missing_child = if missing_manifest {
 		let intent = super::super::complete_intents(&index)
 			.await

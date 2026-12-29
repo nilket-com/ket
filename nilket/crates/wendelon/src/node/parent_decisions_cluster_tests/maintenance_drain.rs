@@ -487,6 +487,7 @@ async fn overlap_hash_under_watch(stop_it: bool) {
 		.await,
 		"DC-339 reclaim generation",
 	);
+	until_copies_sent(&cluster).await;
 	jump_floor(&cluster, floor + 120_000).await;
 	tokio::task::spawn_blocking(move || parked.recv_timeout(BOUND))
 		.await
@@ -518,6 +519,7 @@ async fn overlap_hash_under_watch(stop_it: bool) {
 		.await,
 		"DC-339 successor",
 	);
+	until_copies_sent(&cluster).await;
 	jump_floor(&cluster, floor + 240_000).await;
 	tokio::time::timeout(BOUND, async {
 		while !cluster

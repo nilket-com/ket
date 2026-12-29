@@ -85,6 +85,7 @@ pub(super) async fn write_one(
 			continue;
 		}
 		assert_committed(&response, &format!("row {row:?}"));
+		until_copies_sent(cluster).await;
 		return meta;
 	}
 }
@@ -1279,6 +1280,7 @@ async fn aged_l2() -> AgedL2 {
 		[1, 0, 0],
 		"d deleted"
 	);
+	until_copies_sent(&cluster).await;
 	let deadline = tokio::time::Instant::now() + BOUND;
 	for id in [s1, s2] {
 		while slab.tier_pointer(id).await.is_none() {
@@ -2712,6 +2714,7 @@ async fn a_certified_lsm_job_counts_its_aged_elisions_only() {
 			"an overwrite",
 		);
 		last = key_of(&pk, &meta);
+		until_copies_sent(&cluster).await;
 		slab.force_seal_active_for_test().await;
 	}
 	// Read while their intents are retained (a covering generation retires them).

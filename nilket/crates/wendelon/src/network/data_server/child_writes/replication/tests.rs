@@ -16,6 +16,13 @@ impl WendelonDataServer {
 		)
 	}
 
+	/// Whether a send that outlived its write is still running here.
+	pub(crate) fn sends_surplus_for_test(&self) -> bool {
+		let mut registry = self.decisions.outstanding.registry.lock().unwrap();
+		registry.reap();
+		!registry.sets.is_empty()
+	}
+
 	pub(crate) async fn finish_surplus_for_test(&self) {
 		self.decisions.outstanding.drain().await;
 	}

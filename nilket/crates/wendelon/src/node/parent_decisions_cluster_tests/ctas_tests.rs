@@ -959,6 +959,7 @@ pub(super) async fn retained_chunk(cluster: &Cluster) -> TableObjectId {
 		.await,
 		"the retained chunk",
 	);
+	until_copies_sent(cluster).await;
 	cluster
 		.until("the chunk's evidence", move |state| {
 			state
@@ -1422,6 +1423,7 @@ pub(super) async fn owed_chunk(cluster: &Cluster) -> ParentKey {
 		.await,
 		"the owed chunk",
 	);
+	until_copies_sent(cluster).await;
 	key_of(&descriptor, &meta)
 }
 
@@ -1447,6 +1449,7 @@ async fn an_abandoned_chunks_copies_are_reclaimed_by_certified_cleanup() {
 	let response = tokio::select! {
 		response = &mut chunk => panic!("the chunk did not reach Finalize: {response:?}"),
 		Some(_) = reached.recv() => {
+			until_copies_sent(&cluster).await;
 			assert!(matches!(
 				decided(
 					ctas_command(
@@ -2195,6 +2198,7 @@ pub(super) async fn dispatching_chunk(cluster: &Cluster) -> TableObjectId {
 		.await,
 		"the dispatching chunk",
 	);
+	until_copies_sent(cluster).await;
 	descriptor.table_object_id
 }
 

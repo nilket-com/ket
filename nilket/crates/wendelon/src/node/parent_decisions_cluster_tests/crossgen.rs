@@ -65,6 +65,7 @@ async fn a_repair_in_flight_across_two_generations_leaves_no_copy_without_debt()
 		.await,
 		"the first version",
 	);
+	until_copies_sent(&cluster).await;
 	let p1 = record_of(&cluster, key_of(&descriptor, &first))
 		.await
 		.expect("P1");
@@ -249,6 +250,7 @@ async fn a_repair_in_flight_across_two_generations_leaves_no_copy_without_debt()
 		.await,
 		"the second version",
 	);
+	until_copies_sent(&cluster).await;
 	let p2 = record_of(&cluster, key_of(&descriptor, &second))
 		.await
 		.expect("P2");

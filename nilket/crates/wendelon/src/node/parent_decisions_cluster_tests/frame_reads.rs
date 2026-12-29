@@ -157,6 +157,7 @@ async fn one_counted_query(table: Table) -> Counted {
 			.await,
 			"a write of the counted table",
 		);
+		until_copies_sent(&cluster).await;
 		expected.extend(values);
 	}
 	expected.sort();
@@ -399,6 +400,7 @@ async fn a_missing_object_costs_the_same_few_requests_however_many_rows_it_held(
 			.await,
 			"a write of the table",
 		);
+		until_copies_sent(&cluster).await;
 	}
 	let mut sealed = std::collections::BTreeMap::new();
 	for node in NODES {
@@ -537,6 +539,7 @@ async fn compacted_after_the_listing(reclaimed: bool) -> Compacted {
 			.await,
 			"an overwrite",
 		);
+		until_copies_sent(&cluster).await;
 		slab.force_seal_active_for_test().await;
 		first_run.get_or_insert_with(tokio::time::Instant::now);
 	}
@@ -550,6 +553,7 @@ async fn compacted_after_the_listing(reclaimed: bool) -> Compacted {
 		.await,
 		"a row to delete",
 	);
+	until_copies_sent(&cluster).await;
 	slab.force_seal_active_for_test().await;
 	let row_of = |id: i64| {
 		server
@@ -562,6 +566,7 @@ async fn compacted_after_the_listing(reclaimed: bool) -> Compacted {
 	};
 	let deleted = delete_through(&cluster, leader, delete_meta(&descriptor), vec![row_of(2)]).await;
 	assert_eq!(counts(&deleted), [1, 0, 0], "{deleted:?}");
+	until_copies_sent(&cluster).await;
 	slab.force_seal_active_for_test().await;
 	let expected = Expected::from([(1, "c".to_string())]);
 	expect_everywhere(&cluster, &descriptor, &expected, "before any generation").await;
@@ -1026,6 +1031,7 @@ async fn a_repaired_childs_frame_is_read_after_the_repair_and_no_frame_twice() {
 		);
 		expected.insert(row, value.into());
 	}
+	until_copies_sent(&cluster).await;
 	expect_at(&cluster, lacking, &descriptor, &expected, "before the loss").await;
 	let slab = cluster.node(lacking).slab.clone();
 	let lost = cluster
@@ -1266,6 +1272,7 @@ async fn three_rows_in_one_sealed_slab() -> Shelved {
 		);
 		expected.insert(id, value.into());
 	}
+	until_copies_sent(&cluster).await;
 	let slab = cluster.node(leader).slab.clone();
 	let sealed = slab.force_seal_active_for_test().await;
 	let server = cluster.node(leader).data_server.clone();
@@ -1427,6 +1434,7 @@ async fn a_winner_whose_second_listing_is_empty_is_repaired_once_from_its_child(
 		}
 	}
 	let alone = alone.unwrap();
+	until_copies_sent(&cluster).await;
 	expect_at(&cluster, node, &descriptor, &expected, "before the loss").await;
 	let lost = cluster
 		.node(node)

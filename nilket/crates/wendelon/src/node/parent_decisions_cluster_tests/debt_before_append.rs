@@ -455,6 +455,7 @@ async fn a_busy_stripe_skips_its_debt_while_unrelated_debt_progresses() {
 			"a second version",
 		);
 	}
+	until_copies_sent(&cluster).await;
 	let store = *NODES.iter().find(|id| **id != leader).unwrap();
 	let server = cluster.node(store).data_server.clone();
 	let slab = cluster.node(store).slab.clone();

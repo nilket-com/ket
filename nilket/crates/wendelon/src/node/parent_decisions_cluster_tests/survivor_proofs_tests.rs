@@ -854,6 +854,7 @@ async fn a_repair_drops_the_early_proofs_made_before_it() {
 		);
 		expected.insert(id, "a".into());
 	}
+	until_copies_sent(&cluster).await;
 	let index = cluster.node(leader).slab.persistent_index().unwrap();
 	let lost = complete_intents(&index)
 		.await

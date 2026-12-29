@@ -617,6 +617,7 @@ async fn one_unprovable_row_stalls_the_whole_statement() {
 	for id in [1, 99] {
 		insert(&cluster, leader, &descriptor, id, &mut expected).await;
 	}
+	until_copies_sent(&cluster).await;
 	let (live, lost) = (
 		identity_of(&cluster, leader, &descriptor, 1),
 		identity_of(&cluster, leader, &descriptor, 99),

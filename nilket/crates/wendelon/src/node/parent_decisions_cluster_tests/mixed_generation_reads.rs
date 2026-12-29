@@ -927,6 +927,7 @@ async fn an_offloaded_old_row_is_neither_pruned_by_statistics_nor_read_by_the_fa
 			"one row",
 		)
 		.await;
+		until_copies_sent(&cluster).await;
 		let mut sealed = std::collections::BTreeMap::new();
 		for node in NODES {
 			sealed.insert(

@@ -303,6 +303,7 @@ pub(super) async fn write_rows(
 		.await,
 		"the rows to offload",
 	);
+	until_copies_sent(cluster).await;
 	rows.iter()
 		.map(|(id, value)| (*id, (*value).to_owned()))
 		.collect()
