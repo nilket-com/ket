@@ -19,15 +19,16 @@ use crate::network::pool::{BufPool, PooledBuf};
 use crate::network::server::{HrftService, RequestContext};
 use crate::network::tls::ActorIdentity;
 use crate::network::transport::{
-	EpochCapabilityResolver, NodeRoleSet, TransportConnection, TransportProvider, TransportStream,
-	TransportTier, TransportTierSet,
+	EpochCapabilityResolver, NodeCapability, NodeCapabilitySet, NodeRoleSet, TransportConnection,
+	TransportProvider, TransportStream, TransportTier, TransportTierSet,
 };
 use crate::schema::{
 	Consistency, CounterReadRequestMeta, CounterReadResponseMeta, FRAME_FLAG_STREAM_END,
 	FrameHeader, LocalityPolicy, MsgType, PrimaryKeyDescriptor, QueryResponseMeta, ReadStatus,
 	RowIdentityPolicy, SchemaEvolutionPolicy, TableDescriptorGetResponseMeta, TableObjectId,
 	TableQueryCancelRequestMeta, TableQueryCancelResponseMeta, TableQueryCancelStatus,
-	TableQueryRequestId, TableQueryRequestMeta, TableSchemaDescriptor, TenantId,
+	TableQueryRequestId, TableQueryRequestMeta, TableSchemaDescriptor, TableWriteRequestMeta,
+	TableWriteResponseMeta, TenantId, WriteStatus,
 };
 use crate::simulator::network::{SimulatedTransportNetwork, SimulatedTransportProvider};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -38,6 +39,8 @@ use std::{
 	task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+mod silent_write;
 
 const TIER: TransportTier = TransportTier::QuicIoUring;
 /// A caller's deadline is taken from the real clock, which runs on a little.
@@ -155,6 +158,7 @@ enum Status {
 enum Got {
 	Fenced(crate::client::UpdateFence),
 	Read,
+	Write(crate::schema::ClientWriteId),
 	Status,
 	Cancel(TableQueryRequestId),
 }
@@ -171,6 +175,8 @@ struct Script {
 	started: tokio::time::Instant,
 	/// The cluster's members with their roles.
 	members: Vec<(u32, NodeRoleSet)>,
+	/// Whether every member has the ParentDecisions capability.
+	parent_decisions: bool,
 	reads: Mutex<HashMap<u32, VecDeque<Read>>>,
 	/// The last one of a node holds from then on.
 	statuses: Mutex<HashMap<u32, VecDeque<Status>>>,
@@ -181,6 +187,10 @@ struct Script {
 
 impl Script {
 	fn status_wire(&self, leader: Option<u32>, only: Option<u32>) -> ClusterStatusWire {
+		let mut capabilities = NodeCapabilitySet::empty();
+		if self.parent_decisions {
+			capabilities = capabilities.with(NodeCapability::ParentDecisions);
+		}
 		ClusterStatusWire {
 			epoch: 1,
 			leader,
@@ -194,7 +204,7 @@ impl Script {
 					address: format!("node-{id}"),
 					tier_bits: TransportTierSet::empty().with(TIER).as_u8(),
 					role_bits: roles.as_u8(),
-					capability_bits: 0,
+					capability_bits: capabilities.as_u8(),
 				})
 				.collect(),
 		}
@@ -353,6 +363,34 @@ impl HrftService for Node {
 				None,
 			)));
 		}
+		if msg_type == MsgType::TABLE_WRITE_REQ {
+			let meta: TableWriteRequestMeta = bytemuck::pod_read_unaligned(&received.meta);
+			note(Got::Write(meta.parent_write_id));
+			let step = self
+				.script
+				.reads
+				.lock()
+				.unwrap()
+				.get_mut(&self.id)
+				.and_then(VecDeque::pop_front)
+				.unwrap_or(ANSWER);
+			let mut answer: TableWriteResponseMeta = bytemuck::Zeroable::zeroed();
+			answer.write.echoed_write_id = meta.parent_write_id;
+			match step {
+				Read::Silence => return std::future::pending().await,
+				Read::AnswerAfter(delay) => {
+					tokio::time::sleep(delay).await;
+					answer.write.status = WriteStatus::OK;
+				}
+				Read::Redirect(hint) => {
+					answer.write.status = WriteStatus::NOT_LEADER;
+					answer.write.leader_hint = node(hint);
+				}
+				_ => panic!("unexpected write script {step:?}"),
+			}
+			let meta = bytemuck::bytes_of(&answer).to_vec();
+			return Ok(Some(frame(MsgType::TABLE_WRITE_RESP, 0, meta, None)));
+		}
 		let request = if msg_type == MsgType::FENCED_TABLE_QUERY_REQ {
 			let meta = bytemuck::pod_read_unaligned(
 				&received.meta[..std::mem::size_of::<crate::schema::TableQueryRequestMeta>()],
@@ -420,6 +458,8 @@ impl HrftService for Node {
 /// roles, node 1 is the client's leader, and every node answers unless it is scripted.
 struct Setup {
 	members: Vec<(u32, NodeRoleSet)>,
+	/// Whether every member has the ParentDecisions capability.
+	parent_decisions: bool,
 	leader: Option<u32>,
 	/// The client starts with this member only.
 	knows_only: Option<u32>,
@@ -448,6 +488,7 @@ impl Default for Setup {
 	fn default() -> Self {
 		Self {
 			members: [1, 2, 3].map(|id| (id, both())).into(),
+			parent_decisions: false,
 			leader: Some(1),
 			knows_only: None,
 			bootstrap_peers: Vec::new(),
@@ -586,6 +627,7 @@ fn start(setup: Setup) -> Fixture {
 	let script = Arc::new(Script {
 		started: tokio::time::Instant::now(),
 		members: setup.members,
+		parent_decisions: setup.parent_decisions,
 		reads: Mutex::new(
 			setup
 				.reads
