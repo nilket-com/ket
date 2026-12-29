@@ -47,6 +47,8 @@ Pass the cloned handle into `run_loaded_partition_work`, index construction and 
 
 The owner tracks outstanding local blocking work with an RAII registration taken before submission and released by the closure on return or unwind, including a job dropped before starting. Cover CPU work and local spill IO. Normal completion awaits handles. The registration also lets the outer owner wait for zero outstanding work after a parent unwind. Use a wakeable wait, never a blocking wait on the runtime thread. Catch unwinding at the local execution boundary, signal cancellation on unwind, drop query state, drain, finalize the directory and resume the panic. Preserve the original failure if cleanup also fails and report the cleanup failure. The workspace release profile aborts on panic, so unwind guarantees apply only to unwinding builds.
 
+The drain has no timeout. On a parent panic, signal cancellation and log an error before awaiting the drain so a stuck worker cannot hide the panic. A running CPU partition observes cancellation at its next cooperative check, including the 1,024-iteration bound in long join loops. An indivisible kernel must finish first. A queued closure must be scheduled or dropped to release its registration. A running blocking filesystem call has no wall-clock bound. Wait for it to return even after cancellation, since removing files under a live worker would break cleanup. Resume the original panic after cleanup, including when cleanup failed.
+
 The supported shutdown protocol is to signal and keep awaiting the future. An ordinary cancellation returns `ExecutionError::Storage(StorageError::Cancelled)`. Preserve an earlier substantive execution error. Check cancellation again before returning success after cleanup. Dropping a future, aborting the process and power loss cannot supply a synchronous drain receipt. Keep a best-effort cleanup guard shared with outstanding work for abandoned futures. Do not sweep other queries' directories on startup.
 
 ## D4. Spill ownership and limits
@@ -68,6 +70,7 @@ The plan commit contains only `plans/product/adr/0773_local_execution_cancellati
 - `toron-core/src/exec/join/spilled_hash.rs`, `toron-core/src/exec/join/streamed_spill.rs`
 - `toron/tests/architecture/binder_decomposition.rs`
 - `toron/tests/architecture/storage_wendelon_boundary/dml_delete_update.rs` keeps ADR 031’s linear evaluation guard on the shared cancellable helper and checks both public forwarding methods.
+- `toron/tests/architecture/sql_planner_surface.rs` keeps ADR 026’s panic ban on casts and permits only the local drain, cleanup and resume boundary and its unwind test.
 
 Keep the 7,597 and 3,465 line ceilings. Move context setup into `exec/local.rs` and in-memory key helpers into `exec/join/build_rows.rs` before growing either root. Keep the clock capture and disabled observation assertions in place. The ADR 176 dirty-file guard gains only the missing exact paths for `scan_trace.rs`, `exec/local.rs`, `exec/exchange.rs` and `exec/spill_io.rs`. The resolver already owns `exec/`. The external runtime-filter fixture uses `ScanRequest::unfenced`. If another file is needed, return the revised list for clearance before editing it.
 
