@@ -40,7 +40,8 @@ use crate::network::core::{HRFT_MAGIC, read_frame, write_frame};
 use crate::network::factory::TransportProviderFactory;
 use crate::network::pool::BufPool;
 use crate::network::transport::{
-	MembershipEpoch, NodeCapabilitySet, NodeRoleSet, PeerCapabilities, TransportTierSet,
+	MembershipEpoch, NodeCapabilitySet, NodeRoleSet, PeerCapabilities, TransportConnection,
+	TransportTierSet,
 };
 use crate::network::wire;
 use crate::schema::{FrameHeader, MsgType, NodeId};
@@ -235,6 +236,14 @@ pub(super) async fn request_status(
 	target: NodeId,
 ) -> std::io::Result<ClusterStatusWire> {
 	let conn = factory.get_connection(target).await?;
+	request_status_over(&conn, pool).await
+}
+
+/// [`request_status`] on a connection that the caller has.
+pub(super) async fn request_status_over(
+	conn: &Arc<dyn TransportConnection>,
+	pool: &Arc<BufPool>,
+) -> std::io::Result<ClusterStatusWire> {
 	let mut stream = conn.open_bi().await?;
 
 	let header = FrameHeader {

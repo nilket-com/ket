@@ -425,6 +425,14 @@ async fn invalidation_loop(
 }
 
 impl TransportProviderFactory {
+	/// Whether the next request to `target` would run on `session`.
+	pub(crate) fn is_cached(&self, target: NodeId, session: &Arc<dyn TransportConnection>) -> bool {
+		let cache = self.connections.lock().unwrap();
+		cache
+			.get(&target)
+			.is_some_and(|cached| Arc::ptr_eq(cached, session))
+	}
+
 	/// Apply a newly published membership snapshot to the cache.
 	/// Exposed on `Self` rather than buried inside
 	/// [`invalidation_loop`] so tests can exercise the eviction

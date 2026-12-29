@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering::Release;
 
 /// The first `count` row ids whose first-row lineage is the one starting at
 /// `range_start`, as `asked` reads its applied lineages. Nothing is written.
-async fn rows_in_lineage(
+pub(super) async fn rows_in_lineage(
 	cluster: &Cluster,
 	asked: u32,
 	descriptor: &TableSchemaDescriptor,
@@ -37,7 +37,7 @@ async fn rows_in_lineage(
 }
 
 /// A lineage held by `holder` that is not `not_start`, with its range start.
-async fn a_lineage_of(cluster: &Cluster, asked: u32, holder: u32) -> (u64, Lineage) {
+pub(super) async fn a_lineage_of(cluster: &Cluster, asked: u32, holder: u32) -> (u64, Lineage) {
 	cluster
 		.node(asked)
 		.state_machine
@@ -120,7 +120,12 @@ pub(super) async fn agreed_leader_other_than(cluster: &Cluster, not: u32) -> u32
 
 /// Waits, bounded, until the lineage at `range_start` is held by a node other
 /// than `old`; returns it.
-async fn until_taken_over(cluster: &Cluster, asked: u32, range_start: u64, old: u32) -> Lineage {
+pub(super) async fn until_taken_over(
+	cluster: &Cluster,
+	asked: u32,
+	range_start: u64,
+	old: u32,
+) -> Lineage {
 	let deadline = tokio::time::Instant::now() + BOUND;
 	loop {
 		let lineage = lineage_at(cluster, asked, range_start).await;
@@ -137,7 +142,7 @@ async fn until_taken_over(cluster: &Cluster, asked: u32, range_start: u64, old: 
 
 /// Waits, bounded, until `asked` has applied a lease of `holder` over the range
 /// at `range_start`: until then a node asked to redirect to it answers a stall.
-async fn until_leased_by(cluster: &Cluster, asked: u32, range_start: u64, holder: u32) {
+pub(super) async fn until_leased_by(cluster: &Cluster, asked: u32, range_start: u64, holder: u32) {
 	let deadline = tokio::time::Instant::now() + BOUND;
 	loop {
 		let leased = cluster

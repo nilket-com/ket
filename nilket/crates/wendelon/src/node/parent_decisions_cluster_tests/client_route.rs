@@ -481,13 +481,12 @@ async fn a_hinted_node_that_fails_a_status_request_is_still_asked_for_the_write(
 
 /// Across two calls of one client. A call that ends on a last redirect has
 /// remembered the redirect's node as the leader, and no refresh follows a last
-/// attempt to correct that. The next call starts with no hint and takes the
-/// remembered node as its first target (the real three-daemon run of
-/// 2026-11-13, holder stopped: a first call exhausted, a second ran to its
-/// deadline). The node's connect never completes; the entry node would answer.
-/// The second call, with the SAME identity, gives that first node a finite
-/// budget, falls back, and is answered by the entry node well inside its
-/// deadline.
+/// attempt to correct that. The next call starts with no hint, and the remembered
+/// node would be its first target (the real three-daemon run of 2026-11-13,
+/// holder stopped: a first call exhausted, a second ran to its deadline). The
+/// node's connect never completes; the entry node would answer. The first call
+/// has found that out, so the second, with the SAME identity, passes the node
+/// over and is answered by the entry node at once.
 #[tokio::test]
 async fn a_node_remembered_from_a_last_redirect_does_not_consume_the_next_call() {
 	let fixture = fixture(&[redirect_to(PENDING), redirect_to(PENDING), OK], PENDING);
@@ -516,8 +515,8 @@ async fn a_node_remembered_from_a_last_redirect_does_not_consume_the_next_call()
 	assert_eq!(second_id, write_id, "one operation identity");
 	assert_eq!(
 		fixture.provider.dials.load(Ordering::SeqCst),
-		2,
-		"the second call began at the remembered node"
+		1,
+		"the second call did not dial the node that gave the first no stream"
 	);
 	assert_eq!(
 		second.status,
@@ -530,10 +529,7 @@ async fn a_node_remembered_from_a_last_redirect_does_not_consume_the_next_call()
 		vec![write_id; 3],
 		"every request carried the one identity"
 	);
-	assert!(
-		took >= BUDGET && took < BUDGET * 3,
-		"one budget at the remembered node, not the deadline: {took:?}"
-	);
+	assert!(took < BUDGET, "nothing waited: {took:?}");
 }
 
 /// The caller's deadline is shorter than the hinted budget: the call ends at

@@ -140,6 +140,8 @@ enum Read {
 	Malformed,
 	/// A table query's first frame, and then the end of the stream without the last one.
 	FirstFrameOnly,
+	/// A write's answer after this time.
+	Says(Duration, silent_write::Say),
 }
 
 const ANSWER: Read = Read::AnswerAfter(Duration::ZERO);
@@ -386,6 +388,11 @@ impl HrftService for Node {
 					answer.write.status = WriteStatus::NOT_LEADER;
 					answer.write.leader_hint = node(hint);
 				}
+				Read::Cut => return Err(cut()),
+				Read::Says(delay, say) => {
+					tokio::time::sleep(delay).await;
+					say.put(&mut answer);
+				}
 				_ => panic!("unexpected write script {step:?}"),
 			}
 			let meta = bytemuck::bytes_of(&answer).to_vec();
@@ -450,6 +457,7 @@ impl HrftService for Node {
 				// An empty first frame that does not end its stream.
 				data_answer(self.id, request, 0, ReadStatus::KEY_NOT_FOUND, 0)
 			}
+			Read::Says(..) => panic!("unexpected read script {read:?}"),
 		}))
 	}
 }
@@ -476,6 +484,8 @@ struct Setup {
 	/// This node resets the second stream of every connection, and only that one.
 	refuses_second_stream: Option<u32>,
 	denies_stream: Option<u32>,
+	/// How the first stream to a node takes what is sent.
+	upload: Option<(u32, silent_write::Upload)>,
 }
 
 fn both() -> NodeRoleSet {
@@ -500,6 +510,7 @@ impl Default for Setup {
 			cancels: Some(TableQueryCancelStatus::ACCEPTED),
 			refuses_second_stream: None,
 			denies_stream: None,
+			upload: None,
 		}
 	}
 }
@@ -613,6 +624,7 @@ struct Fixture {
 	script: Arc<Script>,
 	client: Arc<WendelonClient>,
 	active_streams: Arc<AtomicUsize>,
+	lives: Arc<silent_write::Lives>,
 }
 
 fn start(setup: Setup) -> Fixture {
@@ -650,6 +662,7 @@ fn start(setup: Setup) -> Fixture {
 		}
 	}
 	let active_streams = Arc::new(AtomicUsize::new(0));
+	let lives = Arc::new(silent_write::Lives::default());
 	let provider: Arc<dyn TransportProvider> = Arc::new(RefusingProvider {
 		inner: SimulatedTransportProvider::new(
 			node(99),
@@ -660,6 +673,8 @@ fn start(setup: Setup) -> Fixture {
 		refuses: setup.refuses_second_stream,
 		denies: setup.denies_stream,
 		active_streams: active_streams.clone(),
+		lives: lives.clone(),
+		upload: Mutex::new(setup.upload),
 	});
 	let source = setup.source.unwrap_or_else(|| {
 		let mut seed = script.status_wire(None, None);
@@ -692,6 +707,7 @@ fn start(setup: Setup) -> Fixture {
 		script,
 		client,
 		active_streams,
+		lives,
 	}
 }
 
@@ -701,6 +717,8 @@ struct RefusingProvider {
 	refuses: Option<u32>,
 	denies: Option<u32>,
 	active_streams: Arc<AtomicUsize>,
+	lives: Arc<silent_write::Lives>,
+	upload: Mutex<Option<(u32, silent_write::Upload)>>,
 }
 
 #[async_trait::async_trait]
@@ -719,13 +737,23 @@ impl TransportProvider for RefusingProvider {
 		target: NodeId,
 		address: &str,
 	) -> std::io::Result<Arc<dyn TransportConnection>> {
+		let life = self.lives.dial(target.id).await;
 		let inner = self.inner.connect(target, address).await?;
+		let upload = self
+			.upload
+			.lock()
+			.unwrap()
+			.take_if(|(slow, _)| *slow == target.id);
 		Ok(Arc::new(RefusingConnection {
 			inner,
 			refuses: self.refuses == Some(target.id),
 			denies: self.denies == Some(target.id),
 			opened: AtomicUsize::new(0),
 			active_streams: self.active_streams.clone(),
+			target: target.id,
+			life,
+			lives: self.lives.clone(),
+			upload: Mutex::new(upload.map(|(_, upload)| upload)),
 		}))
 	}
 }
@@ -736,6 +764,11 @@ struct RefusingConnection {
 	denies: bool,
 	opened: AtomicUsize,
 	active_streams: Arc<AtomicUsize>,
+	target: u32,
+	/// Which life of its node this connection reaches.
+	life: usize,
+	lives: Arc<silent_write::Lives>,
+	upload: Mutex<Option<silent_write::Upload>>,
 }
 
 #[async_trait::async_trait]
@@ -750,7 +783,15 @@ impl TransportConnection for RefusingConnection {
 		if self.opened.fetch_add(1, Ordering::SeqCst) == 1 && self.refuses {
 			return Err(quinn::ReadError::Reset(0u32.into()).into());
 		}
-		let inner = self.inner.open_bi().await?;
+		let inner = if self.lives.reaches(self.target, self.life) {
+			self.inner.open_bi().await?
+		} else {
+			Box::new(silent_write::DeadStream)
+		};
+		let inner = match self.upload.lock().unwrap().take() {
+			Some(upload) => Box::new(silent_write::SlowStream::new(inner, upload)),
+			None => inner,
+		};
 		self.active_streams.fetch_add(1, Ordering::SeqCst);
 		Ok(Box::new(CountedStream {
 			inner,

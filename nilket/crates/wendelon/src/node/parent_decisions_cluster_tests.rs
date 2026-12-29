@@ -9176,6 +9176,9 @@ mod holder_controls;
 #[path = "parent_decisions_cluster_tests/placement_races.rs"]
 mod placement_races;
 
+#[path = "parent_decisions_cluster_tests/silent_coordinator.rs"]
+mod silent_coordinator;
+
 #[path = "parent_decisions_cluster_tests/update_fence.rs"]
 mod update_fence;
 

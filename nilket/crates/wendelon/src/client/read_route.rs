@@ -9,9 +9,11 @@
 use super::core::{
 	RetryDirective, WendelonClient, bounded, deadline_passed, is_node_draining, query_failure_error,
 };
-use super::topology::request_status;
+use super::topology::{ClusterStatusWire, request_status, request_status_over};
+use crate::network::factory::TransportProviderFactory;
+use crate::network::pool::BufPool;
 use crate::network::quic_transport::stream_refused_by_peer;
-use crate::network::transport::NodeRole;
+use crate::network::transport::{NodeRole, TransportConnection, TransportProvider};
 use crate::schema::{Locality, NodeId, ReadStatus};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
@@ -170,6 +172,54 @@ impl StatusProbes {
 		probes.insert(node.id, Arc::downgrade(&probe));
 		probe
 	}
+
+	/// Whether `node` answers a STATUS in time, or refuses it itself.
+	pub(super) async fn answers(
+		&self,
+		factory: &TransportProviderFactory,
+		pool: &Arc<BufPool>,
+		node: NodeId,
+	) -> bool {
+		let probe = self.running(node);
+		*probe
+			.get_or_init(|| in_time(request_status(factory, pool, node)))
+			.await
+	}
+
+	/// [`Self::answers`] for a node that was silent: a connection that gives no answer leaves
+	/// the cache, so that the next request dials the node anew.
+	pub(super) async fn answers_anew(
+		&self,
+		factory: &TransportProviderFactory,
+		pool: &Arc<BufPool>,
+		node: NodeId,
+	) -> bool {
+		let dial = tokio::time::timeout(STATUS_WAIT, factory.get_connection(node));
+		let Ok(Ok(over)) = dial.await else {
+			return false;
+		};
+		let answered = self.answers(factory, pool, node).await;
+		if !answered {
+			factory.discard(node, &over);
+		}
+		answered
+	}
+}
+
+/// Whether `status` is an answer within [`STATUS_WAIT`].
+async fn in_time(status: impl Future<Output = std::io::Result<ClusterStatusWire>>) -> bool {
+	match tokio::time::timeout(STATUS_WAIT, status).await {
+		Ok(Ok(_)) => true,
+		// A node whose streams are all taken, by these very calls perhaps, refuses one more.
+		// That is a sign of life too.
+		Ok(Err(error)) => stream_refused_by_peer(&error),
+		Err(_) => false,
+	}
+}
+
+/// Whether the node at the other end of `over` answers a STATUS there in time.
+pub(super) async fn answers_over(over: &Arc<dyn TransportConnection>, pool: &Arc<BufPool>) -> bool {
+	in_time(request_status_over(over, pool)).await
 }
 
 impl WendelonClient {
@@ -203,7 +253,10 @@ impl WendelonClient {
 			}
 		};
 		match ended {
-			Ok(answer) => Asked::Answered(Ok(answer)),
+			Ok(answer) => {
+				self.silent_nodes.heard(target);
+				Asked::Answered(Ok(answer))
+			}
 			Err(AttemptError::Final(error)) => Asked::Answered(Err(error)),
 			Err(AttemptError::Transport(error)) => {
 				add(&mut call.silent, target);
@@ -254,19 +307,16 @@ impl WendelonClient {
 	/// share the answer; when the one that sent it gives up, another sends its own.
 	async fn answers_status(&self, call: &ReadCall, target: NodeId) -> bool {
 		let probe = self.status_probes.running(target);
-		*probe
+		let answered = *probe
 			.get_or_init(|| async {
 				call.until_deadline().await;
-				let status = request_status(self.factory(), self.pool(), target);
-				match tokio::time::timeout(STATUS_WAIT, status).await {
-					Ok(Ok(_)) => true,
-					// A node whose streams are all taken, by these very reads perhaps, refuses
-					// one more. That is a sign of life too.
-					Ok(Err(error)) => stream_refused_by_peer(&error),
-					Err(_) => false,
-				}
+				in_time(request_status(self.factory(), self.pool(), target)).await
 			})
-			.await
+			.await;
+		if answered {
+			self.silent_nodes.heard(target);
+		}
+		answered
 	}
 
 	/// Another node for `call` after a refresh, or `None` when every eligible one is silent.

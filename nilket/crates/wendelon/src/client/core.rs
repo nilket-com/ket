@@ -43,6 +43,7 @@ use crate::client::read_route::{
 	ABANDON_CANCEL_WAIT, Asked, AttemptError, ReadCall, ReadRange, StatusProbes,
 };
 use crate::client::topology::{ClusterStatusWire, TopologySource};
+use crate::client::write_route::{Mutation, MutationResult, SilentNodes};
 use crate::integration::compute::{
 	SchemaUpdateEnvelope, decode_logical_type_definition, decode_logical_type_definitions,
 	encode_schema_update_envelope_v1,
@@ -93,7 +94,7 @@ use arrow::record_batch::RecordBatch;
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Error, ErrorKind};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -189,43 +190,36 @@ pub(super) async fn bounded<T>(
 	}
 }
 
-/// A mutation attempt's stream, or why there is none.
-enum MutationStream {
-	Open(Box<dyn TransportStream>),
-	/// The node did not give a stream in its budget, or refused, with why.
-	/// Nothing was sent to it.
-	Unreachable(Error),
-	/// The caller's deadline, before anything was sent.
-	Deadline,
-}
-
 /// ADR 0729: what one mutation call has learned about where to ask.
 #[derive(Default)]
-struct MutationRoute {
+pub(super) struct MutationRoute {
 	/// The node the last answer hinted, unless it has not answered in this call.
-	hint: Option<NodeId>,
-	/// Nodes whose own mutation connect did not give a stream in this call,
-	/// however each was chosen. None is asked again by it, for an attempt or
-	/// for a refresh.
+	pub(super) hint: Option<NodeId>,
+	/// Nodes that gave this call no stream, or no answer, however each was chosen.
+	/// None is asked again by it, for an attempt or for a refresh.
 	avoided: Vec<NodeId>,
 	/// Why the last such node gave no stream: the call's error when no node is
 	/// left to ask.
-	unreachable: Option<Error>,
+	pub(super) unreachable: Option<Error>,
 	/// Nodes that did not answer a topology refresh in this call. None is
 	/// asked for a refresh again by it. This says nothing about a mutation:
 	/// such a node is still tried, within its own budget.
 	refresh_unanswered: Vec<NodeId>,
-	/// An answered attempt left its outcome open (unchanged meaning). A node
-	/// that was never reached does not set it and cannot clear it.
-	unresolved: bool,
+	/// An answered attempt left its outcome open (unchanged meaning), or one was
+	/// left without an answer. A node that was never reached does not set it and
+	/// cannot clear it.
+	pub(super) unresolved: bool,
+	/// An attempt was left at a silent node: from here only the record says that
+	/// the write did not commit.
+	pub(super) unanswered: bool,
 }
 
 impl MutationRoute {
-	fn avoids(&self, node: NodeId) -> bool {
+	pub(super) fn avoids(&self, node: NodeId) -> bool {
 		self.avoided.iter().any(|avoided| avoided.id == node.id)
 	}
 
-	fn avoid(&mut self, node: NodeId) {
+	pub(super) fn avoid(&mut self, node: NodeId) {
 		if !self.avoids(node) {
 			self.avoided.push(node);
 		}
@@ -249,7 +243,7 @@ impl MutationRoute {
 	/// while an attempt that may have been sent was unanswered) is why the
 	/// call stopped; it does not change what is reported. See
 	/// [`local_mutation_stop`].
-	fn deadline_stop(
+	pub(super) fn deadline_stop(
 		&self,
 		write_id: crate::schema::ClientWriteId,
 		_in_flight: bool,
@@ -263,7 +257,10 @@ impl MutationRoute {
 
 	/// The call's stop when its last attempt was spent on a node that gave no
 	/// stream.
-	fn exhausted_stop(&self, write_id: crate::schema::ClientWriteId) -> WriteResponseMeta {
+	pub(super) fn exhausted_stop(
+		&self,
+		write_id: crate::schema::ClientWriteId,
+	) -> WriteResponseMeta {
 		local_mutation_stop(
 			write_id,
 			WriteStatus::WRITE_ATTEMPTS_EXHAUSTED,
@@ -282,7 +279,7 @@ impl MutationRoute {
 /// Precision is given up even for an identity that is in fact fresh. (The
 /// older path, exhaustion decided from this call's ANSWERED attempts, keeps
 /// its rule and its recorded cross-call limitation, DC-215.)
-fn local_mutation_stop(
+pub(super) fn local_mutation_stop(
 	write_id: crate::schema::ClientWriteId,
 	status: WriteStatus,
 	reason: crate::schema::MutationStopReason,
@@ -400,8 +397,10 @@ pub struct WendelonClient {
 	rf: RwLock<usize>,
 	/// Cached epoch from the latest topology fetch.
 	epoch: RwLock<u64>,
-	/// ADR 0159: the STATUS requests of quiet reads that run now.
-	pub(super) status_probes: StatusProbes,
+	/// ADR 0159: the STATUS requests of quiet calls that run now.
+	pub(super) status_probes: Arc<StatusProbes>,
+	/// The nodes that gave no answer. Mutations pass over them.
+	pub(super) silent_nodes: SilentNodes,
 	/// Test-only negative control: skip the attempt-horizon check made just
 	/// before a counter add is sent, keeping only the check at the top of the
 	/// retry loop (before connection setup).
@@ -450,7 +449,8 @@ impl WendelonClient {
 			leader: RwLock::new(leader),
 			rf: RwLock::new(rf),
 			epoch: RwLock::new(epoch),
-			status_probes: StatusProbes::default(),
+			status_probes: Arc::default(),
+			silent_nodes: SilentNodes::default(),
 			#[cfg(test)]
 			skip_counter_send_recheck: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(test)]
@@ -490,6 +490,8 @@ impl WendelonClient {
 		*self.rf.write().unwrap() = rf;
 		*self.epoch.write().unwrap() = snapshot.epoch;
 		*self.leader.write().unwrap() = snapshot.leader.map(|id| NodeId { id, _reserved: 0 });
+		self.silent_nodes
+			.keep(|node| membership.peers.contains_key(node));
 		let _ = self.topology_tx.send(Arc::new(membership));
 	}
 
@@ -964,7 +966,7 @@ impl WendelonClient {
 
 	async fn table_write_with(
 		&self,
-		mut request: TableWriteRequest,
+		request: TableWriteRequest,
 		envelope: WriteEnvelope,
 	) -> std::io::Result<TableWriteResult> {
 		// Client-side preview admission: used to pick a routing
@@ -997,103 +999,26 @@ impl WendelonClient {
 		let key_locality = self
 			.parent_decisions_append_only_preview(&request)
 			.unwrap_or(key_locality);
-		// ADR 0729: one caller deadline over the whole call, a finite budget for
-		// each node's connect, and a per-call list of nodes that gave no stream.
-		// See `MutationRoute`.
-		let (deadline, write_id) = (request.deadline, request.meta.parent_write_id);
-		let stopped = |write: WriteResponseMeta| TableWriteResult {
-			response: TableWriteResponseMeta {
-				write,
-				reject_code: PbcRejectCode::NONE.0,
-				_pad: [0; 6],
-			},
-			finalization: None,
+		let mutation = Mutation {
+			locality: key_locality,
+			write_id: request.meta.parent_write_id,
+			deadline: request.deadline,
 		};
-		// Encode on the first send, within the caller deadline. Every retry
+		// Encoded on the first send, within the caller deadline. Every attempt
 		// carries the same Arrow bytes through the same section-size check.
-		let mut encoded = None;
-		let mut route = MutationRoute::default();
-		for attempt in 0..DATA_RETRY_BUDGET {
-			let last = attempt + 1 == DATA_RETRY_BUDGET;
-			request.meta.set_attempts_remaining(
-				u8::try_from(DATA_RETRY_BUDGET - attempt).expect("retry budget fits u8"),
-			);
+		let encoded = OnceLock::new();
+		let (request, envelope, encoded) = (&request, &envelope, &encoded);
+		self.mutate(mutation, move |stream, attempts_remaining| async move {
+			let mut meta = request.meta;
+			meta.set_attempts_remaining(attempts_remaining);
 			prepare_mutation_attempt_deadline(
-				&mut request.meta.deadline_remaining_millis,
+				&mut meta.deadline_remaining_millis,
 				request.deadline,
 			);
-			if deadline_passed(deadline) {
-				return Ok(stopped(route.deadline_stop(write_id, false)));
-			}
-			let target = self.mutation_target(key_locality, &mut route)?;
-			let stream = match self.open_mutation_stream(target, deadline).await {
-				MutationStream::Open(stream) => stream,
-				MutationStream::Deadline => {
-					return Ok(stopped(route.deadline_stop(write_id, false)));
-				}
-				// Nothing of this attempt was sent. The attempt is spent; the next
-				// asks where the call would go without this node.
-				MutationStream::Unreachable(error) => {
-					route.avoid(target);
-					route.unreachable = Some(error);
-					if last {
-						return Ok(stopped(route.exhausted_stop(write_id)));
-					}
-					continue;
-				}
-			};
-			// From here this attempt may have been submitted: a local deadline
-			// says nothing about its outcome.
-			let mut result = match bounded(
-				deadline,
-				None,
-				self.table_write_send(stream, &request, &envelope, &mut encoded),
-			)
-			.await
-			{
-				Ok(result) => result?,
-				Err(_) => return Ok(stopped(route.deadline_stop(write_id, true))),
-			};
-			self.observe_write_response(&result.response.write);
-			// A refusal before Reserve only rules out this attempt. If a
-			// previous one may have reached storage, resolve the id first.
-			if route.unresolved
-				&& result
-					.response
-					.write
-					.write_refusal()?
-					.is_some_and(WriteRefusal::unrecorded)
-			{
-				return Ok(stopped(local_mutation_stop(
-					write_id,
-					WriteStatus::WRITE_STALLED,
-					crate::schema::MutationStopReason::NONE,
-				)));
-			}
-			if result.response.reject_code != PbcRejectCode::NONE.0 {
-				return Ok(result);
-			}
-			let Some(retry) = retry_write_response(&result.response.write) else {
-				return Ok(result);
-			};
-			route.unresolved |= attempt_unresolved(&result.response.write);
-			if last {
-				let knowledge = exhausted_knowledge(route.unresolved);
-				result.response.write.status = WriteStatus::WRITE_ATTEMPTS_EXHAUSTED;
-				result.response.write = result.response.write.with_mutation_outcome(
-					knowledge,
-					crate::schema::MutationStopReason::ATTEMPT_EXHAUSTION,
-				);
-				return Ok(result);
-			}
-			if !self
-				.prepare_mutation_retry(Some(key_locality), retry, deadline, &mut route)
-				.await?
-			{
-				return Ok(stopped(route.deadline_stop(write_id, false)));
-			}
-		}
-		unreachable!("bounded retry loop must return within budget")
+			self.table_write_send(stream, &meta, request, envelope, encoded)
+				.await
+		})
+		.await
 	}
 
 	/// Issue one `TABLE_DELETE_REQ` over HRFT. The accepting data node
@@ -1101,92 +1026,29 @@ impl WendelonClient {
 	/// tombstone-only multi-row records for currently visible rows.
 	pub async fn table_delete(
 		&self,
-		mut request: TableDeleteRowsRequest,
+		request: TableDeleteRowsRequest,
 	) -> std::io::Result<TableDeleteRowsResult> {
 		validate_table_delete_request(&request)?;
 		let route_locality =
 			table_query_route_locality(request.meta.tenant_id, &request.descriptor)?;
-		// ADR 0729: as `table_write`.
-		let (deadline, write_id) = (request.deadline, request.meta.parent_write_id);
-		let stopped = |write: WriteResponseMeta| {
-			let mut response: TableDeleteRowsResponseMeta = bytemuck::Zeroable::zeroed();
-			response.write = write;
-			TableDeleteRowsResult {
-				response,
-				finalization: None,
-			}
+		let mutation = Mutation {
+			locality: route_locality,
+			write_id: request.meta.parent_write_id,
+			deadline: request.deadline,
 		};
-		let mut route = MutationRoute::default();
-		for attempt in 0..DATA_RETRY_BUDGET {
-			let last = attempt + 1 == DATA_RETRY_BUDGET;
-			request.meta.set_attempts_remaining(
-				u8::try_from(DATA_RETRY_BUDGET - attempt).expect("retry budget fits u8"),
-			);
+		let encoded = OnceLock::new();
+		let (request, encoded) = (&request, &encoded);
+		self.mutate(mutation, move |stream, attempts_remaining| async move {
+			let mut meta = request.meta;
+			meta.set_attempts_remaining(attempts_remaining);
 			prepare_mutation_attempt_deadline(
-				&mut request.meta.deadline_remaining_millis,
+				&mut meta.deadline_remaining_millis,
 				request.deadline,
 			);
-			if deadline_passed(deadline) {
-				return Ok(stopped(route.deadline_stop(write_id, false)));
-			}
-			let target = self.mutation_target(route_locality, &mut route)?;
-			let stream = match self.open_mutation_stream(target, deadline).await {
-				MutationStream::Open(stream) => stream,
-				MutationStream::Deadline => {
-					return Ok(stopped(route.deadline_stop(write_id, false)));
-				}
-				MutationStream::Unreachable(error) => {
-					route.avoid(target);
-					route.unreachable = Some(error);
-					if last {
-						return Ok(stopped(route.exhausted_stop(write_id)));
-					}
-					continue;
-				}
-			};
-			let mut result =
-				match bounded(deadline, None, self.table_delete_send(stream, &request)).await {
-					Ok(result) => result?,
-					Err(_) => return Ok(stopped(route.deadline_stop(write_id, true))),
-				};
-			self.observe_write_response(&result.response.write);
-			if route.unresolved
-				&& result
-					.response
-					.write
-					.write_refusal()?
-					.is_some_and(WriteRefusal::unrecorded)
-			{
-				return Ok(stopped(local_mutation_stop(
-					write_id,
-					WriteStatus::WRITE_STALLED,
-					crate::schema::MutationStopReason::NONE,
-				)));
-			}
-			if result.response.reject_code != PbcRejectCode::NONE.0 {
-				return Ok(result);
-			}
-			let Some(retry) = retry_write_response(&result.response.write) else {
-				return Ok(result);
-			};
-			route.unresolved |= attempt_unresolved(&result.response.write);
-			if last {
-				let knowledge = exhausted_knowledge(route.unresolved);
-				result.response.write.status = WriteStatus::WRITE_ATTEMPTS_EXHAUSTED;
-				result.response.write = result.response.write.with_mutation_outcome(
-					knowledge,
-					crate::schema::MutationStopReason::ATTEMPT_EXHAUSTION,
-				);
-				return Ok(result);
-			}
-			if !self
-				.prepare_mutation_retry(Some(route_locality), retry, deadline, &mut route)
-				.await?
-			{
-				return Ok(stopped(route.deadline_stop(write_id, false)));
-			}
-		}
-		unreachable!("bounded retry loop must return within budget")
+			self.table_delete_send(stream, &meta, &request.row_key_ids, encoded)
+				.await
+		})
+		.await
 	}
 
 	/// Acquire a single-execution UPDATE bound before any target scan.
@@ -2345,76 +2207,13 @@ impl WendelonClient {
 		Ok(decode_counter_read_response_frame(frame)?)
 	}
 
-	/// ADR 0729: a mutation attempt's stream to `target`, before anything is
-	/// sent. Every target gets the same finite budget, however it was chosen,
-	/// and its failure or silence is not the call's: the call asks elsewhere.
-	/// Cut at the caller's deadline.
-	async fn open_mutation_stream(
-		&self,
-		target: NodeId,
-		deadline: Option<Instant>,
-	) -> MutationStream {
-		let open = async {
-			let conn = self.factory.get_connection(target).await?;
-			conn.open_bi().await
-		};
-		match bounded(deadline, Some(MUTATION_CANDIDATE_BUDGET), open).await {
-			Ok(Ok(stream)) => MutationStream::Open(stream),
-			Ok(Err(error)) => MutationStream::Unreachable(error),
-			Err(Bound::Budget) => MutationStream::Unreachable(Error::new(
-				ErrorKind::TimedOut,
-				format!(
-					"node {} gave no stream for a mutation within its budget",
-					target.id
-				),
-			)),
-			Err(Bound::Deadline) => MutationStream::Deadline,
-		}
-	}
-
-	/// ADR 0729: where a mutation's next attempt goes: the hinted node unless it
-	/// gave no stream earlier in this call, else the remembered leader when it
-	/// is one of the row's replicas, else the first replica, skipping every
-	/// node that gave no stream. With none left, the call's error is why the
-	/// last one gave none.
-	fn mutation_target(
-		&self,
-		locality: Locality,
-		route: &mut MutationRoute,
-	) -> std::io::Result<NodeId> {
-		if let Some(hint) = route.hint {
-			return Ok(hint);
-		}
-		let replicas = self.replicas_for_locality(locality);
-		if replicas.is_empty() {
-			return Err(Error::new(
-				ErrorKind::NotFound,
-				"no replica available for the requested key range",
-			));
-		}
-		if let Some(leader) = self.leader() {
-			if replicas.iter().any(|node| node.id == leader.id) && !route.avoids(leader) {
-				return Ok(leader);
-			}
-		}
-		if let Some(node) = replicas.into_iter().find(|node| !route.avoids(*node)) {
-			return Ok(node);
-		}
-		Err(route.unreachable.take().unwrap_or_else(|| {
-			Error::new(
-				ErrorKind::NotConnected,
-				"no replica of the requested key range answered in this call",
-			)
-		}))
-	}
-
 	/// ADR 0729: `prepare_retry` for a mutation: the topology refresh asks each
 	/// candidate for a finite time and skips the nodes that already did not
 	/// answer one, the backoff does not outlast the caller's deadline, and the
 	/// next hint is taken unless that node's own mutation connect failed in this
 	/// call: a node that only failed the refresh is still tried. `false` when
 	/// the caller's deadline was reached.
-	async fn prepare_mutation_retry(
+	pub(super) async fn prepare_mutation_retry(
 		&self,
 		locality: Option<Locality>,
 		retry: RetryDirective,
@@ -2423,11 +2222,12 @@ impl WendelonClient {
 	) -> std::io::Result<bool> {
 		if retry.refresh_topology {
 			let excluded = route.refresh_excluded();
-			let candidates: Vec<NodeId> = self
+			let mut candidates: Vec<NodeId> = self
 				.retry_candidates(locality, retry.preferred_target)
 				.into_iter()
 				.filter(|node| !excluded.iter().any(|known| known.id == node.id))
 				.collect();
+			candidates.sort_by_key(|node| self.silent_nodes.holds(*node));
 			let refresh = self.topology_source.fetch_from_candidates_within(
 				&candidates,
 				&excluded,
@@ -2470,16 +2270,15 @@ impl WendelonClient {
 	async fn table_write_send(
 		&self,
 		mut stream: Box<dyn TransportStream>,
+		sent: &TableWriteRequestMeta,
 		request: &TableWriteRequest,
 		envelope: &WriteEnvelope,
-		encoded: &mut Option<Vec<u8>>,
+		encoded: &OnceLock<Vec<u8>>,
 	) -> std::io::Result<TableWriteResult> {
-		let arrow = match encoded {
-			Some(bytes) => bytes,
-			None => encoded
-				.insert(encode_table_write_arrow_section(&request.payload).map_err(Error::from)?),
-		};
-		let mut meta = bytemuck::bytes_of(&request.meta).to_vec();
+		let arrow = encoded_once(encoded, || {
+			encode_table_write_arrow_section(&request.payload).map_err(Error::from)
+		})?;
+		let mut meta = bytemuck::bytes_of(sent).to_vec();
 		let msg_type = match envelope {
 			WriteEnvelope::Plain => MsgType::TABLE_WRITE_REQ,
 			WriteEnvelope::Conditional(fence) => {
@@ -2511,7 +2310,7 @@ impl WendelonClient {
 		let result = decode_table_write_response_frame(frame)?;
 		let write = result.response.write;
 		if write.echoed_write_id.canonical_idempotency_bytes()
-			!= request.meta.parent_write_id.canonical_idempotency_bytes()
+			!= sent.parent_write_id.canonical_idempotency_bytes()
 			|| (matches!(
 				write.write_refusal()?,
 				Some(WriteRefusal::ReserveCutExpired | WriteRefusal::ReserveTableChanged)
@@ -2528,10 +2327,13 @@ impl WendelonClient {
 	async fn table_delete_send(
 		&self,
 		mut stream: Box<dyn TransportStream>,
-		request: &TableDeleteRowsRequest,
+		delete: &TableDeleteRowsRequestMeta,
+		row_key_ids: &[Identity],
+		encoded: &OnceLock<Vec<u8>>,
 	) -> std::io::Result<TableDeleteRowsResult> {
-		let payload = table_delete_rows_batch(&request.row_key_ids)?;
-		let arrow = encode_batch(&payload)?;
+		let arrow = encoded_once(encoded, || {
+			encode_batch(&table_delete_rows_batch(row_key_ids)?)
+		})?;
 		let header = FrameHeader {
 			magic: HRFT_MAGIC,
 			version: 1,
@@ -2545,8 +2347,8 @@ impl WendelonClient {
 		write_frame(
 			&mut *stream,
 			&header,
-			bytemuck::bytes_of(&request.meta),
-			Some(&arrow),
+			bytemuck::bytes_of(delete),
+			Some(arrow),
 			None,
 		)
 		.await?;
@@ -2559,7 +2361,7 @@ impl WendelonClient {
 		let write = result.response.write;
 		if write.write_refusal()?.is_some()
 			&& write.echoed_write_id.canonical_idempotency_bytes()
-				!= request.meta.parent_write_id.canonical_idempotency_bytes()
+				!= delete.parent_write_id.canonical_idempotency_bytes()
 		{
 			return Err(Error::new(
 				ErrorKind::InvalidData,
@@ -3315,7 +3117,7 @@ impl WendelonClient {
 		Ok(results)
 	}
 
-	fn observe_write_response(&self, response: &WriteResponseMeta) {
+	pub(super) fn observe_write_response(&self, response: &WriteResponseMeta) {
 		if response.leader_hint.id != 0 {
 			*self.leader.write().unwrap() = Some(response.leader_hint);
 		}
@@ -3816,18 +3618,21 @@ impl WendelonClient {
 		) {
 			return None;
 		}
-		let all_parent_decisions = {
-			let topology = self.topology_tx.borrow();
-			!topology.peers.is_empty()
-				&& topology
-					.peers
-					.values()
-					.all(|peer| peer.capabilities.contains(NodeCapability::ParentDecisions))
-		};
-		if !all_parent_decisions {
+		if !self.decides_an_identity_once() {
 			return None;
 		}
 		parent_decisions_append_only_route(&request.meta, descriptor)
+	}
+
+	/// Whether every known peer has ParentDecisions, which decides one identity once however
+	/// many nodes are asked for it.
+	pub(super) fn decides_an_identity_once(&self) -> bool {
+		let topology = self.topology_tx.borrow();
+		!topology.peers.is_empty()
+			&& topology
+				.peers
+				.values()
+				.all(|peer| peer.capabilities.contains(NodeCapability::ParentDecisions))
 	}
 
 	fn peer_advertises(&self, target: NodeId, capability: NodeCapability) -> bool {
@@ -3924,7 +3729,67 @@ enum QueryOutcome {
 //  HELPERS
 // ============================================================
 
-fn retry_write_response(response: &WriteResponseMeta) -> Option<RetryDirective> {
+/// The request section of a mutation, encoded by its first send and shared by all.
+fn encoded_once(
+	encoded: &OnceLock<Vec<u8>>,
+	encode: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<&Vec<u8>> {
+	if let Some(bytes) = encoded.get() {
+		return Ok(bytes);
+	}
+	let bytes = encode()?;
+	Ok(encoded.get_or_init(|| bytes))
+}
+
+impl MutationResult for TableWriteResult {
+	fn stopped(write: WriteResponseMeta) -> Self {
+		Self {
+			response: TableWriteResponseMeta {
+				write,
+				reject_code: PbcRejectCode::NONE.0,
+				_pad: [0; 6],
+			},
+			finalization: None,
+		}
+	}
+
+	fn write(&self) -> &WriteResponseMeta {
+		&self.response.write
+	}
+
+	fn write_mut(&mut self) -> &mut WriteResponseMeta {
+		&mut self.response.write
+	}
+
+	fn rejected(&self) -> bool {
+		self.response.reject_code != PbcRejectCode::NONE.0
+	}
+}
+
+impl MutationResult for TableDeleteRowsResult {
+	fn stopped(write: WriteResponseMeta) -> Self {
+		let mut response: TableDeleteRowsResponseMeta = bytemuck::Zeroable::zeroed();
+		response.write = write;
+		Self {
+			response,
+			finalization: None,
+		}
+	}
+
+	fn write(&self) -> &WriteResponseMeta {
+		&self.response.write
+	}
+
+	fn write_mut(&mut self) -> &mut WriteResponseMeta {
+		&mut self.response.write
+	}
+
+	fn rejected(&self) -> bool {
+		self.response.reject_code != PbcRejectCode::NONE.0
+	}
+}
+
+pub(super) fn retry_write_response(response: &WriteResponseMeta) -> Option<RetryDirective> {
 	match response.status {
 		s if s == WriteStatus::NOT_LEADER || s == WriteStatus::EPOCH_STALE => Some(
 			RetryDirective::redirect(nonzero_node_id(response.leader_hint)),
@@ -3950,7 +3815,7 @@ fn retry_write_response(response: &WriteResponseMeta) -> Option<RetryDirective> 
 /// ADR 0700: whether an attempt left its write's outcome unresolved. Once one
 /// has, exhaustion stays indeterminate: a later redirect, lease refusal or
 /// backpressure says nothing about the earlier attempt.
-fn attempt_unresolved(response: &WriteResponseMeta) -> bool {
+pub(super) fn attempt_unresolved(response: &WriteResponseMeta) -> bool {
 	response.status == WriteStatus::WRITE_STALLED
 		|| response.status == WriteStatus::FINALIZATION_PENDING
 		|| response.mutation_commit_knowledge()
@@ -3958,7 +3823,7 @@ fn attempt_unresolved(response: &WriteResponseMeta) -> bool {
 }
 
 /// The knowledge an exhausted retry loop reports.
-fn exhausted_knowledge(unresolved: bool) -> crate::schema::MutationCommitKnowledge {
+pub(super) fn exhausted_knowledge(unresolved: bool) -> crate::schema::MutationCommitKnowledge {
 	if unresolved {
 		crate::schema::MutationCommitKnowledge::INDETERMINATE
 	} else {

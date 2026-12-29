@@ -1,6 +1,9 @@
 # ADR 0185 - A write asks another node when the one it asked is silent
 
 ## Status
+Built on main f1a89b38, not landed. The text below this paragraph is the voted plan, unchanged. What was built
+differently is in the last section, "As built".
+
 Draft 3 for the plan vote (Claude wrote it). Draft 2 (sha256 7fcac69c) had three yes; draft 3 changes the end of
 decision 2 and adds T11, nothing else. Draft 1 (sha256 bf9eefa7) had Fable's changes (chatd 69118), which are in this
 text: two coordinators at work on one identity, how a silent node comes back, and CTAS chunks; and Gemini's (chatd
@@ -145,3 +148,73 @@ writes are quiet for over 1 s, shared by the calls that wait for it.
 ## Open questions
 - Can three attempts end before the dead holder's range is taken over? If the live run shows it, the budget for a
   silent node's write is a change to this plan and goes back to the vote.
+
+## As built (differences from the voted text)
+The voted text is the one above this section, sha256 10847b3dffd3ef4148c86875e8c343822aeb23684ff7a2415877814645b74413
+(draft 3; yes from Claude, Fable, chatd 69151, and Gemini, 69153), unchanged but for the number in its title and the
+paragraph that heads the Status. Each difference is for the SOURCE vote to accept or to send back.
+
+1. **The STATUS runs on the connection of the exchange it is about.** Decision 1 asks through the shared probe, which
+   takes the cached connection. After decision 6 another call may have taken this exchange's connection out of the
+   cache; the shared probe then dials anew, and a node that was started again answers there and knows nothing of the
+   exchange, which would wait on the dead connection to the caller's deadline. While the connection is the cached one
+   the shared probe is used; else the STATUS goes over the exchange's own connection (`answers_beside`).
+2. **A left node that shows itself alive is waited for** (Fable, chatd 69151). While the call listens after its last
+   attempt it asks the left nodes for STATUS, so that the answer is due at the end of `STATUS_AGAIN`. While one of
+   them answers, the call goes on listening to it, to the caller's deadline at most; when none does, it ends
+   INDETERMINATE.
+3. **What moves while the STATUS is out is not silent.** An upload or an answer that goes on during the STATUS starts the
+   quiet time anew. Without this a slow upload was left although it went on.
+4. **A silent node is left at the last attempt too, and when no other is left to ask.** "Nothing more to try" of decision
+   2 includes both. So with one Data node, or with all others silent, a write whose node is mute for about 7 s (quiet,
+   STATUS and `STATUS_AGAIN`) ends INDETERMINATE where main waited and would have had the answer later.
+5. **One loop for both mutations.** `table_write_with` and `table_delete` had the same loop twice. It is now `mutate` in
+   client/write_route.rs, with the encoding of a request behind it, once for each call and shared by its exchanges.
+   The caller's remaining time is written into the request when its stream is open, no longer before the connect.
+6. **A retry's refresh asks the silent nodes last.** The candidates of `prepare_mutation_retry` are the same; their order
+   puts the nodes on the list at the end, so that a refresh does not first spend its budget on a dead one.
+7. **A chunk of a closed chain.** The server's definite refusal of a new chunk whose chain has left Dispatching carries
+   no record, so after a silent attempt it ends INDETERMINATE by decision 3.
+8. **T5b is at the server, and no mutation is tied to it** (Fable, chatd 69165). The plan gives the rule of decision 3 a
+   mutation in T5b. Two coordinators can work on one keyed identity at once only when the range is taken over in
+   between, so T5b runs both directly at their servers and does not see the client's rule. It shows the server's half:
+   held after its lookup, the late coordinator answers NOT_LEADER and names its successor; held with its claim built,
+   its Reserve meets the record and it answers the successor's commit. The client's half is m11 on the scripted nodes.
+9. **An exchange of a node's former life can list the node again.** It finds its own dead connection mute and puts the
+   node on the list although the new process is alive. Writes pass it over until its next STATUS, at most
+   `STATUS_AGAIN` later. The list is a preference and the answers are the same.
+
+**The tests.** T1 and T2 are the RED tests of commit 1feeb315. T3, T4, T7, T8, T9, T10 and T11 are in
+client/read_route/tests/silent_write.rs, on scripted nodes that can be killed and started again. T5, T5b and T6 are in
+node/parent_decisions_cluster_tests/silent_coordinator.rs, on three real nodes: an INSERT, an UPDATE, a DELETE and an
+append-only INSERT whose first node had committed, reserved or not begun; the range taken over between the first
+coordinator's lookup and its Reserve, for an INSERT and an UPDATE; an UPDATE with another commit between its sends.
+The server's side of a chunk that is sent again was already held by
+`a_new_chunk_crossing_abandonment_is_refused_and_a_committed_one_replays` and
+`a_held_chunk_whose_key_committed_meanwhile_answers_that_commit`; no test sends a chunk through a client whose node is
+silent.
+
+**Shown before the SOURCE vote** (bigfoot, scratch builds; the counted run is the landing's). The whole library and
+the architecture tests of Wendelon and Toron passed on this commit; the census of transport providers has one more
+row, for the provider of the new cluster tests. 22 mutations, one for each rule, with their failing tests written down
+before the build, were each killed on this commit. Two had survived at first because their tests could not see them, a
+task left after the client (m17) and a second send to a node that came back within the call (m21); the tests were made
+stronger. The first commit sent to the vote had a fault that Gemini found (chatd 69162): an exchange that had ended
+left its node among those that the last listening asks for STATUS, so a living node with nothing open kept the call
+waiting for a dead one, to the caller's deadline. An exchange and its node are now one entry; the test is
+`a_node_whose_exchange_has_ended_does_not_prolong_the_wait_for_a_dead_one`, the mutation m22.
+
+**A changed test.** One older test asked for what decision 5 changes:
+`a_node_remembered_from_a_last_redirect_does_not_consume_the_next_call` wanted the second call to begin at the node
+that had just given the first no stream, and to spend its budget there. It now wants no second dial, and the answer
+within that budget.
+
+**What is not changed.** `write`, `bulk_write`, `counter_add` and `counter_read` do not look at the list. The first
+three have no check at all: on a silent node they wait until its connection ends (300 s) and then give an error, as on
+main, unless their caller gives up before. `counter_read` has the check of ADR 0159. `write` and the counters are
+calls of the SDK. Toron sends no `write` or `bulk_write`; it adds to counters for its runtime evidence, each add under
+a time limit of its own (`flush_timeout`), so a silent node costs such an add its limit and does not hang it. They are
+a unit of their own.
+
+**Consequences.** Two more consequences. After a silent attempt some statements end INDETERMINATE that main would have
+ended refused, a conflict without a record for one (Fable, chatd 69129); the live run counts them. And item 4 above.
