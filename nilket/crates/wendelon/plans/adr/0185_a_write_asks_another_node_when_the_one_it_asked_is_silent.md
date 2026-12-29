@@ -1,8 +1,9 @@
 # ADR 0185 - A write asks another node when the one it asked is silent
 
 ## Status
-Built on main f1a89b38, not landed. The text below this paragraph is the voted plan, unchanged. What was built
-differently is in the last section, "As built".
+Built on main f1a89b38 and landed on main on 2026-12-29 as 1bf005a7 (plan bba805e8, RED tests 1feeb315). It closes
+DC-381. The text below this paragraph is the voted plan, unchanged. What was built differently, the live run and the
+landing are in the last section, "As built".
 
 Draft 3 for the plan vote (Claude wrote it). Draft 2 (sha256 7fcac69c) had three yes; draft 3 changes the end of
 decision 2 and adds T11, nothing else. Draft 1 (sha256 bf9eefa7) had Fable's changes (chatd 69118), which are in this
@@ -217,4 +218,26 @@ a time limit of its own (`flush_timeout`), so a silent node costs such an add it
 a unit of their own.
 
 **Consequences.** Two more consequences. After a silent attempt some statements end INDETERMINATE that main would have
-ended refused, a conflict without a record for one (Fable, chatd 69129); the live run counts them. And item 4 above.
+ended refused, a conflict without a record for one (Fable, chatd 69129). How often is not measured: no statement of
+the live run can conflict. And item 4 above.
+
+**The live run** (2026-12-29, one counted run on one host, stores in memory; main f1a89b38 against this unit). A node
+was killed under load in three starts of each arm, 1,840 statements in each start. On main 47, 71 and 68 statements
+hung to the statement timeout of 60 s; here none did, and the longest took 21.5, 10.0 and 7.1 s. Not accepted were 221
+statements on main and 103 here, and none of them was found in the tables afterwards. More of them were told an error
+at once here (96 against 31). On both arms the last statement that was not accepted was offered 3.5 to 4.4 s after the
+kill, and all tables were the same at the three nodes. With every node up, 480 turns: the medians of the four kinds of
+statement were 0.987 to 1.008 of main's, the 95th percentiles 0.982 to 1.012.
+Not shown by it: the 300 s without an accepted INSERT of the Context did not appear on main either, which accepted
+INSERTs again within 4 s. The two longest statements here, wide INSERTs refused after 21.5 and 20.0 s, fit DC-388;
+their cause was not traced.
+The open question of the plan: refusals ended with the first 4.4 s after the kill, as on main, so the budget of three
+attempts stays.
+
+**The landing.** The first counted landing run, on 3051fc2a, failed on one host in a new test,
+`an_append_only_row_whose_node_falls_silent_is_there_once`. The fault was the test's: it took the leader for the holder
+of the row's range, but an append-only row is placed by its identity, and when another node held the range the leader
+redirected the write. 16 of 60 repeats failed. The test now draws identities until the held node owns the range.
+1bf005a7 differs from 3051fc2a in that test file only, and its daemon is the same bytes as the live run's. The four
+cluster tests were then repeated 60 times each and the 26 client tests 40 times each without a failure, and the second
+landing run passed on both hosts.
