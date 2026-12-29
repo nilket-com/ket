@@ -67,6 +67,7 @@ The plan commit contains only `plans/product/adr/0773_local_execution_cancellati
 - `toron-core/src/exec/join/streaming.rs`, `toron-core/src/exec/join/spill.rs`, `toron-core/src/exec/join/build_rows.rs`, `toron-core/src/exec/join/batch_local_probe.rs`
 - `toron-core/src/exec/join/spilled_hash.rs`, `toron-core/src/exec/join/streamed_spill.rs`
 - `toron/tests/architecture/binder_decomposition.rs`
+- `toron/tests/architecture/storage_wendelon_boundary/dml_delete_update.rs` keeps ADR 031’s linear evaluation guard on the shared cancellable helper and checks both public forwarding methods.
 
 Keep the 7,597 and 3,465 line ceilings. Move context setup into `exec/local.rs` and in-memory key helpers into `exec/join/build_rows.rs` before growing either root. Keep the clock capture and disabled observation assertions in place. The ADR 176 dirty-file guard gains only the missing exact paths for `scan_trace.rs`, `exec/local.rs`, `exec/exchange.rs` and `exec/spill_io.rs`. The resolver already owns `exec/`. The external runtime-filter fixture uses `ScanRequest::unfenced`. If another file is needed, return the revised list for clearance before editing it.
 
