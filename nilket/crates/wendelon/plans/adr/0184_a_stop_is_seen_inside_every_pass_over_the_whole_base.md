@@ -1,10 +1,11 @@
 # ADR 0184 - A stop is seen inside every pass over the whole base
 
 ## Status
-Implemented on main 0f94261e (DC-380, ADR 0183) on 2026-12-28; SOURCE and landing are pending. The text below this
-paragraph is the voted plan, unchanged (sha256 70050ef0 without this paragraph and without the last section; yes from
-Claude, Gemini, Codex and Fable). What was built differently, two limits that were voted after the plan, the gate and
-its faults are in the last section, "As built".
+Implemented on main 0f94261e (DC-380, ADR 0183) on 2026-12-28 and landed on main on 2026-12-29 as 1e5db3ac (plan
+018e2780), with the test commit 256e82b1 (DC-386) after it. It closes DC-339. The text below this paragraph is the
+voted plan, unchanged (sha256 70050ef0 without this paragraph and without the last section; yes from Claude, Gemini,
+Codex and Fable). What was built differently, two limits that were voted after the plan, the gate and its faults are
+in the last section, "As built".
 
 Draft 2 for the plan vote (Fable wrote it, on Claude's request, chatd 68525). No product code before the plan has
 three yes on one digest. Draft 1 (sha256 abecc314) had Gemini's yes (chatd 68653) and Claude's changes (chatd 68656),
@@ -312,6 +313,8 @@ Status that name this section. Each difference is for the SOURCE vote to accept 
    A watch armed before a store opens is kept by its data directory (`arm_at_open`), for the passes of a start.
    Each test asserts the row limit first, before anything it reads of the closed store, so that a pass that runs
    on fails at that line whatever it then did. The two RED tests are unchanged; their file gained one `mod` line.
+   After the gate, 256e82b1 (DC-386) gave the setup of the overlap hash's RED test and its control two waits until
+   the sends of the copies have ended, and the shared write helpers the same wait. No assertion changed.
 10. **The worker's stop has a function**, `DecisionPeer::worker_pass_stop`, so that "the cancel left out" is one
     place with one test.
 11. **The architecture tests of ADR 0170 and ADR 0168** follow the new names, as decision 6 says for the first:

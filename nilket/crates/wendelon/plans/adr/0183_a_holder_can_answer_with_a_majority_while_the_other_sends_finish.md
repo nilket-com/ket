@@ -2,7 +2,8 @@
 
 ## Status
 
-PLAN TEXT draft 4 was approved 4/4 in packet `780c2eda`; SOURCE and landing are pending.
+PLAN TEXT draft 4 was approved 4/4 in packet `780c2eda`. Landed on main on 2026-12-28 as 0f94261e (plan 38538c56);
+it closes DC-380. Added after the landing: this and D2's sentence on calling `begin_drain` first.
 Code is composed on landed DC-378 `1a479e27` as ADR 0183; draft history stays in the evidence folders.
 Legacy source references are to main 11fe0b7d unless qualified; measurement approvals remain separate.
 
@@ -149,7 +150,8 @@ before the 1 MiB metadata check. Measure memory high water alongside slot counts
 Seal and signal abort under the same lock in data_server.begin_drain (table_query.rs 114), covering both
 node.begin_drain and direct shutdown (node.rs 4375, 4414). Join to empty concurrently with request
 quiescence before closing transports, within its one existing absolute bound (1955, 4435). Include the
-owner in wait_for_drain too. Share completion, with one joiner polling sets in place and releasing the
+owner in wait_for_drain too; its caller must have called begin_drain, which alone stops new sends from
+joining the sets. Share completion, with one joiner polling sets in place and releasing the
 lock before waiting. A cancelled waiter leaves the sets with the owner and another waiter can finish.
 Never report quiescence while tasks remain. On timeout retain the error with existing precedence, abort
 on drop and proceed through fail-closed shutdown. No extension of the read drain or extra five-second

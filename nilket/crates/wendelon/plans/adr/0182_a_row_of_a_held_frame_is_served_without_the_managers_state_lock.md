@@ -8,7 +8,8 @@ It answers DC-378. Based on main 11fe0b7d (Rust 1.100.1); every line number belo
 `nilket/crates/wendelon/src`. It needs ADR 0174 (the proof) and ADR 0180 (the execution reads each frame once), both
 landed. It does not touch `base_fetch.rs`.
 The plan was voted 3 of 3 on this text (Claude, chatd 67867; Gemini, chatd 67872). Added since, and nothing else: this
-sentence, the number, and the last section, "As built".
+sentence, the number, the landing, and the last section, "As built".
+Landed on main on 2026-12-27 as 1a479e27 (plan 1df4e061). It closes DC-378.
 The number: it was voted and built as ADR 0181. DC-362's unit, voted as ADR 0183, landed before it and took 0181, the
 next free number, so this one is ADR 0182 (Claude, chatd 68278). Its records and evidence folders say 0181.
 
@@ -275,7 +276,8 @@ holders that name it.
 
 ## As built (differences from the voted text)
 The voted text is the one above this section, sha256 0c6e2e9f6816404f5e859acf79035427ed599d2e41bdae3fa5ff0f7c029ec204,
-unchanged but for the number in the heading and the sentences of the Status that name this section and the number.
+unchanged but for the number in the heading and the sentences of the Status that name this section, the number and
+the landing.
 Each difference is for the SOURCE vote to accept or to send back.
 1. **Decision 2, one value.** The six inputs are still six fields of `ManagerState`. Each has a type of
    `backing_install.rs` whose contents are private to that module (`ActiveSlab`, `Installed<V>`, `RecordedDisposals`),
