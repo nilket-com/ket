@@ -72,12 +72,42 @@ pub(crate) fn lower_select_does_not_return_input_from_wildcard_projection_loop()
 		.and_then(|rest| rest.split("Ok(LogicalPlan::Project").next())
 		.expect("non-aggregate projection loop");
 
-	assert!(lower_select.contains("matches!(projection, [SelectItem::Wildcard(_)])"));
+	let star = brace_blocks_after_marker(
+		lower_select,
+		"if let [SelectItem::Wildcard(options)] = projection",
+	)
+	.into_iter()
+	.next()
+	.expect("lone SELECT star")
+	.1;
+	let (_, body) = star.split_once('{').expect("star branch body");
+	assert!(
+		body.trim_start()
+			.starts_with("require_plain_wildcard(options)?;")
+	);
+	let (fence, _) = body
+		.split_once("return Ok(LoweredSelect")
+		.expect("star success");
+	assert!(fence.contains("if where_scalar_pulled"));
+	assert!(fence.contains("SELECT * with a scalar subquery in WHERE is not supported"));
 	assert!(
 		!projection_loop.contains("return Ok(plan)"),
 		"wildcard projection loop still returns the input plan"
 	);
 	assert!(projection_loop.contains("mixed wildcard projections are not supported"));
+}
+
+#[test]
+pub(crate) fn adr0772_exists_checks_every_star_before_discarding_the_projection() {
+	let planner = std::fs::read_to_string(toron_src("src/sql_planner.rs")).expect("read planner");
+	let validator = brace_blocks_after_marker(&planner, "fn validate_exists_projection(")
+		.into_iter()
+		.next()
+		.expect("EXISTS projection validator")
+		.1;
+	assert!(
+		validator.contains("SelectItem::Wildcard(options) => require_plain_wildcard(options)?")
+	);
 }
 
 #[test]

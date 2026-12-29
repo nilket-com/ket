@@ -101,6 +101,21 @@ pub(crate) fn adr064_returning_projection_vocab_is_intentionally_narrow() {
 		.expect("lower_returning_projection")
 		.1;
 
+	let star = brace_blocks_after_marker(
+		&lower,
+		"if let [SelectItem::Wildcard(options)] = projection",
+	)
+	.into_iter()
+	.next()
+	.expect("lone RETURNING star")
+	.1;
+	let (_, body) = star.split_once('{').expect("star branch body");
+	assert!(
+		body.trim_start()
+			.starts_with("require_plain_wildcard(options)?;")
+	);
+	assert!(body.contains("return Ok(Some(ReturningProjection::Star))"));
+
 	for allowed in [
 		"SelectItem::Wildcard(_)",
 		"SelectItem::UnnamedExpr",

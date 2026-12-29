@@ -36,7 +36,8 @@ use sqlparser::ast::{
 	ObjectNamePart, ObjectType, OptimizerHint, OptimizerHintStyle, OrderBy, OrderByExpr,
 	OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
 	TableAlias, TableConstraint, TableFactor, TableObject, TableWithJoins, TimezoneInfo,
-	TrimWhereField, TypedString, UnaryOperator, Value, WindowSpec, WindowType,
+	TrimWhereField, TypedString, UnaryOperator, Value, WildcardAdditionalOptions, WindowSpec,
+	WindowType,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -48,6 +49,30 @@ fn unsupported(message: impl Into<String>) -> FrontendError {
 	FrontendError::Unsupported {
 		message: message.into(),
 	}
+}
+
+// A star can stand for the whole input only if it leaves every column unchanged.
+// Name every field so a new sqlparser option requires a lowering decision.
+fn require_plain_wildcard(options: &WildcardAdditionalOptions) -> Result<(), FrontendError> {
+	let WildcardAdditionalOptions {
+		wildcard_token: _,
+		opt_ilike,
+		opt_exclude,
+		opt_except,
+		opt_replace,
+		opt_rename,
+		opt_alias,
+	} = options;
+	if opt_ilike.is_some()
+		|| opt_exclude.is_some()
+		|| opt_except.is_some()
+		|| opt_replace.is_some()
+		|| opt_rename.is_some()
+		|| opt_alias.is_some()
+	{
+		return Err(unsupported("wildcard options are not supported"));
+	}
+	Ok(())
 }
 
 fn wrap_distinct_if_needed(plan: LogicalPlan, distinct: bool) -> LogicalPlan {
@@ -2609,7 +2634,8 @@ impl SqlPlanner {
 				"RETURNING requires at least one projection item",
 			));
 		}
-		if matches!(projection, [SelectItem::Wildcard(_)]) {
+		if let [SelectItem::Wildcard(options)] = projection {
+			require_plain_wildcard(options)?;
 			return Ok(Some(ReturningProjection::Star));
 		}
 
@@ -4117,7 +4143,8 @@ impl SqlPlanner {
 			});
 		}
 
-		if matches!(projection, [SelectItem::Wildcard(_)]) {
+		if let [SelectItem::Wildcard(options)] = projection {
+			require_plain_wildcard(options)?;
 			// ADR 260: a scalar subquery pulled from WHERE folds in as an extra join input, appending its
 			// synthetic `__scalar_N` columns (257's `value`, plus 260's correlation `key_i`) to the plan.
 			// A bare `*` would expose them — the frontend is schema-less, so it cannot project back to the
@@ -11486,7 +11513,7 @@ fn grouped_in_literal_side(expr: &SqlExpr) -> bool {
 fn validate_exists_projection(projection: &[SelectItem]) -> Result<(), FrontendError> {
 	for item in projection {
 		match item {
-			SelectItem::Wildcard(_) => {}
+			SelectItem::Wildcard(options) => require_plain_wildcard(options)?,
 			SelectItem::UnnamedExpr(expr) if exists_projection_expr_supported(expr) => {}
 			_ => return Err(unsupported("unsupported EXISTS subquery projection")),
 		}
@@ -12534,6 +12561,184 @@ fn reject_unused_broadcast_hint(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	// Check parsing separately: a syntax error cannot stand in for a planner refusal.
+	fn check_wildcard_options(templates: &[&str], options: &[&str]) {
+		let planner = SqlPlanner::new();
+		let mut failures = Vec::new();
+		for template in templates {
+			let query = template.starts_with("SELECT");
+			let plain = template.replace("{star}", "*");
+			planner
+				.plan(&plain)
+				.unwrap_or_else(|err| panic!("{plain}: {err}"));
+			if query {
+				planner
+					.plan_relation(&plain)
+					.unwrap_or_else(|err| panic!("{plain}: {err}"));
+			}
+			for option in options {
+				let sql = template.replace("{star}", &format!("* {option}"));
+				Parser::parse_sql(&GenericDialect {}, &sql)
+					.unwrap_or_else(|err| panic!("{sql}: {err}"));
+				let mut check = |entry, result| match result {
+					Err(FrontendError::Unsupported { message })
+						if message == "wildcard options are not supported" => {}
+					Err(err) => failures.push(format!("{entry}: {sql}: {err}")),
+					Ok(_) => failures.push(format!("{entry}: {sql}: accepted")),
+				};
+				check("plan", planner.plan(&sql));
+				if query {
+					check("plan_relation", planner.plan_relation(&sql));
+				}
+			}
+		}
+		assert!(failures.is_empty(), "{}", failures.join("\n"));
+	}
+
+	const STAR_OPTIONS: &[&str] = &[
+		"EXCLUDE (k)",
+		"EXCEPT (k)",
+		"REPLACE (1 AS k)",
+		"RENAME k AS other_k",
+		"ILIKE 'k%'",
+		"EXCLUDE (k) RENAME v AS other_v",
+	];
+
+	#[test]
+	fn adr0772_select_requires_a_plain_star() {
+		check_wildcard_options(&["SELECT {star} FROM dim"], STAR_OPTIONS);
+	}
+
+	#[test]
+	fn adr0772_returning_requires_a_plain_star() {
+		check_wildcard_options(
+			&["DELETE FROM dim WHERE k = 1 RETURNING {star}"],
+			STAR_OPTIONS,
+		);
+	}
+
+	#[test]
+	fn adr0772_predicate_exists_checks_its_projection() {
+		check_wildcard_options(
+			&["SELECT * FROM fact WHERE EXISTS (SELECT {star} FROM dim WHERE dim.k = fact.k)"],
+			STAR_OPTIONS,
+		);
+	}
+
+	#[test]
+	fn adr0772_projected_exists_checks_its_projection() {
+		check_wildcard_options(
+			&["SELECT EXISTS (SELECT {star} FROM dim WHERE dim.k = fact.k) AS present FROM fact"],
+			STAR_OPTIONS,
+		);
+	}
+
+	#[test]
+	fn adr0772_nested_and_additional_star_paths() {
+		check_wildcard_options(
+			&[
+				"SELECT DISTINCT {star} FROM dim",
+				"SELECT k FROM (SELECT {star} FROM dim) AS d",
+				"SELECT * FROM fact WHERE NOT EXISTS (SELECT {star} FROM dim)",
+				"SELECT * FROM fact WHERE EXISTS (SELECT 1, {star} FROM dim)",
+				"UPDATE dim SET v = 3 WHERE k = 1 RETURNING {star}",
+				"INSERT INTO dst (k) SELECT k FROM dim RETURNING {star}",
+			],
+			&["EXCLUDE (k)"],
+		);
+	}
+
+	#[test]
+	fn adr0772_wildcard_alias_is_rejected_even_if_the_dialect_changes() {
+		// GenericDialect does not parse this option. Attach it to a real, spanned star.
+		let mut select = parse_select("SELECT   * FROM dim");
+		validate_exists_projection(&select.projection).unwrap();
+		let [SelectItem::Wildcard(options)] = select.projection.as_mut_slice() else {
+			panic!("expected one star");
+		};
+		options.opt_alias = Some(Ident::new("renamed"));
+		assert!(matches!(
+			validate_exists_projection(&select.projection),
+			Err(FrontendError::Unsupported { message }) if message == "wildcard options are not supported"
+		));
+	}
+
+	#[test]
+	fn adr0772_plain_stars_preserve_plan_shapes() {
+		let plan = |sql| SqlPlanner::new().plan(sql).unwrap();
+		assert!(matches!(
+			plan("SELECT * FROM dim"),
+			LogicalPlan::ScanNamed {
+				projection: None,
+				..
+			}
+		));
+		assert!(
+			matches!(plan("SELECT DISTINCT * FROM dim"), LogicalPlan::Distinct { input } if matches!(*input, LogicalPlan::ScanNamed { .. }))
+		);
+		assert!(matches!(
+			plan("DELETE FROM dim WHERE k = 1 RETURNING *"),
+			LogicalPlan::Delete {
+				returning: Some(ReturningProjection::Star),
+				..
+			}
+		));
+		assert!(matches!(
+			plan("SELECT * FROM fact WHERE EXISTS (SELECT * FROM dim WHERE dim.k = fact.k)"),
+			LogicalPlan::Join {
+				kind: JoinKind::LeftSemi,
+				..
+			}
+		));
+		assert!(
+			matches!(plan("SELECT COUNT(*) FROM dim"), LogicalPlan::Aggregate { aggr_expr, .. } if matches!(aggr_expr.as_slice(), [(AggregateFunction::CountAll, _)]))
+		);
+		assert!(matches!(
+			plan("SELECT k FROM fact EXCEPT ALL SELECT k FROM dim"),
+			LogicalPlan::SetOpAll {
+				kind: SetOpAllKind::Except,
+				..
+			}
+		));
+	}
+
+	#[test]
+	fn adr0772_count_wildcard_options_remain_unsupported() {
+		for sql in [
+			"SELECT COUNT(* EXCLUDE (k)) FROM dim",
+			"SELECT k, COUNT(*) FROM dim GROUP BY k HAVING COUNT(* EXCLUDE (k)) > 0",
+		] {
+			Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+			for result in [
+				SqlPlanner::new().plan(sql),
+				SqlPlanner::new().plan_relation(sql),
+			] {
+				assert!(
+					matches!(&result, Err(FrontendError::Unsupported { message }) if message == AGGREGATE_ARGUMENT_SHAPE_MESSAGE),
+					"{sql}: {result:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn adr0772_existing_star_refusals_keep_their_diagnostics() {
+		assert_plan_rejects("SELECT *, k FROM dim", "mixed wildcard projections");
+		assert_plan_rejects("SELECT dim.* FROM dim", "qualified wildcard projections");
+		assert_plan_rejects(
+			"DELETE FROM dim WHERE k = 1 RETURNING *, k",
+			"mixed wildcard RETURNING",
+		);
+		assert_plan_rejects(
+			"DELETE FROM dim WHERE k = 1 RETURNING dim.*",
+			"qualified wildcard RETURNING",
+		);
+		assert_plan_rejects(
+			"SELECT * FROM fact WHERE (SELECT MAX(dim.score) FROM dim WHERE dim.k = fact.k) > 25",
+			"SELECT * with a scalar subquery in WHERE is not supported",
+		);
+	}
 
 	#[test]
 	fn terminal_planner_rejects_multiple_generic_sql_statements() {
