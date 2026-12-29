@@ -13,7 +13,8 @@ use crate::consensus::decisions::ParentStatus;
 use crate::consensus::decisions::generations::{Pending, ReportBody};
 use crate::network::decision_proposals::MaintenanceProposals;
 use crate::storage::index::certified_base::{
-	ActivateRefusal, Activation, BaseEntry, StageRefusal, StagedCandidate, chunk_sums,
+	ActivateRefusal, Activation, AgedEvidence, BaseEntry, Pass, PassStop, StageRefusal,
+	StagedCandidate, Stopped, aged_evidence_until, chunk_sums_until,
 };
 use crate::storage::sweeper::cpu_bound_off_the_runtime_worker;
 use std::collections::{BTreeMap, BTreeSet};
@@ -454,8 +455,7 @@ impl WendelonDataServer {
 				let mode = ReadOnlyCandidateBuild {
 					retention: server.mvcc_retention_policy,
 					now_ms: server.clock.now_ms(),
-					stop: &stop,
-					cancel: &cancel_rx,
+					stop: server.decisions.worker_pass_stop(&cancel_rx),
 					trace_tuple: &owned_tuple,
 					wake: &worker_wake,
 					#[cfg(test)]
@@ -616,6 +616,9 @@ impl WendelonDataServer {
 			return Ok(None);
 		};
 		let tuple = &ready.tuple;
+		// A stop seen inside a pass over the candidate leaves nothing to report, as a stop seen
+		// between two of them does.
+		let stop = self.decisions.pass_stop();
 		#[cfg(test)]
 		let oldest_visible = {
 			let progress = self.certification_progress();
@@ -627,7 +630,8 @@ impl WendelonDataServer {
 				locks: &self.decisions.locks,
 				hold_activation: false,
 			};
-			let future = certification.oldest_visible(&tuple.target.retention, &ready.entries);
+			let future =
+				certification.oldest_visible(&tuple.target.retention, &ready.entries, &stop);
 			dc347_probe::scope(tuple.signer.node, tuple.target.gid, future).await
 		};
 		#[cfg(not(test))]
@@ -638,8 +642,11 @@ impl WendelonDataServer {
 			build: None,
 			locks: &self.decisions.locks,
 		}
-		.oldest_visible(&tuple.target.retention, &ready.entries)
+		.oldest_visible(&tuple.target.retention, &ready.entries, &stop)
 		.await;
+		let Ok(oldest_visible) = oldest_visible else {
+			return Ok(None);
+		};
 		#[cfg(test)]
 		dc347_probe::trace(
 			"hash_begin",
@@ -647,7 +654,17 @@ impl WendelonDataServer {
 			self.state_machine.dc347_lock_id(),
 		);
 		// ADR 0170: overlap_hash
-		let chunks = /* ADR0170:helper-01 */ cpu_bound_off_the_runtime_worker(|| chunk_sums(&ready.entries));
+		#[cfg(test)]
+		let hash_watch = self.decisions.overlap_hash_watch.clone();
+		let chunks = /* ADR0170:helper-01 */ cpu_bound_off_the_runtime_worker(|| {
+			#[cfg(test)]
+			hash_watch.begin(ready.entries.len());
+			#[cfg(test)]
+			let rows = ready.entries.iter().inspect(|_| hash_watch.visit());
+			#[cfg(not(test))]
+			let rows = ready.entries.iter();
+			chunk_sums_until(stop.computed(Pass::OverlapHash, rows))
+		});
 		#[cfg(test)]
 		dc347_probe::trace(
 			"hash_end",
@@ -660,9 +677,14 @@ impl WendelonDataServer {
 		.then(|| {
 			/* ADR0170:helper-02 */
 			cpu_bound_off_the_runtime_worker(|| {
-				crate::storage::index::certified_base::aged_evidence(&ready.aged)
+				aged_evidence_until(&stop, Pass::OverlapHash, &ready.aged)
 			})
-		});
+		})
+		.transpose();
+		// "Stopped" is never `None`: `None` is a legal aged evidence.
+		let (Ok(chunks), Ok(aged)) = (chunks, aged) else {
+			return Ok(None);
+		};
 		let candidate = StagedCandidate {
 			gid: tuple.target.gid,
 			target_digest: tuple.digest,
@@ -687,7 +709,7 @@ impl WendelonDataServer {
 				ready.entries,
 				ready.aged,
 				Some(tuple.target.t),
-				Some(maintenance.stop_signal()),
+				&stop,
 			)
 			.await?
 		{
@@ -798,6 +820,8 @@ impl WendelonDataServer {
 	///   owner's base-recovery obligation, which gates a clean close.
 	pub(crate) async fn validate_certified_base(&self) -> Result<(), String> {
 		use std::sync::atomic::Ordering;
+		#[cfg(test)]
+		self.decisions.pass_watches.adopt(self.slab.data_dir());
 		if self.decisions.base_validated.load(Ordering::Acquire) {
 			return Ok(());
 		}
@@ -830,14 +854,26 @@ impl WendelonDataServer {
 		if self.decisions.behind_boundary.load(Ordering::Acquire) {
 			return Err("behind the certified boundary".into());
 		}
+		// A stopped validation proves nothing: the base is not validated, and after an unclean
+		// start its recovery stays owed, so that close is not recorded clean. The look before
+		// the base is read is also the look after a stopped activation.
+		let stop = self.decisions.pass_stop();
+		let stopped = |Stopped| String::from("the base validation was stopped with maintenance");
+		stop.check().map_err(stopped)?;
 		let meta = index.base_meta().await.map_err(|error| error.to_string())?;
 		let entries = index
-			.base_entries(false)
+			.base_entries_until(false, stop.clone())
 			.await
-			.map_err(|error| error.to_string())?;
+			.map_err(|error| error.to_string())?
+			.map_err(stopped)?;
 		if
 		/* ADR0170:helper-03 */
-		cpu_bound_off_the_runtime_worker(|| chunk_sums(&entries)) != meta.active_chunks {
+		cpu_bound_off_the_runtime_worker(|| {
+			chunk_sums_until(stop.computed(Pass::ValidateHash, &entries))
+		})
+		.map_err(stopped)?
+			!= meta.active_chunks
+		{
 			return Err("the active base does not hash to its recorded chunks".into());
 		}
 		let current = self
@@ -866,8 +902,10 @@ impl WendelonDataServer {
 			.as_ref()
 			.is_some_and(|owner| !owner.previous_shutdown_clean());
 		if unclean {
-			for entry in &entries {
-				self.entry_is_stored(entry).await?;
+			// Each row awaits a read of its stored copy, of a length nobody bounds: the stop
+			// is looked at before every row.
+			for entry in stop.awaited(Pass::ValidateStored, &entries) {
+				self.entry_is_stored(entry.map_err(stopped)?).await?;
 			}
 			if let Some(owner) = &owner {
 				owner.complete_base_recovery();
@@ -899,7 +937,7 @@ impl WendelonDataServer {
 				.hold_activation
 				.load(std::sync::atomic::Ordering::Acquire),
 		}
-		.activate_committed()
+		.activate_committed(&self.decisions.pass_stop())
 		.await;
 		// DC-281: whatever it did, a read waiting on this store's activation rechecks.
 		self.decisions
@@ -1034,7 +1072,7 @@ impl WendelonDataServer {
 					// the winners it inherits (ADR 0107 C5 keeps that unchanged).
 					reprove_inherited: false,
 					step: Some(maintenance.step()),
-					stop: Some(maintenance.stop_signal()),
+					stop: self.decisions.pass_stop(),
 					early_proof_reads: true,
 					#[cfg(test)]
 					peer: Some(&self.decisions),
@@ -1205,9 +1243,9 @@ pub(crate) struct CandidateBuild<'a> {
 	/// never writes it.
 	pub(crate) step: Option<&'a crate::network::decision_proposals::MaintenanceStepCell>,
 	/// DC-296: the decision maintenance stop, observed before the build begins, between its
-	/// proofs and before it stages; `None` for any other caller (a recovering replacement),
-	/// whose build nothing stops.
-	pub(crate) stop: Option<&'a tokio::sync::watch::Receiver<bool>>,
+	/// proofs, before it stages, and inside every pass over the whole base; `PassStop::never`
+	/// for any other caller (a recovering replacement), whose build nothing stops.
+	pub(crate) stop: PassStop,
 	/// Wendelon ADR 0130: the survivors' proof reads are made early, a window at a time, in an
 	/// order that meets each frame once. The decision maintenance pass asks for it; any other
 	/// caller (a recovering replacement) proves each survivor at its turn, as before.
@@ -1228,7 +1266,7 @@ impl CandidateBuild<'_> {
 	/// DC-296: whether the maintenance stop is set. A build that sees it returns nothing to
 	/// report, through its step's ordinary path, so its lifecycle permit completes.
 	pub(super) fn stopping(&self) -> bool {
-		self.stop.is_some_and(|stop| *stop.borrow())
+		self.stop.seen()
 	}
 }
 
@@ -1239,8 +1277,8 @@ impl CandidateBuild<'_> {
 pub(crate) struct ReadOnlyCandidateBuild<'a> {
 	retention: crate::storage::retention::MvccRetentionPolicy,
 	now_ms: u64,
-	stop: &'a tokio::sync::watch::Receiver<bool>,
-	cancel: &'a tokio::sync::watch::Receiver<bool>,
+	/// The maintenance stop or this worker's cancel, whichever is seen first.
+	stop: PassStop,
 	trace_tuple: &'a OverlapTuple,
 	wake: &'a std::sync::Arc<tokio::sync::Notify>,
 	#[cfg(test)]
@@ -1261,7 +1299,11 @@ pub(super) trait CandidateProofMode {
 	fn now_ms(&self) -> u64;
 	fn reprove_inherited(&self) -> bool;
 	fn early_proof_reads(&self) -> bool;
-	fn stopping(&self) -> bool;
+	/// The stop of this build's passes over the whole base.
+	fn pass_stop(&self) -> &PassStop;
+	fn stopping(&self) -> bool {
+		self.pass_stop().seen()
+	}
 	#[cfg(test)]
 	fn peer(&self) -> Option<&super::child_writes::DecisionPeer>;
 	async fn repair_child(
@@ -1285,8 +1327,8 @@ impl CandidateProofMode for CandidateBuild<'_> {
 	fn early_proof_reads(&self) -> bool {
 		self.early_proof_reads
 	}
-	fn stopping(&self) -> bool {
-		CandidateBuild::stopping(self)
+	fn pass_stop(&self) -> &PassStop {
+		&self.stop
 	}
 	#[cfg(test)]
 	fn peer(&self) -> Option<&super::child_writes::DecisionPeer> {
@@ -1330,8 +1372,8 @@ impl CandidateProofMode for ReadOnlyCandidateBuild<'_> {
 	fn early_proof_reads(&self) -> bool {
 		true
 	}
-	fn stopping(&self) -> bool {
-		*self.stop.borrow() || *self.cancel.borrow()
+	fn pass_stop(&self) -> &PassStop {
+		&self.stop
 	}
 	#[cfg(test)]
 	fn peer(&self) -> Option<&super::child_writes::DecisionPeer> {
@@ -1447,7 +1489,7 @@ pub(crate) struct StoreCertification<'a> {
 impl StoreCertification<'_> {
 	/// Activates the committed generation's staged candidate, if it is not
 	/// active yet. A missing or mismatched candidate is behind the boundary.
-	pub(crate) async fn activate_committed(&self) -> std::io::Result<()> {
+	pub(crate) async fn activate_committed(&self, stop: &PassStop) -> std::io::Result<()> {
 		use std::sync::atomic::Ordering;
 		let Some(index) = self.slab.persistent_index() else {
 			return Ok(());
@@ -1530,7 +1572,7 @@ impl StoreCertification<'_> {
 		let validated = self.progress.validated.load(Ordering::Acquire)
 			&& self.progress.built_gid.load(Ordering::Acquire) == cert.gid;
 		let result = match index
-			.preverify_committed(&activation, cert.oldest_visible, validated)
+			.preverify_committed_until(&activation, cert.oldest_visible, validated, stop)
 			.await?
 		{
 			Ok(verified) => {
@@ -1564,6 +1606,11 @@ impl StoreCertification<'_> {
 				self.progress.behind.store(true, Ordering::Release);
 				Ok(())
 			}
+			// The maintenance owner stopped while the staged rows were verified. That says
+			// nothing about them: nothing is marked, the committed generation stays staged,
+			// and the next start activates it. Nothing may follow this but a look at the
+			// stop, and both callers in the service take one next.
+			Err(ActivateRefusal::Stopped) => Ok(()),
 		}
 	}
 
@@ -1737,12 +1784,11 @@ impl StoreCertification<'_> {
 					};
 					// Wendelon ADR 0122 D3: the omission is signed evidence too; rebuilt,
 					// it must reproduce the staged aged evidence exactly.
-					let rebuilt_aged = aged_floor.map(|_| {
-						/* ADR0170:helper-04 */
-						cpu_bound_off_the_runtime_worker(|| {
-							crate::storage::index::certified_base::aged_evidence(&aged)
-						})
-					});
+					let Ok(rebuilt_aged) =
+						rebuilt_aged_evidence(&build.stop, aged_floor.is_some(), &aged)
+					else {
+						return Ok(None);
+					};
 					if rebuilt_aged != staged.aged {
 						tracing::warn!(
 							gid,
@@ -1755,9 +1801,12 @@ impl StoreCertification<'_> {
 					// Wendelon ADR 0121 R2: the staged least visible row is signed
 					// evidence too; rebuilt under the frozen target, it must reproduce
 					// it, or nothing is restaged, reported or overwritten.
-					let oldest_visible = self
-						.oldest_visible(&pending.target.retention, &entries)
-						.await;
+					let Ok(oldest_visible) = self
+						.oldest_visible(&pending.target.retention, &entries, &build.stop)
+						.await
+					else {
+						return Ok(None);
+					};
 					if oldest_visible != staged.oldest_visible {
 						tracing::warn!(
 							gid,
@@ -1779,7 +1828,7 @@ impl StoreCertification<'_> {
 							entries,
 							aged,
 							Some(pending.target.t),
-							build.stop,
+							&build.stop,
 						)
 						.await?
 					{
@@ -1877,28 +1926,37 @@ impl StoreCertification<'_> {
 				let oldest_visible = dc347_probe::scope(
 					local.node,
 					gid,
-					self.oldest_visible(&pending.target.retention, &entries),
+					self.oldest_visible(&pending.target.retention, &entries, &build.stop),
 				)
 				.await;
 				#[cfg(not(test))]
 				let oldest_visible = self
-					.oldest_visible(&pending.target.retention, &entries)
+					.oldest_visible(&pending.target.retention, &entries, &build.stop)
 					.await;
+				let Ok(oldest_visible) = oldest_visible else {
+					return Ok(None);
+				};
 				#[cfg(test)]
 				dc347_probe::trace(
 					"hash_begin",
 					entries.len(),
 					self.state_machine.dc347_lock_id(),
 				);
-				let candidate = /* ADR0170:helper-05 */ cpu_bound_off_the_runtime_worker(|| StagedCandidate {
-					gid,
-					target_digest: pending.digest,
-					predecessor_gid: meta.active_gid,
-					chunks: chunk_sums(&entries),
-					oldest_visible,
-					aged: aged_floor
-						.map(|_| crate::storage::index::certified_base::aged_evidence(&aged)),
+				let candidate = /* ADR0170:helper-05 */ cpu_bound_off_the_runtime_worker(|| {
+					Ok::<_, Stopped>(StagedCandidate {
+						gid,
+						target_digest: pending.digest,
+						predecessor_gid: meta.active_gid,
+						chunks: chunk_sums_until(build.stop.computed(Pass::ReportHash, &entries))?,
+						oldest_visible,
+						aged: aged_floor
+							.map(|_| aged_evidence_until(&build.stop, Pass::ReportHash, &aged))
+							.transpose()?,
+					})
 				});
+				let Ok(candidate) = candidate else {
+					return Ok(None);
+				};
 				#[cfg(test)]
 				dc347_probe::trace(
 					"hash_end",
@@ -1928,7 +1986,7 @@ impl StoreCertification<'_> {
 						entries,
 						aged,
 						Some(pending.target.t),
-						build.stop,
+						&build.stop,
 					)
 					.await?
 					.is_err()
@@ -2029,7 +2087,8 @@ impl StoreCertification<'_> {
 		&self,
 		cut: &crate::consensus::decisions::generations::RetentionCut,
 		entries: &[BaseEntry],
-	) -> Option<crate::schema::HybridTimestamp> {
+		stop: &PassStop,
+	) -> Result<Option<crate::schema::HybridTimestamp>, Stopped> {
 		if cut.window_ms == 0 {
 			// The zero-window serial control isolates this hash from earlier
 			// candidate-build handoffs. This read barrier exists only while
@@ -2044,15 +2103,11 @@ impl StoreCertification<'_> {
 				dc347_probe::trace("read_release", entries.len(), machine);
 			}
 
-			return None;
+			return Ok(None);
 		}
 		let floor = cut.floor_hlc();
-		let tables: BTreeSet<(TenantId, TableObjectId)> = /* ADR0170:helper-06 */ cpu_bound_off_the_runtime_worker(|| {
-			entries
-				.iter()
-				.map(|entry| (entry.tenant, entry.table))
-				.collect()
-		});
+		let tables = /* ADR0170:helper-06 */
+			cpu_bound_off_the_runtime_worker(|| tables_of(stop, Pass::OldestVisible, entries))?;
 		#[cfg(test)]
 		let dc347_machine = self.state_machine.dc347_lock_id();
 		let governed: BTreeSet<(TenantId, TableObjectId)> = self
@@ -2070,15 +2125,18 @@ impl StoreCertification<'_> {
 		dc347_probe::trace("read_release", entries.len(), dc347_machine);
 		/* ADR0170:helper-07 */
 		cpu_bound_off_the_runtime_worker(|| {
-			entries
-				.iter()
-				.filter(|entry| {
-					!entry.tombstone
-						&& governed.contains(&(entry.tenant, entry.table))
-						&& floor.is_none_or(|floor| entry.hlc >= floor)
-				})
-				.map(|entry| entry.hlc)
-				.min()
+			let mut least: Option<crate::schema::HybridTimestamp> = None;
+			for entry in stop.computed(Pass::OldestVisible, entries) {
+				let entry = entry?;
+				if !entry.tombstone
+					&& governed.contains(&(entry.tenant, entry.table))
+					&& floor.is_none_or(|floor| entry.hlc >= floor)
+					&& least.is_none_or(|least| entry.hlc < least)
+				{
+					least = Some(entry.hlc);
+				}
+			}
+			Ok(least)
 		})
 	}
 
@@ -2107,7 +2165,13 @@ impl StoreCertification<'_> {
 		use survivor_proofs::{ProofWindow, Slot};
 		let storage = |error: std::io::Error| BuildRefusal::Storage(error.to_string());
 		let unproved = |refusal: super::reader::ReadRefusal| build.unproved(refusal);
-		let mut inherited = index.base_entries(false).await.map_err(storage)?;
+		let stop = build.pass_stop();
+		let stopped = |Stopped| BuildRefusal::Stopped;
+		let mut inherited = index
+			.base_entries_until(false, stop.clone())
+			.await
+			.map_err(storage)?
+			.map_err(stopped)?;
 		CertificationWork::add(&self.progress.work.builds, 1);
 		#[cfg(test)]
 		self.progress.work.note_build_started();
@@ -2119,13 +2183,11 @@ impl StoreCertification<'_> {
 		// (tenant, table) whose drop was finalized at or before its cut: one keyed
 		// outcome lookup per distinct table in the base, never an enumeration.
 		if let Some(t) = exclusion {
-			let tables: BTreeSet<(TenantId, TableObjectId)> =
-				/* ADR0170:helper-08 */ cpu_bound_off_the_runtime_worker(|| {
-					inherited
-						.iter()
-						.map(|entry| (entry.tenant, entry.table))
-						.collect()
-				});
+			let tables = /* ADR0170:helper-08 */
+				cpu_bound_off_the_runtime_worker(|| {
+					tables_of(stop, Pass::BuildCandidate, &inherited)
+				})
+				.map_err(stopped)?;
 			let excluded: BTreeSet<(TenantId, TableObjectId)> = self
 				.state_machine
 				.read_state(move |state| {
@@ -2136,23 +2198,32 @@ impl StoreCertification<'_> {
 				})
 				.await;
 			/* ADR0170:helper-09 */
-			cpu_bound_off_the_runtime_worker(|| {
-				inherited.retain(|entry| !excluded.contains(&(entry.tenant, entry.table)))
-			});
+			inherited = cpu_bound_off_the_runtime_worker(|| {
+				let mut kept = Vec::with_capacity(inherited.len());
+				for entry in stop.computed(Pass::BuildCandidate, inherited) {
+					let entry = entry?;
+					if !excluded.contains(&(entry.tenant, entry.table)) {
+						kept.push(entry);
+					}
+				}
+				Ok(kept)
+			})
+			.map_err(stopped)?;
 		}
 		// Per key: the entry, and the child it comes from (None: the base).
 		let mut winners: BTreeMap<Slot, (BaseEntry, Option<usize>)> =
 			/* ADR0170:helper-10 */ cpu_bound_off_the_runtime_worker(|| {
-				inherited
-					.into_iter()
-					.map(|entry| {
-						(
-							(entry.tenant, entry.table, entry.key_identity),
-							(entry, None),
-						)
-					})
-					.collect()
-			});
+				let mut winners = BTreeMap::new();
+				for entry in stop.computed(Pass::BuildCandidate, inherited) {
+					let entry = entry?;
+					winners.insert(
+						(entry.tenant, entry.table, entry.key_identity),
+						(entry, None),
+					);
+				}
+				Ok(winners)
+			})
+			.map_err(stopped)?;
 		let mut descriptors = BTreeMap::new();
 		for (at, child) in children.iter().enumerate() {
 			// Test-only: a pause at the boundary between two children's proofs.
@@ -2228,11 +2299,12 @@ impl StoreCertification<'_> {
 		// The frozen policy holds for every table in the candidate.
 		let state = self.state_machine.state_snapshot().await;
 		let aged = /* ADR0170:helper-12 */ cpu_bound_off_the_runtime_worker(|| -> Result<Vec<BaseEntry>, BuildRefusal> {
-			let tables: std::collections::BTreeSet<(TenantId, TableObjectId)> = winners
-				.keys()
-				.map(|(tenant, table, _)| (*tenant, *table))
-				.collect();
-			for (tenant, table) in tables {
+			let mut tables = BTreeSet::new();
+			for key in stop.computed(Pass::BuildCandidate, winners.keys()) {
+				let (tenant, table, _) = key.map_err(stopped)?;
+				tables.insert((*tenant, *table));
+			}
+			for &(tenant, table) in &tables {
 				if crate::storage::retention::effective_table_retention(
 					build.retention(),
 					state.table_lifecycle.retention_policy(tenant, table),
@@ -2250,12 +2322,12 @@ impl StoreCertification<'_> {
 			// tombstone. Those omitted are the staged aged evidence (D3).
 			let mut aged = Vec::new();
 			if let Some(floor) = aged_floor {
-				let governed: BTreeSet<(TenantId, TableObjectId)> = winners
-					.keys()
-					.map(|(tenant, table, _)| (*tenant, *table))
+				// One entry for each table of the candidate, not for each row.
+				let governed: BTreeSet<(TenantId, TableObjectId)> = tables
+					.into_iter()
 					.filter(|(tenant, table)| state.retention_governed(*tenant, *table))
 					.collect();
-				aged = omit_aged(&mut winners, &governed, floor);
+				aged = omit_aged(stop, &mut winners, &governed, floor).map_err(stopped)?;
 			}
 			Ok(aged)
 		})?;
@@ -2442,13 +2514,16 @@ impl StoreCertification<'_> {
 				break;
 			}
 		}
-		Ok((
-			/* ADR0170:helper-15 */
+		let entries = /* ADR0170:helper-15 */
 			cpu_bound_off_the_runtime_worker(|| {
-				winners.into_values().map(|(entry, _)| entry).collect()
-			}),
-			aged,
-		))
+				let mut entries = Vec::with_capacity(winners.len());
+				for winner in stop.computed(Pass::BuildCandidate, winners.into_values()) {
+					entries.push(winner?.0);
+				}
+				Ok(entries)
+			})
+			.map_err(stopped)?;
+		Ok((entries, aged))
 	}
 }
 
@@ -2500,19 +2575,46 @@ pub(crate) async fn entry_is_stored(
 /// below `floor` (by full HLC: a winner at `floor` stays), inherited or from a child, data or
 /// tombstone, and returns them in key order: the staged aged evidence.
 fn omit_aged<K: Ord, S>(
+	stop: &PassStop,
 	winners: &mut BTreeMap<K, (BaseEntry, S)>,
 	governed: &BTreeSet<(TenantId, TableObjectId)>,
 	floor: crate::schema::HybridTimestamp,
-) -> Vec<BaseEntry> {
-	let mut aged = Vec::new();
-	winners.retain(|_, (entry, _)| {
-		let omit = governed.contains(&(entry.tenant, entry.table)) && entry.hlc < floor;
-		if omit {
-			aged.push(*entry);
-		}
-		!omit
+) -> Result<Vec<BaseEntry>, Stopped> {
+	stop.check()?;
+	// The map takes its own rows out in place and in key order, and the winners that stay are
+	// not moved. It asks the closure at every row, and the closure asks the pass stop at every
+	// row, as a pass's loop does. The map hands control back only with a row it takes out, so
+	// at a stop the row at hand is taken out to end the call: a stopped split leaves `winners`
+	// partly split, and its caller has no candidate either way.
+	let mut looks = stop.computed(Pass::BuildCandidate, std::iter::repeat(()));
+	let stopped = std::cell::Cell::new(false);
+	let omitted = winners.extract_if(.., |_, (entry, _)| {
+		let stop_seen = !matches!(looks.next(), Some(Ok(())));
+		stopped.set(stop_seen);
+		stop_seen || (governed.contains(&(entry.tenant, entry.table)) && entry.hlc < floor)
 	});
-	aged
+	let mut aged = Vec::new();
+	for (_, (entry, _)) in omitted {
+		if stopped.get() {
+			return Err(Stopped);
+		}
+		aged.push(entry);
+	}
+	Ok(aged)
+}
+
+/// The distinct tables of `entries`: one pass over them.
+fn tables_of(
+	stop: &PassStop,
+	pass: Pass,
+	entries: &[BaseEntry],
+) -> Result<BTreeSet<(TenantId, TableObjectId)>, Stopped> {
+	let mut tables = BTreeSet::new();
+	for entry in stop.computed(pass, entries) {
+		let entry = entry?;
+		tables.insert((entry.tenant, entry.table));
+	}
+	Ok(tables)
 }
 
 #[cfg(test)]
@@ -2530,6 +2632,22 @@ mod overlap_guard_tests {
 	}
 }
 
+/// The aged evidence a recovered candidate is rebuilt with: `None` where its policy omits
+/// nothing by age, and `Err` once the stop is seen. "Stopped" is never `None`: `None` is a
+/// legal aged evidence, and the caller compares it with the staged one.
+fn rebuilt_aged_evidence(
+	stop: &PassStop,
+	omits_by_age: bool,
+	aged: &[BaseEntry],
+) -> Result<Option<AgedEvidence>, Stopped> {
+	if !omits_by_age {
+		return Ok(None);
+	}
+	/* ADR0170:helper-04 */
+	cpu_bound_off_the_runtime_worker(|| aged_evidence_until(stop, Pass::RecoveredReport, aged))
+		.map(Some)
+}
+
 #[cfg(test)]
 mod aged_omission_tests {
 	use super::*;
@@ -2544,6 +2662,197 @@ mod aged_omission_tests {
 			row_digest: [key; 32],
 			tombstone,
 			position: 0,
+		}
+	}
+
+	/// A stopped rebuild of a recovered candidate's aged evidence is `Stopped`, and never the
+	/// `None` of a policy that omits nothing by age; with no stop it is the evidence of the rows.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_stopped_rebuild_of_the_aged_evidence_is_never_none() {
+		use crate::storage::index::certified_base::aged_evidence;
+		let hlc = HybridTimestamp {
+			physical_ms: 9,
+			logical: 0,
+			node_id: 1,
+		};
+		let aged = [winner(1, 1, hlc, false), winner(1, 2, hlc, true)];
+		let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+		let stop = PassStop::of(&stop_rx);
+		assert_eq!(rebuilt_aged_evidence(&stop, false, &aged), Ok(None));
+		assert_eq!(
+			rebuilt_aged_evidence(&stop, true, &aged),
+			Ok(Some(aged_evidence(&aged)))
+		);
+		assert_eq!(
+			rebuilt_aged_evidence(&stop, true, &[]),
+			Ok(Some(aged_evidence(&[])))
+		);
+		stop_tx.send(true).unwrap();
+		assert_eq!(rebuilt_aged_evidence(&stop, true, &aged), Err(Stopped));
+		assert_eq!(rebuilt_aged_evidence(&stop, true, &[]), Err(Stopped));
+		assert_eq!(rebuilt_aged_evidence(&stop, false, &aged), Ok(None));
+	}
+
+	/// The split as it was before it looked at the stop: the map's `retain`.
+	fn omit_aged_by_retain<K: Ord, S>(
+		winners: &mut BTreeMap<K, (BaseEntry, S)>,
+		governed: &BTreeSet<(TenantId, TableObjectId)>,
+		floor: HybridTimestamp,
+	) -> Vec<BaseEntry> {
+		let mut aged = Vec::new();
+		winners.retain(|_, (entry, _)| {
+			let omit = governed.contains(&(entry.tenant, entry.table)) && entry.hlc < floor;
+			if omit {
+				aged.push(*entry);
+			}
+			!omit
+		});
+		aged
+	}
+
+	const SPLIT_FLOOR: HybridTimestamp = HybridTimestamp {
+		physical_ms: 1_000,
+		logical: 0,
+		node_id: 0,
+	};
+
+	/// `rows` winners of one governed table in key order; one of every `aged_every` is below
+	/// the floor (`0`: none).
+	fn split_rows(
+		rows: usize,
+		aged_every: usize,
+	) -> (
+		BTreeMap<super::survivor_proofs::Slot, (BaseEntry, Option<usize>)>,
+		BTreeSet<(TenantId, TableObjectId)>,
+	) {
+		let table = TableObjectId::new([7; 16]);
+		let winners = (0..rows)
+			.map(|i| {
+				let mut key_identity = [0; 32];
+				key_identity[..8].copy_from_slice(&(i as u64).to_be_bytes());
+				let aged = aged_every != 0 && i % aged_every == 0;
+				let entry = BaseEntry {
+					tenant: TenantId::ZERO,
+					table,
+					key_identity,
+					hlc: HybridTimestamp {
+						physical_ms: if aged { 999 } else { 1_000 },
+						logical: 0,
+						node_id: 0,
+					},
+					row_digest: key_identity,
+					tombstone: i % 3 == 0,
+					position: 0,
+				};
+				((TenantId::ZERO, table, key_identity), (entry, None))
+			})
+			.collect();
+		(winners, [(TenantId::ZERO, table)].into_iter().collect())
+	}
+
+	/// The split under the stop gives what the map's `retain` gave: the same aged rows in the
+	/// same order and the same winners left, for no aged row, some, and all; and it asks the
+	/// stop at every row.
+	#[test]
+	fn the_aged_split_under_the_stop_equals_the_retain_it_replaces() {
+		use crate::storage::index::certified_base::pass_stop::PassWatches;
+		let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+		for rows in [0, 1, 1_023, 1_024, 1_025, 5_000] {
+			for aged_every in [0, 1, 2, 10] {
+				let (mut by_retain, governed) = split_rows(rows, aged_every);
+				let expected = omit_aged_by_retain(&mut by_retain, &governed, SPLIT_FLOOR);
+				for stop in [PassStop::never(), PassStop::of(&stop_rx)] {
+					let watches = std::sync::Arc::new(PassWatches::default());
+					let stop = stop.watched(&watches);
+					let (mut winners, _) = split_rows(rows, aged_every);
+					let aged = omit_aged(&stop, &mut winners, &governed, SPLIT_FLOOR).unwrap();
+					assert_eq!(aged, expected, "rows={rows} aged_every={aged_every}");
+					assert_eq!(winners, by_retain, "rows={rows} aged_every={aged_every}");
+					assert_eq!(watches.of(Pass::BuildCandidate).visits(), rows);
+				}
+			}
+		}
+	}
+
+	/// A stop seen during the split ends it within the row limit, as `Stopped`, whether the
+	/// rows at hand are aged or not.
+	#[test]
+	fn a_stop_during_the_aged_split_ends_it_within_the_row_limit() {
+		use crate::storage::index::certified_base::pass_stop::PassWatches;
+		// The declared limit of rows after a stop, as a number: not the product's constant.
+		const LIMIT: usize = 1_024;
+		const ROWS: usize = 8 * LIMIT;
+		for aged_every in [0, 1, 10] {
+			let (mut winners, governed) = split_rows(ROWS, aged_every);
+			let watches = std::sync::Arc::new(PassWatches::default());
+			let (arrived, release) = watches.of(Pass::BuildCandidate).arm();
+			let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+			let stop = PassStop::of(&stop_rx).watched(&watches);
+			let outcome = std::thread::scope(|scope| {
+				// Dropped with this closure, so a failed assertion releases the held split.
+				let release = release;
+				let split = scope.spawn(|| omit_aged(&stop, &mut winners, &governed, SPLIT_FLOOR));
+				arrived.recv().expect("the split reaches its first row");
+				assert_eq!(watches.of(Pass::BuildCandidate).visits(), 1);
+				stop_tx.send(true).unwrap();
+				release.send(()).unwrap();
+				split.join().unwrap()
+			});
+			let visited = watches.of(Pass::BuildCandidate).visits() - 1;
+			eprintln!(
+				"DC339_AGED_SPLIT_STOP aged_every={aged_every} visited_after_stop={visited} stopped={}",
+				outcome.is_err()
+			);
+			// First, so that a split that runs on fails here, whatever it then returned.
+			assert!(
+				visited <= LIMIT,
+				"DC339_PASS_RAN_ON: the aged split visited {visited} more rows after the stop"
+			);
+			assert_eq!(outcome.err(), Some(Stopped), "aged_every={aged_every}");
+		}
+		// A stop seen before the split begins ends it at once, also for no winner at all.
+		let (stop_tx, stop_rx) = tokio::sync::watch::channel(true);
+		let stop = PassStop::of(&stop_rx);
+		for rows in [0, 3] {
+			let (mut winners, governed) = split_rows(rows, 1);
+			assert_eq!(
+				omit_aged(&stop, &mut winners, &governed, SPLIT_FLOOR),
+				Err(Stopped)
+			);
+		}
+		drop(stop_tx);
+	}
+
+	/// DC-339 measurement, not a control: the aged split as it was (the map's `retain`) and as
+	/// it is (under the stop), at `DC339_ROWS` winners (1,000,000 if unset), for no aged row,
+	/// one in ten, and all. It asserts nothing about time. Run it by name, alone, from an
+	/// optimized build.
+	#[test]
+	#[ignore = "DC-339 measurement of the aged split; run by name"]
+	fn dc339_aged_split_times() {
+		use std::time::Instant;
+		let rows: usize = std::env::var("DC339_ROWS")
+			.ok()
+			.and_then(|value| value.parse().ok())
+			.unwrap_or(1_000_000);
+		let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+		let stop = PassStop::of(&stop_rx);
+		let ms = |since: Instant| since.elapsed().as_secs_f64() * 1_000.0;
+		for (label, aged_every) in [("none", 0), ("tenth", 10), ("all", 1)] {
+			let (mut by_retain, governed) = split_rows(rows, aged_every);
+			let (mut winners, _) = split_rows(rows, aged_every);
+			let began = Instant::now();
+			let expected = omit_aged_by_retain(&mut by_retain, &governed, SPLIT_FLOOR);
+			let retain_ms = ms(began);
+			let began = Instant::now();
+			let aged = omit_aged(&stop, &mut winners, &governed, SPLIT_FLOOR).unwrap();
+			let under_stop_ms = ms(began);
+			assert_eq!(aged.len(), expected.len());
+			assert_eq!(winners.len(), by_retain.len());
+			eprintln!(
+				"DC339_AGED_SPLIT_TIMES rows={rows} aged={label} aged_rows={} retain_ms={retain_ms:.1} under_stop_ms={under_stop_ms:.1}",
+				aged.len()
+			);
 		}
 	}
 
@@ -2575,7 +2884,7 @@ mod aged_omission_tests {
 			.map(|(entry, source)| ((entry.table, entry.key_identity), (*entry, *source)))
 			.collect();
 		let governed = BTreeSet::from([(TenantId::ZERO, TableObjectId::new([1; 16]))]);
-		let aged = omit_aged(&mut winners, &governed, floor);
+		let aged = omit_aged(&PassStop::never(), &mut winners, &governed, floor).unwrap();
 		let keys = |entries: Vec<BaseEntry>| -> Vec<u8> {
 			entries.iter().map(|entry| entry.key_identity[0]).collect()
 		};

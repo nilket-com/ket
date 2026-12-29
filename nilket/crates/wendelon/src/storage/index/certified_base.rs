@@ -33,6 +33,8 @@ pub(super) use paged_reclaim::RECLAIM_INTENT_VERSIONS;
 #[path = "certified_base/dc351_tests.rs"]
 mod dc351_tests;
 mod paged_stage;
+pub(crate) mod pass_stop;
+pub(crate) use pass_stop::{Pass, PassStop, Stopped};
 
 /// Proof that staged and aged table mutations are excluded from a concurrent
 /// verification and root flip. Only this module can construct the token.
@@ -340,6 +342,57 @@ impl BasePagePause {
 	}
 }
 
+/// DC-339 RED: one whole-base pass under watch. It counts the rows the pass
+/// visits and, when armed, holds the pass once at the next row it visits until
+/// the test releases it. The hold is the same for a base of any size.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct PassWatch {
+	rows: std::sync::atomic::AtomicUsize,
+	visits: std::sync::atomic::AtomicUsize,
+	hold: std::sync::Mutex<Option<BasePagePause>>,
+}
+
+#[cfg(test)]
+impl PassWatch {
+	/// Arms one hold. The receiver tells that a pass reached it; the sender
+	/// releases that pass, and dropping the sender releases it too.
+	pub(crate) fn arm(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+		let (reached, arrived) = std::sync::mpsc::channel();
+		let (release, resume) = std::sync::mpsc::channel();
+		*self.hold.lock().unwrap() = Some(BasePagePause {
+			reached,
+			release: resume,
+		});
+		(arrived, release)
+	}
+
+	/// The pass begins over `rows` rows.
+	pub(crate) fn begin(&self, rows: usize) {
+		self.rows.store(rows, std::sync::atomic::Ordering::SeqCst);
+	}
+
+	/// The pass visits one row.
+	pub(crate) fn visit(&self) {
+		self.visits
+			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		let hold = self.hold.lock().unwrap().take();
+		if let Some(hold) = hold {
+			hold.pause();
+		}
+	}
+
+	/// The rows of the pass last begun.
+	pub(crate) fn rows(&self) -> usize {
+		self.rows.load(std::sync::atomic::Ordering::SeqCst)
+	}
+
+	/// Every row visited so far, by every pass under this watch.
+	pub(crate) fn visits(&self) -> usize {
+		self.visits.load(std::sync::atomic::Ordering::SeqCst)
+	}
+}
+
 /// A source-visible observation of one completed index write transaction.
 /// GREEN records every page, flip and reclaim transaction through guarded
 /// helpers; a missing transaction is a source-review failure.
@@ -477,6 +530,38 @@ fn read_aged(tx: &redb::WriteTransaction) -> std::io::Result<Vec<BaseEntry>> {
 		aged.push(decode_entry(value.value())?);
 	}
 	Ok(aged)
+}
+
+/// [`aged_evidence`] as a pass: `Err` once `stop` is seen, and never a part of the evidence.
+/// Rows already in debt-key order, as a stage and a build hand them over, are not sorted again:
+/// the sort is one library call and cannot look at the stop.
+pub(crate) fn aged_evidence_until(
+	stop: &PassStop,
+	pass: Pass,
+	aged: &[BaseEntry],
+) -> Result<AgedEvidence, Stopped> {
+	let mut keyed: Vec<([u8; 72], &BaseEntry)> = Vec::with_capacity(aged.len());
+	let mut ordered = true;
+	for entry in stop.computed(pass, aged) {
+		let entry = entry?;
+		let key = aged_key(entry);
+		ordered &= keyed.last().is_none_or(|last| last.0 <= key);
+		keyed.push((key, entry));
+	}
+	if !ordered {
+		keyed.sort_unstable_by_key(|row| row.0);
+	}
+	let mut hasher = blake3::Hasher::new_derive_key("wendelon aged evidence v1");
+	for row in stop.computed(pass, &keyed) {
+		let (key, entry) = row?;
+		hasher.update(key);
+		hasher.update(&entry.row_digest);
+		hasher.update(&[u8::from(entry.tombstone)]);
+	}
+	Ok(AgedEvidence {
+		count: keyed.len() as u64,
+		digest: *hasher.finalize().as_bytes(),
+	})
 }
 
 /// The debt key an aged entry's debt would carry.
@@ -746,6 +831,19 @@ pub fn chunk_sums<'a>(entries: impl IntoIterator<Item = &'a BaseEntry>) -> Vec<C
 	)
 }
 
+/// [`chunk_sums`] as a pass: `rows` are a pass's rows, and the sums are `Err` once its stop is
+/// seen. The accumulator never leaves this function unfinished.
+pub(crate) fn chunk_sums_until<'a>(
+	rows: impl Iterator<Item = Result<&'a BaseEntry, Stopped>>,
+) -> Result<Vec<ChunkSum>, Stopped> {
+	let mut chunks = crate::consensus::decisions::generations::ChunkAccumulator::new();
+	for entry in rows {
+		let entry = entry?;
+		chunks.add(entry.chunk(), &entry.preimage());
+	}
+	Ok(chunks.finish())
+}
+
 /// The staged candidate for one target. Its durable encoding excludes the
 /// cut, which only a live publication can bind to the inventory read-back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -799,6 +897,10 @@ pub enum ActivateRefusal {
 	/// candidate's aged evidence (count and canonical digest). Nothing installed,
 	/// labelled or cleared: the old base, debt and staging stay.
 	AgedEvidenceMismatch,
+	/// The maintenance owner stopped while the staged rows were verified. Nothing is installed
+	/// and the staged candidate stays for the next start. This says nothing about the rows: it
+	/// is NOT damaged staging, and the store is not behind the boundary by it.
+	Stopped,
 }
 
 /// What activation checks the staged candidate against.
@@ -1103,8 +1205,21 @@ impl PersistentLocalIndex {
 			.await
 	}
 
-	/// Every active entry, or every staged one.
+	/// Every active entry, or every staged one, for a caller that nothing stops: a read request,
+	/// a replaced member's recovery, a test.
 	pub(crate) async fn base_entries(&self, staged: bool) -> std::io::Result<Vec<BaseEntry>> {
+		self.base_entries_until(staged, PassStop::never())
+			.await?
+			.map_err(|Stopped| Error::other("a pass that nothing stops was stopped"))
+	}
+
+	/// Every active entry, or every staged one; `Err` once `stop` is seen, and the rows read so
+	/// far are dropped here.
+	pub(crate) async fn base_entries_until(
+		&self,
+		staged: bool,
+		stop: PassStop,
+	) -> std::io::Result<Result<Vec<BaseEntry>, Stopped>> {
 		self.db
 			.run(move |db| {
 				let tx = db.begin_read().map_err(redb_to_io)?;
@@ -1115,15 +1230,18 @@ impl PersistentLocalIndex {
 				};
 				let table = match tx.open_table(definition) {
 					Ok(table) => table,
-					Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+					Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Ok(Vec::new())),
 					Err(error) => return Err(redb_to_io(error)),
 				};
 				let mut entries = Vec::new();
-				for row in table.iter().map_err(redb_to_io)? {
+				for row in stop.computed(Pass::BaseEntries, table.iter().map_err(redb_to_io)?) {
+					let Ok(row) = row else {
+						return Ok(Err(Stopped));
+					};
 					let (_, value) = row.map_err(redb_to_io)?;
 					entries.push(decode_entry(value.value())?);
 				}
-				Ok(entries)
+				Ok(Ok(entries))
 			})
 			.await
 	}
@@ -1160,7 +1278,7 @@ impl PersistentLocalIndex {
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
 	) -> std::io::Result<Result<(), StageRefusal>> {
-		self.stage_base_with_stop(candidate, entries, aged, None, None)
+		self.stage_base_with_stop(candidate, entries, aged, None, &PassStop::never())
 			.await
 	}
 
@@ -1170,7 +1288,7 @@ impl PersistentLocalIndex {
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
 		cut: Option<u64>,
-		stop: Option<&tokio::sync::watch::Receiver<bool>>,
+		stop: &PassStop,
 	) -> std::io::Result<Result<(), StageRefusal>> {
 		#[cfg(test)]
 		let (gid, target) = (candidate.gid, candidate.target_digest);
@@ -1635,7 +1753,7 @@ impl PersistentLocalIndex {
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
 	) -> std::io::Result<Result<(), StageRefusal>> {
-		self.stage_candidate_pages(candidate, entries, aged, true, None, None)
+		self.stage_candidate_pages(candidate, entries, aged, true, None, &PassStop::never())
 			.await
 	}
 
@@ -1645,35 +1763,53 @@ impl PersistentLocalIndex {
 		entries: Vec<BaseEntry>,
 		aged: Vec<BaseEntry>,
 		cut: Option<u64>,
-		stop: Option<&tokio::sync::watch::Receiver<bool>>,
+		stop: &PassStop,
 	) -> std::io::Result<Result<(), StageRefusal>> {
 		self.stage_candidate_pages(candidate, entries, aged, true, cut, stop)
 			.await
 	}
 
-	/// Whether the staged rows hash to the staged candidate's chunks.
+	/// Whether the staged rows hash to the staged candidate's chunks, for a test.
+	#[cfg(test)]
 	pub(crate) async fn staged_rows_match(&self) -> std::io::Result<bool> {
+		Ok(self
+			.staged_rows_match_until(PassStop::never())
+			.await?
+			.expect("a pass that nothing stops"))
+	}
+
+	/// Whether the staged rows hash to the staged candidate's chunks; `Err` once `stop` is seen.
+	pub(crate) async fn staged_rows_match_until(
+		&self,
+		stop: PassStop,
+	) -> std::io::Result<Result<bool, Stopped>> {
 		self.db
-			.run(|db| {
+			.run(move |db| {
 				let tx = db.begin_read().map_err(redb_to_io)?;
 				let meta = tx.open_table(BASE_META_TABLE).map_err(redb_to_io)?;
 				let Some(staged) = read_meta(&meta)?.staged else {
-					return Ok(false);
+					return Ok(Ok(false));
 				};
 				let table = tx.open_table(BASE_STAGED_TABLE).map_err(redb_to_io)?;
 				let mut chunks = crate::consensus::decisions::generations::ChunkAccumulator::new();
-				for row in table.iter().map_err(redb_to_io)? {
+				for row in stop.computed(Pass::StagedRowsMatch, table.iter().map_err(redb_to_io)?) {
+					let Ok(row) = row else {
+						return Ok(Err(Stopped));
+					};
 					let (_, value) = row.map_err(redb_to_io)?;
 					let entry = decode_entry(value.value())?;
 					chunks.add(entry.chunk(), &entry.preimage());
 				}
 				if chunks.finish() != staged.chunks {
-					return Ok(false);
+					return Ok(Ok(false));
 				}
 				let aged = tx.open_table(BASE_AGED_STAGED_TABLE).map_err(redb_to_io)?;
 				let mut hash = blake3::Hasher::new_derive_key("wendelon aged evidence v1");
 				let mut count = 0u64;
-				for row in aged.iter().map_err(redb_to_io)? {
+				for row in stop.computed(Pass::StagedRowsMatch, aged.iter().map_err(redb_to_io)?) {
+					let Ok(row) = row else {
+						return Ok(Err(Stopped));
+					};
 					let (key, value) = row.map_err(redb_to_io)?;
 					let entry = decode_entry(value.value())?;
 					hash.update(key.value());
@@ -1681,7 +1817,7 @@ impl PersistentLocalIndex {
 					hash.update(&[u8::from(entry.tombstone)]);
 					count += 1;
 				}
-				Ok(match staged.aged {
+				Ok(Ok(match staged.aged {
 					None => count == 0,
 					Some(expected) => {
 						AgedEvidence {
@@ -1689,7 +1825,7 @@ impl PersistentLocalIndex {
 							digest: *hash.finalize().as_bytes(),
 						} == expected
 					}
-				})
+				}))
 			})
 			.await
 	}
@@ -2823,6 +2959,366 @@ mod tests {
 			.collect()
 	}
 
+	/// DC-339 measurement, not a control: how long each pass over the whole base takes at
+	/// `DC339_ROWS` rows (1,000,000 if unset), on the index alone, each under a live stop that
+	/// is never set. It asserts nothing about time. Run it by name, alone, from an optimized
+	/// build. The order question stands where the sort of ordered rows and the duplicate scan
+	/// stood, and the map and the list are built by a pass's loop, as a build does it now.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	#[ignore = "DC-339 measurement of the whole-base passes; run by name"]
+	async fn dc339_whole_base_pass_times() {
+		use std::time::Instant;
+		let rows: usize = std::env::var("DC339_ROWS")
+			.ok()
+			.and_then(|value| value.parse().ok())
+			.unwrap_or(1_000_000);
+		let (_dir, index) = open("dc339-pass-times").await;
+		let index = std::sync::Arc::new(index);
+		let mut entries = dc340_entries(rows);
+		for (i, row) in entries.iter_mut().enumerate() {
+			row.position = ((i % GENERATION_CHUNKS) as u64) << 56;
+		}
+		let ms = |since: Instant| since.elapsed().as_secs_f64() * 1_000.0;
+		let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+		let stop = PassStop::of(&stop_rx);
+
+		let began = Instant::now();
+		let sums = chunk_sums_until(stop.computed(Pass::ReportHash, &entries)).unwrap();
+		let chunk_sums_ms = ms(began);
+		let sorted = entries.clone();
+		// One question now stands where the sort of ordered rows and the duplicate scan stood:
+		// its time is the first of the two columns, and the second is nothing.
+		let began = Instant::now();
+		let (mut ordered, mut duplicate) = (true, false);
+		for pair in stop.computed(Pass::StageOrder, sorted.windows(2)) {
+			let pair = pair.unwrap();
+			match pair[0].key().cmp(&pair[1].key()) {
+				std::cmp::Ordering::Less => {}
+				std::cmp::Ordering::Equal => duplicate = true,
+				std::cmp::Ordering::Greater => ordered = false,
+			}
+		}
+		let sort_ordered_ms = ms(began);
+		let duplicate_scan_ms = 0.0;
+		assert!(ordered && !duplicate);
+		let began = Instant::now();
+		let mut winners: std::collections::BTreeMap<
+			(TenantId, TableObjectId, [u8; 32]),
+			BaseEntry,
+		> = std::collections::BTreeMap::new();
+		for entry in stop.computed(Pass::BuildCandidate, sorted) {
+			let entry = entry.unwrap();
+			winners.insert((entry.tenant, entry.table, entry.key_identity), entry);
+		}
+		let collect_map_ms = ms(began);
+		let began = Instant::now();
+		let mut back: Vec<BaseEntry> = Vec::with_capacity(winners.len());
+		for entry in stop.computed(Pass::BuildCandidate, winners.into_values()) {
+			back.push(entry.unwrap());
+		}
+		let collect_back_ms = ms(began);
+		assert_eq!(back.len(), rows);
+		drop(back);
+
+		let staged = StagedCandidate {
+			oldest_visible: None,
+			aged: None,
+			gid: 1,
+			target_digest: [1; 32],
+			predecessor_gid: 0,
+			chunks: sums,
+		};
+		let (arrived, release) = index.stage_readback_watch.arm();
+		let stage_index = index.clone();
+		let stage_candidate = staged.clone();
+		let began = Instant::now();
+		let stage_stop = stop.clone();
+		let stage = tokio::spawn(async move {
+			stage_index
+				.stage_base_with_stop(stage_candidate, entries, Vec::new(), None, &stage_stop)
+				.await
+		});
+		tokio::task::spawn_blocking(move || arrived.recv())
+			.await
+			.unwrap()
+			.expect("the stage reaches its read-back");
+		let stage_to_readback_ms = ms(began);
+		let began = Instant::now();
+		release.send(()).unwrap();
+		stage.await.unwrap().unwrap().unwrap();
+		let readback_and_publish_ms = ms(began);
+		assert_eq!(index.stage_readback_watch.visits(), rows);
+
+		let began = Instant::now();
+		assert_eq!(
+			index.staged_rows_match_until(stop.clone()).await.unwrap(),
+			Ok(true)
+		);
+		let staged_rows_match_ms = ms(began);
+		let began = Instant::now();
+		let loaded = index
+			.base_entries_until(true, stop.clone())
+			.await
+			.unwrap()
+			.unwrap();
+		let base_entries_ms = ms(began);
+		assert_eq!(loaded.len(), rows);
+		drop(loaded);
+		let began = Instant::now();
+		let verified = index
+			.preverify_committed_until(
+				&Activation {
+					gid: 1,
+					target_digest: staged.target_digest,
+					predecessor_gid: 0,
+					chunks: staged.chunks.clone(),
+					t: 8,
+				},
+				None,
+				// Not validated: no published proof stands in for the pass.
+				false,
+				&stop,
+			)
+			.await
+			.unwrap();
+		let verify_stage_ms = ms(began);
+		assert!(verified.is_ok());
+		eprintln!(
+			"DC339_PASS_TIMES rows={rows} chunk_sums_ms={chunk_sums_ms:.1} sort_ordered_ms={sort_ordered_ms:.1} duplicate_scan_ms={duplicate_scan_ms:.1} collect_map_ms={collect_map_ms:.1} collect_back_ms={collect_back_ms:.1} stage_to_readback_ms={stage_to_readback_ms:.1} readback_and_publish_ms={readback_and_publish_ms:.1} staged_rows_match_ms={staged_rows_match_ms:.1} base_entries_ms={base_entries_ms:.1} verify_stage_ms={verify_stage_ms:.1}"
+		);
+	}
+
+	/// DC-339, the stop at scale: on the index alone, at `DC339_ROWS` rows (3,000,000 if unset),
+	/// a stop set while the read-back is held at its first row ends the stage with `Stopped`
+	/// within 250 ms of the release. Run it by name, alone, from an optimized build.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	#[ignore = "DC-339 stop at scale; run by name"]
+	async fn dc339_a_stop_at_scale_ends_the_read_back_within_its_bound() {
+		use std::time::Instant;
+		let rows: usize = std::env::var("DC339_ROWS")
+			.ok()
+			.and_then(|value| value.parse().ok())
+			.unwrap_or(3_000_000);
+		let (_dir, index) = open("dc339-stop-at-scale").await;
+		let index = std::sync::Arc::new(index);
+		let mut entries = dc340_entries(rows);
+		for (i, row) in entries.iter_mut().enumerate() {
+			row.position = ((i % GENERATION_CHUNKS) as u64) << 56;
+		}
+		let staged = candidate(1, 0, &entries);
+		let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+		let stop = PassStop::of(&stop_rx);
+		let (arrived, release) = index.stage_readback_watch.arm();
+		let stage_index = index.clone();
+		let stage = tokio::spawn(async move {
+			stage_index
+				.stage_base_with_stop(staged, entries, Vec::new(), None, &stop)
+				.await
+		});
+		tokio::task::spawn_blocking(move || arrived.recv())
+			.await
+			.unwrap()
+			.expect("the stage reaches its read-back");
+		assert_eq!(index.stage_readback_watch.visits(), 1);
+		stop_tx.send(true).unwrap();
+		let began = Instant::now();
+		release.send(()).unwrap();
+		let outcome = stage.await.unwrap().unwrap();
+		let ended_ms = began.elapsed().as_secs_f64() * 1_000.0;
+		let visited = index.stage_readback_watch.visits() - 1;
+		eprintln!(
+			"DC339_STOP_AT_SCALE rows={rows} ended_ms={ended_ms:.1} limit_ms=250 visited_after_stop={visited} outcome={outcome:?}"
+		);
+		assert_eq!(outcome, Err(StageRefusal::Stopped));
+		assert!(visited <= 1_024, "the declared limit of rows after a stop");
+		assert_eq!(index.base_meta().await.unwrap().staged, None);
+		assert!(
+			ended_ms <= 250.0,
+			"DC339_STOP_AT_SCALE: the stage ended {ended_ms:.1} ms after the release"
+		);
+	}
+
+	/// DC-339: the stoppable chunk sums and aged evidence are the old ones on the same rows, with
+	/// no stop and with a stop that is never set; rows in order and out of order; and a stop
+	/// that is set gives `Stopped` and no part of either.
+	#[test]
+	fn dc339_the_stoppable_evidence_equals_the_old_one_on_the_same_rows() {
+		let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+		for rows in [0, 1, 1_023, 1_024, 1_025, 5_000] {
+			let mut ordered = dc340_entries(rows);
+			for (i, row) in ordered.iter_mut().enumerate() {
+				row.position = ((i % GENERATION_CHUNKS) as u64) << 56;
+				row.tombstone = i % 7 == 0;
+			}
+			let mut reversed = ordered.clone();
+			reversed.reverse();
+			for entries in [&ordered, &reversed] {
+				let sums = chunk_sums(entries);
+				let aged = aged_evidence(entries);
+				assert_eq!(aged.count, rows as u64);
+				for stop in [PassStop::never(), PassStop::of(&stop_rx)] {
+					for pass in Pass::ALL {
+						assert_eq!(
+							chunk_sums_until(stop.computed(pass, entries)),
+							Ok(sums.clone())
+						);
+						assert_eq!(aged_evidence_until(&stop, pass, entries), Ok(aged));
+					}
+				}
+			}
+			assert_eq!(aged_evidence(&ordered), aged_evidence(&reversed));
+		}
+		stop_tx.send(true).unwrap();
+		let stop = PassStop::of(&stop_rx);
+		for rows in [0, 1, 5_000] {
+			let entries = dc340_entries(rows);
+			assert_eq!(
+				chunk_sums_until(stop.computed(Pass::ReportHash, &entries)),
+				Err(Stopped)
+			);
+			assert_eq!(
+				aged_evidence_until(&stop, Pass::RecoveredReport, &entries),
+				Err(Stopped)
+			);
+		}
+	}
+
+	/// DC-339: a stop during the verification before an activation ends it as `Stopped` also when
+	/// a damaged row was already seen: a stopped pass reports nothing about the rows. With no
+	/// stop the same verification reports the damage.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn dc339_a_stop_during_the_verification_ends_it_also_after_a_damaged_row() {
+		use pass_stop::PassWatches;
+		const LIMIT: usize = 1_024;
+		const ROWS: usize = 8 * LIMIT;
+		let (_dir, index) = open("dc339-verify-after-damage").await;
+		let index = std::sync::Arc::new(index);
+		let entries = dc340_entries(ROWS);
+		let staged = candidate(1, 0, &entries);
+		index
+			.stage_base(staged.clone(), entries, Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		index
+			.damage_staged_row_for_test(|value| *value = vec![0xff, 0x00])
+			.await
+			.unwrap();
+		let activation = Activation {
+			gid: 1,
+			target_digest: staged.target_digest,
+			predecessor_gid: 0,
+			chunks: staged.chunks.clone(),
+			t: 8,
+		};
+		for stop_it in [true, false] {
+			let watches = std::sync::Arc::new(PassWatches::default());
+			let (arrived, release) = watches.of(Pass::VerifyStage).arm();
+			let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+			let stop = PassStop::of(&stop_rx).watched(&watches);
+			let (verify_index, verify_activation) = (index.clone(), activation.clone());
+			let verify = tokio::spawn(async move {
+				verify_index
+					.preverify_committed_until(&verify_activation, None, false, &stop)
+					.await
+			});
+			tokio::task::spawn_blocking(move || arrived.recv())
+				.await
+				.unwrap()
+				.expect("the verification reaches its first row");
+			if stop_it {
+				stop_tx.send(true).unwrap();
+			}
+			release.send(()).unwrap();
+			let outcome = verify.await.unwrap();
+			let visited = watches.of(Pass::VerifyStage).visits() - 1;
+			eprintln!(
+				"DC339_VERIFY_AFTER_DAMAGE stop={stop_it} visited_after={visited} outcome={:?}",
+				outcome.as_ref().map(|inner| inner.as_ref().map(|_| ()))
+			);
+			if stop_it {
+				// First, so that a verification that runs on fails here, whatever it returned.
+				assert!(
+					visited <= LIMIT,
+					"DC339_PASS_RAN_ON: the verification visited {visited} more rows after the stop"
+				);
+				assert!(
+					matches!(outcome, Ok(Err(ActivateRefusal::Stopped))),
+					"a stopped verification reports nothing about the rows"
+				);
+			} else {
+				assert!(outcome.is_err(), "with no stop the damage is reported");
+				assert_eq!(visited, ROWS - 1);
+			}
+		}
+	}
+
+	/// DC-339: the staged rows hashed against their staged candidate, when a stage finds its own
+	/// candidate already staged. No path of the maintenance service reaches this pass today (a
+	/// serial build restages, and the overlap worker starts only with nothing staged), so it is
+	/// held here, on the index: a stop inside it ends the stage with `Stopped` within the row
+	/// limit and changes nothing; with no stop the same stage finds its rows and returns `Ok`.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn dc339_a_stop_during_the_staged_rows_check_ends_it_within_the_row_limit() {
+		use pass_stop::PassWatches;
+		// The declared limit of rows after a stop, as a number: not the product's constant.
+		const LIMIT: usize = 1_024;
+		const ROWS: usize = 8 * LIMIT;
+		let (_dir, index) = open("dc339-staged-rows-match").await;
+		let index = std::sync::Arc::new(index);
+		let entries = dc340_entries(ROWS);
+		let staged = candidate(1, 0, &entries);
+		index
+			.stage_base(staged.clone(), entries.clone(), Vec::new())
+			.await
+			.unwrap()
+			.unwrap();
+		let transactions = index.write_tx_budget.snapshot().len();
+		for stop_it in [true, false] {
+			let watches = std::sync::Arc::new(PassWatches::default());
+			let (arrived, release) = watches.of(Pass::StagedRowsMatch).arm();
+			let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+			let stop = PassStop::of(&stop_rx).watched(&watches);
+			let (stage_index, again, rows) = (index.clone(), staged.clone(), entries.clone());
+			let stage = tokio::spawn(async move {
+				stage_index
+					.stage_base_with_stop(again, rows, Vec::new(), None, &stop)
+					.await
+			});
+			tokio::task::spawn_blocking(move || arrived.recv())
+				.await
+				.unwrap()
+				.expect("the stage reaches its staged-rows check");
+			assert_eq!(watches.of(Pass::StagedRowsMatch).visits(), 1);
+			if stop_it {
+				stop_tx.send(true).unwrap();
+			}
+			release.send(()).unwrap();
+			let outcome = stage.await.unwrap().unwrap();
+			let visited = watches.of(Pass::StagedRowsMatch).visits() - 1;
+			eprintln!(
+				"DC339_STAGED_ROWS_MATCH stop={stop_it} visited_after={visited} outcome={outcome:?}"
+			);
+			assert_eq!(index.write_tx_budget.snapshot().len(), transactions);
+			assert_eq!(
+				index.base_meta().await.unwrap().staged,
+				Some(staged.clone())
+			);
+			assert!(index.staged_rows_match().await.unwrap());
+			if stop_it {
+				// First, so that a check that runs on fails here, whatever it then returned.
+				assert!(
+					visited <= LIMIT,
+					"DC339_PASS_RAN_ON: the staged-rows check visited {visited} more rows after the stop"
+				);
+				assert_eq!(outcome, Err(StageRefusal::Stopped));
+			} else {
+				assert_eq!(outcome, Ok(()));
+				assert_eq!(visited, ROWS - 1, "the watch counts every staged row");
+			}
+		}
+	}
+
 	fn dc340_ordered_rows(rows: &[BaseEntry]) -> Vec<BaseEntry> {
 		let mut ordered = rows.to_vec();
 		ordered.sort_unstable_by_key(BaseEntry::key);
@@ -3282,7 +3778,7 @@ mod tests {
 					stage_entries,
 					Vec::new(),
 					None,
-					Some(&stop_rx),
+					&PassStop::of(&stop_rx),
 				)
 				.await
 		});
@@ -4562,7 +5058,7 @@ mod tests {
 	async fn dc345_publish(index: &PersistentLocalIndex, gid: u64) -> StagedCandidate {
 		let (staged, rows, aged) = dc345_rows(gid);
 		index
-			.stage_base_with_stop(staged.clone(), rows, aged, Some(10), None)
+			.stage_base_with_stop(staged.clone(), rows, aged, Some(10), &PassStop::never())
 			.await
 			.unwrap()
 			.unwrap();
@@ -4665,7 +5161,7 @@ mod tests {
 		assert_eq!(dc345_scans(&index), [2, 1, 2, 1], "DC345_REPLAY");
 		let (_, rows, aged) = dc345_rows(1);
 		index
-			.restage_base_with_stop(staged.clone(), rows, aged, Some(10), None)
+			.restage_base_with_stop(staged.clone(), rows, aged, Some(10), &PassStop::never())
 			.await
 			.unwrap()
 			.unwrap();
@@ -4784,7 +5280,7 @@ mod tests {
 			.fail_stage_publication
 			.store(true, std::sync::atomic::Ordering::SeqCst);
 		let err = index
-			.stage_base_with_stop(staged, rows, aged, Some(10), None)
+			.stage_base_with_stop(staged, rows, aged, Some(10), &PassStop::never())
 			.await
 			.unwrap_err();
 		assert_eq!(err.to_string(), "injected stage publication failure");

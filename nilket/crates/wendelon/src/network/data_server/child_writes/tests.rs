@@ -682,7 +682,7 @@ async fn dc340_store_activation_does_not_fence_producers_during_verification() {
 			locks: &activation_locks,
 			hold_activation: false,
 		}
-		.activate_committed()
+		.activate_committed(&crate::storage::index::certified_base::PassStop::never())
 		.await
 		.unwrap();
 	});
@@ -957,7 +957,7 @@ async fn dc340_refused_sweep_obeys_pending_cut_overlay() {
 		locks: &locks,
 		hold_activation: false,
 	}
-	.activate_committed()
+	.activate_committed(&crate::storage::index::certified_base::PassStop::never())
 	.await;
 	assert!(
 		result
@@ -3931,7 +3931,13 @@ async fn dc345_stage_at(
 	cut: u64,
 ) {
 	index
-		.stage_base_with_stop(staged, rows, aged, Some(cut), None)
+		.stage_base_with_stop(
+			staged,
+			rows,
+			aged,
+			Some(cut),
+			&crate::storage::index::certified_base::PassStop::never(),
+		)
 		.await
 		.unwrap()
 		.unwrap();
@@ -4048,7 +4054,7 @@ async fn dc345_install(n: usize, path: Dc345Path) -> [usize; 4] {
 		locks: &locks,
 		hold_activation: false,
 	}
-	.activate_committed()
+	.activate_committed(&crate::storage::index::certified_base::PassStop::never())
 	.await
 	.unwrap();
 	let counts = visits(&index.dc345_visits);

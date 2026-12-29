@@ -13,11 +13,13 @@ use std::time::Duration;
 
 /// The frozen Section 8 window.
 const WINDOW: Duration = Duration::from_secs(15);
-const WINDOW_MS: u64 = 15_000;
+pub(super) const WINDOW_MS: u64 = 15_000;
 
 /// A ready three-voter cluster on `time`, every member configured with the window, with the
 /// PK table of the shared fixture and an AppendOnly table applied.
-async fn windowed(time: &TestTime) -> (Cluster, u32, TableSchemaDescriptor, TableSchemaDescriptor) {
+pub(super) async fn windowed(
+	time: &TestTime,
+) -> (Cluster, u32, TableSchemaDescriptor, TableSchemaDescriptor) {
 	windowed_with(time, WINDOW).await
 }
 

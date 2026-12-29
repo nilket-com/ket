@@ -17,8 +17,87 @@ const STAGE_REVISION_KEY: &str = "stage_revision";
 const PAGE_ROW_LIMIT: usize = 2_048;
 const PAGE_BYTE_LIMIT: usize = 512 * 1_024;
 
-fn stage_stopped(stop: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
-	stop.is_some_and(|stop| *stop.borrow())
+/// What a stage checks of its rows before its first page: the entries in key order with no key
+/// twice, the aged rows in debt-key order with no key twice and equal to the candidate's aged
+/// evidence, and on a restage the entries' sums. Rows that arrive in order, as a build hands them
+/// over, are not sorted: a sort is one library call and cannot look at the stop.
+fn ordered_before_stage(
+	stop: &PassStop,
+	candidate: &StagedCandidate,
+	entries: &mut [BaseEntry],
+	aged: &mut [BaseEntry],
+	restage: bool,
+) -> Result<(), StageRefusal> {
+	let stopped = |Stopped| StageRefusal::Stopped;
+	if twice_after_order(stop, entries, BaseEntry::key).map_err(stopped)? {
+		return Err(StageRefusal::DuplicateKey);
+	}
+	if twice_after_order(stop, aged, aged_key).map_err(stopped)?
+		|| match candidate.aged {
+			None => !aged.is_empty(),
+			Some(expected) => {
+				aged_evidence_until(stop, Pass::StageOrder, aged).map_err(stopped)? != expected
+			}
+		} {
+		return Err(StageRefusal::Conflicting);
+	}
+	if restage
+		&& chunk_sums_until(stop.computed(Pass::StageOrder, entries.iter())).map_err(stopped)?
+			!= candidate.chunks
+	{
+		return Err(StageRefusal::Conflicting);
+	}
+	Ok(())
+}
+
+/// How rows stand in the order of their keys.
+#[derive(PartialEq, Eq)]
+enum KeyOrder {
+	/// Every key is above the one before it: in order, and no key twice.
+	Strict,
+	/// No key is below the one before it, and two neighbours have one key.
+	Twice,
+	/// A key is below the one before it.
+	Unordered,
+}
+
+/// One question for the order and the duplicate scan: how `rows` stand in key order.
+fn key_order<K: Ord>(
+	stop: &PassStop,
+	rows: &[BaseEntry],
+	key: impl Fn(&BaseEntry) -> K,
+) -> Result<KeyOrder, Stopped> {
+	let mut twice = false;
+	for pair in stop.computed(Pass::StageOrder, rows.windows(2)) {
+		let pair = pair?;
+		match key(&pair[0]).cmp(&key(&pair[1])) {
+			std::cmp::Ordering::Less => {}
+			std::cmp::Ordering::Equal => twice = true,
+			std::cmp::Ordering::Greater => return Ok(KeyOrder::Unordered),
+		}
+	}
+	Ok(if twice {
+		KeyOrder::Twice
+	} else {
+		KeyOrder::Strict
+	})
+}
+
+/// Puts `rows` in key order and says whether a key is there twice. Rows already in order are
+/// asked once and not sorted; rows out of order are sorted and asked again.
+fn twice_after_order<K: Ord>(
+	stop: &PassStop,
+	rows: &mut [BaseEntry],
+	key: impl Fn(&BaseEntry) -> K + Copy,
+) -> Result<bool, Stopped> {
+	Ok(match key_order(stop, rows, key)? {
+		KeyOrder::Strict => false,
+		KeyOrder::Twice => true,
+		KeyOrder::Unordered => {
+			rows.sort_unstable_by_key(key);
+			key_order(stop, rows, key)? == KeyOrder::Twice
+		}
+	})
 }
 
 fn table_exists(tx: &redb::WriteTransaction, name: &str) -> std::io::Result<bool> {
@@ -99,35 +178,15 @@ impl PersistentLocalIndex {
 		mut aged: Vec<BaseEntry>,
 		restage: bool,
 		cut: Option<u64>,
-		stop: Option<&tokio::sync::watch::Receiver<bool>>,
+		stop: &PassStop,
 	) -> std::io::Result<Result<(), StageRefusal>> {
 		let slot = self.lock_staged_slot().await;
-		if stage_stopped(stop) {
+		if stop.seen() {
 			return Ok(Err(StageRefusal::Stopped));
 		}
 		if let Err(refusal) = /* ADR0170:helper-16 */
 			cpu_bound_off_the_runtime_worker(|| {
-				entries.sort_unstable_by_key(BaseEntry::key);
-				if entries
-					.windows(2)
-					.any(|pair| pair[0].key() == pair[1].key())
-				{
-					return Err(StageRefusal::DuplicateKey);
-				}
-				aged.sort_unstable_by_key(aged_key);
-				if aged
-					.windows(2)
-					.any(|pair| aged_key(&pair[0]) == aged_key(&pair[1]))
-					|| match candidate.aged {
-						None => !aged.is_empty(),
-						Some(expected) => aged_evidence(&aged) != expected,
-					} {
-					return Err(StageRefusal::Conflicting);
-				}
-				if restage && chunk_sums(&entries) != candidate.chunks {
-					return Err(StageRefusal::Conflicting);
-				}
-				Ok(())
+				ordered_before_stage(stop, &candidate, &mut entries, &mut aged, restage)
 			}) {
 			return Ok(Err(refusal));
 		}
@@ -147,15 +206,19 @@ impl PersistentLocalIndex {
 				if staged.gid == candidate.gid && staged != &candidate {
 					return Ok(Err(StageRefusal::Conflicting));
 				}
-				if staged == &candidate && self.staged_rows_match().await? {
-					return Ok(Ok(()));
+				if staged == &candidate {
+					match self.staged_rows_match_until(stop.clone()).await? {
+						Err(Stopped) => return Ok(Err(StageRefusal::Stopped)),
+						Ok(true) => return Ok(Ok(())),
+						Ok(false) => {}
+					}
 				}
 			}
 		}
 		if self.pending_base_work().await? {
 			return Ok(Err(StageRefusal::PendingReclaim));
 		}
-		if stage_stopped(stop) {
+		if stop.seen() {
 			return Ok(Err(StageRefusal::Stopped));
 		}
 
@@ -177,7 +240,7 @@ impl PersistentLocalIndex {
 			}
 		}
 		let _write = self.write_lock.lock().await;
-		if stage_stopped(stop) {
+		if stop.seen() {
 			return Ok(Err(StageRefusal::Stopped));
 		}
 		let initial = candidate.clone();
@@ -252,7 +315,7 @@ impl PersistentLocalIndex {
 		#[cfg(test)]
 		let mut hold = self.stage_page_pause.lock().unwrap().take();
 		while cursor < entries.len() || aged_cursor < aged.len() {
-			if stage_stopped(stop) {
+			if stop.seen() {
 				return Ok(Err(StageRefusal::Stopped));
 			}
 			let writing_aged = cursor == entries.len();
@@ -276,7 +339,7 @@ impl PersistentLocalIndex {
 			#[cfg(test)]
 			let crash = self.crash_after_page.clone();
 			let _write = self.write_lock.lock().await;
-			if stage_stopped(stop) {
+			if stop.seen() {
 				return Ok(Err(StageRefusal::Stopped));
 			}
 			let slot_for_page = slot.clone();
@@ -370,11 +433,11 @@ impl PersistentLocalIndex {
 					));
 				}
 			}
-			if stage_stopped(stop) {
+			if stop.seen() {
 				return Ok(Err(StageRefusal::Stopped));
 			}
 		}
-		if stage_stopped(stop) {
+		if stop.seen() {
 			return Ok(Err(StageRefusal::Stopped));
 		}
 
@@ -384,7 +447,13 @@ impl PersistentLocalIndex {
 		let expected_rows = entries.len() as u64;
 		#[cfg(test)]
 		let visits = self.dc345_visits.clone();
-		self.db
+		#[cfg(test)]
+		let readback = self.stage_readback_watch.clone();
+		#[cfg(test)]
+		readback.begin(entries.len());
+		let pass = stop.clone();
+		let matches = self
+			.db
 			.run(move |db| {
 				let tx = db.begin_read().map_err(redb_to_io)?;
 				let progress = tx.open_table(STAGE_PROGRESS_TABLE).map_err(redb_to_io)?;
@@ -393,16 +462,21 @@ impl PersistentLocalIndex {
 					.map_err(redb_to_io)?
 					.map(|v| v.value());
 				if cursor != Some(expected_rows) {
-					return Ok(false);
+					return Ok(Ok(false));
 				}
 				let table = read_staged_table(&tx, STAGE_PROVISIONAL_TABLE)?;
 				if table.len().map_err(redb_to_io)? != expected_rows {
-					return Ok(false);
+					return Ok(Ok(false));
 				}
 				let mut chunks = crate::consensus::decisions::generations::ChunkAccumulator::new();
-				for row in table.iter().map_err(redb_to_io)? {
+				for row in pass.computed(Pass::StageReadback, table.iter().map_err(redb_to_io)?) {
+					let Ok(row) = row else {
+						return Ok(Err(Stopped));
+					};
 					#[cfg(test)]
 					visits[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+					#[cfg(test)]
+					readback.visit();
 					let (_, value) = row.map_err(redb_to_io)?;
 					let entry = decode_entry(value.value())?;
 					chunks.add(entry.chunk(), &entry.preimage());
@@ -410,7 +484,10 @@ impl PersistentLocalIndex {
 				let aged = read_staged_table(&tx, AGED_PROVISIONAL_TABLE)?;
 				let mut hash = blake3::Hasher::new_derive_key("wendelon aged evidence v1");
 				let mut count = 0u64;
-				for row in aged.iter().map_err(redb_to_io)? {
+				for row in pass.computed(Pass::StageReadback, aged.iter().map_err(redb_to_io)?) {
+					let Ok(row) = row else {
+						return Ok(Err(Stopped));
+					};
 					#[cfg(test)]
 					visits[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let (key, value) = row.map_err(redb_to_io)?;
@@ -429,17 +506,22 @@ impl PersistentLocalIndex {
 						} == expected
 					}
 				};
-				Ok(chunks.finish() == verified.chunks && aged_ok)
+				Ok(Ok(chunks.finish() == verified.chunks && aged_ok))
 			})
-			.await?
-			.then_some(())
-			.ok_or_else(|| {
-				Error::new(
+			.await?;
+		match matches {
+			// The provisional rows stay; the next stage discards them, as after a stop
+			// between two pages.
+			Err(Stopped) => return Ok(Err(StageRefusal::Stopped)),
+			Ok(true) => {}
+			Ok(false) => {
+				return Err(Error::new(
 					ErrorKind::InvalidData,
 					"provisional stage differs from candidate",
-				)
-			})?;
-		if stage_stopped(stop) {
+				));
+			}
+		}
+		if stop.seen() {
 			return Ok(Err(StageRefusal::Stopped));
 		}
 
@@ -453,7 +535,7 @@ impl PersistentLocalIndex {
 		}
 
 		let _write = self.write_lock.lock().await;
-		if stage_stopped(stop) {
+		if stop.seen() {
 			return Ok(Err(StageRefusal::Stopped));
 		}
 		#[cfg(test)]
@@ -563,12 +645,12 @@ impl PersistentLocalIndex {
 		slot: &std::sync::Arc<StagedSlotGuard>,
 		definition: TableDefinition<'static, &'static [u8], &'static [u8]>,
 		restage: bool,
-		stop: Option<&tokio::sync::watch::Receiver<bool>>,
+		stop: &PassStop,
 	) -> std::io::Result<bool> {
 		let _ = restage;
 		let mut clear_page = 0usize;
 		loop {
-			if stage_stopped(stop) {
+			if stop.seen() {
 				return Ok(false);
 			}
 			let rows = self
@@ -601,7 +683,7 @@ impl PersistentLocalIndex {
 				})
 				.await?;
 			let _write = self.write_lock.lock().await;
-			if stage_stopped(stop) {
+			if stop.seen() {
 				return Ok(false);
 			}
 			#[cfg(test)]

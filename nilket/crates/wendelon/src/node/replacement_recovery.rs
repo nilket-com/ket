@@ -496,7 +496,7 @@ impl RecoveryDriver {
 				// signing for them.
 				reprove_inherited: true,
 				step: None,
-				stop: None,
+				stop: crate::storage::index::certified_base::PassStop::never(),
 				#[cfg(test)]
 				peer: None,
 			}),
@@ -506,7 +506,12 @@ impl RecoveryDriver {
 				.unwrap()
 				.contains(self.slab.data_dir()),
 		};
-		under_permit(&self.slab, certification.activate_committed()).await?;
+		under_permit(
+			&self.slab,
+			certification
+				.activate_committed(&crate::storage::index::certified_base::PassStop::never()),
+		)
+		.await?;
 		if self.progress.behind.load(Ordering::Acquire) {
 			return Err(Error::other(
 				"RecoveryBehind: a committed generation has no matching staged candidate here",

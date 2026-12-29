@@ -14442,7 +14442,7 @@ fn adr0168_staged_table_writes_require_the_slot_token() {
 		fs::read_to_string(root.join("network/data_server/certification.rs")).unwrap();
 	let activation = source_region(
 		&certification,
-		".preverify_committed(&activation, cert.oldest_visible, validated)",
+		".preverify_committed_until(&activation, cert.oldest_visible, validated, stop)",
 		"match result {",
 	);
 	let mut prior = 0;
@@ -14847,7 +14847,7 @@ fn adr0170_certification_cpu_regions_use_the_existing_worker_helper() {
 			body,
 			false,
 			false,
-			&["chunk_sums", "aged_evidence"],
+			&["chunk_sums_until", "aged_evidence_until"],
 			&mut calls,
 		);
 		assert!(calls > 0, "missing evidence calls in {name}");
@@ -14857,23 +14857,44 @@ fn adr0170_certification_cpu_regions_use_the_existing_worker_helper() {
 			.unwrap()
 			.parse()
 			.unwrap();
+	// The checks before a stage's first page are one function, called inside the helper.
 	let mut calls = 0;
 	audit(
-		method(stage, "stage_candidate_pages").unwrap(),
+		method(stage.clone(), "stage_candidate_pages").unwrap(),
 		false,
+		false,
+		&["ordered_before_stage"],
+		&mut calls,
+	);
+	assert_eq!(
+		calls, 1,
+		"the checks before the first page run inside the helper"
+	);
+	let mut calls = 0;
+	audit(
+		method(stage.clone(), "ordered_before_stage").unwrap(),
+		true,
 		false,
 		&[
-			"chunk_sums",
-			"aged_evidence",
-			"sort_unstable_by_key",
-			"windows",
+			"chunk_sums_until",
+			"aged_evidence_until",
+			"twice_after_order",
 		],
 		&mut calls,
 	);
 	assert_eq!(
-		calls, 6,
-		"two sorts, two duplicate scans and two evidence checks"
+		calls, 4,
+		"the order and duplicate question for the entries and for the aged rows, and two evidence checks"
 	);
+	let mut calls = 0;
+	audit(
+		method(stage, "twice_after_order").unwrap(),
+		true,
+		false,
+		&["sort_unstable_by_key", "key_order"],
+		&mut calls,
+	);
+	assert_eq!(calls, 3, "the question, the sort, and the question again");
 	for name in ["oldest_visible", "build_candidate"] {
 		let mut calls = 0;
 		audit(
@@ -14896,5 +14917,462 @@ fn adr0170_certification_cpu_regions_use_the_existing_worker_helper() {
 	assert!(
 		build.contains("remaining . peek"),
 		"the inherited run must be split from async proof actions"
+	);
+}
+
+/// Wendelon ADR 0184: every pass over the whole certified base takes its rows through the pass
+/// stop. For each function of the twelve passes this names every loop that does not, and every
+/// call that visits a whole collection at once, with what bounds it. A loop or such a call that
+/// is not listed here fails the test: it is put under the stop, or listed with its bound.
+#[test]
+fn every_pass_over_the_whole_base_takes_its_rows_through_the_stop() {
+	const AT_ONCE: [&str; 20] = [
+		"collect",
+		"retain",
+		"min",
+		"max",
+		"sum",
+		"count",
+		"fold",
+		"any",
+		"all",
+		"find",
+		"position",
+		"sort",
+		"sort_by",
+		"sort_by_key",
+		"sort_unstable",
+		"sort_unstable_by",
+		"sort_unstable_by_key",
+		"extend",
+		"contains",
+		"dedup",
+	];
+	fn body(stream: TokenStream, name: &str) -> Option<TokenStream> {
+		let tokens: Vec<_> = stream.into_iter().collect();
+		for (i, token) in tokens.iter().enumerate() {
+			if matches!(token, TokenTree::Ident(id) if id == "fn")
+				&& matches!(tokens.get(i + 1), Some(TokenTree::Ident(id)) if id == name)
+				&& let Some(group) = tokens[i + 2..].iter().find_map(|t| match t {
+					TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace => {
+						Some(g)
+					}
+					_ => None,
+				}) {
+				return Some(group.stream());
+			}
+			if let TokenTree::Group(group) = token
+				&& let Some(found) = body(group.stream(), name)
+			{
+				return Some(found);
+			}
+		}
+		None
+	}
+	fn head(tokens: &[TokenTree]) -> String {
+		tokens
+			.iter()
+			.take_while(
+				|token| !matches!(token, TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace),
+			)
+			.map(|token| token.to_string())
+			.collect::<Vec<_>>()
+			.join(" ")
+			.split_whitespace()
+			.collect::<Vec<_>>()
+			.join(" ")
+	}
+	fn unstopped(stream: TokenStream, found: &mut Vec<String>) {
+		let tokens: Vec<_> = stream.into_iter().collect();
+		for (i, token) in tokens.iter().enumerate() {
+			if let TokenTree::Ident(id) = token {
+				if id == "for" || id == "while" || id == "loop" {
+					let head = head(&tokens[i + 1..]);
+					if !(head.contains("computed (") || head.contains("awaited (")) {
+						found.push(format!("{id} {head}").trim().to_owned());
+					}
+				}
+				if AT_ONCE.iter().any(|name| id == name)
+					&& i > 0
+					&& matches!(&tokens[i - 1], TokenTree::Punct(dot) if dot.as_char() == '.')
+					&& matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+				{
+					let receiver = tokens[..i - 1]
+						.iter()
+						.rev()
+						.take(3)
+						.map(|token| token.to_string())
+						.collect::<Vec<_>>()
+						.into_iter()
+						.rev()
+						.collect::<Vec<_>>()
+						.join(" ");
+					let receiver = receiver.split_whitespace().collect::<Vec<_>>().join(" ");
+					let receiver: String = receiver.chars().take(60).collect();
+					found.push(format!("{receiver} . {id} ()"));
+				}
+			}
+			if let TokenTree::Group(group) = token {
+				unstopped(group.stream(), found);
+			}
+		}
+	}
+	// (file, function, [(a loop or call not under the stop, what bounds it)])
+	type Listed = &'static [(&'static str, &'static str)];
+	let passes: Vec<(&str, &str, Listed)> = vec![
+		(
+			"src/storage/index/certified_base/paged_stage.rs",
+			"stage_candidate_pages",
+			&[
+				(
+					"for definition in [STAGE_OBSOLETE_TABLE , AGED_OBSOLETE_TABLE , STAGE_PROVISIONAL_TABLE , AGED_PROVISIONAL_TABLE ,]",
+					"four tables; each is cleared a page at a time, the stop before each page",
+				),
+				(
+					"for definition in [STAGE_OBSOLETE_TABLE , AGED_OBSOLETE_TABLE]",
+					"two tables; each is cleared a page at a time, the stop before each page",
+				),
+				(
+					"while cursor < entries . len () | | aged_cursor < aged . len ()",
+					"the stage's pages: the stop is looked at before each page of at most 2,048 rows or 512 KiB",
+				),
+				("for (key , value) in & page", "one page"),
+			],
+		),
+		(
+			"src/storage/index/certified_base/paged_stage.rs",
+			"ordered_before_stage",
+			&[],
+		),
+		(
+			"src/storage/index/certified_base/paged_stage.rs",
+			"key_order",
+			&[],
+		),
+		(
+			"src/storage/index/certified_base/paged_stage.rs",
+			"twice_after_order",
+			&[(
+				"rows . sort_unstable_by_key ()",
+				"one library call, which cannot look at the stop; it runs only for rows handed over out of order, and a build hands them over in order",
+			)],
+		),
+		(
+			"src/storage/index/certified_base.rs",
+			"aged_evidence_until",
+			&[(
+				"keyed . sort_unstable_by_key ()",
+				"one library call, which cannot look at the stop; it runs only for rows handed over out of order, and a build hands them over in order",
+			)],
+		),
+		(
+			"src/storage/index/certified_base.rs",
+			"chunk_sums_until",
+			&[(
+				"for entry in rows",
+				"its rows are a pass's rows by their type: each is a row or Stopped",
+			)],
+		),
+		(
+			"src/storage/index/certified_base.rs",
+			"base_entries_until",
+			&[],
+		),
+		(
+			"src/storage/index/certified_base.rs",
+			"staged_rows_match_until",
+			&[],
+		),
+		(
+			"src/storage/index/certified_base/paged_install.rs",
+			"verify_stage",
+			&[(
+				"for row in staged . iter () . map_err (redb_to_io) ?",
+				"test builds only: the injected fault of the former copy scan",
+			)],
+		),
+		(
+			"src/network/data_server/certification.rs",
+			"publish_overlap",
+			&[],
+		),
+		(
+			"src/network/data_server/certification.rs",
+			"prepare_report",
+			&[],
+		),
+		(
+			"src/network/data_server/certification.rs",
+			"oldest_visible",
+			&[
+				(
+					". filter (| (tenant , table) | state . retention_governed (* . collect ()",
+					"one entry for each table of the candidate, not for each row",
+				),
+				(
+					"& & governed . contains ()",
+					"a lookup in the set of tables",
+				),
+			],
+		),
+		(
+			"src/network/data_server/certification.rs",
+			"build_candidate",
+			&[
+				(
+					". filter (| (tenant , table) | state . pd_excluded_at (* ten . collect ()",
+					"one entry for each table of the candidate, not for each row",
+				),
+				(
+					"if ! excluded . contains ()",
+					"a lookup in the set of tables",
+				),
+				(
+					"for (at , child) in children . iter () . enumerate ()",
+					"the closed set's children: the stop is looked at before each child's proof",
+				),
+				("for version in & manifest", "one child's manifest"),
+				(
+					"for & (tenant , table) in & tables",
+					"one entry for each table of the candidate, not for each row",
+				),
+				(
+					". filter (| (tenant , table) | state . retention_governed (* . collect ()",
+					"one entry for each table of the candidate, not for each row",
+				),
+				(
+					"loop",
+					"the survivors' proof windows: each is bounded by the proof scratch, and the rows of one are visited by the loop below",
+				),
+				(
+					"loop",
+					"the winners of one window: the stop is looked at at every row",
+				),
+				(
+					"while remaining . peek () . is_some_and (| (_ , (_ , source)) | source . is_none ())",
+					"the inherited run: the stop is looked at at every row",
+				),
+			],
+		),
+		(
+			"src/network/data_server/certification.rs",
+			"validate_certified_base",
+			&[],
+		),
+		(
+			"src/network/data_server/certification.rs",
+			"omit_aged",
+			&[
+				("governed . contains ()", "a lookup in the set of tables"),
+				(
+					"for (_ , (entry , _)) in omitted",
+					"the map's own extraction, in place: its closure asks the pass stop at every row, and a stop ends the call at the row at hand",
+				),
+			],
+		),
+		("src/network/data_server/certification.rs", "tables_of", &[]),
+	];
+	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+	let mut wrong = Vec::new();
+	for (file, name, listed) in passes {
+		let source: TokenStream = fs::read_to_string(root.join(file))
+			.unwrap()
+			.parse()
+			.unwrap();
+		let body = body(source, name).unwrap_or_else(|| panic!("{file}: no fn {name}"));
+		let mut found = Vec::new();
+		unstopped(body.clone(), &mut found);
+		let text = body.to_string();
+		let stopped = text.matches("computed (").count() + text.matches("awaited (").count();
+		println!("PASS_CENSUS {file} {name} under_stop={stopped}");
+		// Two of them have no loop of their own to wrap: the sums take rows that a pass's
+		// stop already wraps, by their type, and the sort's caller asks `key_order`.
+		assert!(
+			stopped > 0 || ["chunk_sums_until", "twice_after_order"].contains(&name),
+			"{name} takes no rows through the pass stop"
+		);
+		for item in &found {
+			println!("PASS_CENSUS   {item:?}");
+		}
+		let expected: Vec<String> = listed.iter().map(|(item, _)| (*item).to_owned()).collect();
+		if found != expected {
+			wrong.push(format!(
+				"{file} {name}:\n  found    {found:?}\n  listed   {expected:?}"
+			));
+		}
+		for (item, bound) in listed {
+			assert!(!bound.is_empty(), "{name}: {item} is listed with no bound");
+		}
+	}
+	assert!(
+		wrong.is_empty(),
+		"a loop or whole-collection call of a pass is neither under the pass stop nor listed with its bound:\n{}",
+		wrong.join("\n")
+	);
+}
+
+/// Wendelon ADR 0184: a pass with no stop is for a caller that nothing stops. `PassStop::never`
+/// names one, and so does every form that names it inside itself or takes no stop at all:
+/// `base_entries`, `stage_base`, `restage_base`, `chunk_sums` and `aged_evidence`. Every call of
+/// these in the product's source is listed here by file and count, with who the callers are. A
+/// new call fails the test until it is listed, or takes the stoppable form and the maintenance
+/// stop.
+#[test]
+fn a_pass_with_no_stop_is_named_only_where_this_list_says() {
+	const NAMES: [&str; 6] = [
+		"never",
+		"base_entries",
+		"stage_base",
+		"restage_base",
+		"chunk_sums",
+		"aged_evidence",
+	];
+	// (file, name, calls, who the callers are)
+	let listed: [(&str, &str, usize, &str); 5] = [
+		(
+			"src/network/data_server/reader.rs",
+			"base_entries",
+			2,
+			"a read request: the presence of a key and the proved winners of a query; no lifecycle service",
+		),
+		(
+			"src/node/replacement_recovery.rs",
+			"chunk_sums",
+			1,
+			"the sums of no rows",
+		),
+		(
+			"src/node/replacement_recovery.rs",
+			"never",
+			2,
+			"the recovery of a replaced member, at start-up: its build and its activation",
+		),
+		(
+			"src/storage/index/certified_base.rs",
+			"chunk_sums",
+			2,
+			"the sums of no rows, for an empty base",
+		),
+		(
+			"src/storage/index/certified_base.rs",
+			"never",
+			3,
+			"base_entries, stage_base and restage_base themselves: the forms counted here",
+		),
+	];
+	fn is_test_only(group: &proc_macro2::Group) -> bool {
+		group.delimiter() == proc_macro2::Delimiter::Bracket
+			&& group.stream().to_string().replace(' ', "") == "cfg(test)"
+	}
+	// Counts the calls of `NAMES` in `stream`, leaving out every item or statement under
+	// `#[cfg(test)]`.
+	fn calls(stream: TokenStream, found: &mut [usize; 6]) {
+		let tokens: Vec<_> = stream.into_iter().collect();
+		let mut i = 0;
+		while i < tokens.len() {
+			if matches!(&tokens[i], TokenTree::Punct(hash) if hash.as_char() == '#')
+				&& matches!(tokens.get(i + 1), Some(TokenTree::Group(group)) if is_test_only(group))
+			{
+				// To the end of what the attribute is on. An item or a statement ends with its
+				// body or its `;`; a field or an argument ends with its `,` too.
+				i += 2;
+				let item = tokens[i..]
+					.iter()
+					.find_map(|token| match token {
+						TokenTree::Ident(id) if id == "pub" => None,
+						TokenTree::Group(_) => None,
+						TokenTree::Ident(id) => Some(
+							[
+								"fn", "async", "mod", "impl", "struct", "enum", "trait", "const",
+								"static", "use", "let", "type", "unsafe",
+							]
+							.iter()
+							.any(|word| id == word),
+						),
+						_ => Some(false),
+					})
+					.unwrap_or(false);
+				while i < tokens.len() {
+					let end = match &tokens[i] {
+						TokenTree::Group(group) => {
+							group.delimiter() == proc_macro2::Delimiter::Brace
+						}
+						TokenTree::Punct(punct) => {
+							punct.as_char() == ';' || (!item && punct.as_char() == ',')
+						}
+						_ => false,
+					};
+					i += 1;
+					if end {
+						break;
+					}
+				}
+				continue;
+			}
+			if let TokenTree::Ident(id) = &tokens[i]
+				&& let Some(at) = NAMES.iter().position(|name| id == name)
+				&& matches!(tokens.get(i + 1), Some(TokenTree::Group(group)) if group.delimiter() == proc_macro2::Delimiter::Parenthesis)
+				&& !(i > 0 && matches!(&tokens[i - 1], TokenTree::Ident(before) if before == "fn"))
+			{
+				let of_pass_stop = i > 2
+					&& matches!(&tokens[i - 3], TokenTree::Ident(owner) if owner == "PassStop")
+					&& matches!(&tokens[i - 2], TokenTree::Punct(colon) if colon.as_char() == ':')
+					&& matches!(&tokens[i - 1], TokenTree::Punct(colon) if colon.as_char() == ':');
+				if NAMES[at] != "never" || of_pass_stop {
+					found[at] += 1;
+				}
+			}
+			if let TokenTree::Group(group) = &tokens[i] {
+				calls(group.stream(), found);
+			}
+			i += 1;
+		}
+	}
+	fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+		for entry in fs::read_dir(dir).unwrap() {
+			let path = entry.unwrap().path();
+			if path.is_dir() {
+				rust_files(&path, files);
+			} else if path.extension().is_some_and(|ext| ext == "rs") {
+				files.push(path);
+			}
+		}
+	}
+	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+	let mut files = Vec::new();
+	rust_files(&root.join("src"), &mut files);
+	let mut found = Vec::new();
+	for path in files {
+		let relative = path
+			.strip_prefix(root)
+			.unwrap()
+			.to_string_lossy()
+			.replace('\\', "/");
+		// A test-only file names them freely.
+		if relative.ends_with("/tests.rs") || relative.contains("_tests") {
+			continue;
+		}
+		let source: TokenStream = fs::read_to_string(&path).unwrap().parse().unwrap();
+		let mut counts = [0; 6];
+		calls(source, &mut counts);
+		for (name, count) in NAMES.iter().zip(counts) {
+			if count > 0 {
+				println!("NO_STOP_CENSUS {relative} {name} {count}");
+				found.push((relative.clone(), (*name).to_owned(), count));
+			}
+		}
+	}
+	found.sort();
+	let mut expected: Vec<(String, String, usize)> = listed
+		.iter()
+		.map(|(file, name, calls, who)| {
+			assert!(!who.is_empty(), "{file} {name} is listed with no caller");
+			((*file).to_owned(), (*name).to_owned(), *calls)
+		})
+		.collect();
+	expected.sort();
+	assert_eq!(
+		found, expected,
+		"a pass with no stop is named where the list does not say, or no longer where it says"
 	);
 }

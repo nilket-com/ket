@@ -11,15 +11,30 @@
 //!   more and submits nothing).
 //!
 //! The ordinary pass with no stop is `maintenance_step::a_certifying_pass_selects_its_phases_in_order`.
+//!
+//! DC-339: a stop that arrives inside a pass over the whole base. The pass is held at its
+//! first row, the stop is set and seen, and the pass is released; it may then visit at most
+//! `ROWS_AFTER_STOP` more rows:
+//!
+//! - the stage's read-back of its provisional rows;
+//! - the hash of the whole base in `publish_overlap`.
+//!
+//! Each has a control with the same hold and no stop.
 
 use super::*;
 use crate::network::data_server::child_writes::PauseStage;
+
+#[path = "maintenance_drain/passes.rs"]
+mod passes;
 
 const PROMPT_CLOSE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A multi-row table whose preload can form more than one certified-base page.
 async fn dc339_large_ready() -> (Cluster, u32, TableSchemaDescriptor) {
-	let cluster = Cluster::start().await;
+	dc339_large_table(Cluster::start().await).await
+}
+
+async fn dc339_large_table(cluster: Cluster) -> (Cluster, u32, TableSchemaDescriptor) {
 	let descriptor = TableSchemaDescriptor::new_with_layout(
 		TableObjectId::new([0x73; 16]),
 		1,
@@ -216,6 +231,402 @@ async fn a_large_certify_stage_stops_before_publication() {
 	for node in cluster.nodes {
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
 	}
+}
+
+/// DC-339 acceptance limit, declared with the RED: once the maintenance stop is visible, a
+/// pass over the whole base visits at most this many more rows.
+const ROWS_AFTER_STOP: usize = 1_024;
+/// The rows of the watched base: eight times the limit, so that a pass which runs to its end
+/// is far past it.
+const WATCHED_ROWS: usize = 8 * ROWS_AFTER_STOP;
+
+fn stage_publications(index: &crate::storage::index::PersistentLocalIndex) -> usize {
+	index
+		.write_tx_budget
+		.snapshot()
+		.iter()
+		.filter(|row| row.phase == "stage" && row.publication)
+		.count()
+}
+
+fn stage_transactions(index: &crate::storage::index::PersistentLocalIndex) -> usize {
+	index
+		.write_tx_budget
+		.snapshot()
+		.iter()
+		.filter(|row| row.phase == "stage")
+		.count()
+}
+
+/// DC-339 RED: a stop that arrives while the stage reads its provisional rows back must end
+/// the read-back within `ROWS_AFTER_STOP` rows, publish nothing and let the close be clean.
+/// The read-back is held at its first row, whatever the size of the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stop_during_the_stage_readback_ends_it_within_the_row_limit() {
+	stage_readback_under_watch(true).await;
+}
+
+/// Control: the same hold with no stop. The read-back visits every row and the candidate is
+/// published, so the watch counts the real pass and the hold harms nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_held_stage_readback_with_no_stop_visits_every_row_and_publishes() {
+	stage_readback_under_watch(false).await;
+}
+
+async fn stage_readback_under_watch(stop_it: bool) {
+	let (mut cluster, leader, descriptor) = dc339_large_ready().await;
+	let server = cluster.node(leader).data_server.clone();
+	let index = cluster.node(leader).slab.persistent_index().unwrap();
+	let ids = (1..=WATCHED_ROWS as i64).collect::<Vec<_>>();
+	for chunk in ids.chunks(1_024) {
+		assert_committed(
+			&write_through(
+				&cluster,
+				leader,
+				write_meta(&descriptor, chunk.len(), uuid_v7()),
+				rows(&descriptor, chunk),
+			)
+			.await,
+			"DC-339 read-back rows",
+		);
+	}
+	let publications_at_arm = stage_publications(&index);
+	let watch = index.stage_readback_watch.clone();
+	let (arrived, release) = watch.arm();
+	make_due_target(&cluster).await;
+	let arrived = tokio::task::spawn_blocking(move || arrived.recv_timeout(BOUND))
+		.await
+		.unwrap();
+	if arrived.is_err() {
+		drop(release);
+		panic!("DC-339 premise: the stage did not reach its read-back");
+	}
+	let (pass_rows, visits_at_hold) = (watch.rows(), watch.visits());
+	let (cursor, provisional) = index.stage_progress_for_test().await.unwrap();
+	let staged_before = index.base_meta().await.unwrap().staged;
+	eprintln!(
+		"DC339_READBACK_PREMISE rows={pass_rows} visits_at_hold={visits_at_hold} cursor={cursor} provisional={provisional} staged_before={} publications_at_arm={publications_at_arm}",
+		staged_before.is_some()
+	);
+	if pass_rows != ids.len()
+		|| visits_at_hold != 1
+		|| cursor != pass_rows as u64
+		|| provisional != cursor
+		|| staged_before.is_some()
+		|| stage_publications(&index) != publications_at_arm
+	{
+		drop(release);
+		panic!("DC339 read-back premise failed");
+	}
+	if !stop_it {
+		drop(server);
+		release.send(()).unwrap();
+		tokio::time::timeout(BOUND, async {
+			while stage_publications(&index) == publications_at_arm {
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("DC-339 control: the candidate is published");
+		let visited = watch.visits() - visits_at_hold;
+		eprintln!("DC339_READBACK_CONTROL rows={pass_rows} visited_after_release={visited}");
+		assert_eq!(
+			visited,
+			pass_rows - 1,
+			"the watch counts every row of the read-back"
+		);
+		assert_eq!(stage_publications(&index), publications_at_arm + 1);
+		drop(index);
+		for node in cluster.nodes {
+			let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
+		}
+		return;
+	}
+	let mut stop = server.decision_maintenance_stop();
+	drop(server);
+	let node = take_node(&mut cluster, leader);
+	let closing = tokio::spawn(node.shutdown());
+	let visible = tokio::time::timeout(BOUND, stop.wait_for(|stopping| *stopping)).await;
+	let _ = release.send(());
+	visible.expect("DC-339 stop becomes visible").unwrap();
+	let result = tokio::time::timeout(std::time::Duration::from_secs(30), closing)
+		.await
+		.expect("DC-339 close is bounded")
+		.unwrap();
+	let visited = watch.visits() - visits_at_hold;
+	let publications_after = stage_publications(&index);
+	let clean = clean_shutdown_recorded(&cluster, leader);
+	eprintln!(
+		"DC339_READBACK_STOP rows={pass_rows} visited_after_stop={visited} limit={ROWS_AFTER_STOP} publications_before={publications_at_arm} publications_after={publications_after} close={result:?} clean={clean}"
+	);
+	drop(index);
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
+	}
+	assert_eq!(
+		publications_after, publications_at_arm,
+		"candidate published after stop"
+	);
+	result.expect("DC-339 close is clean");
+	assert!(clean, "DC-339 close recorded clean");
+	// Last, so that every assertion above has run before it.
+	assert!(
+		visited <= ROWS_AFTER_STOP,
+		"DC339_READBACK_RAN_ON: the read-back visited {visited} more rows after the stop, of {pass_rows}; the limit is {ROWS_AFTER_STOP}"
+	);
+}
+
+/// DC-339 RED: a stop that arrives while `publish_overlap` hashes the whole base must end
+/// the hash within `ROWS_AFTER_STOP` rows, stage and report nothing and let the close be
+/// clean. The hash is held at its first row, whatever the size of the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stop_during_the_overlap_hash_ends_it_within_the_row_limit() {
+	overlap_hash_under_watch(true).await;
+}
+
+/// Control: the same hold with no stop. The hash visits every row and the candidate is
+/// staged, so the watch counts the real pass and the hold harms nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_held_overlap_hash_with_no_stop_visits_every_row_and_stages() {
+	overlap_hash_under_watch(false).await;
+}
+
+/// A follower activates a generation whose paged reclaim is parked, so the next target's
+/// proof is the read-only one, made beside the reclaim and published by `publish_overlap`
+/// once the reclaim has drained (the DC-347 fixture's order).
+async fn overlap_hash_under_watch(stop_it: bool) {
+	use crate::storage::index::certified_base::{BasePagePause, BaseReclaimLimits};
+	let time = crate::node::test_time::TestTime::new();
+	let cluster = {
+		let time = time.clone();
+		Cluster::start_with(move |_, cfg| {
+			cfg.test_time = Some(time.clone());
+			cfg.parent_decisions_retention_window = std::time::Duration::from_secs(604_800);
+			None
+		})
+		.await
+	};
+	let (mut cluster, leader, descriptor) = dc339_large_table(cluster).await;
+	let id = *NODES.iter().find(|&&n| n != leader).unwrap();
+	let index = cluster.node(id).slab.persistent_index().unwrap();
+	index.set_base_reclaim_limits_for_test(BaseReclaimLimits {
+		rows_per_page: 2_048,
+		pages_per_burst: 1,
+	});
+	let ids = (1..=WATCHED_ROWS as i64).collect::<Vec<_>>();
+	for chunk in ids.chunks(1_024) {
+		assert_committed(
+			&write_through(
+				&cluster,
+				leader,
+				write_meta(&descriptor, chunk.len(), uuid_v7()),
+				rows(&descriptor, chunk),
+			)
+			.await,
+			"DC-339 overlap base rows",
+		);
+	}
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	let floor = now + 60_000;
+	jump_floor(&cluster, floor).await;
+	// Every member holds the whole base under one settled generation, with no reclaim owed.
+	let base_gid = tokio::time::timeout(BOUND, async {
+		loop {
+			let mut agreed = None;
+			let mut settled = true;
+			for member in NODES {
+				let member_node = cluster.node(member);
+				let member_index = member_node.slab.persistent_index().unwrap();
+				let active = member_index.base_meta().await.unwrap().active_gid;
+				let committed = member_node
+					.state_machine
+					.read_state(move |state| {
+						state.decisions.as_ref().is_some_and(|decisions| {
+							decisions.generations().pending.is_none()
+								&& decisions.generations().current_gid() == active
+						})
+					})
+					.await;
+				if !committed
+					|| active == 0
+					|| member_index.base_entries(false).await.unwrap().len() != WATCHED_ROWS
+					|| member_index.pending_base_work().await.unwrap()
+					|| member_index.base_meta().await.unwrap().active_gid != active
+					|| agreed.is_some_and(|gid| gid != active)
+				{
+					settled = false;
+					break;
+				}
+				agreed = Some(active);
+			}
+			if let (true, Some(gid)) = (settled, agreed) {
+				break gid;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("DC-339 premise: the whole base settles under one generation");
+	let (reclaim_gid, overlap_gid) = (base_gid + 1, base_gid + 2);
+	let (reached, parked) = std::sync::mpsc::channel();
+	let (release_reclaim, resume) = std::sync::mpsc::channel();
+	*index.reclaim_page_hold.lock().unwrap() = Some(BasePagePause {
+		reached,
+		release: resume,
+	});
+	assert_committed(
+		&write_through(
+			&cluster,
+			cluster.leader().await,
+			write_meta(&descriptor, 1, uuid_v7_at(floor + 1)),
+			named_rows(&descriptor, &[(1, "b")]),
+		)
+		.await,
+		"DC-339 reclaim generation",
+	);
+	jump_floor(&cluster, floor + 120_000).await;
+	tokio::task::spawn_blocking(move || parked.recv_timeout(BOUND))
+		.await
+		.unwrap()
+		.expect("DC-339 premise: a reclaim page is parked");
+	until_active(&cluster, reclaim_gid).await;
+	assert_eq!(
+		index.base_meta().await.unwrap().active_gid,
+		reclaim_gid,
+		"DC-339 premise: the reclaim generation is active"
+	);
+	assert!(
+		index.pending_base_work().await.unwrap(),
+		"DC-339 premise: its reclaim is owed"
+	);
+	let server = cluster.node(id).data_server.clone();
+	let watch = server.decision_peer_for_test().overlap_hash_watch.clone();
+	let reports = server.decision_peer_for_test().dc341_reports.clone();
+	let mut stop = server.decision_maintenance_stop();
+	drop(server);
+	let (arrived, release) = watch.arm();
+	assert_committed(
+		&write_through(
+			&cluster,
+			cluster.leader().await,
+			write_meta(&descriptor, 1, uuid_v7_at(floor + 120_001)),
+			named_rows(&descriptor, &[(1, "c")]),
+		)
+		.await,
+		"DC-339 successor",
+	);
+	jump_floor(&cluster, floor + 240_000).await;
+	tokio::time::timeout(BOUND, async {
+		while !cluster
+			.node(id)
+			.state_machine
+			.read_state(move |state| {
+				state.decisions.as_ref().is_some_and(|decisions| {
+					let gens = decisions.generations();
+					gens.current_gid() == reclaim_gid
+						&& gens.pending.as_ref().is_some_and(|pending| {
+							pending.target.predecessor_gid == reclaim_gid
+								&& pending.target.gid == overlap_gid
+								&& !pending.reports.contains_key(&id)
+						})
+				})
+			})
+			.await
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("DC-339 premise: the successor target is pending");
+	assert!(
+		index.pending_base_work().await.unwrap(),
+		"DC-339 premise: the successor is admitted beside the reclaim"
+	);
+	release_reclaim
+		.send(())
+		.expect("DC-339 release the reclaim");
+	let arrived = tokio::task::spawn_blocking(move || arrived.recv_timeout(BOUND))
+		.await
+		.unwrap();
+	if arrived.is_err() {
+		drop(release);
+		panic!("DC-339 premise: publish_overlap did not reach its hash");
+	}
+	let (pass_rows, visits_at_hold) = (watch.rows(), watch.visits());
+	let stage_at_hold = stage_transactions(&index);
+	let reports_at_hold = reports.lock().unwrap().len();
+	let meta = index.base_meta().await.unwrap();
+	eprintln!(
+		"DC339_HASH_PREMISE rows={pass_rows} visits_at_hold={visits_at_hold} active_gid={} staged_before={} stage_transactions={stage_at_hold} reports={reports_at_hold}",
+		meta.active_gid,
+		meta.staged.is_some()
+	);
+	if pass_rows < WATCHED_ROWS
+		|| visits_at_hold != 1
+		|| meta.active_gid != reclaim_gid
+		|| meta.staged.is_some()
+	{
+		drop(release);
+		panic!("DC339 overlap hash premise failed");
+	}
+	if !stop_it {
+		release.send(()).unwrap();
+		tokio::time::timeout(BOUND, async {
+			while stage_transactions(&index) == stage_at_hold {
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("DC-339 control: the overlap candidate is staged");
+		let visited = watch.visits() - visits_at_hold;
+		eprintln!("DC339_HASH_CONTROL rows={pass_rows} visited_after_release={visited}");
+		assert_eq!(
+			visited,
+			pass_rows - 1,
+			"the watch counts every row of the hash"
+		);
+		drop(index);
+		for node in cluster.nodes {
+			let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
+		}
+		return;
+	}
+	let mut closing = Box::pin(cluster.close_with_result(id));
+	tokio::select! {
+		result = &mut closing => {
+			drop(release);
+			panic!("DC-339 premise: the close ended while the hash was held: {result:?}");
+		},
+		observed = stop.wait_for(|stopping| *stopping) => {
+			observed.expect("DC-339 stop signal");
+		},
+	}
+	let _ = release.send(());
+	let (result, clean) = tokio::time::timeout(BOUND, closing)
+		.await
+		.expect("DC-339 close is bounded");
+	let visited = watch.visits() - visits_at_hold;
+	let stage_after = stage_transactions(&index);
+	let reports_after = reports.lock().unwrap().len();
+	eprintln!(
+		"DC339_HASH_STOP rows={pass_rows} visited_after_stop={visited} limit={ROWS_AFTER_STOP} stage_transactions_before={stage_at_hold} stage_transactions_after={stage_after} reports_before={reports_at_hold} reports_after={reports_after} close={result:?} clean={clean}"
+	);
+	drop(index);
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(std::time::Duration::from_secs(30), node.shutdown()).await;
+	}
+	assert_eq!(stage_after, stage_at_hold, "a stage transaction after stop");
+	assert_eq!(reports_after, reports_at_hold, "a report after stop");
+	result.expect("DC-339 close is clean");
+	assert!(clean, "DC-339 close recorded clean");
+	// Last, so that every assertion above has run before it.
+	assert!(
+		visited <= ROWS_AFTER_STOP,
+		"DC339_HASH_RAN_ON: the hash visited {visited} more rows after the stop, of {pass_rows}; the limit is {ROWS_AFTER_STOP}"
+	);
 }
 
 /// `rows` single-row writes through the leader, then a floor jump that makes a generation

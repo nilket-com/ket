@@ -93,16 +93,31 @@ impl PersistentLocalIndex {
 		&self,
 		activation: &Activation,
 	) -> std::io::Result<Result<VerifiedStage, ActivateRefusal>> {
-		self.verify_stage(activation, None).await
+		self.verify_stage(activation, None, PassStop::never()).await
 	}
 
+	/// The committed activation's verification for a test, which nothing stops.
+	#[cfg(test)]
 	pub(crate) async fn preverify_committed(
 		&self,
 		activation: &Activation,
 		oldest_visible: Option<HybridTimestamp>,
 		validated: bool,
 	) -> std::io::Result<Result<VerifiedStage, ActivateRefusal>> {
-		self.verify_stage(activation, Some((oldest_visible, validated)))
+		self.preverify_committed_until(activation, oldest_visible, validated, &PassStop::never())
+			.await
+	}
+
+	/// Verifies the staged candidate against the committed certificate; `Stopped` once `stop`
+	/// is seen while the staged rows are read.
+	pub(crate) async fn preverify_committed_until(
+		&self,
+		activation: &Activation,
+		oldest_visible: Option<HybridTimestamp>,
+		validated: bool,
+		stop: &PassStop,
+	) -> std::io::Result<Result<VerifiedStage, ActivateRefusal>> {
+		self.verify_stage(activation, Some((oldest_visible, validated)), stop.clone())
 			.await
 	}
 
@@ -110,6 +125,7 @@ impl PersistentLocalIndex {
 		&self,
 		activation: &Activation,
 		certificate: Option<(Option<HybridTimestamp>, bool)>,
+		stop: PassStop,
 	) -> std::io::Result<Result<VerifiedStage, ActivateRefusal>> {
 		let guard = self.lock_staged_slot().await;
 		// One use, including refusal, cancellation, or a later failed flip.
@@ -184,7 +200,12 @@ impl PersistentLocalIndex {
 					staged_scan_faults::take(db, staged_scan_faults::Scan::Check),
 					0,
 				);
-				for row in staged.iter().map_err(redb_to_io)? {
+				// The stop ends this pass also after a decode error was seen: nothing is installed
+				// either way, and a stopped pass reports nothing about the rows.
+				for row in stop.computed(Pass::VerifyStage, staged.iter().map_err(redb_to_io)?) {
+					let Ok(row) = row else {
+						return Ok(Err(ActivateRefusal::Stopped));
+					};
 					#[cfg(test)]
 					visits[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let row = row.map_err(redb_to_io);
@@ -221,7 +242,10 @@ impl PersistentLocalIndex {
 				}
 				let mut aged_hash = blake3::Hasher::new_derive_key("wendelon aged evidence v1");
 				let mut aged_count = 0u64;
-				for row in aged.iter().map_err(redb_to_io)? {
+				for row in stop.computed(Pass::VerifyStage, aged.iter().map_err(redb_to_io)?) {
+					let Ok(row) = row else {
+						return Ok(Err(ActivateRefusal::Stopped));
+					};
 					#[cfg(test)]
 					visits[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let (key, value) = row.map_err(redb_to_io)?;

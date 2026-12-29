@@ -886,6 +886,9 @@ pub(crate) struct PersistentLocalIndex {
 	fail_stage_publication: std::sync::atomic::AtomicBool,
 	#[cfg(test)]
 	pub(crate) stage_publish_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
+	/// DC-339 RED: the read-back of the provisional base rows before publication.
+	#[cfg(test)]
+	pub(crate) stage_readback_watch: std::sync::Arc<certified_base::PassWatch>,
 	#[cfg(test)]
 	pub(crate) base_verify_pause: std::sync::Mutex<Option<certified_base::BasePagePause>>,
 	#[cfg(test)]
@@ -1683,6 +1686,8 @@ impl PersistentLocalIndex {
 			fail_stage_publication: Default::default(),
 			#[cfg(test)]
 			stage_publish_pause: Default::default(),
+			#[cfg(test)]
+			stage_readback_watch: Default::default(),
 			#[cfg(test)]
 			base_verify_pause: Default::default(),
 			#[cfg(test)]

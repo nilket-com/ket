@@ -2389,6 +2389,12 @@ pub(crate) struct DecisionPeer {
 			Vec<crate::consensus::decisions::Signed<crate::consensus::decisions::ReportBody>>,
 		>,
 	>,
+	/// Test-only (DC-339 RED): the hash of the whole base in `publish_overlap`.
+	#[cfg(test)]
+	pub(crate) overlap_hash_watch: Arc<crate::storage::index::certified_base::PassWatch>,
+	/// Test-only: one watch for each pass over the whole base, reached through `pass_stop`.
+	#[cfg(test)]
+	pub(crate) pass_watches: Arc<crate::storage::index::certified_base::pass_stop::PassWatches>,
 	/// Test-only (DC-341): substitute one failing pending-marker read at certification.
 	#[cfg(test)]
 	pub(crate) dc341_fail_pending_read_once: Arc<std::sync::atomic::AtomicBool>,
@@ -2750,6 +2756,10 @@ impl Default for DecisionPeer {
 			#[cfg(test)]
 			dc341_reports: Default::default(),
 			#[cfg(test)]
+			overlap_hash_watch: Default::default(),
+			#[cfg(test)]
+			pass_watches: Default::default(),
+			#[cfg(test)]
 			dc341_fail_pending_read_once: Default::default(),
 			#[cfg(test)]
 			dc341_fail_tuple_read_once: Default::default(),
@@ -2780,6 +2790,25 @@ impl Default for DecisionPeer {
 }
 
 impl DecisionPeer {
+	/// The stop that every pass over the whole certified base looks at: this store's decision
+	/// maintenance stop.
+	pub(crate) fn pass_stop(&self) -> crate::storage::index::certified_base::PassStop {
+		let stop =
+			crate::storage::index::certified_base::PassStop::of(&self.maintenance_stop.subscribe());
+		#[cfg(test)]
+		let stop = stop.watched(&self.pass_watches);
+		stop
+	}
+
+	/// The stop of a successor proof worker's passes: this store's maintenance stop, or the
+	/// worker's own cancel, whichever is seen first.
+	pub(crate) fn worker_pass_stop(
+		&self,
+		cancel: &tokio::sync::watch::Receiver<bool>,
+	) -> crate::storage::index::certified_base::PassStop {
+		self.pass_stop().or_cancelled(cancel)
+	}
+
 	/// ADR 0700: whether `msg_type` passes this mode's service restriction.
 	/// Exactly the checkpoint's surfaces are served: a table write and its
 	/// child frames, a streamed table query, a single-key KV write and read, and
