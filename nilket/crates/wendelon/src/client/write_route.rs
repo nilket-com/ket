@@ -27,8 +27,14 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// The shortest and the longest pause before a node on the silent list is asked for STATUS. In
+/// between it is a quarter of the time that the node has been there: one that was only restarted
+/// is soon back, and the rows it holds can be written nowhere else.
+pub(crate) const SOONEST_ASK: Duration = Duration::from_millis(100);
+pub(crate) const LATEST_ASK: Duration = Duration::from_secs(1);
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -50,8 +56,8 @@ async fn first_of<T>(running: &mut Vec<Boxed<'_, T>>) -> T {
 //  THE SILENT NODES OF A CLIENT
 // ============================================================
 
-/// The nodes that gave this client no answer. A routing preference: with any content of it the
-/// allowed answers are the same.
+/// The nodes that gave this client no answer. The list changes who is asked, never what is decided.
+/// But a range that a node here holds can be written nowhere else, so one that is back leaves soon.
 #[derive(Default)]
 pub(super) struct SilentNodes(Arc<SilentList>);
 
@@ -64,9 +70,8 @@ pub(super) struct SilentList {
 
 #[derive(Default)]
 struct Silent {
-	nodes: Vec<NodeId>,
-	/// Asks the nodes for STATUS. It runs exactly while there are any.
-	asking: Option<tokio::task::AbortHandle>,
+	/// Each with the task that asks it for STATUS, which runs exactly while the node is here.
+	nodes: Vec<(NodeId, tokio::task::AbortHandle)>,
 }
 
 impl Drop for SilentNodes {
@@ -92,7 +97,7 @@ impl SilentList {
 				.unwrap()
 				.nodes
 				.iter()
-				.any(|known| known.id == node.id)
+				.any(|(known, _)| known.id == node.id)
 	}
 
 	/// `node` answered something.
@@ -100,18 +105,21 @@ impl SilentList {
 		self.keep(|known| known.id != node.id);
 	}
 
-	/// Keeps the nodes that `keep` names. With the last one the asking ends.
+	/// Keeps the nodes that `keep` names. The others are not asked any longer.
 	pub(super) fn keep(&self, keep: impl Fn(&NodeId) -> bool) {
 		if !self.any.load(Ordering::Acquire) {
 			return;
 		}
 		let mut silent = self.known.lock().unwrap();
-		silent.nodes.retain(keep);
-		if silent.nodes.is_empty() {
-			self.any.store(false, Ordering::Release);
-			if let Some(asking) = silent.asking.take() {
+		silent.nodes.retain(|(node, asking)| {
+			let kept = keep(node);
+			if !kept {
 				asking.abort();
 			}
+			kept
+		});
+		if silent.nodes.is_empty() {
+			self.any.store(false, Ordering::Release);
 		}
 	}
 
@@ -123,43 +131,40 @@ impl SilentList {
 		pool: &Arc<BufPool>,
 	) {
 		let mut silent = self.known.lock().unwrap();
-		if !silent.nodes.iter().any(|known| known.id == node.id) {
-			silent.nodes.push(node);
+		let asked = |(known, asking): &(NodeId, tokio::task::AbortHandle)| {
+			known.id == node.id && !asking.is_finished()
+		};
+		if silent.nodes.iter().any(asked) {
+			return;
 		}
+		silent.nodes.retain(|(known, _)| known.id != node.id);
+		let ask = ask_the_silent(
+			self.clone(),
+			node,
+			probes.clone(),
+			factory.clone(),
+			pool.clone(),
+		);
+		silent.nodes.push((node, tokio::spawn(ask).abort_handle()));
 		self.any.store(true, Ordering::Release);
-		if silent
-			.asking
-			.as_ref()
-			.is_none_or(|asking| asking.is_finished())
-		{
-			let ask = ask_the_silent(self.clone(), probes.clone(), factory.clone(), pool.clone());
-			silent.asking = Some(tokio::spawn(ask).abort_handle());
-		}
 	}
 }
 
-/// Asks every silent node for STATUS each [`STATUS_AGAIN`], until none is left.
+/// Asks a silent node for STATUS until it answers.
 async fn ask_the_silent(
 	silent: Arc<SilentList>,
+	node: NodeId,
 	probes: Arc<StatusProbes>,
 	factory: Arc<TransportProviderFactory>,
 	pool: Arc<BufPool>,
 ) {
+	let since = tokio::time::Instant::now();
 	loop {
-		tokio::time::sleep(STATUS_AGAIN).await;
-		let nodes = silent.known.lock().unwrap().nodes.clone();
-		let mut asked: Vec<Boxed<'_, (NodeId, bool)>> = Vec::with_capacity(nodes.len());
-		for node in nodes {
-			let (probes, factory, pool) = (&probes, &factory, &pool);
-			asked.push(Box::pin(async move {
-				(node, probes.answers_anew(factory, pool, node).await)
-			}));
-		}
-		while !asked.is_empty() {
-			// The last node to answer ends this task too, at its next wait.
-			if let (node, true) = first_of(&mut asked).await {
-				silent.heard(node);
-			}
+		let pause = since.elapsed() / 4;
+		tokio::time::sleep(pause.clamp(SOONEST_ASK, LATEST_ASK)).await;
+		if probes.answers_anew(&factory, &pool, node).await {
+			silent.heard(node);
+			return;
 		}
 	}
 }
