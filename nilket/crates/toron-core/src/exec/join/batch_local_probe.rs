@@ -20,6 +20,7 @@
 //! exactly as it applied to the concatenated one.
 
 use super::*;
+use crate::exec::local;
 
 /// Environment variable enabling the batch-local/concatenated equivalence check.
 ///
@@ -97,9 +98,13 @@ pub(super) fn record_route(
 /// Reported as bytes NOT allocated, which is what the route actually changes.
 /// It is not a measured peak: the source batches and the per-batch outputs are
 /// still live, and this counter does not claim otherwise.
-fn concat_bytes(batches: &[RecordBatch]) -> u64 {
+fn concat_bytes(
+	batches: &[RecordBatch],
+	cancel: Option<&local::LocalCancel>,
+) -> Result<u64, ExecutionError> {
 	let mut bytes = 0u64;
 	for batch in batches {
+		local::check(cancel)?;
 		for column in batch.columns() {
 			bytes = bytes.saturating_add(
 				column
@@ -110,7 +115,7 @@ fn concat_bytes(batches: &[RecordBatch]) -> u64 {
 			);
 		}
 	}
-	bytes
+	Ok(bytes)
 }
 
 /// Try the batch-local route. `Ok(None)` declines and leaves the caller's
@@ -130,7 +135,9 @@ pub(super) fn try_batch_local_inner_join(
 	task_budget: TaskBudget,
 	telemetry: &JoinTiming,
 	join_runtime_observation_mode: &JoinRuntimeObservationMode,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	local::check(cancel)?;
 	let left_key_arrays = key_arrays(left_batch, left_keys)?;
 
 	// The spill decision is computed on exactly the quantity it is computed on
@@ -161,6 +168,7 @@ pub(super) fn try_batch_local_inner_join(
 		left_batch.num_rows(),
 		task_budget.memory.get(),
 		null_safe_keys,
+		cancel,
 	) {
 		Ok(Some(build_rows)) => build_rows,
 
@@ -231,6 +239,8 @@ pub(super) fn try_batch_local_inner_join(
 	let mut selection: Vec<JoinOutputRow> = Vec::new();
 
 	for right_batch in right_batches {
+		local::check(cancel)?;
+
 		let right_key_arrays = key_arrays(right_batch, right_keys)?;
 
 		// ADR0551-SITE: join/try_batch_local_inner_join/Probe/1
@@ -251,6 +261,7 @@ pub(super) fn try_batch_local_inner_join(
 			null_safe_keys,
 			None,
 			&mut selection,
+			cancel,
 		) {
 			probe_scope.discard_before_measurement();
 
@@ -271,7 +282,7 @@ pub(super) fn try_batch_local_inner_join(
 		matched_rows = matched_rows.saturating_add(selection.len() as u64);
 
 		let batch = time_join_output_materialization(telemetry, || {
-			materialize_join_selection(
+			materialize_join_selection_with_cancel(
 				kind,
 				left_batch,
 				right_batch,
@@ -279,6 +290,7 @@ pub(super) fn try_batch_local_inner_join(
 				output_schema,
 				task_budget.memory.get(),
 				SideTakeTiming::Charged(telemetry),
+				cancel,
 			)
 		})?;
 
@@ -326,7 +338,7 @@ pub(super) fn try_batch_local_inner_join(
 		telemetry,
 		true,
 		output.len() as u64,
-		concat_bytes(right_batches),
+		concat_bytes(right_batches, cancel)?,
 	);
 
 	if join_batch_local_equivalence_enabled() {
@@ -343,6 +355,7 @@ pub(super) fn try_batch_local_inner_join(
 			null_safe_keys,
 			task_budget,
 			&output,
+			cancel,
 		)?;
 	}
 
@@ -369,11 +382,14 @@ fn verify_against_concatenated_route(
 	null_safe_keys: bool,
 	task_budget: TaskBudget,
 	produced: &[RecordBatch],
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(), ExecutionError> {
+	local::check(cancel)?;
 	let right_schema = right_batches[0].schema();
 	let right_batch = arrow::compute::concat_batches(&right_schema, right_batches)?;
+	local::check(cancel)?;
 	let right_key_arrays = key_arrays(&right_batch, right_keys)?;
-	let selection = probe_in_memory_join_rows(
+	let selection = probe_in_memory_join_rows_with_cancel(
 		kind,
 		join_key_plan,
 		build_rows,
@@ -384,9 +400,10 @@ fn verify_against_concatenated_route(
 		left_batch,
 		&right_batch,
 		null_safe_keys,
+		cancel,
 	)?;
 	let _ = left_key_arrays;
-	let reference = materialize_join_selection(
+	let reference = materialize_join_selection_with_cancel(
 		kind,
 		left_batch,
 		&right_batch,
@@ -394,11 +411,14 @@ fn verify_against_concatenated_route(
 		output_schema,
 		task_budget.memory.get(),
 		SideTakeTiming::AccountedElsewhere,
+		cancel,
 	)?;
 
 	// Row ORDER is part of the claim: the batch-local route walks batch 0's rows,
 	// then batch 1's, which is the order the concatenated route walks them in.
+	local::check(cancel)?;
 	let produced = arrow::compute::concat_batches(output_schema, produced)?;
+	local::check(cancel)?;
 	if produced.num_rows() != reference.num_rows() {
 		return Err(ExecutionError::Kernel {
 			message: format!(
@@ -409,6 +429,8 @@ fn verify_against_concatenated_route(
 		});
 	}
 	for column in 0..reference.num_columns() {
+		local::check(cancel)?;
+
 		if produced.column(column).to_data() != reference.column(column).to_data() {
 			return Err(ExecutionError::Kernel {
 				message: format!(
@@ -516,6 +538,7 @@ mod batch_local_route_tests {
 			},
 			&JoinTiming::disabled(None),
 			&JoinRuntimeObservationMode::Disabled,
+			None,
 		)
 		.expect("batch-local join")
 		.expect("the route serves Inner over two batches");
@@ -589,6 +612,7 @@ mod batch_local_route_tests {
 			},
 			&JoinTiming::disabled(None),
 			&JoinRuntimeObservationMode::Disabled,
+			None,
 		)
 		.expect("batch-local join")
 		.expect("the route serves Inner over two batches");
@@ -658,6 +682,7 @@ mod batch_local_route_tests {
 			},
 			&JoinTiming::disabled(None),
 			&JoinRuntimeObservationMode::Disabled,
+			None,
 		)
 		.expect("batch-local join")
 		.expect("the route serves Inner over two batches");
@@ -708,7 +733,7 @@ mod batch_local_route_tests {
 		] {
 			let plan = JoinKeyPlan::from_key_arrays(&arrays, &arrays, null_safe);
 			let admission = estimated_build_hash_bytes(&arrays, rows);
-			let built = build_in_memory_join_rows(plan, &arrays, rows, admission, null_safe)
+			let built = build_in_memory_join_rows(plan, &arrays, rows, admission, null_safe, None)
 				.unwrap_or_else(|error| panic!("{label}: build failed: {error:?}"));
 
 			assert!(

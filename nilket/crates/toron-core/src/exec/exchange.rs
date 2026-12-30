@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use arrow::record_batch::RecordBatch;
 
-use super::{Executor, finalize_exchange_partitions, join};
+use super::{ExecutionPlan, Executor, MorselId, join};
 use crate::error::ExecutionError;
 use crate::ir::BoundExprProgram;
 
@@ -36,13 +36,18 @@ impl Executor {
 		// inside the timed path.
 		let repartition_started = Instant::now();
 		for batch in input_batches {
+			self.context.check()?;
+
 			for (partition, partitioned) in
 				self.repartition_exchange_batch(&batch, partition_count, key)?
 			{
+				self.context.check()?;
+
 				partition_batches[partition].push(partitioned);
 			}
 		}
-		let finalized = finalize_exchange_partitions(schema, partition_batches);
+		let finalized =
+			finalize_exchange_partitions(schema, partition_batches, self.context.cancel());
 		join::record_task_telemetry(&self.context.task_telemetry, |task| {
 			task.phases.exchange_repartition_micros = task
 				.phases
@@ -51,4 +56,50 @@ impl Executor {
 		});
 		finalized
 	}
+}
+
+impl Executor {
+	pub(super) async fn bound_exchange(
+		&self,
+		input: &ExecutionPlan,
+		partition_count: u32,
+		key: &BoundExprProgram,
+		morsel: Option<(MorselId, u32)>,
+	) -> Result<Vec<RecordBatch>, ExecutionError> {
+		if partition_count == 0 {
+			return Err(ExecutionError::InvalidExpression {
+				message: "exchange partition_count must be greater than zero".to_string(),
+			});
+		}
+
+		let input_batches = self.execute_bound_node(input, morsel).await?;
+		self.exchange_input_batches(input_batches, input.schema(), partition_count, key)
+	}
+
+	pub(super) fn repartition_exchange_batch(
+		&self,
+		batch: &RecordBatch,
+		partition_count: u32,
+		key: &BoundExprProgram,
+	) -> Result<Vec<(usize, RecordBatch)>, ExecutionError> {
+		self.repartition_exchange_batch_profiled(batch, partition_count, key, None)
+	}
+}
+
+pub(super) fn finalize_exchange_partitions(
+	schema: arrow::datatypes::SchemaRef,
+	partition_batches: Vec<Vec<RecordBatch>>,
+	cancel: Option<&super::local::LocalCancel>,
+) -> Result<Vec<RecordBatch>, ExecutionError> {
+	partition_batches
+		.into_iter()
+		.map(|batches| {
+			super::local::check(cancel)?;
+			if batches.is_empty() {
+				Ok(RecordBatch::new_empty(schema.clone()))
+			} else {
+				Ok(arrow::compute::concat_batches(&schema, &batches)?)
+			}
+		})
+		.collect()
 }

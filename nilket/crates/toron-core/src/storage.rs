@@ -58,6 +58,8 @@ pub struct ScanRequest {
 	pub trace_context: Option<TraceContext>,
 	pub morsel: Option<(MorselId, u32)>,
 	pub row_limit: Option<usize>,
+	/// In-process cooperative stop for local reads. Wake pending reads and reap work before returning.
+	pub local_cancel: Option<crate::exec::local::LocalCancel>,
 	pub downstream_cancellation: Option<DownstreamCancellationContext>,
 	/// ADR 541: the caller's absolute end-to-end deadline. Propagated to Wendelon as a
 	/// remaining duration per attempt; None means the caller imposed no total cap.
@@ -131,6 +133,7 @@ impl ScanRequest {
 			trace_context: None,
 			morsel: None,
 			row_limit: None,
+			local_cancel: None,
 			downstream_cancellation: None,
 			deadline: None,
 			update_fence: None,

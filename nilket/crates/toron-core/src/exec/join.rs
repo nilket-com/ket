@@ -8,6 +8,7 @@ use crate::phase_ledger::OperatorKind as PhaseOperatorKind;
 mod build_profile;
 
 mod build_rows;
+use build_rows::probe_primitive_key_rows;
 
 mod columns;
 
@@ -45,7 +46,10 @@ pub(in crate::exec) use self::build_profile::{
 	record_existence_summary_profile, record_join_build_profile,
 };
 
-pub(super) use self::build_rows::{BuildRowList, JoinBuildRows, build_in_memory_join_rows};
+pub(super) use self::build_rows::{
+	BuildRowList, JoinBuildRows, build_in_memory_join_rows, insert_join_build_row, join_key_at,
+	single_join_key_array,
+};
 
 pub use self::output_materialization::{
 	JOIN_SLICE_EQUIVALENCE_ENV, join_slice_equivalence_columns_verified,
@@ -730,7 +734,9 @@ pub(super) async fn execute_hash_join(
 	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
+	local::check(cancel)?;
 	if left_keys.len() != right_keys.len() {
 		return Err(ExecutionError::InvalidExpression {
 			message: "join key arity mismatch".to_string(),
@@ -755,6 +761,7 @@ pub(super) async fn execute_hash_join(
 		join_runtime_observation_mode.clone(),
 		spill_file_ops.clone(),
 		spill_dir.clone(),
+		cancel,
 	)
 	.await?
 	{
@@ -779,6 +786,7 @@ pub(super) async fn execute_hash_join(
 		join_runtime_observation_mode.clone(),
 		spill_file_ops.clone(),
 		spill_dir.clone(),
+		cancel,
 	)
 	.await?
 	{
@@ -803,6 +811,7 @@ pub(super) async fn execute_hash_join(
 		join_runtime_observation_mode.clone(),
 		spill_file_ops.clone(),
 		spill_dir.clone(),
+		cancel,
 	)
 	.await?
 	{
@@ -833,6 +842,7 @@ pub(super) async fn execute_hash_join(
 			task_budget,
 			&telemetry,
 			&join_runtime_observation_mode,
+			cancel,
 		)? {
 		return Ok(output);
 	}
@@ -862,6 +872,7 @@ pub(super) async fn execute_hash_join(
 			strategy,
 			&telemetry,
 			&join_runtime_observation_mode,
+			cancel,
 		);
 	}
 
@@ -897,6 +908,7 @@ pub(super) async fn execute_hash_join(
 			telemetry.clone(),
 			spill_file_ops,
 			spill_dir,
+			cancel,
 		)
 		.await;
 
@@ -936,6 +948,7 @@ pub(super) async fn execute_hash_join(
 		left_batch.num_rows(),
 		task_budget.memory.get(),
 		null_safe_keys,
+		cancel,
 	) {
 		Ok(Some(build_rows)) => build_rows,
 
@@ -961,6 +974,7 @@ pub(super) async fn execute_hash_join(
 				telemetry.clone(),
 				spill_file_ops,
 				spill_dir,
+				cancel,
 			)
 			.await;
 
@@ -1007,7 +1021,7 @@ pub(super) async fn execute_hash_join(
 
 	let mut probe_scope = telemetry.open_operator_transition(PhaseOperatorKind::Probe);
 
-	let selection = match probe_in_memory_join_rows(
+	let selection = match probe_in_memory_join_rows_with_cancel(
 		kind,
 		join_key_plan,
 		&build_rows,
@@ -1018,6 +1032,7 @@ pub(super) async fn execute_hash_join(
 		&left_batch,
 		&right_batch,
 		null_safe_keys,
+		cancel,
 	) {
 		Ok(selection) => selection,
 
@@ -1043,7 +1058,7 @@ pub(super) async fn execute_hash_join(
 	record_join_selection_locality(&telemetry, kind, &selection);
 
 	let output = vec![time_join_output_materialization(&telemetry, || {
-		materialize_join_selection(
+		materialize_join_selection_with_cancel(
 			kind,
 			&left_batch,
 			&right_batch,
@@ -1051,6 +1066,7 @@ pub(super) async fn execute_hash_join(
 			output_schema,
 			task_budget.memory.get(),
 			SideTakeTiming::Charged(&telemetry),
+			cancel,
 		)
 	})?];
 
@@ -1117,7 +1133,9 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(), ExecutionError> {
+	local::check(cancel)?;
 	if left_keys.len() != right_keys.len() {
 		return Err(ExecutionError::InvalidExpression {
 			message: "join key arity mismatch".to_string(),
@@ -1146,6 +1164,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 		task_budget,
 		spill_file_ops.clone(),
 		spill_dir.clone(),
+		cancel,
 	)
 	.await
 	{
@@ -1193,6 +1212,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 			aggr_expr,
 			aggregate_state,
 			task_budget.memory.get(),
+			cancel,
 		)
 		.await;
 
@@ -1292,6 +1312,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 			telemetry.clone(),
 			spill_file_ops,
 			spill_dir,
+			cancel,
 		)
 		.await;
 
@@ -1338,6 +1359,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 		left_batch.num_rows(),
 		task_budget.memory.get(),
 		null_safe_keys,
+		cancel,
 	) {
 		Ok(Some(build_rows)) => build_rows,
 
@@ -1369,6 +1391,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 				telemetry.clone(),
 				spill_file_ops,
 				spill_dir,
+				cancel,
 			)
 			.await;
 
@@ -1422,7 +1445,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 
 	let mut probe_scope = telemetry.open_operator_transition(PhaseOperatorKind::Probe);
 
-	let selection = match probe_in_memory_join_rows(
+	let selection = match probe_in_memory_join_rows_with_cancel(
 		kind,
 		join_key_plan,
 		&build_rows,
@@ -1433,6 +1456,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 		&left_batch,
 		&right_batch,
 		null_safe_keys,
+		cancel,
 	) {
 		Ok(selection) => selection,
 
@@ -1463,6 +1487,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 		aggr_expr,
 		aggregate_state,
 		task_budget.memory.get(),
+		cancel,
 	)?;
 
 	record_join_runtime_observation(
@@ -1518,7 +1543,9 @@ pub(super) fn execute_cross_join_match_all(
 	telemetry: &Option<Arc<Mutex<TaskTelemetry>>>,
 
 	join_runtime_observation_mode: &JoinRuntimeObservationMode,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
+	local::check(cancel)?;
 	let left_rows = left_batch.num_rows();
 
 	let right_rows = right_batch.num_rows();
@@ -1535,16 +1562,20 @@ pub(super) fn execute_cross_join_match_all(
 		let mut selection: Vec<JoinOutputRow> = Vec::new();
 
 		for left in 0..left_rows {
+			local::check_row(cancel, left)?;
+
 			let left = join_build_row_index(left)?;
 
 			for right in 0..right_rows {
+				local::check_row(cancel, right)?;
+
 				let right = join_probe_row_index(right)?;
 
 				selection.push(JoinOutputRow::Paired { left, right });
 
 				if selection.len() >= CROSS_JOIN_OUTPUT_CHUNK_ROWS {
 					output.push(time_join_output_materialization(telemetry, || {
-						materialize_join_selection(
+						materialize_join_selection_with_cancel(
 							JoinKind::Cross,
 							left_batch,
 							right_batch,
@@ -1552,6 +1583,7 @@ pub(super) fn execute_cross_join_match_all(
 							output_schema,
 							memory_cap,
 							SideTakeTiming::Charged(telemetry),
+							cancel,
 						)
 					})?);
 
@@ -1562,7 +1594,7 @@ pub(super) fn execute_cross_join_match_all(
 
 		if !selection.is_empty() {
 			output.push(time_join_output_materialization(telemetry, || {
-				materialize_join_selection(
+				materialize_join_selection_with_cancel(
 					JoinKind::Cross,
 					left_batch,
 					right_batch,
@@ -1570,6 +1602,7 @@ pub(super) fn execute_cross_join_match_all(
 					output_schema,
 					memory_cap,
 					SideTakeTiming::Charged(telemetry),
+					cancel,
 				)
 			})?);
 		}
@@ -1618,6 +1651,7 @@ pub(super) enum JoinOutputRow {
 	RightPreserved { right: u32 },
 }
 
+#[cfg(test)]
 pub(super) fn materialize_join_selection(
 	kind: JoinKind,
 
@@ -1633,6 +1667,35 @@ pub(super) fn materialize_join_selection(
 
 	side_timing: SideTakeTiming<'_>,
 ) -> Result<RecordBatch, ExecutionError> {
+	materialize_join_selection_with_cancel(
+		kind,
+		left_batch,
+		right_batch,
+		selection,
+		output_schema,
+		memory_cap,
+		side_timing,
+		None,
+	)
+}
+
+pub(super) fn materialize_join_selection_with_cancel(
+	kind: JoinKind,
+
+	left_batch: &RecordBatch,
+
+	right_batch: &RecordBatch,
+
+	selection: &[JoinOutputRow],
+
+	output_schema: &arrow::datatypes::SchemaRef,
+
+	memory_cap: u64,
+
+	side_timing: SideTakeTiming<'_>,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if selection.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -1665,7 +1728,9 @@ pub(super) fn materialize_join_selection(
 					let mut right_indices =
 						LazyIndexBuilder::new(selection.len(), right_batch.num_rows(), deferrable);
 
-					for row in selection {
+					for (checked_rows, row) in selection.iter().enumerate() {
+						local::check_row(cancel, checked_rows)?;
+
 						match *row {
 							JoinOutputRow::Paired { left, right } => {
 								left_indices.push(Some(left));
@@ -1724,7 +1789,9 @@ pub(super) fn materialize_join_selection(
 						index_deferral_available(),
 					);
 
-					for row in selection {
+					for (checked_rows, row) in selection.iter().enumerate() {
+						local::check_row(cancel, checked_rows)?;
+
 						match *row {
 							JoinOutputRow::LeftPreserved { left } => left_indices.push(Some(left)),
 
@@ -1753,7 +1820,9 @@ pub(super) fn materialize_join_selection(
 						index_deferral_available(),
 					);
 
-					for row in selection {
+					for (checked_rows, row) in selection.iter().enumerate() {
+						local::check_row(cancel, checked_rows)?;
+
 						match *row {
 							JoinOutputRow::RightPreserved { right } => {
 								right_indices.push(Some(right))
@@ -1791,7 +1860,9 @@ pub(super) fn materialize_reoriented_inner_selection(
 	memory_cap: u64,
 
 	probe_columns_first: bool,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if selection.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -1818,7 +1889,9 @@ pub(super) fn materialize_reoriented_inner_selection(
 
 	let mut build_indices = Vec::with_capacity(selection.len());
 
-	for row in selection {
+	for (checked_rows, row) in selection.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		match *row {
 			JoinOutputRow::Paired { left, right } => {
 				build_indices.push(Some(left));
@@ -1838,18 +1911,26 @@ pub(super) fn materialize_reoriented_inner_selection(
 
 	if probe_columns_first {
 		for column in probe_batch.columns() {
+			local::check(cancel)?;
+
 			columns.push(arrow::compute::take(column, &probe_indices, None)?);
 		}
 
 		for column in build_batch.columns() {
+			local::check(cancel)?;
+
 			columns.push(arrow::compute::take(column, &build_indices, None)?);
 		}
 	} else {
 		for column in build_batch.columns() {
+			local::check(cancel)?;
+
 			columns.push(arrow::compute::take(column, &build_indices, None)?);
 		}
 
 		for column in probe_batch.columns() {
+			local::check(cancel)?;
+
 			columns.push(arrow::compute::take(column, &probe_indices, None)?);
 		}
 	}
@@ -1865,7 +1946,9 @@ pub(super) fn materialize_preserved_selection(
 	output_schema: &arrow::datatypes::SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if selection.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -1890,6 +1973,8 @@ pub(super) fn materialize_preserved_selection(
 	let mut columns = Vec::with_capacity(preserved_batch.num_columns());
 
 	for column in preserved_batch.columns() {
+		local::check(cancel)?;
+
 		columns.push(arrow::compute::take(column, &indices, None)?);
 	}
 
@@ -2223,151 +2308,7 @@ impl JoinKeyPlan {
 	}
 }
 
-pub(super) fn join_key_at(
-	join_key_plan: JoinKeyPlan,
-
-	key_arrays: &[ArrayRef],
-
-	row: usize,
-
-	null_safe_keys: bool,
-) -> Result<Option<JoinKey>, ExecutionError> {
-	Ok(match join_key_plan {
-		JoinKeyPlan::Int32 => {
-			let values = single_join_key_array::<Int32Array>(key_arrays, "Int32")?;
-
-			if values.is_null(row) {
-				None
-			} else {
-				Some(JoinKey::Int32(values.value(row)))
-			}
-		}
-
-		JoinKeyPlan::Int64 => {
-			let values = single_join_key_array::<Int64Array>(key_arrays, "Int64")?;
-
-			if values.is_null(row) {
-				None
-			} else {
-				Some(JoinKey::Int64(values.value(row)))
-			}
-		}
-
-		JoinKeyPlan::Generic if null_safe_keys => {
-			Some(JoinKey::Generic(join_key_bytes_null_safe(key_arrays, row)?))
-		}
-
-		JoinKeyPlan::Generic => join_key_bytes(key_arrays, row)?.map(JoinKey::Generic),
-	})
-}
-
-/// ADR 497: drive one primitive-key probe arm through the staged batch window
-
-/// (or the historical one-key-at-a-time lookup under the ablation), leaving
-
-/// per-row match handling identical to the scalar loop it replaces.
-
-fn probe_primitive_key_rows<'table, K: Copy>(
-	kind: JoinKind,
-
-	rows: usize,
-
-	key_at: impl Fn(usize) -> Option<K>,
-
-	lookup_scalar: impl Fn(K) -> Option<&'table BuildRowList>,
-
-	lookup_window: impl Fn(&[Option<K>], &mut Vec<Option<&'table BuildRowList>>),
-
-	matched_build_rows: &mut Option<Vec<u64>>,
-
-	selection: &mut Vec<JoinOutputRow>,
-
-	residual: &mut JoinMatchResidual,
-
-	mut profile: Option<&mut InMemoryProbeProfile>,
-) -> Result<(), ExecutionError> {
-	let batched = build_rows::batched_probe_prefetch_enabled();
-
-	let window = if batched {
-		build_rows::PROBE_BATCH_WINDOW
-	} else {
-		1
-	};
-
-	let mut window_keys = Vec::with_capacity(window);
-
-	let mut window_lookups = Vec::with_capacity(window);
-
-	let mut row = 0usize;
-
-	while row < rows {
-		let end = (row + window).min(rows);
-
-		window_lookups.clear();
-
-		let scalar_key = (!batched).then(|| key_at(row));
-
-		if batched {
-			window_keys.clear();
-
-			window_keys.extend((row..end).map(&key_at));
-		}
-
-		if let Some(profile) = profile.as_deref_mut() {
-			let keys = if batched {
-				window_keys.iter().filter(|key| key.is_some()).count()
-			} else {
-				usize::from(scalar_key.flatten().is_some())
-			};
-
-			profile.record_lookup_window(keys);
-		}
-
-		let lookup_started = profile.as_ref().map(|_| Instant::now());
-
-		if batched {
-			lookup_window(&window_keys, &mut window_lookups);
-		} else {
-			window_lookups.push(scalar_key.flatten().and_then(&lookup_scalar));
-		}
-
-		if let (Some(profile), Some(started)) = (profile.as_deref_mut(), lookup_started) {
-			profile.record_lookup_duration(started.elapsed());
-		}
-
-		let match_started = profile.as_ref().map(|_| Instant::now());
-
-		for (offset, lookup) in window_lookups.iter().enumerate() {
-			let row = row + offset;
-
-			let matched = if let Some(matches) = lookup {
-				append_join_matches_for_kind(
-					kind,
-					row,
-					matches.rows(),
-					matched_build_rows.as_deref_mut(),
-					selection,
-					residual,
-				)?
-			} else {
-				false
-			};
-
-			if !matched {
-				append_unmatched_probe_row(kind, row, selection)?;
-			}
-		}
-
-		if let (Some(profile), Some(started)) = (profile.as_deref_mut(), match_started) {
-			profile.record_match_expand_duration(started.elapsed());
-		}
-
-		row = end;
-	}
-
-	Ok(())
-}
-
+#[cfg(test)]
 pub(super) fn probe_in_memory_join_rows(
 	kind: JoinKind,
 
@@ -2389,6 +2330,44 @@ pub(super) fn probe_in_memory_join_rows(
 
 	null_safe_keys: bool,
 ) -> Result<Vec<JoinOutputRow>, ExecutionError> {
+	probe_in_memory_join_rows_with_cancel(
+		kind,
+		join_key_plan,
+		build_rows,
+		left_rows,
+		right_key_arrays,
+		rows,
+		match_filter,
+		left_batch,
+		right_batch,
+		null_safe_keys,
+		None,
+	)
+}
+
+pub(super) fn probe_in_memory_join_rows_with_cancel(
+	kind: JoinKind,
+
+	join_key_plan: JoinKeyPlan,
+
+	build_rows: &JoinBuildRows,
+
+	left_rows: usize,
+
+	right_key_arrays: &[ArrayRef],
+
+	rows: usize,
+
+	match_filter: Option<&BoundExprProgram>,
+
+	left_batch: &RecordBatch,
+
+	right_batch: &RecordBatch,
+
+	null_safe_keys: bool,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<Vec<JoinOutputRow>, ExecutionError> {
+	local::check(cancel)?;
 	probe_in_memory_join_rows_profiled(
 		kind,
 		join_key_plan,
@@ -2401,6 +2380,7 @@ pub(super) fn probe_in_memory_join_rows(
 		right_batch,
 		null_safe_keys,
 		None,
+		cancel,
 	)
 }
 
@@ -2492,7 +2472,9 @@ pub(super) fn probe_in_memory_join_rows_profiled(
 	null_safe_keys: bool,
 
 	profile: Option<&mut InMemoryProbeProfile>,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<JoinOutputRow>, ExecutionError> {
+	local::check(cancel)?;
 	let mut selection = Vec::new();
 
 	probe_in_memory_join_rows_profiled_into(
@@ -2508,6 +2490,7 @@ pub(super) fn probe_in_memory_join_rows_profiled(
 		null_safe_keys,
 		profile,
 		&mut selection,
+		cancel,
 	)?;
 
 	Ok(selection)
@@ -2549,7 +2532,9 @@ pub(super) fn probe_in_memory_join_rows_profiled_into(
 	mut profile: Option<&mut InMemoryProbeProfile>,
 
 	selection: &mut Vec<JoinOutputRow>,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(), ExecutionError> {
+	local::check(cancel)?;
 	let mut matched_build_rows = build_match_bitmap(kind, left_rows);
 
 	let mut residual = JoinMatchResidual::new(match_filter, left_batch, right_batch);
@@ -2568,6 +2553,7 @@ pub(super) fn probe_in_memory_join_rows_profiled_into(
 				selection,
 				&mut residual,
 				profile.as_deref_mut(),
+				cancel,
 			)?;
 		}
 
@@ -2584,6 +2570,7 @@ pub(super) fn probe_in_memory_join_rows_profiled_into(
 				selection,
 				&mut residual,
 				profile.as_deref_mut(),
+				cancel,
 			)?;
 		}
 
@@ -2593,6 +2580,8 @@ pub(super) fn probe_in_memory_join_rows_profiled_into(
 			}
 
 			for row in 0..rows {
+				local::check_row(cancel, row)?;
+
 				let key = if null_safe_keys {
 					join_key_bytes_null_safe(right_key_arrays, row)?
 				} else {
@@ -2615,6 +2604,7 @@ pub(super) fn probe_in_memory_join_rows_profiled_into(
 						matched_build_rows.as_deref_mut(),
 						selection,
 						&mut residual,
+						cancel,
 					)?
 				} else {
 					false
@@ -2627,28 +2617,15 @@ pub(super) fn probe_in_memory_join_rows_profiled_into(
 		}
 	}
 
-	append_build_side_after_probe_rows(kind, left_rows, matched_build_rows.as_deref(), selection)?;
+	append_build_side_after_probe_rows(
+		kind,
+		left_rows,
+		matched_build_rows.as_deref(),
+		selection,
+		cancel,
+	)?;
 
 	Ok(())
-}
-
-pub(super) fn single_join_key_array<'a, T: 'static>(
-	key_arrays: &'a [ArrayRef],
-
-	label: &'static str,
-) -> Result<&'a T, ExecutionError> {
-	key_arrays[0]
-		.as_any()
-		.downcast_ref::<T>()
-		.ok_or_else(|| ExecutionError::InvalidExpression {
-			message: format!("join key array is not {label}"),
-		})
-}
-
-#[inline(always)]
-
-pub(super) fn insert_join_build_row(build_rows: &mut JoinBuildRows, key: JoinKey, row: u32) {
-	build_rows.insert(key, row);
 }
 
 pub(super) fn append_join_matches_for_kind(
@@ -2663,12 +2640,16 @@ pub(super) fn append_join_matches_for_kind(
 	selection: &mut Vec<JoinOutputRow>,
 
 	residual: &mut JoinMatchResidual<'_>,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<bool, ExecutionError> {
+	local::check(cancel)?;
 	let right_index = join_probe_row_index(probe_row)?;
 
 	let mut matched = false;
 
-	for left_index in matches {
+	for (checked_rows, left_index) in matches.enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		if !residual.matches(left_index, right_index)? {
 			continue;
 		}
@@ -2856,12 +2837,16 @@ pub(super) fn append_build_side_after_probe_rows(
 	matched_build_rows: Option<&[u64]>,
 
 	selection: &mut Vec<JoinOutputRow>,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(), ExecutionError> {
+	local::check(cancel)?;
 	let Some(bitmap) = matched_build_rows else {
 		return Ok(());
 	};
 
 	for row in 0..left_rows {
+		local::check_row(cancel, row)?;
+
 		let matched = build_row_matched(bitmap, row);
 
 		match kind {
@@ -2954,10 +2939,14 @@ pub(super) fn estimated_build_hash_bytes_for_batches(
 	batches: &[RecordBatch],
 
 	keys: &[crate::ir::ColumnOrdinal],
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<u64, ExecutionError> {
+	local::check(cancel)?;
 	let mut bytes = 0u64;
 
 	for batch in batches {
+		local::check(cancel)?;
+
 		let key_arrays = key_arrays(batch, keys)?;
 
 		bytes = bytes.saturating_add(estimated_build_hash_bytes(&key_arrays, batch.num_rows()));

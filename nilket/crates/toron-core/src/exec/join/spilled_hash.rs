@@ -26,7 +26,9 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
+	local::check(cancel)?;
 	let key_plan = JoinKeyPlan::from_key_arrays(left_key_arrays, right_key_arrays, null_safe_keys);
 
 	let mut build_rows: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
@@ -37,6 +39,8 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 
 	let build_result = (|| -> Result<(), ExecutionError> {
 		for row in 0..left_batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			let key = if null_safe_keys {
 				join_key_bytes_null_safe(left_key_arrays, row)?
 			} else {
@@ -74,6 +78,8 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 		let mut selection = Vec::new();
 
 		for row in 0..right_batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			append_unmatched_probe_row(kind, row, &mut selection)?;
 		}
 
@@ -82,9 +88,10 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 			left_batch.num_rows(),
 			build_match_bitmap(kind, left_batch.num_rows()).as_deref(),
 			&mut selection,
+			cancel,
 		)?;
 
-		return Ok(vec![materialize_join_selection(
+		return Ok(vec![materialize_join_selection_with_cancel(
 			kind,
 			left_batch,
 			right_batch,
@@ -92,6 +99,7 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 			output_schema,
 			task_budget.memory.get(),
 			crate::exec::join::SideTakeTiming::AccountedElsewhere,
+			cancel,
 		)?]);
 	}
 
@@ -144,6 +152,7 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 		match_filter,
 		null_safe_keys,
 		task_budget.memory.get(),
+		cancel,
 	)
 	.await;
 
@@ -198,7 +207,9 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<u64, ExecutionError> {
+	local::check(cancel)?;
 	let key_plan = JoinKeyPlan::from_key_arrays(left_key_arrays, right_key_arrays, null_safe_keys);
 
 	let mut build_rows: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
@@ -209,6 +220,8 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 
 	let build_result = (|| -> Result<(), ExecutionError> {
 		for row in 0..left_batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			let key = if null_safe_keys {
 				join_key_bytes_null_safe(left_key_arrays, row)?
 			} else {
@@ -246,6 +259,8 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 		let mut selection = Vec::new();
 
 		for row in 0..right_batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			append_unmatched_probe_row(kind, row, &mut selection)?;
 		}
 
@@ -254,6 +269,7 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 			left_batch.num_rows(),
 			build_match_bitmap(kind, left_batch.num_rows()).as_deref(),
 			&mut selection,
+			cancel,
 		)?;
 
 		let output_rows = selection.len() as u64;
@@ -269,6 +285,7 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 			aggr_expr,
 			aggregate_state,
 			task_budget.memory.get(),
+			cancel,
 		)?;
 
 		return Ok(output_rows);
@@ -327,6 +344,7 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 		match_filter,
 		null_safe_keys,
 		task_budget.memory.get(),
+		cancel,
 	)
 	.await;
 
@@ -377,10 +395,12 @@ pub(in crate::exec) async fn visit_spilled_hash_join_filtered_chunks<F>(
 	spill_dir: PathBuf,
 
 	visit_filtered_batch: &mut F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<u64, ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	let key_plan = JoinKeyPlan::from_key_arrays(left_key_arrays, right_key_arrays, null_safe_keys);
 
 	let mut build_rows: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
@@ -391,6 +411,8 @@ where
 
 	let build_result = (|| -> Result<(), ExecutionError> {
 		for row in 0..left_batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			let key = if null_safe_keys {
 				join_key_bytes_null_safe(left_key_arrays, row)?
 			} else {
@@ -428,6 +450,8 @@ where
 		let mut selection = Vec::new();
 
 		for row in 0..right_batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			append_unmatched_probe_row(kind, row, &mut selection)?;
 		}
 
@@ -436,6 +460,7 @@ where
 			left_batch.num_rows(),
 			build_match_bitmap(kind, left_batch.num_rows()).as_deref(),
 			&mut selection,
+			cancel,
 		)?;
 
 		let output_rows = selection.len() as u64;
@@ -450,6 +475,7 @@ where
 			filter_predicate,
 			task_budget.memory.get(),
 			visit_filtered_batch,
+			cancel,
 		)?;
 
 		return Ok(output_rows);
@@ -507,6 +533,7 @@ where
 		null_safe_keys,
 		task_budget.memory.get(),
 		visit_filtered_batch,
+		cancel,
 	)
 	.await;
 
@@ -543,7 +570,9 @@ pub(in crate::exec) async fn probe_spilled_hash_join(
 	null_safe_keys: bool,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
+	local::check(cancel)?;
 	let mut selection = Vec::new();
 
 	let mut matched_build_rows = build_match_bitmap(kind, left_batch.num_rows());
@@ -551,6 +580,8 @@ pub(in crate::exec) async fn probe_spilled_hash_join(
 	let mut residual = JoinMatchResidual::new(match_filter, left_batch, right_batch);
 
 	for row in 0..right_batch.num_rows() {
+		local::check_row(cancel, row)?;
+
 		let key = if null_safe_keys {
 			join_key_bytes_null_safe(right_key_arrays, row)?
 		} else {
@@ -572,6 +603,7 @@ pub(in crate::exec) async fn probe_spilled_hash_join(
 			matched_build_rows.as_deref_mut(),
 			&mut selection,
 			&mut residual,
+			cancel,
 		)?;
 
 		if !matched {
@@ -584,9 +616,10 @@ pub(in crate::exec) async fn probe_spilled_hash_join(
 		left_batch.num_rows(),
 		matched_build_rows.as_deref(),
 		&mut selection,
+		cancel,
 	)?;
 
-	Ok(vec![materialize_join_selection(
+	Ok(vec![materialize_join_selection_with_cancel(
 		kind,
 		left_batch,
 		right_batch,
@@ -594,6 +627,7 @@ pub(in crate::exec) async fn probe_spilled_hash_join(
 		output_schema,
 		memory_cap,
 		crate::exec::join::SideTakeTiming::AccountedElsewhere,
+		cancel,
 	)?])
 }
 
@@ -625,7 +659,9 @@ pub(in crate::exec) async fn probe_spilled_hash_join_into_global_aggregate(
 	null_safe_keys: bool,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<u64, ExecutionError> {
+	local::check(cancel)?;
 	let mut selection = Vec::new();
 
 	let mut matched_build_rows = build_match_bitmap(kind, left_batch.num_rows());
@@ -633,6 +669,8 @@ pub(in crate::exec) async fn probe_spilled_hash_join_into_global_aggregate(
 	let mut residual = JoinMatchResidual::new(match_filter, left_batch, right_batch);
 
 	for row in 0..right_batch.num_rows() {
+		local::check_row(cancel, row)?;
+
 		let key = if null_safe_keys {
 			join_key_bytes_null_safe(right_key_arrays, row)?
 		} else {
@@ -654,6 +692,7 @@ pub(in crate::exec) async fn probe_spilled_hash_join_into_global_aggregate(
 			matched_build_rows.as_deref_mut(),
 			&mut selection,
 			&mut residual,
+			cancel,
 		)?;
 
 		if !matched {
@@ -666,6 +705,7 @@ pub(in crate::exec) async fn probe_spilled_hash_join_into_global_aggregate(
 		left_batch.num_rows(),
 		matched_build_rows.as_deref(),
 		&mut selection,
+		cancel,
 	)?;
 
 	let output_rows = selection.len() as u64;
@@ -681,6 +721,7 @@ pub(in crate::exec) async fn probe_spilled_hash_join_into_global_aggregate(
 		aggr_expr,
 		aggregate_state,
 		memory_cap,
+		cancel,
 	)?;
 
 	Ok(output_rows)
@@ -712,10 +753,12 @@ pub(in crate::exec) async fn probe_spilled_hash_join_filtered_chunks<F>(
 	memory_cap: u64,
 
 	visit_filtered_batch: &mut F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<u64, ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	let mut selection = Vec::new();
 
 	let mut matched_build_rows = build_match_bitmap(kind, left_batch.num_rows());
@@ -723,6 +766,8 @@ where
 	let mut residual = JoinMatchResidual::new(match_filter, left_batch, right_batch);
 
 	for row in 0..right_batch.num_rows() {
+		local::check_row(cancel, row)?;
+
 		let key = if null_safe_keys {
 			join_key_bytes_null_safe(right_key_arrays, row)?
 		} else {
@@ -744,6 +789,7 @@ where
 			matched_build_rows.as_deref_mut(),
 			&mut selection,
 			&mut residual,
+			cancel,
 		)?;
 
 		if !matched {
@@ -756,6 +802,7 @@ where
 		left_batch.num_rows(),
 		matched_build_rows.as_deref(),
 		&mut selection,
+		cancel,
 	)?;
 
 	let output_rows = selection.len() as u64;
@@ -770,6 +817,7 @@ where
 		filter_predicate,
 		memory_cap,
 		visit_filtered_batch,
+		cancel,
 	)?;
 
 	Ok(output_rows)
@@ -797,9 +845,13 @@ pub(in crate::exec) fn fold_join_selection_chunks_into_global_aggregate(
 	aggregate_state: &mut [AggState],
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(), ExecutionError> {
+	local::check(cancel)?;
 	for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
-		let batch = materialize_join_selection(
+		local::check(cancel)?;
+
+		let batch = materialize_join_selection_with_cancel(
 			kind,
 			left_batch,
 			right_batch,
@@ -807,6 +859,7 @@ pub(in crate::exec) fn fold_join_selection_chunks_into_global_aggregate(
 			join_output_schema,
 			memory_cap,
 			crate::exec::join::SideTakeTiming::AccountedElsewhere,
+			cancel,
 		)?;
 
 		let batch = if let Some(predicate) = filter_predicate {
@@ -841,12 +894,16 @@ pub(in crate::exec) fn visit_join_selection_filtered_chunks<F>(
 	memory_cap: u64,
 
 	visit_filtered_batch: &mut F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(), ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
-		let batch = materialize_join_selection(
+		local::check(cancel)?;
+
+		let batch = materialize_join_selection_with_cancel(
 			kind,
 			left_batch,
 			right_batch,
@@ -854,6 +911,7 @@ where
 			join_output_schema,
 			memory_cap,
 			crate::exec::join::SideTakeTiming::AccountedElsewhere,
+			cancel,
 		)?;
 
 		let batch = if let Some(predicate) = filter_predicate {

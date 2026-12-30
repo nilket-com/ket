@@ -15,7 +15,7 @@ use super::*;
 use crate::exec::node_attribution;
 
 use crate::exec::runtime_filter::{
-	build_runtime_filter_fragment_for_ordinal, descriptor_from_fragment, runtime_filter_key_type,
+	build_cancellable_fragment, descriptor_from_fragment, runtime_filter_key_type,
 };
 
 use crate::phase_ledger::{OperatorKind as PhaseOperatorKind, OperatorTransition};
@@ -259,55 +259,71 @@ fn build_local_terminal_runtime_filter(
 	probe_key: Option<crate::ir::ColumnOrdinal>,
 
 	morsel: Option<(MorselId, u32)>,
-) -> Option<RuntimeFilterDescriptor> {
-	if executor.context.runtime_filter.is_some() {
-		return None;
-	}
+) -> Result<Option<RuntimeFilterDescriptor>, ExecutionError> {
+	executor.context.check()?;
+	let inputs = (|| {
+		if executor.context.runtime_filter.is_some() {
+			return None;
+		}
 
-	let base_key = base_key?;
+		let base_key = base_key?;
 
-	let probe_key = probe_key?;
+		let probe_key = probe_key?;
 
-	let base_schema = base_batches.first()?.schema();
+		let base_schema = base_batches.first()?.schema();
 
-	let base_field = base_schema.fields().get(base_key.0 as usize)?;
+		let base_field = base_schema.fields().get(base_key.0 as usize)?;
 
-	let scan_schema = match scan {
-		ExecutionPlan::Scan { schema, .. } => schema,
+		let scan_schema = match scan {
+			ExecutionPlan::Scan { schema, .. } => schema,
 
-		_ => return None,
+			_ => return None,
+		};
+
+		let source_probe_key = scan_source_ordinal(scan, probe_key)?;
+
+		// `ExecutionPlan::Scan::schema` is the scan's projected output schema.  The
+
+		// source ordinal is recovered from `projection`, while type eligibility is
+
+		// checked against the projected field that actually carries that source
+
+		// column.  The physical descriptor fingerprint on the request authenticates
+
+		// the source schema at the storage boundary.
+
+		let probe_field = scan_schema.fields().get(probe_key.0 as usize)?;
+
+		let key_type = runtime_filter_key_type(base_field.data_type())?;
+
+		if runtime_filter_key_type(probe_field.data_type())? != key_type {
+			return None;
+		}
+
+		let request = executor.bound_scan_request(scan, morsel)?;
+		Some((
+			base_key,
+			key_type,
+			source_probe_key,
+			request.physical_descriptor_fingerprint,
+		))
+	})();
+	let Some((base_key, key_type, source_probe_key, fingerprint)) = inputs else {
+		return Ok(None);
 	};
-
-	let source_probe_key = scan_source_ordinal(scan, probe_key)?;
-
-	// `ExecutionPlan::Scan::schema` is the scan's projected output schema.  The
-
-	// source ordinal is recovered from `projection`, while type eligibility is
-
-	// checked against the projected field that actually carries that source
-
-	// column.  The physical descriptor fingerprint on the request authenticates
-
-	// the source schema at the storage boundary.
-
-	let probe_field = scan_schema.fields().get(probe_key.0 as usize)?;
-
-	let key_type = runtime_filter_key_type(base_field.data_type())?;
-
-	if runtime_filter_key_type(probe_field.data_type())? != key_type {
-		return None;
+	let result =
+		build_cancellable_fragment(base_batches, base_key, key_type, executor.context.cancel());
+	// Stop is mandatory. All other filter failures retain the advisory fallback.
+	executor.context.check()?;
+	match result {
+		Ok(Some(fragment)) => Ok(Some(descriptor_from_fragment(
+			&fragment,
+			vec![source_probe_key.0],
+			fingerprint,
+		))),
+		Err(err @ ExecutionError::Storage(crate::error::StorageError::Cancelled)) => Err(err),
+		_ => Ok(None),
 	}
-
-	let fragment =
-		build_runtime_filter_fragment_for_ordinal(base_batches, base_key, key_type).ok()??;
-
-	let request = executor.bound_scan_request(scan, morsel)?;
-
-	Some(descriptor_from_fragment(
-		&fragment,
-		vec![source_probe_key.0],
-		request.physical_descriptor_fingerprint,
-	))
 }
 
 fn scan_source_ordinal(
@@ -1312,6 +1328,7 @@ impl Int64PresenceSet {
 	}
 
 	fn from_batches(
+		cancel: Option<&local::LocalCancel>,
 		batches: &[RecordBatch],
 
 		key: ColumnOrdinal,
@@ -1395,6 +1412,7 @@ impl Int64PresenceSet {
 		};
 
 		for batch in batches {
+			local::check(cancel)?;
 			let keys = batch
 				.columns()
 				.get(key.0 as usize)
@@ -1414,6 +1432,7 @@ impl Int64PresenceSet {
 			}
 
 			for row in 0..batch.num_rows() {
+				local::check_row(cancel, row)?;
 				set.insert(keys.value(row))?;
 			}
 		}
@@ -1633,6 +1652,7 @@ fn once_built_index_sizing(count: usize) -> Result<(usize, usize), ExecutionErro
 }
 
 pub(in crate::exec) struct NeqExistenceSummary {
+	cancel: Option<local::LocalCancel>,
 	buckets: Vec<u32>,
 
 	entries: Vec<NeqExistenceSummaryEntry>,
@@ -1670,6 +1690,7 @@ pub(in crate::exec) struct NeqExistenceSummary {
 impl NeqExistenceSummary {
 	fn new() -> Self {
 		Self {
+			cancel: None,
 			buckets: Vec::new(),
 
 			entries: Vec::new(),
@@ -1984,6 +2005,9 @@ impl NeqExistenceSummary {
 		cap: u64,
 		mut instrument: Option<&mut InsertInstrument>,
 	) -> Result<(), ExecutionError> {
+		let token = self.cancel.clone();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if !self.is_ordered() {
 			return Ok(());
 		}
@@ -2020,6 +2044,7 @@ impl NeqExistenceSummary {
 		self.observe_peak(baseline_bytes, 0);
 		let mask = bucket_count - 1;
 		for (index, entry) in self.entries.iter().enumerate() {
+			local::check_row(cancel, index)?;
 			let home = (self.hasher.hash_one(entry.key) as usize) & mask;
 			// Both fit by the sizing above: buckets at most 2^32, entries at most 2^31.
 			let home = u32::try_from(home).map_err(|_| ExecutionError::Kernel {
@@ -2064,11 +2089,15 @@ impl NeqExistenceSummary {
 		let n = bucket_count as u64;
 		let mut cursor: u64 = 0;
 		let mut visits = 0u64;
-		for (home, index) in pairs.iter().copied() {
+		for (checked_rows, (home, index)) in pairs.iter().copied().enumerate() {
+			local::check_row(cancel, checked_rows)?;
 			if cursor < n {
 				cursor = cursor.max(home as u64);
 			}
+			let mut checked_rows = 0usize;
 			loop {
+				local::check_row(cancel, checked_rows)?;
+				checked_rows += 1;
 				debug_assert!(cursor < 2 * n, "a wrapped cluster reached its own origin");
 				let slot = (cursor % n) as usize;
 				visits += 1;
@@ -2265,6 +2294,9 @@ impl NeqExistenceSummary {
 
 		preserved_value: ColumnOrdinal,
 	) -> Result<Vec<bool>, ExecutionError> {
+		let token = self.cancel.clone();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		let values = preserved_batch
 			.columns()
 			.get(preserved_value.0 as usize)
@@ -2288,7 +2320,8 @@ impl NeqExistenceSummary {
 
 		let mut matched = vec![false; preserved_batch.num_rows()];
 
-		for (key, preserved_rows) in preserved_by_key {
+		for (checked_rows, (key, preserved_rows)) in preserved_by_key.into_iter().enumerate() {
+			local::check_row(cancel, checked_rows)?;
 			let JoinKey::Int64(key) = key else {
 				return Err(ExecutionError::InvalidExpression {
 					message: "recognized Neq existence summary received a non-Int64 key"
@@ -2296,7 +2329,8 @@ impl NeqExistenceSummary {
 				});
 			};
 
-			for preserved_row in preserved_rows {
+			for (checked_rows, preserved_row) in preserved_rows.into_iter().enumerate() {
+				local::check_row(cancel, checked_rows)?;
 				let row = *preserved_row as usize;
 
 				if self.matches(*key, values.value(row)) {
@@ -2353,6 +2387,9 @@ impl NeqExistenceSummary {
 
 		instrument: &mut InsertInstrument,
 	) -> Result<(), ExecutionError> {
+		let token = self.cancel.clone();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		let keys = batch
 			.columns()
 			.get(existence_key.0 as usize)
@@ -2395,6 +2432,7 @@ impl NeqExistenceSummary {
 			}
 			let rows = batch.num_rows();
 			for row in 0..rows {
+				local::check_row(cancel, row)?;
 				let key = keys.value(row);
 				// Classify against the partition's running maximum before the insert moves it,
 				// for every row the consecutive-key cache would not absorb.
@@ -2450,6 +2488,7 @@ impl NeqExistenceSummary {
 			instrument.record_rows_window(started, ended, growth_before)?;
 		} else {
 			for row in 0..batch.num_rows() {
+				local::check_row(cancel, row)?;
 				self.insert_with::<false>(
 					keys.value(row),
 					values.value(row),
@@ -2513,6 +2552,9 @@ impl NeqExistenceSummary {
 
 		cap: u64,
 	) -> Result<(), ExecutionError> {
+		let token = self.cancel.clone();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if target > u32::MAX as usize {
 			return Err(ExecutionError::Kernel {
 				message: "recognized Neq existence summary exceeds u32 entry range".to_string(),
@@ -2598,6 +2640,7 @@ impl NeqExistenceSummary {
 		buckets.resize(bucket_count, EMPTY_NEQ_EXISTENCE_SUMMARY_BUCKET);
 
 		for (entry_index, entry) in self.entries.iter().enumerate() {
+			local::check_row(cancel, entry_index)?;
 			let bucket = Self::find_bucket_in(&self.hasher, &buckets, &self.entries, entry.key)?;
 
 			buckets[bucket] = u32::try_from(entry_index).map_err(|_| ExecutionError::Kernel {
@@ -5164,7 +5207,9 @@ fn partition_streaming_join_batch_with_buckets(
 	buckets: &[Option<u32>],
 
 	partition_count: u32,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<(usize, RecordBatch)>, ExecutionError> {
+	local::check(cancel)?;
 	if buckets.len() != batch.num_rows() {
 		return Err(ExecutionError::InvalidExpression {
 			message: format!(
@@ -5178,6 +5223,8 @@ fn partition_streaming_join_batch_with_buckets(
 	let mut builders: Vec<Vec<u32>> = (0..partition_count).map(|_| Vec::new()).collect();
 
 	for (row, row_partition) in buckets.iter().enumerate() {
+		local::check(cancel)?;
+
 		let Some(partition) = row_partition else {
 			continue;
 		};
@@ -5201,6 +5248,8 @@ fn partition_streaming_join_batch_with_buckets(
 	let mut partitioned = Vec::new();
 
 	for (partition, indices) in builders.into_iter().enumerate() {
+		local::check(cancel)?;
+
 		if indices.is_empty() {
 			continue;
 		}
@@ -5229,7 +5278,9 @@ fn partition_streaming_join_batch_active_group_with_buckets(
 	partition_start: usize,
 
 	partition_end: usize,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<(usize, RecordBatch)>, ExecutionError> {
+	local::check(cancel)?;
 	if buckets.len() != batch.num_rows() {
 		return Err(ExecutionError::InvalidExpression {
 			message: format!(
@@ -5258,6 +5309,8 @@ fn partition_streaming_join_batch_active_group_with_buckets(
 		.collect();
 
 	for (row, row_partition) in buckets.iter().enumerate() {
+		local::check(cancel)?;
+
 		let Some(partition) = row_partition else {
 			continue;
 		};
@@ -5285,6 +5338,8 @@ fn partition_streaming_join_batch_active_group_with_buckets(
 	let mut partitioned = Vec::new();
 
 	for (offset, indices) in builders.into_iter().enumerate() {
+		local::check(cancel)?;
+
 		if indices.is_empty() {
 			continue;
 		}
@@ -6247,7 +6302,9 @@ fn reorder_spilled_inner_probe_before_build(
 	build_column_count: usize,
 
 	output_schema: &SchemaRef,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	let column_count = batch.num_columns();
 
 	if build_column_count > column_count || output_schema.fields().len() != column_count {
@@ -6262,10 +6319,14 @@ fn reorder_spilled_inner_probe_before_build(
 	let mut columns = Vec::with_capacity(column_count);
 
 	for column in &batch.columns()[build_column_count..] {
+		local::check(cancel)?;
+
 		columns.push(column.clone());
 	}
 
 	for column in &batch.columns()[..build_column_count] {
+		local::check(cancel)?;
+
 		columns.push(column.clone());
 	}
 
@@ -6296,16 +6357,22 @@ async fn visit_projected_streamed_spilled_inner_join_chunks<F>(
 	grouped_chain_observer: Option<&GroupedChainSpillObserver<'_>>,
 
 	mut visit_batch: F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	let mut probe_rows = 0u64;
 
 	let mut output_rows = 0u64;
 
 	for batch in right_batches {
+		local::check(cancel)?;
+
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
+
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 
 			let probe_chunk = batch.slice(offset, len);
@@ -6321,12 +6388,16 @@ where
 			let mut matches = Vec::new();
 
 			for row in 0..probe_chunk.num_rows() {
+				local::check_row(cancel, row)?;
+
 				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
 				else {
 					continue;
 				};
 
-				for build in spilled.lookup(&key).await? {
+				for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate() {
+					local::check_row(cancel, checked_rows)?;
+
 					matches.push(SpilledInnerJoinMatch {
 						build,
 
@@ -6340,9 +6411,12 @@ where
 			}
 
 			let page_map =
-				load_streamed_inner_match_pages(spilled, &matches, grouped_chain_observer).await?;
+				load_streamed_inner_match_pages(spilled, &matches, grouped_chain_observer, cancel)
+					.await?;
 
 			for chunk in matches.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+				local::check(cancel)?;
+
 				let materialize_timer = grouped_chain_observer
 					.map(|observer| observer.begin(GroupedChainSubLeaf::ReadMaterialization))
 					.transpose()?;
@@ -6355,6 +6429,7 @@ where
 					retained_columns,
 					output_schema,
 					memory_cap,
+					cancel,
 				)?;
 
 				if let Some(timer) = materialize_timer {
@@ -6381,10 +6456,14 @@ pub(super) async fn load_streamed_inner_match_pages(
 	matches: &[SpilledInnerJoinMatch],
 
 	grouped_chain_observer: Option<&GroupedChainSpillObserver<'_>>,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<BTreeMap<usize, RecordBatch>, ExecutionError> {
+	local::check(cancel)?;
 	let mut page_sources = BTreeMap::new();
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources
 			.entry(row.build.page_index)
 			.or_insert(usize::MAX);
@@ -6393,6 +6472,8 @@ pub(super) async fn load_streamed_inner_match_pages(
 	let mut pages = BTreeMap::new();
 
 	for page_index in page_sources.keys().copied() {
+		local::check(cancel)?;
+
 		pages.insert(
 			page_index,
 			spilled
@@ -6422,10 +6503,12 @@ pub(super) async fn visit_streamed_spilled_inner_join_chunks<F>(
 	memory_cap: u64,
 
 	mut visit_batch: F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	visit_streamed_spilled_inner_join_chunks_profiled(
 		spilled,
 		right_batches,
@@ -6437,6 +6520,7 @@ where
 		None,
 		None,
 		&mut visit_batch,
+		cancel,
 	)
 	.await
 }
@@ -6463,10 +6547,12 @@ pub(super) async fn visit_streamed_spilled_inner_join_chunks_profiled<F>(
 	grouped_chain_observer: Option<&GroupedChainSpillObserver<'_>>,
 
 	mut visit_batch: F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	let mut probe_rows = 0u64;
 
 	let mut output_rows = 0u64;
@@ -6486,7 +6572,11 @@ where
 	let _pin_admitted = pin?.is_admitted();
 
 	for batch in right_batches {
+		local::check(cancel)?;
+
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
+
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 
 			let probe_chunk = batch.slice(offset, len);
@@ -6507,12 +6597,17 @@ where
 				let mut matches = Vec::new();
 
 				for row in 0..probe_chunk.num_rows() {
+					local::check_row(cancel, row)?;
+
 					let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
 					else {
 						continue;
 					};
 
-					for build in spilled.lookup(&key).await? {
+					for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate()
+					{
+						local::check_row(cancel, checked_rows)?;
+
 						matches.push(SpilledInnerJoinMatch {
 							build,
 
@@ -6540,7 +6635,8 @@ where
 				.transpose()?;
 
 			let page_map =
-				load_streamed_inner_match_pages(spilled, &matches, grouped_chain_observer).await;
+				load_streamed_inner_match_pages(spilled, &matches, grouped_chain_observer, cancel)
+					.await;
 
 			if let Some(timer) = page_timer {
 				timer.finish()?;
@@ -6549,6 +6645,8 @@ where
 			let page_map = page_map?;
 
 			for chunk in matches.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+				local::check(cancel)?;
+
 				let materialize_timer = profile
 					.map(|profile| profile.begin_leaf(GlobalFoldProfileLeaf::ArrowMaterialize))
 					.transpose()?;
@@ -6563,6 +6661,7 @@ where
 					chunk,
 					output_schema,
 					memory_cap,
+					cancel,
 				);
 
 				if let Some(timer) = materialize_timer {
@@ -6603,7 +6702,9 @@ fn materialize_projected_streamed_spilled_inner_matches(
 	output_schema: &SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if matches.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -6612,7 +6713,9 @@ fn materialize_projected_streamed_spilled_inner_matches(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources
 			.entry(row.build.page_index)
 			.or_insert(usize::MAX);
@@ -6621,12 +6724,16 @@ fn materialize_projected_streamed_spilled_inner_matches(
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
 	let mut build_pages = Vec::with_capacity(page_sources.len());
 
 	for page_index in page_indices {
+		local::check(cancel)?;
+
 		build_pages.push(page_map.get(&page_index).cloned().ok_or_else(|| {
 			ExecutionError::Kernel {
 				message: format!(
@@ -6647,6 +6754,8 @@ fn materialize_projected_streamed_spilled_inner_matches(
 	let mut default_column_bytes = 0u64;
 
 	for (column_index, field) in full_build_schema.fields().iter().enumerate() {
+		local::check(cancel)?;
+
 		if retained_positions.contains_key(&column_index) {
 			continue;
 		}
@@ -6681,7 +6790,9 @@ fn materialize_projected_streamed_spilled_inner_matches(
 
 	let mut probe_indices = Vec::with_capacity(matches.len());
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.build.page_index)
@@ -6701,6 +6812,8 @@ fn materialize_projected_streamed_spilled_inner_matches(
 		Vec::with_capacity(full_build_schema.fields().len() + probe_batch.num_columns());
 
 	for column_index in 0..full_build_schema.fields().len() {
+		local::check(cancel)?;
+
 		if let Some(retained_position) = retained_positions.get(&column_index).copied() {
 			let source_columns = build_pages
 				.iter()
@@ -6723,6 +6836,8 @@ fn materialize_projected_streamed_spilled_inner_matches(
 	let probe_indices = UInt32Array::from(probe_indices);
 
 	for column in probe_batch.columns() {
+		local::check(cancel)?;
+
 		columns.push(take(column, &probe_indices, None)?);
 	}
 
@@ -6735,7 +6850,9 @@ fn run_loaded_partition_work(
 	membership_profile: Option<(&MembershipChainProfile, MembershipChainPhase)>,
 
 	grouped_chain_observer: Option<&GroupedChainSpillObserver<'_>>,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<LoadedPartitionResult, ExecutionError> {
+	local::check(cancel)?;
 	let LoadedPartitionWork {
 		partition,
 
@@ -6781,6 +6898,7 @@ fn run_loaded_partition_work(
 		null_safe_keys,
 		memory_cap,
 		resident_baseline_bytes,
+		cancel,
 	)?;
 
 	if let Some(timer) = index_timer {
@@ -6806,6 +6924,7 @@ fn run_loaded_partition_work(
 		memory_cap,
 		membership_profile,
 		grouped_chain_observer,
+		cancel,
 	)
 }
 
@@ -6839,7 +6958,9 @@ fn visit_loaded_partition_work(
 	membership_profile: Option<(&MembershipChainProfile, MembershipChainPhase)>,
 
 	grouped_chain_observer: Option<&GroupedChainSpillObserver<'_>>,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<LoadedPartitionResult, ExecutionError> {
+	local::check(cancel)?;
 	let mut output = Vec::new();
 
 	let (probe_rows, output_rows) = if let Some(projection) = projection {
@@ -6865,6 +6986,7 @@ fn visit_loaded_partition_work(
 						batch,
 						build_column_count,
 						output_schema,
+						cancel,
 					)?
 				} else {
 					batch
@@ -6884,6 +7006,7 @@ fn visit_loaded_partition_work(
 
 				Ok(())
 			},
+			cancel,
 		)?
 	} else {
 		visit_loaded_streamed_spilled_inner_join_chunks(
@@ -6906,6 +7029,7 @@ fn visit_loaded_partition_work(
 						batch,
 						build_column_count,
 						output_schema,
+						cancel,
 					)?
 				} else {
 					batch
@@ -6925,6 +7049,7 @@ fn visit_loaded_partition_work(
 
 				Ok(())
 			},
+			cancel,
 		)?
 	};
 
@@ -6960,7 +7085,9 @@ impl LoadedSpilledInnerBuild {
 		memory_cap: u64,
 
 		resident_baseline_bytes: u64,
+		cancel: Option<&local::LocalCancel>,
 	) -> Result<Self, ExecutionError> {
+		local::check(cancel)?;
 		let mut index = HashMap::new();
 
 		let mut resident_index_bytes = 0u64;
@@ -6970,9 +7097,13 @@ impl LoadedSpilledInnerBuild {
 		let loaded_page_bytes = pages_loaded_bytes(&pages);
 
 		for (page_index, page) in pages.iter().enumerate() {
+			local::check(cancel)?;
+
 			let key_arrays = key_arrays(page, build_keys)?;
 
 			for row in 0..page.num_rows() {
+				local::check_row(cancel, row)?;
+
 				let Some(key) = join_key_at(key_plan, &key_arrays, row, null_safe_keys)? else {
 					continue;
 				};
@@ -7097,16 +7228,22 @@ fn visit_loaded_projected_streamed_spilled_inner_join_chunks<F>(
 	grouped_chain_observer: Option<&GroupedChainSpillObserver<'_>>,
 
 	mut visit_batch: F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	let mut probe_rows = 0u64;
 
 	let mut output_rows = 0u64;
 
 	for batch in right_batches {
+		local::check(cancel)?;
+
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
+
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 
 			let probe_chunk = batch.slice(offset, len);
@@ -7128,12 +7265,16 @@ where
 			let mut matches = Vec::new();
 
 			for row in 0..probe_chunk.num_rows() {
+				local::check_row(cancel, row)?;
+
 				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
 				else {
 					continue;
 				};
 
-				for build in loaded.lookup(&key) {
+				for (checked_rows, build) in loaded.lookup(&key).iter().enumerate() {
+					local::check_row(cancel, checked_rows)?;
+
 					matches.push(SpilledInnerJoinMatch {
 						build: *build,
 
@@ -7151,6 +7292,8 @@ where
 			}
 
 			for chunk in matches.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+				local::check(cancel)?;
+
 				let materialize_timer = membership_profile
 					.map(|(profile, phase)| {
 						profile.begin_leaf(phase, MembershipChainOperation::ArrowMaterialize)
@@ -7169,6 +7312,7 @@ where
 					retained_columns,
 					output_schema,
 					memory_cap,
+					cancel,
 				)?;
 
 				if let Some(timer) = materialize_timer {
@@ -7216,16 +7360,22 @@ fn visit_loaded_streamed_spilled_inner_join_chunks<F>(
 	grouped_chain_observer: Option<&GroupedChainSpillObserver<'_>>,
 
 	mut visit_batch: F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	let mut probe_rows = 0u64;
 
 	let mut output_rows = 0u64;
 
 	for batch in right_batches {
+		local::check(cancel)?;
+
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
+
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 
 			let probe_chunk = batch.slice(offset, len);
@@ -7247,12 +7397,16 @@ where
 			let mut matches = Vec::new();
 
 			for row in 0..probe_chunk.num_rows() {
+				local::check_row(cancel, row)?;
+
 				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
 				else {
 					continue;
 				};
 
-				for build in loaded.lookup(&key) {
+				for (checked_rows, build) in loaded.lookup(&key).iter().enumerate() {
+					local::check_row(cancel, checked_rows)?;
+
 					matches.push(SpilledInnerJoinMatch {
 						build: *build,
 
@@ -7270,6 +7424,8 @@ where
 			}
 
 			for chunk in matches.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+				local::check(cancel)?;
+
 				let materialize_timer = membership_profile
 					.map(|(profile, phase)| {
 						profile.begin_leaf(phase, MembershipChainOperation::ArrowMaterialize)
@@ -7286,6 +7442,7 @@ where
 					chunk,
 					output_schema,
 					memory_cap,
+					cancel,
 				)?;
 
 				if let Some(timer) = materialize_timer {
@@ -7325,7 +7482,9 @@ fn materialize_loaded_projected_streamed_spilled_inner_matches(
 	output_schema: &SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if matches.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -7334,7 +7493,9 @@ fn materialize_loaded_projected_streamed_spilled_inner_matches(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources
 			.entry(row.build.page_index)
 			.or_insert(usize::MAX);
@@ -7343,6 +7504,8 @@ fn materialize_loaded_projected_streamed_spilled_inner_matches(
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
@@ -7362,6 +7525,8 @@ fn materialize_loaded_projected_streamed_spilled_inner_matches(
 	let mut default_column_bytes = 0u64;
 
 	for (column_index, field) in full_build_schema.fields().iter().enumerate() {
+		local::check(cancel)?;
+
 		if retained_positions.contains_key(&column_index) {
 			continue;
 		}
@@ -7396,7 +7561,9 @@ fn materialize_loaded_projected_streamed_spilled_inner_matches(
 
 	let mut probe_indices = Vec::with_capacity(matches.len());
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.build.page_index)
@@ -7416,6 +7583,8 @@ fn materialize_loaded_projected_streamed_spilled_inner_matches(
 		Vec::with_capacity(full_build_schema.fields().len() + probe_batch.num_columns());
 
 	for column_index in 0..full_build_schema.fields().len() {
+		local::check(cancel)?;
+
 		if let Some(retained_position) = retained_positions.get(&column_index).copied() {
 			let source_columns = build_pages
 				.iter()
@@ -7438,6 +7607,8 @@ fn materialize_loaded_projected_streamed_spilled_inner_matches(
 	let probe_indices = UInt32Array::from(probe_indices);
 
 	for column in probe_batch.columns() {
+		local::check(cancel)?;
+
 		columns.push(take(column, &probe_indices, None)?);
 	}
 
@@ -7454,7 +7625,9 @@ fn materialize_loaded_streamed_spilled_inner_matches(
 	output_schema: &SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if matches.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -7463,7 +7636,9 @@ fn materialize_loaded_streamed_spilled_inner_matches(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources
 			.entry(row.build.page_index)
 			.or_insert(usize::MAX);
@@ -7472,6 +7647,8 @@ fn materialize_loaded_streamed_spilled_inner_matches(
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
@@ -7501,7 +7678,9 @@ fn materialize_loaded_streamed_spilled_inner_matches(
 
 	let mut probe_indices = Vec::with_capacity(matches.len());
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.build.page_index)
@@ -7530,6 +7709,8 @@ fn materialize_loaded_streamed_spilled_inner_matches(
 		.map(RecordBatch::num_columns)
 		.unwrap_or(0)
 	{
+		local::check(cancel)?;
+
 		let source_columns = build_pages
 			.iter()
 			.map(|batch| batch.column(column_index).as_ref())
@@ -7541,6 +7722,8 @@ fn materialize_loaded_streamed_spilled_inner_matches(
 	let probe_indices = UInt32Array::from(probe_indices);
 
 	for column in probe_batch.columns() {
+		local::check(cancel)?;
+
 		columns.push(take(column, &probe_indices, None)?);
 	}
 
@@ -7574,7 +7757,9 @@ async fn materialize_projected_streamed_spilled_left_outer_matches(
 	output_schema: &SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if matches.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -7583,7 +7768,9 @@ async fn materialize_projected_streamed_spilled_left_outer_matches(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources
 			.entry(row.build.page_index)
 			.or_insert(usize::MAX);
@@ -7592,12 +7779,16 @@ async fn materialize_projected_streamed_spilled_left_outer_matches(
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
 	let mut build_pages = Vec::with_capacity(page_sources.len());
 
 	for page_index in page_indices {
+		local::check(cancel)?;
+
 		build_pages.push(spilled.read_batch_page(page_index).await?);
 	}
 
@@ -7612,6 +7803,8 @@ async fn materialize_projected_streamed_spilled_left_outer_matches(
 	let mut default_column_bytes = 0u64;
 
 	for (column_index, field) in full_left_schema.fields().iter().enumerate() {
+		local::check(cancel)?;
+
 		if retained_positions.contains_key(&column_index) {
 			continue;
 		}
@@ -7646,7 +7839,9 @@ async fn materialize_projected_streamed_spilled_left_outer_matches(
 
 	let mut probe_indices = Vec::with_capacity(matches.len());
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.build.page_index)
@@ -7666,6 +7861,8 @@ async fn materialize_projected_streamed_spilled_left_outer_matches(
 		Vec::with_capacity(full_left_schema.fields().len() + probe_batch.num_columns());
 
 	for column_index in 0..full_left_schema.fields().len() {
+		local::check(cancel)?;
+
 		if let Some(retained_position) = retained_positions.get(&column_index).copied() {
 			let source_columns = build_pages
 				.iter()
@@ -7688,6 +7885,8 @@ async fn materialize_projected_streamed_spilled_left_outer_matches(
 	let probe_indices = UInt32Array::from(probe_indices);
 
 	for column in probe_batch.columns() {
+		local::check(cancel)?;
+
 		columns.push(take(column, &probe_indices, None)?);
 	}
 
@@ -7712,7 +7911,9 @@ async fn materialize_projected_streamed_spilled_left_outer_unmatched(
 	output_schema: &SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if refs.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -7721,19 +7922,25 @@ async fn materialize_projected_streamed_spilled_left_outer_unmatched(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in refs {
+	for (checked_rows, row) in refs.into_iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources.entry(row.page_index).or_insert(usize::MAX);
 	}
 
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
 	let mut build_pages = Vec::with_capacity(page_sources.len());
 
 	for page_index in page_indices {
+		local::check(cancel)?;
+
 		build_pages.push(spilled.read_batch_page(page_index).await?);
 	}
 
@@ -7748,6 +7955,8 @@ async fn materialize_projected_streamed_spilled_left_outer_unmatched(
 	let mut default_column_bytes = 0u64;
 
 	for (column_index, field) in full_left_schema.fields().iter().enumerate() {
+		local::check(cancel)?;
+
 		if retained_positions.contains_key(&column_index) {
 			continue;
 		}
@@ -7778,7 +7987,9 @@ async fn materialize_projected_streamed_spilled_left_outer_unmatched(
 
 	let mut build_indices = Vec::with_capacity(refs.len());
 
-	for row in refs {
+	for (checked_rows, row) in refs.into_iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.page_index)
@@ -7795,6 +8006,8 @@ async fn materialize_projected_streamed_spilled_left_outer_unmatched(
 	let mut columns = Vec::with_capacity(output_schema.fields().len());
 
 	for column_index in 0..full_left_schema.fields().len() {
+		local::check(cancel)?;
+
 		if let Some(retained_position) = retained_positions.get(&column_index).copied() {
 			let source_columns = build_pages
 				.iter()
@@ -7815,6 +8028,8 @@ async fn materialize_projected_streamed_spilled_left_outer_unmatched(
 	}
 
 	for field in right_schema.fields() {
+		local::check(cancel)?;
+
 		columns.push(arrow::array::new_null_array(field.data_type(), refs.len()));
 	}
 
@@ -7978,17 +8193,23 @@ fn add_streaming_scan_build_partition_byte_estimates(
 	partition_count: u32,
 
 	null_safe_keys: bool,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(), ExecutionError> {
+	local::check(cancel)?;
 	let buckets = precompute_join_partition_buckets(
 		batch,
 		partition_build_keys,
 		partition_count,
 		null_safe_keys,
 		false,
+		cancel,
 	)?;
 
 	for partition in 0..partition_count {
-		let partitioned = select_join_partition_batch_with_buckets(batch, &buckets, partition)?;
+		local::check(cancel)?;
+
+		let partitioned =
+			select_join_partition_batch_with_buckets(batch, &buckets, partition, cancel)?;
 
 		if partitioned.num_rows() == 0 {
 			continue;
@@ -8019,7 +8240,9 @@ fn estimate_materialized_inner_build_partition_bytes(
 	partition_count: u32,
 
 	null_safe_keys: bool,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<u64>, ExecutionError> {
+	local::check(cancel)?;
 	let partition_count_usize =
 		usize::try_from(partition_count).map_err(|_| ExecutionError::Kernel {
 			message: "streamed inner build partition count exceeds usize".to_string(),
@@ -8028,6 +8251,8 @@ fn estimate_materialized_inner_build_partition_bytes(
 	let mut partition_bytes = vec![0u64; partition_count_usize];
 
 	for batch in build_batches {
+		local::check(cancel)?;
+
 		add_streaming_scan_build_partition_byte_estimates(
 			&mut partition_bytes,
 			batch,
@@ -8036,6 +8261,7 @@ fn estimate_materialized_inner_build_partition_bytes(
 			build_keys,
 			partition_count,
 			null_safe_keys,
+			cancel,
 		)?;
 	}
 
@@ -8301,16 +8527,21 @@ fn choose_materialized_inner_build_partitioning(
 	build_keys: &[crate::ir::ColumnOrdinal],
 
 	null_safe_keys: bool,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u32, u32, u64), ExecutionError> {
+	local::check(cancel)?;
 	let mut partition_count =
 		streamed_inner_build_partition_count(estimated_build_bytes, memory_cap, spill_budget)?;
 
 	loop {
+		local::check(cancel)?;
+
 		let partition_bytes = estimate_materialized_inner_build_partition_bytes(
 			build_batches,
 			build_keys,
 			partition_count,
 			null_safe_keys,
+			cancel,
 		)?;
 
 		match streamed_inner_build_group_count_for_partition_spill_bytes(
@@ -8411,6 +8642,7 @@ fn partition_group_bounds(
 }
 
 fn parallel_partition_plan(
+	#[cfg(test)] host: Option<usize>,
 	partitioned_builds: &[Option<SpilledInnerJoinBuild>],
 
 	group_probe_batches: &[(usize, RecordBatch)],
@@ -8428,6 +8660,8 @@ fn parallel_partition_plan(
 		.unwrap_or(1)
 		.max(1);
 
+	#[cfg(test)]
+	let available = host.unwrap_or(available);
 	let resident_peak = group_probe_batches
 		.iter()
 		.filter_map(|(partition, probe)| {
@@ -8965,6 +9199,8 @@ impl Executor {
 					for (partition, partitioned) in
 						self.repartition_exchange_batch(&batch, partition_count, key)?
 					{
+						self.context.check()?;
+
 						accumulated_bytes = accumulated_bytes
 							.saturating_add(record_batch_memory_bytes(&partitioned));
 
@@ -8992,6 +9228,7 @@ impl Executor {
 		Ok(Some(finalize_exchange_partitions(
 			schema,
 			partition_batches,
+			self.context.cancel(),
 		)?))
 	}
 
@@ -9136,6 +9373,7 @@ impl Executor {
 			scalar_batch.num_rows(),
 			build_cap,
 			*null_safe_keys,
+			self.context.cancel(),
 		)?
 		else {
 			return Err(budget_exhausted(
@@ -9210,6 +9448,8 @@ impl Executor {
 						*partition_count,
 						preserved_exchange_key,
 					)? {
+						self.context.check()?;
+
 						accumulated_bytes = accumulated_bytes
 							.saturating_add(record_batch_memory_bytes(&partitioned));
 
@@ -9260,7 +9500,11 @@ impl Executor {
 		let mut state = init_global_aggregate_state(&self.context, aggr_expr)?;
 
 		for partition in partition_batches {
+			self.context.check()?;
+
 			for preserved_batch in partition {
+				self.context.check()?;
+
 				let probe_stage = stage_handle.as_ref().and_then(|h| {
 					node_attribution::open_stage(h, "recombine_probe", &attribution_telemetry)
 				});
@@ -9273,6 +9517,8 @@ impl Executor {
 				}
 
 				for recombined in recombined_batches {
+					self.context.check()?;
+
 					let filter_stage = stage_handle.as_ref().and_then(|h| {
 						node_attribution::open_stage(h, "recombine_filter", &attribution_telemetry)
 					});
@@ -9369,6 +9615,7 @@ impl Executor {
 			offset,
 			output_schema,
 			self.context.task_budget,
+			self.context.cancel(),
 		)
 	}
 
@@ -9498,6 +9745,7 @@ impl Executor {
 			scalar_batch.num_rows(),
 			build_cap,
 			*null_safe_keys,
+			self.context.cancel(),
 		)?
 		else {
 			return Err(budget_exhausted(
@@ -9556,9 +9804,13 @@ impl Executor {
 						*partition_count,
 						preserved_exchange_key,
 					)? {
+						self.context.check()?;
+
 						for recombined in
 							self.probe_streaming_left_outer_recombine(&mut runtime, &partitioned)?
 						{
+							self.context.check()?;
+
 							let filtered = self.filter_batch_with_bound_predicate(
 								recombine_filter,
 								recombined,
@@ -9621,6 +9873,7 @@ impl Executor {
 			offset,
 			output_schema,
 			self.context.task_budget,
+			self.context.cancel(),
 		)
 		.map(Some)
 	}
@@ -10043,6 +10296,7 @@ impl Executor {
 			self.context.task_budget,
 			self.context.join_spill_file_ops.clone(),
 			self.context.join_spill_dir.clone(),
+			self.context.cancel(),
 		)
 		.await
 		{
@@ -10204,6 +10458,7 @@ impl Executor {
 			build_batch.num_rows(),
 			self.context.task_budget.memory.get(),
 			null_safe_keys,
+			self.context.cancel(),
 		) {
 			Ok(rows) => rows,
 
@@ -10480,6 +10735,8 @@ impl Executor {
 		let mut lifecycle_page_ciphertext_bytes = Vec::new();
 
 		for group in 0..group_count {
+			self.context.check()?;
+
 			let group_build_timer = profile
 				.map(|profile| profile.begin_leaf(GlobalFoldProfileLeaf::BuildSpillWrite))
 				.transpose()?;
@@ -10494,6 +10751,8 @@ impl Executor {
 			});
 
 			for partition in group_range.clone() {
+				self.context.check()?;
+
 				let created = SpilledInnerJoinBuild::create(
 					self.context.task_budget,
 					self.context.join_spill_file_ops.clone(),
@@ -10587,6 +10846,8 @@ impl Executor {
 			let mut group_build_rows = 0u64;
 
 			for partition in group_range.clone() {
+				self.context.check()?;
+
 				let Some(spilled) = partitioned_builds
 					.get_mut(partition)
 					.and_then(Option::as_mut)
@@ -10945,8 +11206,11 @@ impl Executor {
 			return Ok(None);
 		}
 
-		let estimated_build_bytes =
-			estimated_build_hash_bytes_for_batches(build_batches, build_keys)?;
+		let estimated_build_bytes = estimated_build_hash_bytes_for_batches(
+			build_batches,
+			build_keys,
+			self.context.cancel(),
+		)?;
 
 		if estimated_build_bytes <= self.context.task_budget.memory.get() {
 			return Ok(None);
@@ -10960,6 +11224,7 @@ impl Executor {
 				build_batches,
 				build_keys,
 				null_safe_keys,
+				self.context.cancel(),
 			)?;
 
 		if partition_count <= 1 {
@@ -10983,6 +11248,7 @@ impl Executor {
 					partition_count,
 					null_safe_keys,
 					false,
+					self.context.cancel(),
 				)
 			})
 			.collect::<Result<Vec<_>, _>>()?;
@@ -10996,6 +11262,7 @@ impl Executor {
 					partition_count,
 					null_safe_keys,
 					false,
+					self.context.cancel(),
 				)
 			})
 			.collect::<Result<Vec<_>, _>>()?;
@@ -11012,12 +11279,16 @@ impl Executor {
 		let mut total_output_rows = 0u64;
 
 		for group in 0..group_count {
+			self.context.check()?;
+
 			let group_range = partition_group_bounds(partition_count, group_count, group)?;
 
 			let mut partitioned_builds: Vec<Option<SpilledInnerJoinBuild>> =
 				(0..partition_count).map(|_| None).collect();
 
 			for partition in group_range.clone() {
+				self.context.check()?;
+
 				let created = SpilledInnerJoinBuild::create(
 					self.context.task_budget,
 					self.context.join_spill_file_ops.clone(),
@@ -11048,7 +11319,11 @@ impl Executor {
 			let mut group_spill_bytes = 0u64;
 
 			for (batch, buckets) in build_batches.iter().zip(&build_partition_buckets) {
+				self.context.check()?;
+
 				for partition in group_range.clone() {
+					self.context.check()?;
+
 					let partition_u32 = match u32::try_from(partition) {
 						Ok(partition) => partition,
 
@@ -11065,6 +11340,7 @@ impl Executor {
 						batch,
 						buckets,
 						partition_u32,
+						self.context.cancel(),
 					) {
 						Ok(batch) => batch,
 
@@ -11124,6 +11400,8 @@ impl Executor {
 			let mut group_build_rows = 0u64;
 
 			for partition in group_range.clone() {
+				self.context.check()?;
+
 				let Some(spilled) = partitioned_builds
 					.get_mut(partition)
 					.and_then(Option::as_mut)
@@ -11188,7 +11466,11 @@ impl Executor {
 			let mut group_output_rows = 0u64;
 
 			for (batch, buckets) in probe_batches.iter().zip(&probe_partition_buckets) {
+				self.context.check()?;
+
 				for partition in group_range.clone() {
+					self.context.check()?;
+
 					let partition_u32 = match u32::try_from(partition) {
 						Ok(partition) => partition,
 
@@ -11205,6 +11487,7 @@ impl Executor {
 						batch,
 						buckets,
 						partition_u32,
+						self.context.cancel(),
 					) {
 						Ok(batch) => batch,
 
@@ -11329,8 +11612,11 @@ impl Executor {
 			return Ok(None);
 		}
 
-		let estimated_build_bytes =
-			estimated_build_hash_bytes_for_batches(build_batches, build_keys)?;
+		let estimated_build_bytes = estimated_build_hash_bytes_for_batches(
+			build_batches,
+			build_keys,
+			self.context.cancel(),
+		)?;
 
 		if estimated_build_bytes <= self.context.task_budget.memory.get() {
 			return Ok(None);
@@ -11344,6 +11630,7 @@ impl Executor {
 				build_batches,
 				build_keys,
 				null_safe_keys,
+				self.context.cancel(),
 			)?;
 
 		if partition_count <= 1 {
@@ -11373,6 +11660,7 @@ impl Executor {
 					partition_count,
 					null_safe_keys,
 					false,
+					self.context.cancel(),
 				)
 			})
 			.collect::<Result<Vec<_>, _>>()?;
@@ -11389,12 +11677,16 @@ impl Executor {
 		let mut total_output_rows = 0u64;
 
 		for group in 0..group_count {
+			self.context.check()?;
+
 			let group_range = partition_group_bounds(partition_count, group_count, group)?;
 
 			let mut partitioned_builds: Vec<Option<SpilledInnerJoinBuild>> =
 				(0..partition_count).map(|_| None).collect();
 
 			for partition in group_range.clone() {
+				self.context.check()?;
+
 				let created = SpilledInnerJoinBuild::create(
 					self.context.task_budget,
 					self.context.join_spill_file_ops.clone(),
@@ -11425,7 +11717,11 @@ impl Executor {
 			let mut group_spill_bytes = 0u64;
 
 			for (batch, buckets) in build_batches.iter().zip(&build_partition_buckets) {
+				self.context.check()?;
+
 				for partition in group_range.clone() {
+					self.context.check()?;
+
 					let partition_u32 = match u32::try_from(partition) {
 						Ok(partition) => partition,
 
@@ -11442,6 +11738,7 @@ impl Executor {
 						batch,
 						buckets,
 						partition_u32,
+						self.context.cancel(),
 					) {
 						Ok(batch) => batch,
 
@@ -11501,6 +11798,8 @@ impl Executor {
 			let mut group_build_rows = 0u64;
 
 			for partition in group_range.clone() {
+				self.context.check()?;
+
 				let Some(spilled) = partitioned_builds
 					.get_mut(partition)
 					.and_then(Option::as_mut)
@@ -11763,6 +12062,8 @@ impl Executor {
 		BuildWriteLedger::finish(&mut ledger, BuildWriteChild::ScanOpen, open_started);
 
 		loop {
+			self.context.check()?;
+
 			// ADR 596: each poll is one span of the caller's wait; a final `None` is a poll too.
 			let poll_started = BuildWriteLedger::begin(&ledger);
 
@@ -11831,6 +12132,8 @@ impl Executor {
 				);
 
 				for (_, partitioned) in partitioned {
+					self.context.check()?;
+
 					let partitioned = if let Some(join_partition) = join_partition {
 						select_join_partition_batch(
 							&partitioned,
@@ -11839,6 +12142,7 @@ impl Executor {
 							join_partition.partition,
 							join_partition.null_safe_keys,
 							false,
+							self.context.cancel(),
 						)?
 					} else {
 						partitioned
@@ -11869,6 +12173,7 @@ impl Executor {
 						join_partition.partition,
 						join_partition.null_safe_keys,
 						false,
+						self.context.cancel(),
 					)?
 				} else {
 					batch
@@ -11957,6 +12262,8 @@ impl Executor {
 			let mut stream = self.open_scan(req).await?;
 
 			loop {
+				self.context.check()?;
+
 				let grouped_scan_timer = grouped_chain_observer
 					.map(|observer| observer.begin(GroupedChainSubLeaf::WriteScanDecode))
 					.transpose()?;
@@ -12040,6 +12347,8 @@ impl Executor {
 				}
 
 				for (_, partitioned) in exchange_batches {
+					self.context.check()?;
+
 					if let Some(profile) = residency_profile.as_deref_mut() {
 						profile.before_reservoir_batch(partitioned_builds, &partitioned)?;
 					}
@@ -12090,6 +12399,8 @@ impl Executor {
 			let mut stream = self.open_scan(req).await?;
 
 			loop {
+				self.context.check()?;
+
 				let grouped_scan_timer = grouped_chain_observer
 					.map(|observer| observer.begin(GroupedChainSubLeaf::WriteScanDecode))
 					.transpose()?;
@@ -12288,6 +12599,7 @@ impl Executor {
 			partition_count,
 			null_safe_keys,
 			false,
+			self.context.cancel(),
 		)?;
 
 		let partitioned_batches = partition_streaming_join_batch_active_group_with_buckets(
@@ -12296,6 +12608,7 @@ impl Executor {
 			partition_count,
 			partition_start,
 			partition_end,
+			self.context.cancel(),
 		)?;
 
 		if let Some(timer) = routing_timer {
@@ -12303,6 +12616,8 @@ impl Executor {
 		}
 
 		for (partition, partitioned) in partitioned_batches {
+			self.context.check()?;
+
 			let Some(spilled) = partitioned_builds
 				.get_mut(partition)
 				.and_then(Option::as_mut)
@@ -12402,6 +12717,8 @@ impl Executor {
 		let mut resident = Some(Vec::new());
 
 		while let Some(batch) = stream.next().await {
+			self.context.check()?;
+
 			let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
@@ -12425,6 +12742,8 @@ impl Executor {
 			};
 
 			for batch in batches {
+				self.context.check()?;
+
 				estimated = estimated.saturating_add(estimate_streaming_scan_build_batch_bytes(
 					&batch,
 					retained_columns,
@@ -12513,6 +12832,8 @@ impl Executor {
 		let mut key_shape_checked = false;
 
 		while let Some(batch) = stream.next().await {
+			self.context.check()?;
+
 			let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
@@ -12561,6 +12882,8 @@ impl Executor {
 				for (_, partitioned) in
 					self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key)?
 				{
+					self.context.check()?;
+
 					estimated =
 						estimated.saturating_add(estimate_streaming_scan_build_batch_bytes(
 							&partitioned,
@@ -12617,6 +12940,8 @@ impl Executor {
 		let mut partition_bytes = vec![0u64; partition_count_usize];
 
 		while let Some(batch) = stream.next().await {
+			self.context.check()?;
+
 			let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
@@ -12634,6 +12959,8 @@ impl Executor {
 				for (_, partitioned) in
 					self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key)?
 				{
+					self.context.check()?;
+
 					add_streaming_scan_build_partition_byte_estimates(
 						&mut partition_bytes,
 						&partitioned,
@@ -12642,6 +12969,7 @@ impl Executor {
 						write_build_keys,
 						partition_count,
 						null_safe_keys,
+						self.context.cancel(),
 					)?;
 				}
 			} else {
@@ -12653,6 +12981,7 @@ impl Executor {
 					write_build_keys,
 					partition_count,
 					null_safe_keys,
+					self.context.cancel(),
 				)?;
 			}
 		}
@@ -12739,6 +13068,8 @@ impl Executor {
 	{
 		let mut sizing_passes = if count_passes { Some(0u64) } else { None };
 		loop {
+			self.context.check()?;
+
 			if let Some(passes) = sizing_passes.as_mut() {
 				*passes += 1;
 			}
@@ -12785,6 +13116,8 @@ impl Executor {
 		let mut batches = Vec::new();
 
 		while let Some(batch) = stream.next().await {
+			self.context.check()?;
+
 			let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
@@ -12829,8 +13162,11 @@ impl Executor {
 			.materialize_streaming_scan_output_for_cap(scan_input, morsel)
 			.await?;
 
-		let estimated_build_hash_bytes =
-			estimated_build_hash_bytes_for_batches(&batches, &stage.build_keys)?;
+		let estimated_build_hash_bytes = estimated_build_hash_bytes_for_batches(
+			&batches,
+			&stage.build_keys,
+			self.context.cancel(),
+		)?;
 
 		Ok(
 			reoriented_stage_scan_build_decision_for_materialized_batches(
@@ -12950,8 +13286,11 @@ impl Executor {
 						// ADR 616: the estimate and memory cap the prepare step computes from these
 						// same batches, and the path they imply; diagnostic only.
 						Some(reused) => {
-							let estimate =
-								estimated_build_hash_bytes_for_batches(reused, &stage.build_keys)?;
+							let estimate = estimated_build_hash_bytes_for_batches(
+								reused,
+								&stage.build_keys,
+								self.context.cancel(),
+							)?;
 							let cap = join_output_materialization_memory_cap(
 								self.context.task_budget.memory.get(),
 							);
@@ -13160,6 +13499,8 @@ impl Executor {
 			let mut stream = self.open_scan(req).await?;
 
 			loop {
+				self.context.check()?;
+
 				let scan_timer = profile
 					.map(|profile| profile.begin_leaf(GlobalFoldProfileLeaf::ScanPollDecode))
 					.transpose()?;
@@ -13232,6 +13573,8 @@ impl Executor {
 				}
 
 				for (_, partitioned) in partitioned? {
+					self.context.check()?;
+
 					let (batch_probe_rows, batch_output_rows) = self
 						.visit_streaming_spilled_inner_probe_batch(
 							spilled,
@@ -13268,6 +13611,8 @@ impl Executor {
 			let mut stream = self.open_scan(req).await?;
 
 			while let Some(batch) = stream.next().await {
+				self.context.check()?;
+
 				let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
@@ -13384,6 +13729,8 @@ impl Executor {
 			let mut stream = self.open_scan(req).await?;
 
 			loop {
+				self.context.check()?;
+
 				let scan_timer = profile
 					.map(|profile| profile.begin_leaf(GlobalFoldProfileLeaf::ScanPollDecode))
 					.transpose()?;
@@ -13456,6 +13803,8 @@ impl Executor {
 				}
 
 				for (_, partitioned) in partitioned? {
+					self.context.check()?;
+
 					let (batch_probe_rows, batch_output_rows) = self
 						.visit_partitioned_streaming_scan_probe_batch(
 							partitioned_builds,
@@ -13494,6 +13843,8 @@ impl Executor {
 			let mut stream = self.open_scan(req).await?;
 
 			loop {
+				self.context.check()?;
+
 				let scan_timer = profile
 					.map(|profile| profile.begin_leaf(GlobalFoldProfileLeaf::ScanPollDecode))
 					.transpose()?;
@@ -13635,9 +13986,15 @@ impl Executor {
 				partition_count,
 				null_safe_keys,
 				false,
+				self.context.cancel(),
 			)?;
 
-			partition_streaming_join_batch_with_buckets(batch, &buckets, partition_count)
+			partition_streaming_join_batch_with_buckets(
+				batch,
+				&buckets,
+				partition_count,
+				self.context.cancel(),
+			)
 		})();
 
 		if let Some(timer) = partition_timer {
@@ -13649,6 +14006,8 @@ impl Executor {
 		let mut output_rows = 0u64;
 
 		for (partition, partitioned) in partitioned? {
+			self.context.check()?;
+
 			if partition < partition_start || partition >= partition_end {
 				continue;
 			}
@@ -13737,7 +14096,12 @@ impl Executor {
 				.transpose()?;
 
 			let reordered = if probe_columns_first {
-				reorder_spilled_inner_probe_before_build(batch, build_column_count, output_schema)
+				reorder_spilled_inner_probe_before_build(
+					batch,
+					build_column_count,
+					output_schema,
+					self.context.cancel(),
+				)
 			} else {
 				Ok(batch)
 			};
@@ -13815,6 +14179,7 @@ impl Executor {
 				self.context.task_budget.memory.get(),
 				grouped_chain_observer,
 				&mut visit_output,
+				self.context.cancel(),
 			)
 			.await
 		} else {
@@ -13829,6 +14194,7 @@ impl Executor {
 				profile,
 				grouped_chain_observer,
 				&mut visit_output,
+				self.context.cancel(),
 			)
 			.await
 		}
@@ -13879,7 +14245,7 @@ impl Executor {
 
 			let right_key_arrays = key_arrays(&right_batch, probe_keys)?;
 
-			let selection = probe_in_memory_join_rows(
+			let selection = probe_in_memory_join_rows_with_cancel(
 				JoinKind::Inner,
 				join_key_plan,
 				build_rows,
@@ -13890,6 +14256,7 @@ impl Executor {
 				build_batch,
 				&right_batch,
 				null_safe_keys,
+				self.context.cancel(),
 			)?;
 
 			if let Some(started) = key_started {
@@ -13934,6 +14301,8 @@ impl Executor {
 			// (the decode); break conditions are identical to the prior `while let`.
 
 			loop {
+				self.context.check()?;
+
 				let scan_started = local_join_phase_enabled().then(Instant::now);
 
 				let Some(batch) = stream.next().await else {
@@ -13985,6 +14354,8 @@ impl Executor {
 					exchange.partition_count,
 					exchange.key,
 				)? {
+					self.context.check()?;
+
 					process_probe_batch(partitioned)?;
 				}
 			}
@@ -14004,6 +14375,8 @@ impl Executor {
 			// (the decode); break conditions are identical to the prior `while let`.
 
 			loop {
+				self.context.check()?;
+
 				let scan_started = local_join_phase_enabled().then(Instant::now);
 
 				let Some(batch) = stream.next().await else {
@@ -14078,6 +14451,8 @@ impl Executor {
 		F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 	{
 		for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			self.context.check()?;
+
 			let materialize_started = local_join_phase_enabled().then(Instant::now);
 
 			let batch = materialize_reoriented_inner_selection(
@@ -14087,6 +14462,7 @@ impl Executor {
 				output_schema,
 				self.context.task_budget.memory.get(),
 				probe_columns_first,
+				self.context.cancel(),
 			)?;
 
 			let batch = if let Some(predicate) = filter_predicate {
@@ -14402,6 +14778,7 @@ impl Executor {
 			self.context.task_budget,
 			self.context.join_spill_file_ops.clone(),
 			self.context.join_spill_dir.clone(),
+			self.context.cancel(),
 		)
 		.await
 		{
@@ -14452,6 +14829,7 @@ impl Executor {
 					predicate,
 					self.context.task_budget.memory.get(),
 					&mut visit_batch,
+					self.context.cancel(),
 				)
 				.await
 			} else {
@@ -14464,6 +14842,7 @@ impl Executor {
 					output_schema,
 					self.context.task_budget.memory.get(),
 					&mut visit_batch,
+					self.context.cancel(),
 				)
 				.await
 			};
@@ -14560,6 +14939,7 @@ impl Executor {
 				self.context.join_spill_file_ops.clone(),
 				self.context.join_spill_dir.clone(),
 				&mut visit_batch,
+				self.context.cancel(),
 			)
 			.await?;
 
@@ -14596,6 +14976,7 @@ impl Executor {
 			left_batch.num_rows(),
 			self.context.task_budget.memory.get(),
 			*null_safe_keys,
+			self.context.cancel(),
 		) {
 			Ok(rows) => rows,
 
@@ -14623,7 +15004,7 @@ impl Executor {
 		let mut probe_scope =
 			OperatorTransition::open(self.context.scan_meter.phases(), PhaseOperatorKind::Probe);
 
-		let selection = match probe_in_memory_join_rows(
+		let selection = match probe_in_memory_join_rows_with_cancel(
 			JoinKind::Inner,
 			join_key_plan,
 			&build_rows,
@@ -14634,6 +15015,7 @@ impl Executor {
 			&left_batch,
 			&right_batch,
 			*null_safe_keys,
+			self.context.cancel(),
 		) {
 			Ok(selection) => selection,
 
@@ -14663,6 +15045,7 @@ impl Executor {
 			filter_predicate,
 			self.context.task_budget.memory.get(),
 			&mut visit_batch,
+			self.context.cancel(),
 		)?;
 
 		record_join_runtime_observation(
@@ -15014,6 +15397,7 @@ impl Executor {
 			left_batch.num_rows(),
 			self.context.task_budget.memory.get(),
 			*null_safe_keys,
+			self.context.cancel(),
 		) {
 			Ok(rows) => rows,
 
@@ -15196,6 +15580,8 @@ impl Executor {
 		let mut output_rows = 0u64;
 
 		while let Some(batch) = stream.next().await {
+			self.context.check()?;
+
 			let Some(mut right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
@@ -15218,6 +15604,8 @@ impl Executor {
 					scan_exchange.partition_count,
 					scan_exchange.key,
 				)? {
+					self.context.check()?;
+
 					let (batch_probe_rows, batch_output_rows) = self
 						.visit_streaming_spilled_left_outer_probe_batch(
 							spilled,
@@ -15310,6 +15698,8 @@ impl Executor {
 		let mut output_rows = 0u64;
 
 		for offset in (0..right_batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			self.context.check()?;
+
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(right_batch.num_rows() - offset);
 
 			let probe_chunk = right_batch.slice(offset, len);
@@ -15319,12 +15709,16 @@ impl Executor {
 			let mut matches = Vec::new();
 
 			for row in 0..probe_chunk.num_rows() {
+				local::check_row(self.context.cancel(), row)?;
+
 				let Some(key) = join_key_at(join_key_plan, &right_key_arrays, row, null_safe_keys)?
 				else {
 					continue;
 				};
 
-				for build in spilled.lookup(&key).await? {
+				for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate() {
+					local::check_row(self.context.cancel(), checked_rows)?;
+
 					spilled.mark_page_row_matched(matched_build_rows, build);
 
 					matches.push(SpilledInnerJoinMatch {
@@ -15393,9 +15787,13 @@ impl Executor {
 		let mut output_rows = 0u64;
 
 		for page_index in 0..spilled.page_count() {
+			self.context.check()?;
+
 			let rows = spilled.page_row_count(page_index)?;
 
 			for row in 0..rows {
+				local::check_row(self.context.cancel(), row)?;
+
 				if spilled.page_row_matched(matched_build_rows, page_index, row) {
 					continue;
 				}
@@ -15417,6 +15815,7 @@ impl Executor {
 						&right_schema,
 						join_output_schema,
 						self.context.task_budget.memory.get(),
+						self.context.cancel(),
 					)
 					.await?;
 
@@ -15454,6 +15853,7 @@ impl Executor {
 				&right_schema,
 				join_output_schema,
 				self.context.task_budget.memory.get(),
+				self.context.cancel(),
 			)
 			.await?;
 
@@ -15509,6 +15909,8 @@ impl Executor {
 		folded_input: &mut bool,
 	) -> Result<(), ExecutionError> {
 		for chunk in matches.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			self.context.check()?;
+
 			let batch = materialize_projected_streamed_spilled_left_outer_matches(
 				spilled,
 				right_batch,
@@ -15517,6 +15919,7 @@ impl Executor {
 				retained_columns,
 				join_output_schema,
 				self.context.task_budget.memory.get(),
+				self.context.cancel(),
 			)
 			.await?;
 
@@ -15594,6 +15997,8 @@ impl Executor {
 		let mut output_rows = 0u64;
 
 		while let Some(batch) = stream.next().await {
+			self.context.check()?;
+
 			let Some(mut right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
@@ -15616,6 +16021,8 @@ impl Executor {
 					scan_exchange.partition_count,
 					scan_exchange.key,
 				)? {
+					self.context.check()?;
+
 					let (batch_probe_rows, batch_output_rows) = self
 						.visit_streaming_left_outer_probe_batch(
 							left_batch,
@@ -15706,6 +16113,8 @@ impl Executor {
 		let mut output_rows = 0u64;
 
 		for offset in (0..right_batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			self.context.check()?;
+
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(right_batch.num_rows() - offset);
 
 			let probe_chunk = right_batch.slice(offset, len);
@@ -15721,6 +16130,8 @@ impl Executor {
 					let values = single_join_key_array::<Int32Array>(&right_key_arrays, "Int32")?;
 
 					for row in 0..probe_chunk.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						if values.is_null(row) {
 							continue;
 						}
@@ -15733,6 +16144,7 @@ impl Executor {
 								Some(matched_build_rows),
 								&mut selection,
 								&mut residual,
+								self.context.cancel(),
 							)?;
 						}
 					}
@@ -15742,6 +16154,8 @@ impl Executor {
 					let values = single_join_key_array::<Int64Array>(&right_key_arrays, "Int64")?;
 
 					for row in 0..probe_chunk.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						if values.is_null(row) {
 							continue;
 						}
@@ -15754,6 +16168,7 @@ impl Executor {
 								Some(matched_build_rows),
 								&mut selection,
 								&mut residual,
+								self.context.cancel(),
 							)?;
 						}
 					}
@@ -15761,6 +16176,8 @@ impl Executor {
 
 				JoinKeyPlan::Generic => {
 					for row in 0..probe_chunk.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						let key = if null_safe_keys {
 							join_key_bytes_null_safe(&right_key_arrays, row)?
 						} else {
@@ -15779,6 +16196,7 @@ impl Executor {
 								Some(matched_build_rows),
 								&mut selection,
 								&mut residual,
+								self.context.cancel(),
 							)?;
 						}
 					}
@@ -15836,6 +16254,8 @@ impl Executor {
 		let mut output_rows = 0u64;
 
 		for row in 0..left_batch.num_rows() {
+			local::check_row(self.context.cancel(), row)?;
+
 			if build_row_matched(matched_build_rows, row) {
 				continue;
 			}
@@ -15910,7 +16330,9 @@ impl Executor {
 		folded_input: &mut bool,
 	) -> Result<(), ExecutionError> {
 		for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
-			let batch = materialize_join_selection(
+			self.context.check()?;
+
+			let batch = materialize_join_selection_with_cancel(
 				JoinKind::LeftOuter,
 				left_batch,
 				right_batch,
@@ -15918,6 +16340,7 @@ impl Executor {
 				join_output_schema,
 				self.context.task_budget.memory.get(),
 				crate::exec::join::SideTakeTiming::AccountedElsewhere,
+				self.context.cancel(),
 			)?;
 
 			self.fold_left_outer_grouped_batch(
@@ -15973,6 +16396,8 @@ impl Executor {
 			for (_partition, partitioned) in
 				self.repartition_exchange_batch(&batch, partition_count, exchange_key)?
 			{
+				self.context.check()?;
+
 				if partitioned.num_rows() == 0 {
 					continue;
 				}
@@ -16248,6 +16673,7 @@ impl Executor {
 			self.context.join_runtime_observation_mode.clone(),
 			self.context.join_spill_file_ops.clone(),
 			self.context.join_spill_dir.clone(),
+			self.context.cancel(),
 		)
 		.await?;
 
@@ -16370,6 +16796,8 @@ impl Executor {
 			let mut group_types = Vec::new();
 
 			while let Some(batch) = stream.next().await {
+				self.context.check()?;
+
 				let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
@@ -16396,6 +16824,8 @@ impl Executor {
 				let mut semi_batches = self.probe_streaming_semi_anti(&mut runtime, &batch).await?;
 
 				for batch in semi_batches.drain(..) {
+					self.context.check()?;
+
 					if batch.num_rows() == 0 {
 						continue;
 					}
@@ -16403,6 +16833,8 @@ impl Executor {
 					for (_partition, partitioned) in
 						self.repartition_exchange_batch(&batch, *partition_count, exchange_key)?
 					{
+						self.context.check()?;
+
 						if partitioned.num_rows() == 0 {
 							continue;
 						}
@@ -16685,6 +17117,7 @@ impl Executor {
 			};
 
 			let presence_result = match Int64PresenceSet::from_batches(
+				self.context.cancel(),
 				&right_batches,
 				right_keys[0],
 				self.context.task_budget.memory.get(),
@@ -17072,8 +17505,11 @@ impl Executor {
 
 		let left_batches = self.execute_bound_node(left, morsel).await?;
 
-		let estimated_build_bytes =
-			estimated_build_hash_bytes_for_batches(&left_batches, left_keys)?;
+		let estimated_build_bytes = estimated_build_hash_bytes_for_batches(
+			&left_batches,
+			left_keys,
+			self.context.cancel(),
+		)?;
 
 		if estimated_build_bytes <= self.context.task_budget.memory.get() {
 			return Ok(None);
@@ -17097,6 +17533,8 @@ impl Executor {
 
 		let build_result = async {
 			for batch in &left_batches {
+				self.context.check()?;
+
 				spilled
 					.write_projected_batch_chunks(
 						batch,
@@ -17244,7 +17682,11 @@ impl Executor {
 		let mut probe_rows = 0u64;
 
 		for batch in right_batches {
+			self.context.check()?;
+
 			for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+				self.context.check()?;
+
 				let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 
 				let probe_chunk = batch.slice(offset, len);
@@ -17254,12 +17696,17 @@ impl Executor {
 				let right_key_arrays = key_arrays(&probe_chunk, right_keys)?;
 
 				for row in 0..probe_chunk.num_rows() {
+					local::check_row(self.context.cancel(), row)?;
+
 					let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
 					else {
 						continue;
 					};
 
-					for build in spilled.lookup(&key).await? {
+					for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate()
+					{
+						local::check_row(self.context.cancel(), checked_rows)?;
+
 						matched
 							.entry(build.page_index)
 							.or_default()
@@ -17274,7 +17721,11 @@ impl Executor {
 		let mut output_rows = 0u64;
 
 		for (page_index, rows) in matched {
-			for row in rows {
+			self.context.check()?;
+
+			for (checked_rows, row) in rows.into_iter().enumerate() {
+				local::check_row(self.context.cancel(), checked_rows)?;
+
 				refs.push(SpilledBatchRowRef { page_index, row });
 
 				if refs.len() == CROSS_JOIN_OUTPUT_CHUNK_ROWS {
@@ -17351,6 +17802,7 @@ impl Executor {
 			semi_output_schema,
 			retained_columns,
 			self.context.task_budget.memory.get(),
+			self.context.cancel(),
 		)
 		.await?;
 
@@ -17361,6 +17813,8 @@ impl Executor {
 		for (_partition, partitioned) in
 			self.repartition_exchange_batch(&batch, partition_count, exchange_key)?
 		{
+			self.context.check()?;
+
 			if partitioned.num_rows() == 0 {
 				continue;
 			}
@@ -17489,6 +17943,8 @@ impl Executor {
 				let mut matches = Vec::with_capacity(batch.num_rows());
 
 				for row in 0..batch.num_rows() {
+					local::check_row(self.context.cancel(), row)?;
+
 					matches.push(presence.contains(keys.value(row))?);
 				}
 
@@ -17527,6 +17983,8 @@ impl Executor {
 				}
 
 				for (_partition, partitioned) in partitioned_batches {
+					self.context.check()?;
+
 					if partitioned.num_rows() == 0 {
 						continue;
 					}
@@ -17676,6 +18134,8 @@ impl Executor {
 			.and_then(|h| node_attribution::open_stage(h, "runtime_prep", &attribution_telemetry));
 
 		for (stage_index, stage) in stages.into_iter().enumerate() {
+			self.context.check()?;
+
 			let replay_id = u64::from(stage.replay_id.0);
 
 			let prep_build_stage = stage_handle.as_ref().and_then(|handle| {
@@ -18494,6 +18954,7 @@ impl Executor {
 			derived_batch.num_rows(),
 			build_memory_cap,
 			false,
+			self.context.cancel(),
 		) {
 			Ok(Some(build_rows)) => build_rows,
 
@@ -18686,6 +19147,7 @@ impl Executor {
 			derived_batch.num_rows(),
 			build_memory_cap,
 			false,
+			self.context.cancel(),
 		) {
 			Ok(Some(build_rows)) => build_rows,
 
@@ -18733,12 +19195,16 @@ impl Executor {
 
 			if let Some(scan_probe_batches) = scan_probe_batches {
 				for probe_batch in scan_probe_batches {
+					self.context.check()?;
+
 					if let Some(exchange) = scan_input.exchange {
 						for (_, partitioned) in self.repartition_exchange_batch(
 							&probe_batch,
 							exchange.partition_count,
 							exchange.key,
 						)? {
+							self.context.check()?;
+
 							let (batch_probe_rows, batch_output_rows) = self
 								.visit_reoriented_adaptive_probe_batch_to_sink(
 									&derived_batch,
@@ -18789,6 +19255,8 @@ impl Executor {
 				let mut stream = self.open_scan(req).await?;
 
 				while let Some(batch) = stream.next().await {
+					self.context.check()?;
+
 					let Some(mut probe_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
 					else {
 						break;
@@ -18820,6 +19288,8 @@ impl Executor {
 					};
 
 					for probe_batch in probe_batches {
+						self.context.check()?;
+
 						let (batch_probe_rows, batch_output_rows) = self
 							.visit_reoriented_adaptive_probe_batch_to_sink(
 								&derived_batch,
@@ -18887,7 +19357,7 @@ impl Executor {
 
 		let probe_key_arrays = key_arrays(probe_batch, probe_keys)?;
 
-		let selection = probe_in_memory_join_rows(
+		let selection = probe_in_memory_join_rows_with_cancel(
 			JoinKind::Inner,
 			join_key_plan,
 			build_rows,
@@ -18898,11 +19368,14 @@ impl Executor {
 			build_batch,
 			probe_batch,
 			false,
+			self.context.cancel(),
 		)?;
 
 		let output_rows = selection.len() as u64;
 
 		for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			self.context.check()?;
+
 			let batch = materialize_reoriented_inner_selection(
 				probe_batch,
 				build_batch,
@@ -18910,6 +19383,7 @@ impl Executor {
 				output_schema,
 				self.context.task_budget.memory.get(),
 				probe_columns_first,
+				self.context.cancel(),
 			)?;
 
 			let batch = if let Some(predicate) = post_filter {
@@ -18957,12 +19431,16 @@ impl Executor {
 		let mut output_rows = 0u64;
 
 		for probe_batch in scan_probe_batches {
+			self.context.check()?;
+
 			if let Some(exchange) = scan_input.exchange {
 				for (_, partitioned) in self.repartition_exchange_batch(
 					&probe_batch,
 					exchange.partition_count,
 					exchange.key,
 				)? {
+					self.context.check()?;
+
 					let (batch_probe_rows, batch_output_rows) = self
 						.visit_reoriented_adaptive_derived_probe_batch(
 							build_batch,
@@ -19031,7 +19509,7 @@ impl Executor {
 
 		let probe_key_arrays = key_arrays(probe_batch, probe_keys)?;
 
-		let selection = probe_in_memory_join_rows(
+		let selection = probe_in_memory_join_rows_with_cancel(
 			JoinKind::Inner,
 			join_key_plan,
 			build_rows,
@@ -19042,6 +19520,7 @@ impl Executor {
 			build_batch,
 			probe_batch,
 			false,
+			self.context.cancel(),
 		)?;
 
 		let output_rows = selection.len() as u64;
@@ -19326,6 +19805,7 @@ impl Executor {
 			left_batch.num_rows(),
 			self.context.task_budget.memory.get(),
 			*null_safe_keys,
+			self.context.cancel(),
 		) {
 			Ok(Some(build_rows)) => build_rows,
 
@@ -19387,6 +19867,8 @@ impl Executor {
 			let mut output_rows = 0u64;
 
 			loop {
+				self.context.check()?;
+
 				let pull_stage = stage_handle
 					.and_then(|h| node_attribution::open_stage(h, "scan_pull", &telemetry));
 
@@ -19432,7 +19914,7 @@ impl Executor {
 
 				let right_key_arrays = key_arrays(&right_batch, right_keys)?;
 
-				let selection = probe_in_memory_join_rows(
+				let selection = probe_in_memory_join_rows_with_cancel(
 					JoinKind::Inner,
 					join_key_plan,
 					&build_rows,
@@ -19443,6 +19925,7 @@ impl Executor {
 					&left_batch,
 					&right_batch,
 					*null_safe_keys,
+					self.context.cancel(),
 				)?;
 
 				if let Some(stage) = probe_stage {
@@ -19452,11 +19935,13 @@ impl Executor {
 				output_rows = output_rows.saturating_add(selection.len() as u64);
 
 				for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+					self.context.check()?;
+
 					let materialize_stage = stage_handle.and_then(|h| {
 						node_attribution::open_stage(h, "base_materialize", &telemetry)
 					});
 
-					let batch = materialize_join_selection(
+					let batch = materialize_join_selection_with_cancel(
 						JoinKind::Inner,
 						&left_batch,
 						&right_batch,
@@ -19464,6 +19949,7 @@ impl Executor {
 						join0_output_schema,
 						self.context.task_budget.memory.get(),
 						crate::exec::join::SideTakeTiming::AccountedElsewhere,
+						self.context.cancel(),
 					)?;
 
 					if let Some(stage) = materialize_stage {
@@ -19508,6 +19994,8 @@ impl Executor {
 					}
 
 					for (_partition, partitioned) in partitioned_batches {
+						self.context.check()?;
+
 						if partitioned.num_rows() == 0 {
 							continue;
 						}
@@ -19536,6 +20024,8 @@ impl Executor {
 							let mut next = Vec::new();
 
 							for batch in batches {
+								self.context.check()?;
+
 								next.extend(
 									self.probe_reoriented_inner_join_streaming_with_profile(
 										runtime,
@@ -19572,6 +20062,8 @@ impl Executor {
 								let mut filtered = Vec::new();
 
 								for batch in batches {
+									self.context.check()?;
+
 									let batch = self.filter_batch_with_bound_predicate(
 										predicate,
 										batch,
@@ -19599,6 +20091,8 @@ impl Executor {
 							.and_then(|h| node_attribution::open_stage(h, "fold", &telemetry));
 
 						for batch in batches {
+							self.context.check()?;
+
 							visit_batch(batch)?;
 						}
 
@@ -19671,6 +20165,8 @@ impl Executor {
 		let mut runtimes: Vec<ReorientedInnerJoinRuntime<'_>> = Vec::with_capacity(stages.len());
 
 		for stage in stages {
+			self.context.check()?;
+
 			let decision = match self
 				.reoriented_inner_stage_scan_build_decision(&stage, morsel)
 				.await
@@ -19954,6 +20450,8 @@ impl Executor {
 				let mut stream = self.open_scan(req).await?;
 
 				while let Some(batch) = stream.next().await {
+					self.context.check()?;
+
 					let Some(mut probe_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
 					else {
 						break;
@@ -19979,6 +20477,8 @@ impl Executor {
 						let mut filtered = Vec::new();
 
 						for batch in base_output {
+							self.context.check()?;
+
 							let batch = self.filter_batch_with_bound_predicate(
 								predicate,
 								batch,
@@ -19994,11 +20494,15 @@ impl Executor {
 					}
 
 					for base_batch in base_output {
+						self.context.check()?;
+
 						for (_partition, partitioned) in self.repartition_exchange_batch(
 							&base_batch,
 							*base_partition_count,
 							base_exchange_key,
 						)? {
+							self.context.check()?;
+
 							let mut output = self
 								.probe_reoriented_inner_join_streaming(runtime, &partitioned)
 								.await?;
@@ -20007,6 +20511,8 @@ impl Executor {
 								let mut filtered = Vec::new();
 
 								for batch in output {
+									self.context.check()?;
+
 									let batch = self.filter_batch_with_bound_predicate(
 										predicate,
 										batch,
@@ -20022,6 +20528,8 @@ impl Executor {
 							}
 
 							for batch in output {
+								self.context.check()?;
+
 								self.emit_reoriented_chain_output(sink, batch).await?;
 							}
 						}
@@ -20284,6 +20792,8 @@ impl Executor {
 			(0..partition_count_usize).map(|_| None).collect();
 
 		for slot in &mut intermediate_partitions {
+			self.context.check()?;
+
 			let created = SpilledInnerJoinBuild::create_with_resident_baseline(
 				self.context.task_budget,
 				self.context.join_spill_file_ops.clone(),
@@ -20354,6 +20864,8 @@ impl Executor {
 			(0..base_partition_count_usize).map(|_| None).collect();
 
 		for slot in &mut base_probe_partitions {
+			self.context.check()?;
+
 			let created = SpilledInnerJoinBuild::create_with_resident_baseline(
 				self.context.task_budget,
 				self.context.join_spill_file_ops.clone(),
@@ -20396,6 +20908,8 @@ impl Executor {
 			let mut stream = self.open_scan(req).await?;
 
 			loop {
+				self.context.check()?;
+
 				let scan_timer = profile
 					.map(|profile| {
 						profile.begin_leaf(
@@ -20453,13 +20967,17 @@ impl Executor {
 					base_build_partition_count,
 					false,
 					false,
+					self.context.cancel(),
 				)?;
 
 				for (partition, batch) in partition_streaming_join_batch_with_buckets(
 					&right_batch,
 					&buckets,
 					base_build_partition_count,
+					self.context.cancel(),
 				)? {
+					self.context.check()?;
+
 					let Some(spilled) = base_probe_partitions
 						.get_mut(partition)
 						.and_then(Option::as_mut)
@@ -20500,6 +21018,8 @@ impl Executor {
 			}
 
 			for partition in 0..base_partition_count_usize {
+				self.context.check()?;
+
 				let Some(mut probe_partition) = base_probe_partitions
 					.get_mut(partition)
 					.and_then(Option::take)
@@ -20603,6 +21123,8 @@ impl Executor {
 					let mut filtered = Vec::new();
 
 					for batch in base_output {
+						self.context.check()?;
+
 						let batch = self.filter_batch_with_bound_predicate(
 							predicate,
 							batch,
@@ -20618,6 +21140,8 @@ impl Executor {
 				}
 
 				for base_batch in base_output {
+					self.context.check()?;
+
 					let intermediate_write_timer = profile
 						.map(|profile| {
 							profile.begin_leaf(
@@ -20632,6 +21156,8 @@ impl Executor {
 						*base_partition_count,
 						base_exchange_key,
 					)? {
+						self.context.check()?;
+
 						if partitioned.num_rows() == 0 {
 							continue;
 						}
@@ -20642,13 +21168,17 @@ impl Executor {
 							partition_count,
 							false,
 							false,
+							self.context.cancel(),
 						)?;
 
 						for (partition, batch) in partition_streaming_join_batch_with_buckets(
 							&partitioned,
 							&buckets,
 							partition_count,
+							self.context.cancel(),
 						)? {
+							self.context.check()?;
+
 							let Some(spilled) = intermediate_partitions
 								.get_mut(partition)
 								.and_then(Option::as_mut)
@@ -20830,6 +21360,8 @@ impl Executor {
 			let group_count = group_count.max(1).min(partition_count);
 
 			for group in 0..group_count {
+				self.context.check()?;
+
 				let group_range = partition_group_bounds(partition_count, group_count, group)?;
 
 				guard_membership_owner_resident(
@@ -20845,6 +21377,8 @@ impl Executor {
 				let mut create_error = None;
 
 				for partition in group_range.clone() {
+					self.context.check()?;
+
 					match SpilledInnerJoinBuild::create_with_resident_baseline(
 						self.context.task_budget,
 						self.context.join_spill_file_ops.clone(),
@@ -20908,6 +21442,8 @@ impl Executor {
 					}
 
 					for partition in group_range.clone() {
+						self.context.check()?;
+
 						let Some(mut intermediate) = intermediate_partitions
 							.get_mut(partition)
 							.and_then(Option::take)
@@ -21008,6 +21544,8 @@ impl Executor {
 							let mut filtered = Vec::new();
 
 							for batch in output {
+								self.context.check()?;
+
 								let batch = self.filter_batch_with_bound_predicate(
 									predicate,
 									batch,
@@ -21023,6 +21561,8 @@ impl Executor {
 						}
 
 						for batch in output {
+							self.context.check()?;
+
 							self.emit_reoriented_chain_output(sink, batch).await?;
 						}
 					}
@@ -21238,6 +21778,8 @@ impl Executor {
 		}
 
 		for base_batch in base_batches {
+			self.context.check()?;
+
 			self.process_reoriented_inner_chain_grouped_base_batch(
 				base_batch,
 				inner_runtimes,
@@ -21331,6 +21873,8 @@ impl Executor {
 			let mut next = Vec::new();
 
 			for batch in batches {
+				self.context.check()?;
+
 				next.extend(
 					self.probe_reoriented_inner_join_streaming(runtime, &batch)
 						.await?,
@@ -21351,6 +21895,8 @@ impl Executor {
 				let mut filtered = Vec::new();
 
 				for batch in batches {
+					self.context.check()?;
+
 					let batch = self.filter_batch_with_bound_predicate(
 						predicate,
 						batch,
@@ -21371,6 +21917,8 @@ impl Executor {
 		}
 
 		for batch in batches {
+			self.context.check()?;
+
 			let fold_rows = batch.num_rows() as u64;
 
 			let fold_bytes = record_batch_memory_bytes(&batch);
@@ -21525,11 +22073,10 @@ impl Executor {
 				scan_input.scan,
 				partition_build_keys.first().copied(),
 				build_morsel.or(morsel),
-			)
+			)?
 		} else {
 			None
 		};
-
 		let grouped_chain_observer = grouped_chain_profile.map(GroupedChainProfile::spill_observer);
 
 		let reservoir_write_timer = grouped_chain_profile
@@ -21664,6 +22211,8 @@ impl Executor {
 				let mut filtered = Vec::new();
 
 				for batch in output {
+					self.context.check()?;
+
 					let batch = self.filter_batch_with_bound_predicate(
 						predicate,
 						batch,
@@ -21897,6 +22446,8 @@ impl Executor {
 			Vec::with_capacity(chain.inner_stages.len());
 
 		for stage in chain.inner_stages {
+			self.context.check()?;
+
 			let replay_id = stage.replay_id;
 			let lifecycle_started = Instant::now();
 			// ADR 594: replay 1's preparation carries the sixth band under the profiling handle;
@@ -22171,6 +22722,7 @@ impl Executor {
 					left_batch.num_rows(),
 					self.context.task_budget.memory.get(),
 					*null_safe_keys,
+					self.context.cancel(),
 				) {
 					Ok(Some(build_rows)) => build_rows,
 
@@ -22212,7 +22764,7 @@ impl Executor {
 					PhaseOperatorKind::Probe,
 				);
 
-				let selection = match probe_in_memory_join_rows(
+				let selection = match probe_in_memory_join_rows_with_cancel(
 					JoinKind::Inner,
 					join_key_plan,
 					&build_rows,
@@ -22223,6 +22775,7 @@ impl Executor {
 					&left_batch,
 					&right_batch,
 					*null_safe_keys,
+					self.context.cancel(),
 				) {
 					Ok(selection) => selection,
 
@@ -22243,7 +22796,9 @@ impl Executor {
 				probe_scope.commit_after_write();
 
 				for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
-					let batch = materialize_join_selection(
+					self.context.check()?;
+
+					let batch = materialize_join_selection_with_cancel(
 						JoinKind::Inner,
 						&left_batch,
 						&right_batch,
@@ -22251,6 +22806,7 @@ impl Executor {
 						join0_output_schema,
 						self.context.task_budget.memory.get(),
 						crate::exec::join::SideTakeTiming::AccountedElsewhere,
+						self.context.cancel(),
 					)?;
 
 					let batch = if let Some(join0_filter) = join0_filter {
@@ -22272,6 +22828,8 @@ impl Executor {
 						*partition_count,
 						base_exchange_key,
 					)? {
+						self.context.check()?;
+
 						if partitioned.num_rows() == 0 {
 							continue;
 						}
@@ -22282,6 +22840,8 @@ impl Executor {
 							let mut next = Vec::new();
 
 							for batch in batches {
+								self.context.check()?;
+
 								next.extend(
 									self.probe_reoriented_inner_join_streaming(runtime, &batch)
 										.await?,
@@ -22294,6 +22854,8 @@ impl Executor {
 								let mut filtered = Vec::new();
 
 								for batch in batches {
+									self.context.check()?;
+
 									let batch = self.filter_batch_with_bound_predicate(
 										predicate,
 										batch,
@@ -22316,6 +22878,8 @@ impl Executor {
 						let mut semi_batches = Vec::new();
 
 						for batch in batches {
+							self.context.check()?;
+
 							semi_batches.extend(
 								self.probe_streaming_semi_anti(&mut semi_runtime, &batch)
 									.await?,
@@ -22325,6 +22889,8 @@ impl Executor {
 						let mut anti_batches = Vec::new();
 
 						for batch in semi_batches {
+							self.context.check()?;
+
 							anti_batches.extend(
 								self.probe_streaming_semi_anti(&mut anti_runtime, &batch)
 									.await?,
@@ -22332,6 +22898,8 @@ impl Executor {
 						}
 
 						for batch in anti_batches {
+							self.context.check()?;
+
 							self.fold_bound_grouped_aggregate_batch(
 								&mut groups,
 								&mut group_types,
@@ -22579,6 +23147,8 @@ impl Executor {
 			(0..partition_count).map(|_| None).collect();
 
 		for slot in &mut probe {
+			self.context.check()?;
+
 			let created = SpilledInnerJoinBuild::create_with_resident_baseline(
 				self.context.task_budget,
 				self.context.join_spill_file_ops.clone(),
@@ -22673,6 +23243,8 @@ impl Executor {
 		runtime_baseline_bytes: u64,
 	) -> Result<(), ExecutionError> {
 		for partition_index in 0..state.probe.len() {
+			self.context.check()?;
+
 			if let Some(partition) = state.probe[partition_index].as_mut() {
 				// This is the probe reservoir's all-writes-complete barrier, the analogue of the
 
@@ -22749,6 +23321,8 @@ impl Executor {
 		let mut total_output_rows = 0u64;
 
 		for partition in 0..partition_count {
+			self.context.check()?;
+
 			if let Some(profile) = stage_profile.as_mut() {
 				profile.begin_deferred_partition(partition)?;
 
@@ -22834,6 +23408,8 @@ impl Executor {
 				)?;
 
 				for page_index in 0..probe.page_count() {
+					self.context.check()?;
+
 					let replay_stage = stage_handle.and_then(|handle| {
 						node_attribution::open_substage(
 							handle,
@@ -22894,6 +23470,8 @@ impl Executor {
 						let mut filtered = Vec::new();
 
 						for batch in batches {
+							self.context.check()?;
+
 							let batch = self.filter_batch_with_bound_predicate(
 								predicate,
 								batch,
@@ -22943,6 +23521,8 @@ impl Executor {
 					)?;
 
 					for suffix_runtime in suffix_runtimes.iter_mut() {
+						self.context.check()?;
+
 						let stage = (suffix_runtime.replay_id == JoinReplayId(2))
 							.then_some(ChainStage::InnerReplay2);
 
@@ -22971,6 +23551,8 @@ impl Executor {
 						let mut next = Vec::new();
 
 						for batch in batches {
+							self.context.check()?;
+
 							next.extend(
 								self.probe_reoriented_inner_join_streaming(suffix_runtime, &batch)
 									.await?,
@@ -22983,6 +23565,8 @@ impl Executor {
 							let mut filtered = Vec::new();
 
 							for batch in batches {
+								self.context.check()?;
+
 								let batch = self.filter_batch_with_bound_predicate(
 									predicate,
 									batch,
@@ -23058,6 +23642,8 @@ impl Executor {
 					let mut semi_batches = Vec::new();
 
 					for batch in batches {
+						self.context.check()?;
+
 						semi_batches
 							.extend(self.probe_streaming_semi_anti(semi_runtime, &batch).await?);
 					}
@@ -23116,6 +23702,8 @@ impl Executor {
 					let mut anti_batches = Vec::new();
 
 					for batch in semi_batches {
+						self.context.check()?;
+
 						anti_batches
 							.extend(self.probe_streaming_semi_anti(anti_runtime, &batch).await?);
 					}
@@ -23174,6 +23762,8 @@ impl Executor {
 					));
 
 					for batch in anti_batches {
+						self.context.check()?;
+
 						let fold_rows = batch.num_rows() as u64;
 
 						let fold_stage = stage_handle.and_then(|handle| {
@@ -23393,6 +23983,7 @@ impl Executor {
 			left_batch.num_rows(),
 			self.context.task_budget.memory.get(),
 			*null_safe_keys,
+			self.context.cancel(),
 		) {
 			Ok(Some(build_rows)) => build_rows,
 
@@ -23547,6 +24138,8 @@ impl Executor {
 
 		let drive_result: Result<(), ExecutionError> = async {
 			loop {
+				self.context.check()?;
+
 				let base_stage = stage_handle.and_then(|handle| {
 					node_attribution::open_stage(handle, "base_scan", &attribution_telemetry)
 				});
@@ -23631,7 +24224,7 @@ impl Executor {
 				let selection_result: Result<_, ExecutionError> = (|| {
 					let right_key_arrays = key_arrays(&right_batch, right_keys)?;
 
-					probe_in_memory_join_rows(
+					probe_in_memory_join_rows_with_cancel(
 						JoinKind::Inner,
 						join_key_plan,
 						&build_rows,
@@ -23642,6 +24235,7 @@ impl Executor {
 						&left_batch,
 						&right_batch,
 						*null_safe_keys,
+						self.context.cancel(),
 					)
 				})();
 
@@ -23662,6 +24256,8 @@ impl Executor {
 				let mut replay0_output_batches = 0u64;
 
 				for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+					self.context.check()?;
+
 					let replay0_stage = stage_handle.and_then(|handle| {
 						node_attribution::open_stage(
 							handle,
@@ -23673,7 +24269,7 @@ impl Executor {
 					let replay0_started = stage_profile.as_ref().map(|_| Instant::now());
 
 					let partitioned_result: Result<_, ExecutionError> = (|| {
-						let batch = materialize_join_selection(
+						let batch = materialize_join_selection_with_cancel(
 							JoinKind::Inner,
 							&left_batch,
 							&right_batch,
@@ -23681,6 +24277,7 @@ impl Executor {
 							join0_output_schema,
 							self.context.task_budget.memory.get(),
 							crate::exec::join::SideTakeTiming::AccountedElsewhere,
+							self.context.cancel(),
 						)?;
 
 						let batch = if let Some(join0_filter) = join0_filter {
@@ -23717,6 +24314,8 @@ impl Executor {
 					let partitioned_batches = partitioned_result?;
 
 					for (_partition, partitioned) in partitioned_batches {
+						self.context.check()?;
+
 						if partitioned.num_rows() == 0 {
 							continue;
 						}
@@ -23836,6 +24435,8 @@ impl Executor {
 							let mut next = Vec::new();
 
 							for batch in batches {
+								self.context.check()?;
+
 								let node_stage = stage_handle.and_then(|handle| {
 									stage.and_then(|chain_stage| {
 										let name = match chain_stage {
@@ -23904,6 +24505,8 @@ impl Executor {
 									let mut filtered = Vec::new();
 
 									for batch in batches {
+										self.context.check()?;
+
 										let batch = self.filter_batch_with_bound_predicate(
 											predicate,
 											batch,
@@ -23962,6 +24565,8 @@ impl Executor {
 						let mut semi_batches = Vec::new();
 
 						for batch in batches {
+							self.context.check()?;
+
 							let node_stage = stage_handle.and_then(|handle| {
 								node_attribution::open_stage(
 									handle,
@@ -24013,6 +24618,8 @@ impl Executor {
 						let mut anti_batches = Vec::new();
 
 						for batch in semi_batches {
+							self.context.check()?;
+
 							let node_stage = stage_handle.and_then(|handle| {
 								node_attribution::open_stage(
 									handle,
@@ -24055,6 +24662,8 @@ impl Executor {
 						}
 
 						for batch in anti_batches {
+							self.context.check()?;
+
 							let fold_rows = batch.num_rows() as u64;
 
 							let node_stage = stage_handle.and_then(|handle| {
@@ -24843,8 +25452,11 @@ impl Executor {
 		let build_memory_cap =
 			join_output_materialization_memory_cap(self.context.task_budget.memory.get());
 
-		let estimated_build_bytes =
-			estimated_build_hash_bytes_for_batches(&build_batches, &stage.build_keys)?;
+		let estimated_build_bytes = estimated_build_hash_bytes_for_batches(
+			&build_batches,
+			&stage.build_keys,
+			self.context.cancel(),
+		)?;
 
 		let key_plan = JoinKeyPlan::from_build_schema_and_probe_schema(
 			&stage.build.schema(),
@@ -24874,6 +25486,8 @@ impl Executor {
 
 			let build_result = async {
 				for batch in &build_batches {
+					self.context.check()?;
+
 					spilled
 						.write_batch_chunks(
 							batch,
@@ -24997,6 +25611,7 @@ impl Executor {
 			build_batch.num_rows(),
 			build_memory_cap,
 			false,
+			self.context.cancel(),
 		) {
 			Ok(admitted) => admitted,
 
@@ -25242,6 +25857,7 @@ impl Executor {
 
 		let mut summary =
 			NeqExistenceSummary::for_existence_plan(stage.existence, columns.existence_key);
+		summary.cancel = self.context.cancel().cloned();
 
 		if let Some(key_count_hint) = columns.key_count_hint {
 			summary.reserve_key_count(key_count_hint, baseline_bytes, cap)?;
@@ -25364,6 +25980,8 @@ impl Executor {
 		let mut write_micros = 0u64;
 		let mut calls = 0u64;
 		loop {
+			self.context.check()?;
+
 			let read_started = Instant::now();
 			let next = stream.next().await;
 			read_micros = read_micros
@@ -25394,10 +26012,14 @@ impl Executor {
 			let mut batches = vec![(0usize, batch)];
 
 			for op in &ops {
+				self.context.check()?;
+
 				let pass_started = clocks.as_ref().map(|_| Instant::now());
 				let mut next = Vec::new();
 
 				for (partition, batch) in batches {
+					self.context.check()?;
+
 					match op {
 						StreamingExistenceOp::Filter(predicate) => {
 							let batch = self.filter_batch_with_bound_predicate(
@@ -25439,6 +26061,8 @@ impl Executor {
 							for (routed, partitioned) in
 								self.repartition_exchange_batch(&batch, *partition_count, key)?
 							{
+								self.context.check()?;
+
 								if partitioned.num_rows() > 0 {
 									next.push((routed, partitioned));
 								}
@@ -25466,6 +26090,8 @@ impl Executor {
 			match clocks.as_deref_mut() {
 				Some(clocks) => {
 					for (partition, batch) in batches {
+						self.context.check()?;
+
 						clocks.insert_instrument.partition = partition;
 						summary.write_batch_with::<true>(
 							&batch,
@@ -25479,6 +26105,8 @@ impl Executor {
 				}
 				None => {
 					for (partition, batch) in batches {
+						self.context.check()?;
+
 						summary.write_batch(
 							partition,
 							&batch,
@@ -25620,6 +26248,8 @@ impl Executor {
 		let mut stream = self.open_scan(req).await?;
 
 		while let Some(batch) = stream.next().await {
+			self.context.check()?;
+
 			let mut batch = batch?;
 
 			if let Some(limit) = remaining.as_mut() {
@@ -25637,9 +26267,13 @@ impl Executor {
 			let mut batches = vec![batch];
 
 			for op in &ops {
+				self.context.check()?;
+
 				let mut next = Vec::new();
 
 				for batch in batches {
+					self.context.check()?;
+
 					match op {
 						StreamingExistenceOp::Filter(predicate) => {
 							let batch = self.filter_batch_with_bound_predicate(
@@ -25678,6 +26312,8 @@ impl Executor {
 							for (_partition, partitioned) in
 								self.repartition_exchange_batch(&batch, *partition_count, key)?
 							{
+								self.context.check()?;
+
 								if partitioned.num_rows() > 0 {
 									next.push(partitioned);
 								}
@@ -25694,6 +26330,8 @@ impl Executor {
 			}
 
 			for batch in batches {
+				self.context.check()?;
+
 				if membership_only {
 					if retained_columns.is_some() {
 						spilled.write_projected_membership_key_chunks(
@@ -25788,6 +26426,8 @@ impl Executor {
 				for (_partition, partitioned) in
 					self.repartition_exchange_batch(&batch, *partition_count, key)?
 				{
+					self.context.check()?;
+
 					if partitioned.num_rows() > 0 {
 						visit_batch(partitioned)?;
 					}
@@ -25832,6 +26472,8 @@ impl Executor {
 		let mut preserved_by_key: HashMap<JoinKey, Vec<u32>> = HashMap::new();
 
 		for row in 0..preserved_batch.num_rows() {
+			local::check_row(self.context.cancel(), row)?;
+
 			if let Some(key) = join_key_at(runtime.key_plan, &preserved_key_arrays, row, false)? {
 				preserved_by_key
 					.entry(key)
@@ -25848,6 +26490,7 @@ impl Executor {
 					runtime.match_filter,
 					batch,
 					rows,
+					self.context.cancel(),
 				)?
 			}
 
@@ -25875,6 +26518,8 @@ impl Executor {
 		let mut selected = Vec::<u32>::new();
 
 		for row in 0..preserved_batch.num_rows() {
+			local::check_row(self.context.cancel(), row)?;
+
 			let matched = matched_rows[row];
 
 			if (runtime.kind == JoinKind::LeftSemi && matched)
@@ -25893,11 +26538,14 @@ impl Executor {
 		let mut output = Vec::new();
 
 		for chunk in selected.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			self.context.check()?;
+
 			let batch = materialize_preserved_selection(
 				preserved_batch,
 				chunk,
 				&runtime.output_schema,
 				self.context.task_budget.memory.get(),
+				self.context.cancel(),
 			)?;
 
 			if batch.num_rows() > 0 {
@@ -25938,6 +26586,8 @@ impl Executor {
 			JoinMatchResidual::new(runtime.match_filter, preserved_batch, &runtime.scalar_batch);
 
 		for row in 0..preserved_batch.num_rows() {
+			local::check_row(self.context.cancel(), row)?;
+
 			let left = join_build_row_index(row)?;
 
 			let matched = if let Some(key) = join_key_at(
@@ -25949,7 +26599,9 @@ impl Executor {
 				if let Some(matches) = runtime.scalar_rows.get(&key) {
 					let mut matched = false;
 
-					for right in matches.rows() {
+					for (checked_rows, right) in matches.rows().enumerate() {
+						local::check_row(self.context.cancel(), checked_rows)?;
+
 						if residual.matches(left, right)? {
 							matched = true;
 
@@ -25980,7 +26632,9 @@ impl Executor {
 		let mut output = Vec::new();
 
 		for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
-			let batch = materialize_join_selection(
+			self.context.check()?;
+
+			let batch = materialize_join_selection_with_cancel(
 				JoinKind::LeftOuter,
 				preserved_batch,
 				&runtime.scalar_batch,
@@ -25988,6 +26642,7 @@ impl Executor {
 				&runtime.output_schema,
 				self.context.task_budget.memory.get(),
 				crate::exec::join::SideTakeTiming::AccountedElsewhere,
+				self.context.cancel(),
 			)?;
 
 			if batch.num_rows() > 0 {
@@ -26275,6 +26930,8 @@ impl Executor {
 			OperatorTransition::open(self.context.scan_meter.phases(), PhaseOperatorKind::Build);
 
 		for group in 0..group_count {
+			self.context.check()?;
+
 			let group_range = match partition_group_bounds(partition_count, group_count, group) {
 				Ok(range) => range,
 
@@ -26289,6 +26946,8 @@ impl Executor {
 				(0..partition_count_usize).map(|_| None).collect();
 
 			for partition in group_range.clone() {
+				self.context.check()?;
+
 				let created = match SpilledInnerJoinBuild::create(
 					self.context.task_budget,
 					self.context.join_spill_file_ops.clone(),
@@ -26350,6 +27009,8 @@ impl Executor {
 			total_spill_bytes = total_spill_bytes.saturating_add(group_spill_bytes);
 
 			for partition in group_range {
+				self.context.check()?;
+
 				let Some(mut spilled) =
 					partitioned_builds.get_mut(partition).and_then(Option::take)
 				else {
@@ -26421,6 +27082,7 @@ impl Executor {
 					null_safe_keys,
 					self.context.task_budget.memory.get(),
 					0,
+					self.context.cancel(),
 				) {
 					Ok(loaded) => loaded,
 
@@ -26535,6 +27197,8 @@ impl Executor {
 			(0..partition_count_usize).map(|_| None).collect();
 
 		for partition in 0..partition_count_usize {
+			self.context.check()?;
+
 			let created = match SpilledInnerJoinBuild::create_with_resident_baseline(
 				self.context.task_budget,
 				self.context.join_spill_file_ops.clone(),
@@ -26641,6 +27305,8 @@ impl Executor {
 		let mut total_build_rows = 0u64;
 
 		for partition in 0..partition_count_usize {
+			self.context.check()?;
+
 			let Some(spilled) = partitioned_builds
 				.get_mut(partition)
 				.and_then(Option::as_mut)
@@ -26752,13 +27418,17 @@ impl Executor {
 			partition_count,
 			null_safe_keys,
 			false,
+			self.context.cancel(),
 		)?;
 
 		for (partition, partitioned_probe) in partition_streaming_join_batch_with_buckets(
 			probe_batch,
 			&probe_partition_buckets,
 			partition_count,
+			self.context.cancel(),
 		)? {
+			self.context.check()?;
+
 			let Some(loaded) = loaded_builds.get(partition).and_then(Option::as_ref) else {
 				continue;
 			};
@@ -26778,6 +27448,7 @@ impl Executor {
 				self.context.task_budget.memory.get(),
 				None,
 				None,
+				self.context.cancel(),
 			)?;
 
 			total_probe_rows = total_probe_rows.saturating_add(result.probe_rows);
@@ -26843,12 +27514,14 @@ impl Executor {
 			partition_count,
 			null_safe_keys,
 			false,
+			self.context.cancel(),
 		)?;
 
 		let partitioned_probe_batches = partition_streaming_join_batch_with_buckets(
 			probe_batch,
 			&probe_partition_buckets,
 			partition_count,
+			self.context.cancel(),
 		)?;
 
 		if let Some(timer) = partition_timer {
@@ -26862,12 +27535,16 @@ impl Executor {
 		let group_count = group_count.max(1).min(partition_count);
 
 		for group in 0..group_count {
+			self.context.check()?;
+
 			let group_range = partition_group_bounds(partition_count, group_count, group)?;
 
 			for (partition, partitioned_probe) in partitioned_probe_batches
 				.iter()
 				.filter(|(partition, _)| group_range.contains(partition))
 			{
+				self.context.check()?;
+
 				let Some(spilled) = partitioned_builds
 					.get_mut(*partition)
 					.and_then(Option::as_mut)
@@ -26947,6 +27624,7 @@ impl Executor {
 						work,
 						membership_profile,
 						grouped_chain_observer,
+						self.context.cancel(),
 					)?;
 
 					total_probe_rows = total_probe_rows.saturating_add(result.probe_rows);
@@ -27078,12 +27756,14 @@ impl Executor {
 			partition_count,
 			null_safe_keys,
 			false,
+			self.context.cancel(),
 		)?;
 
 		let partitioned_probe_batches = partition_streaming_join_batch_with_buckets(
 			probe_batch,
 			&probe_partition_buckets,
 			partition_count,
+			self.context.cancel(),
 		)?;
 
 		if partitioned_probe_batches.is_empty() {
@@ -27103,6 +27783,8 @@ impl Executor {
 			let group_count = group_count.max(1).min(partition_count);
 
 			for group in 0..group_count {
+				self.context.check()?;
+
 				let group_range = partition_group_bounds(partition_count, group_count, group)?;
 
 				let group_probe_batches = partitioned_probe_batches
@@ -27201,6 +27883,8 @@ impl Executor {
 				}
 
 				let parallel_plan = parallel_partition_plan(
+					#[cfg(test)]
+					self.context.local.as_ref().and_then(|s| s.test_host),
 					&partitioned_builds,
 					&group_probe_batches,
 					key_plan,
@@ -27231,6 +27915,10 @@ impl Executor {
 					let mut first_error = None;
 
 					for (partition, partitioned_probe) in group_probe_batches {
+						if let Err(error) = self.context.check() {
+							first_error = Some(error);
+							break;
+						}
 						let Some(mut spilled) =
 							partitioned_builds.get_mut(partition).and_then(Option::take)
 						else {
@@ -27243,21 +27931,17 @@ impl Executor {
 							continue;
 						}
 
-						let permit = match semaphore.clone().acquire_owned().await {
-							Ok(permit) => permit,
-
-							Err(error) => {
-								spilled.cleanup().await;
-
-								first_error.get_or_insert(ExecutionError::Kernel {
-									message: format!(
-										"parallel streamed inner join semaphore closed: {error}"
-									),
-								});
-
-								break;
-							}
-						};
+						let permit =
+							match local::partition_permit(semaphore.clone(), self.context.cancel())
+								.await
+							{
+								Ok(permit) => permit,
+								Err(error) => {
+									spilled.cleanup().await;
+									first_error = Some(error);
+									break;
+								}
+							};
 
 						let build_pages = match spilled.read_all_batch_pages().await {
 							Ok(pages) => pages,
@@ -27303,10 +27987,30 @@ impl Executor {
 							resident_baseline_bytes: 0,
 						};
 
+						if let Err(error) = self.context.check() {
+							first_error = Some(error);
+							break;
+						}
+						let worker_cancel = self.context.cancel().cloned();
+						let registration =
+							self.context.local.as_ref().map(local::LocalState::register);
 						handles.push(tokio::task::spawn_blocking(move || {
 							let _permit = permit;
-
-							run_loaded_partition_work(work, None, None)
+							let _registration = registration;
+							let result = (|| {
+								#[cfg(test)]
+								if let Some(job) = &_registration {
+									job.worker_started()?;
+								}
+								run_loaded_partition_work(work, None, None, worker_cancel.as_ref())
+							})();
+							// Stop a producer parked on the semaphore before releasing our permit.
+							if result.is_err()
+								&& let Some(token) = worker_cancel
+							{
+								token.cancel();
+							}
+							result
 						}));
 
 						partition_work_tracker.work_started();
@@ -27326,6 +28030,16 @@ impl Executor {
 
 						partition_work_tracker.work_completed();
 
+						// Prefer a substantive worker failure over a concurrent stop.
+						if matches!(
+							first_error,
+							Some(ExecutionError::Storage(
+								crate::error::StorageError::Cancelled
+							))
+						) && matches!(&joined, Err(_) | Ok(Err(_)))
+						{
+							first_error = None;
+						}
 						let result = match joined {
 							Ok(Ok(result)) => result,
 
@@ -27346,6 +28060,9 @@ impl Executor {
 							}
 						};
 
+						if first_error.is_some() {
+							continue;
+						}
 						if result.partition >= slots.len() {
 							first_error.get_or_insert(ExecutionError::Kernel {
 								message: format!(
@@ -27400,6 +28117,11 @@ impl Executor {
 					}
 
 					for result in slots.into_iter().flatten() {
+						if let Err(error) = self.context.check() {
+							Self::cleanup_partitioned_streamed_inner_builds(partitioned_builds)
+								.await;
+							return Err(error);
+						}
 						total_probe_rows = total_probe_rows.saturating_add(result.probe_rows);
 
 						total_output_rows = total_output_rows.saturating_add(result.output_rows);
@@ -27408,6 +28130,11 @@ impl Executor {
 					}
 				} else {
 					for (partition, partitioned_probe) in group_probe_batches {
+						if let Err(error) = self.context.check() {
+							Self::cleanup_partitioned_streamed_inner_builds(partitioned_builds)
+								.await;
+							return Err(error);
+						}
 						let Some(mut spilled) =
 							partitioned_builds.get_mut(partition).and_then(Option::take)
 						else {
@@ -27480,7 +28207,12 @@ impl Executor {
 								resident_baseline_bytes: 0,
 							};
 
-							let result = match run_loaded_partition_work(work, None, None) {
+							let result = match run_loaded_partition_work(
+								work,
+								None,
+								None,
+								self.context.cancel(),
+							) {
 								Ok(result) => result,
 
 								Err(error) => {
@@ -27697,6 +28429,7 @@ impl Executor {
 			probe_batch,
 			false,
 			profile.as_deref_mut().map(|profile| &mut profile.probe),
+			self.context.cancel(),
 		)?;
 
 		let output_rows = u64::try_from(selection.len()).unwrap_or_else(|_| {
@@ -27728,6 +28461,7 @@ impl Executor {
 				output_schema,
 				self.context.task_budget.memory.get(),
 				probe_columns_first,
+				self.context.cancel(),
 			)?;
 
 			if let (Some(profile), Some(started)) = (profile.as_deref_mut(), payload_started) {
@@ -27796,22 +28530,27 @@ fn matching_preserved_rows_in_memory(
 	existence_batch: &RecordBatch,
 
 	existence_rows: &JoinBuildRows,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<bool>, ExecutionError> {
+	local::check(cancel)?;
 	let mut matched = vec![false; preserved_batch.num_rows()];
 
 	let mut residual = JoinMatchResidual::new(match_filter, preserved_batch, existence_batch);
 
-	for (key, preserved_rows) in preserved_by_key {
+	for (position, (key, preserved_rows)) in preserved_by_key.iter().enumerate() {
+		local::check_row(cancel, position)?;
 		let Some(matches) = existence_rows.get(key) else {
 			continue;
 		};
 
-		for preserved_row in preserved_rows {
+		for (position, preserved_row) in preserved_rows.iter().enumerate() {
+			local::check_row(cancel, position)?;
 			if matched[*preserved_row as usize] {
 				continue;
 			}
 
-			for existence_row in matches.rows() {
+			for (position, existence_row) in matches.rows().enumerate() {
+				local::check_row(cancel, position)?;
 				if residual.matches(*preserved_row, existence_row)? {
 					matched[*preserved_row as usize] = true;
 
@@ -28016,6 +28755,7 @@ mod tests {
 			build.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build rows")
 		.expect("in-memory rows");
@@ -29431,7 +30171,7 @@ mod tests {
 		)
 		.expect("presence batch");
 
-		let set = Int64PresenceSet::from_batches(&[batch], ColumnOrdinal(0), 1024 * 1024)
+		let set = Int64PresenceSet::from_batches(None, &[batch], ColumnOrdinal(0), 1024 * 1024)
 			.expect("presence build")
 			.expect("nonempty set");
 
@@ -29516,7 +30256,7 @@ mod tests {
 		let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1]))])
 			.expect("presence batch");
 
-		let error = match Int64PresenceSet::from_batches(&[batch], ColumnOrdinal(0), 1024) {
+		let error = match Int64PresenceSet::from_batches(None, &[batch], ColumnOrdinal(0), 1024) {
 			Err(error) => error,
 
 			Ok(_) => panic!("set allocation fits alone but the live batch must cross the guard"),
@@ -29532,7 +30272,7 @@ mod tests {
 		));
 
 		assert!(
-			Int64PresenceSet::from_batches(&[], ColumnOrdinal(0), 0)
+			Int64PresenceSet::from_batches(None, &[], ColumnOrdinal(0), 0)
 				.expect("empty set")
 				.is_none(),
 			"empty membership must allocate nothing"
@@ -29681,6 +30421,7 @@ mod tests {
 			Some(ColumnOrdinal(0)),
 			None,
 		)
+		.unwrap()
 		.expect("supported local filter");
 
 		assert_eq!(descriptor.probe_key_columns, vec![0]);
@@ -29703,6 +30444,7 @@ mod tests {
 				Some(ColumnOrdinal(0)),
 				None,
 			)
+			.unwrap()
 			.is_none()
 		);
 	}
@@ -29917,6 +30659,7 @@ mod tests {
 			Some(ColumnOrdinal(1)),
 			None,
 		)
+		.unwrap()
 		.expect("source-ordinal filter");
 
 		assert_eq!(descriptor.probe_key_columns, vec![1]);
@@ -29980,6 +30723,7 @@ mod tests {
 			Some(ColumnOrdinal(2)),
 			None,
 		)
+		.unwrap()
 		.expect("projected source-ordinal filter");
 
 		assert_eq!(descriptor.probe_key_columns, vec![4]);
@@ -30791,7 +31535,7 @@ mod tests {
 			Some(3),
 		];
 
-		let all = partition_streaming_join_batch_with_buckets(&batch, &buckets, 5)
+		let all = partition_streaming_join_batch_with_buckets(&batch, &buckets, 5, None)
 			.expect("all partitions");
 
 		let expected = all
@@ -30799,9 +31543,10 @@ mod tests {
 			.filter(|(partition, _)| (2..4).contains(partition))
 			.collect::<Vec<_>>();
 
-		let active =
-			partition_streaming_join_batch_active_group_with_buckets(&batch, &buckets, 5, 2, 4)
-				.expect("active partitions");
+		let active = partition_streaming_join_batch_active_group_with_buckets(
+			&batch, &buckets, 5, 2, 4, None,
+		)
+		.expect("active partitions");
 
 		assert_eq!(
 			active
@@ -30830,9 +31575,10 @@ mod tests {
 			assert_record_batches_equal(&[active_batch.clone()], &[expected_batch.clone()]);
 		}
 
-		let empty =
-			partition_streaming_join_batch_active_group_with_buckets(&batch, &buckets, 5, 1, 1)
-				.expect("empty active group");
+		let empty = partition_streaming_join_batch_active_group_with_buckets(
+			&batch, &buckets, 5, 1, 1, None,
+		)
+		.expect("empty active group");
 
 		assert!(empty.is_empty());
 	}
@@ -30912,6 +31658,7 @@ mod tests {
 		let builds = vec![Some(small), Some(large)];
 
 		let plan = parallel_partition_plan(
+			None,
 			&builds,
 			&[(0, probe.clone()), (1, probe)],
 			JoinKeyPlan::Int64,
@@ -30931,6 +31678,164 @@ mod tests {
 		}
 
 		let _ = std::fs::remove_dir_all(spill_dir);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn adr0773_parallel_partitions_always_drain() {
+		tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			let build_schema = Arc::new(Schema::new(vec![
+				Field::new("build_key", DataType::Int64, false),
+				Field::new("build_payload", DataType::Utf8, false),
+			]));
+
+			let probe_schema = Arc::new(Schema::new(vec![
+				Field::new("probe_key", DataType::Int64, false),
+				Field::new("probe_payload", DataType::Utf8, false),
+			]));
+
+			let build_batch =
+				partition_parallel_batch(&[1, 2, 3, 4, 5, 6, 7, 8], 8, build_schema.clone());
+
+			let probe_batch =
+				partition_parallel_batch(&[8, 1, 6, 3, 2, 7, 4, 5], 4, probe_schema.clone());
+
+			let storage = Arc::new(RecordingMultiBatchTableStorageScan {
+				batches: HashMap::from([(TableId(9), vec![build_batch])]),
+				requested_tables: Arc::new(Mutex::new(Vec::new())),
+			});
+
+			let scan = test_scan_plan_with_first_field_key(TableId(9), build_schema.clone(), 9);
+
+			let materialized_output_schema = concat_test_schema(&build_schema, &probe_schema);
+
+			let output_schema = concat_test_schema(&probe_schema, &build_schema);
+
+			let scan_input = StreamingScanProbeInput {
+				scan: &scan,
+				filter_predicate: None,
+				exchange: None,
+			};
+
+			let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+			let mut expected = None;
+			for outcome in ["serial", "parallel", "stop", "error", "panic"] {
+				let token = local::LocalCancel::new();
+				let mut owner =
+					local::LocalExecution::fixture(root.clone(), 64 << 20, token.clone());
+				let context = owner.test_context();
+				if outcome == "serial" {
+					context.partition_parallelism = 1;
+				}
+				let state = Arc::get_mut(context.local.as_mut().unwrap()).unwrap();
+				state.test_host = Some(2);
+				let arrivals = Arc::new(AtomicUsize::new(0));
+				let entered = arrivals.clone();
+				let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+				let barrier = gate.clone();
+				let ready = Arc::new(tokio::sync::Notify::new());
+				let signal = ready.clone();
+				state.worker_hook = Some(Arc::new(move || {
+					let index = entered.fetch_add(1, Ordering::SeqCst);
+					if index == 1 {
+						signal.notify_one();
+					}
+					let (lock, wake) = &*barrier;
+					let (permit, timeout) = wake
+						.wait_timeout_while(
+							lock.lock().unwrap(),
+							std::time::Duration::from_secs(10),
+							|released| !*released,
+						)
+						.unwrap();
+					drop(permit);
+					assert!(!timeout.timed_out(), "worker gate");
+					if index == 0 {
+						match outcome {
+							"error" => {
+								return Err(ExecutionError::Kernel {
+									message: "injected worker failure".into(),
+								});
+							}
+							"panic" => panic!("injected worker panic"),
+							_ => {}
+						}
+					}
+					Ok(())
+				}));
+				spill_io::prepare(context).await.unwrap();
+				let state = context.local.as_ref().unwrap().clone();
+				let executor = Executor::with_context(storage.clone(), context.clone());
+				let mut tracker = PartitionWorkConcurrencyTracker::new(None, JoinReplayId(1), 4, 2);
+				let work = executor.probe_partitioned_streamed_inner_scan_build(
+					scan_input,
+					None,
+					4,
+					1,
+					&[ColumnOrdinal(0)],
+					&[ColumnOrdinal(0)],
+					&probe_batch,
+					&[ColumnOrdinal(0)],
+					JoinKeyPlan::Int64,
+					false,
+					&materialized_output_schema,
+					&output_schema,
+					true,
+					build_schema.fields().len(),
+					None,
+					&mut tracker,
+				);
+				let release = async {
+					if outcome == "serial" {
+						return;
+					}
+					ready.notified().await;
+					assert!(state.outstanding() >= 2);
+					if outcome == "stop" {
+						token.cancel();
+					}
+					*gate.0.lock().unwrap() = true;
+					gate.1.notify_all();
+				};
+				let (result, _) = tokio::join!(work, release);
+				let receipt = &tracker.observation;
+				assert_eq!(receipt.work_items_started, receipt.work_items_completed);
+				assert_eq!(state.outstanding(), 0);
+				if outcome != "serial" {
+					assert_eq!(receipt.planned_k, 2);
+					assert!(arrivals.load(Ordering::SeqCst) >= 2);
+				}
+				match outcome {
+					"serial" => expected = Some(result.unwrap().0),
+					"parallel" => {
+						assert_record_batches_equal(expected.as_ref().unwrap(), &result.unwrap().0)
+					}
+					"stop" => assert!(matches!(
+						result,
+						Err(ExecutionError::Storage(
+							crate::error::StorageError::Cancelled
+						))
+					)),
+					"error" => assert!(
+						result
+							.unwrap_err()
+							.to_string()
+							.contains("injected worker failure")
+					),
+					"panic" => assert!(
+						result
+							.unwrap_err()
+							.to_string()
+							.contains("partition task failed")
+					),
+					_ => unreachable!(),
+				}
+				spill_io::finish(&state).await.unwrap();
+				assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+			}
+			std::fs::remove_dir(root).unwrap();
+		})
+		.await
+		.expect("partition watchdog");
 	}
 
 	#[tokio::test]
@@ -34245,6 +35150,7 @@ mod tests {
 				existence.num_rows(),
 				u64::MAX,
 				false,
+				None,
 			)
 			.expect("build rows")
 			.expect("in-memory rows");
@@ -36475,7 +37381,7 @@ mod tests {
 			.into_iter()
 			.map(|build| SpilledInnerJoinMatch { build, probe: 0 })
 			.collect::<Vec<_>>();
-		let pages = load_streamed_inner_match_pages(spilled, &matches, None)
+		let pages = load_streamed_inner_match_pages(spilled, &matches, None, None)
 			.await
 			.expect("pages");
 		let mut rows = matches
@@ -38786,8 +39692,8 @@ mod tests {
 				|| reoriented_scan_build_stage(&build, probe_schema.clone(), output_schema.clone());
 			let keys = stage().build_keys.clone();
 			assert_eq!(
-				estimated_build_hash_bytes_for_batches(&raw, &keys).expect("estimate"),
-				estimated_build_hash_bytes_for_batches(&exchanged, &keys).expect("estimate"),
+				estimated_build_hash_bytes_for_batches(&raw, &keys, None).expect("estimate"),
+				estimated_build_hash_bytes_for_batches(&exchanged, &keys, None).expect("estimate"),
 				"the same estimate from the same rows"
 			);
 			let mut bypassed = executor

@@ -478,6 +478,7 @@ impl ScanMeter {
 
 /// A scan stream that accumulates its own acquisition time, classified by origin.
 pub struct MeteredScanStream {
+	local: Option<(crate::exec::local::LocalCancel, ReadState)>,
 	schema: arrow::datatypes::SchemaRef,
 	origin: ScanOrigin,
 	inner: BoxStream<'static, Result<RecordBatch, StorageError>>,
@@ -485,7 +486,21 @@ pub struct MeteredScanStream {
 	acquisition_opened_micros: Option<u64>,
 }
 
+enum ReadState {
+	Idle,
+	InFlight,
+	Ended,
+}
+
 impl MeteredScanStream {
+	pub(crate) fn with_local_cancel(
+		mut self,
+		cancel: Option<crate::exec::local::LocalCancel>,
+	) -> Self {
+		self.local = cancel.map(|token| (token, ReadState::Idle));
+		self
+	}
+
 	/// Meter a scan stream, taking the origin from the stream itself.
 	/// Meter a scan stream against a task's meter.
 	///
@@ -500,6 +515,7 @@ impl MeteredScanStream {
 			inner,
 			meter: meter.enabled.clone(),
 			acquisition_opened_micros: None,
+			local: None,
 		}
 	}
 
@@ -514,6 +530,7 @@ impl MeteredScanStream {
 			inner,
 			meter: None,
 			acquisition_opened_micros: None,
+			local: None,
 		}
 	}
 
@@ -533,6 +550,41 @@ impl Stream for MeteredScanStream {
 
 	fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
 		let this = self.get_mut();
+		let Some((token, state)) = &mut this.local else {
+			return this.poll_acquisition(cx);
+		};
+		match state {
+			ReadState::Ended => return Poll::Ready(None),
+			ReadState::Idle if token.is_cancelled() => {
+				*state = ReadState::Ended;
+				return Poll::Ready(Some(Err(StorageError::Cancelled)));
+			}
+			_ => {}
+		}
+		// A parked reader owns its in-flight work. Even after cancellation it must
+		// observe the wake and reap that work before we close the interval.
+		let result = this.poll_acquisition(cx);
+		let (token, state) = this.local.as_mut().unwrap();
+		*state = match &result {
+			Poll::Pending => ReadState::InFlight,
+			Poll::Ready(Some(Err(_))) => ReadState::Ended,
+			Poll::Ready(_) if token.is_cancelled() => {
+				*state = ReadState::Ended;
+				return Poll::Ready(Some(Err(StorageError::Cancelled)));
+			}
+			Poll::Ready(None) => ReadState::Ended,
+			Poll::Ready(Some(Ok(_))) => ReadState::Idle,
+		};
+		result
+	}
+}
+
+impl MeteredScanStream {
+	fn poll_acquisition(
+		&mut self,
+		cx: &mut Context<'_>,
+	) -> Poll<Option<Result<RecordBatch, StorageError>>> {
+		let this = self;
 		let Some(meter) = this.meter.as_ref() else {
 			// Disabled: the transition is still the only way in, but it costs
 			// nothing beyond the inner poll.

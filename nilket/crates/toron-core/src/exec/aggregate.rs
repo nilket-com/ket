@@ -121,6 +121,8 @@ impl Executor {
 		let mut builders: Vec<Vec<u32>> = (0..partition_count).map(|_| Vec::new()).collect();
 		let mut scratch = Vec::new();
 		for row in 0..rows {
+			local::check_row(self.context.cancel(), row)?;
+
 			let bucket = partition_bucket_with_scratch(&keys, row, partition_count, &mut scratch)?;
 			builders[bucket].push(row as u32);
 		}
@@ -139,6 +141,8 @@ impl Executor {
 		}
 		let mut output = Vec::new();
 		for (partition, indices) in builders.into_iter().enumerate() {
+			self.context.check()?;
+
 			if indices.is_empty() {
 				continue;
 			}
@@ -146,6 +150,8 @@ impl Executor {
 			let indices = arrow::array::UInt32Array::from(indices);
 			let mut columns = Vec::new();
 			for column in batch.columns() {
+				self.context.check()?;
+
 				let started = receipt.as_ref().map(|_| Instant::now());
 				let taken = arrow::compute::take(column, &indices, None)?;
 				if let (Some(r), Some(t)) = (receipt.as_deref_mut(), started) {
@@ -806,6 +812,8 @@ impl Executor {
 		let mut state = init_global_aggregate_state_for_executor(&self.context, aggr_expr)?;
 
 		while row_limit.map(|limit| rows < limit).unwrap_or(true) {
+			self.context.check()?;
+
 			let Some(batch) = stream.next().await else {
 				break;
 			};
@@ -969,6 +977,8 @@ impl Executor {
 			.map(|_| LocalGroupedExchangeReceipt::default());
 
 		while row_limit.map(|limit| rows < limit).unwrap_or(true) {
+			self.context.check()?;
+
 			// stream_pull brackets the awaited scan pull: it includes the parquet decode measured
 			// separately by the scan ledger, so async framework = stream_pull − decode.
 			let pull_started = fold_receipt.as_ref().map(|_| Instant::now());
@@ -1158,6 +1168,8 @@ impl Executor {
 		let mut rows = 0usize;
 		let mut groups = PrimitiveInt64Groups::new();
 		while row_limit.map(|limit| rows < limit).unwrap_or(true) {
+			self.context.check()?;
+
 			let pull_stage = open_primitive_stage(vocabulary.as_ref(), "stream_pull", telemetry);
 			let next = stream.next().await;
 			close_primitive_stage(pull_stage, telemetry);
@@ -1212,6 +1224,8 @@ impl Executor {
 								});
 							}
 							for row in 0..batch.num_rows() {
+								local::check_row(self.context.cancel(), row)?;
+
 								groups.insert(
 									keys.value(row),
 									i128::from(values.value(row)),
@@ -1235,6 +1249,8 @@ impl Executor {
 								});
 							}
 							for row in 0..batch.num_rows() {
+								local::check_row(self.context.cancel(), row)?;
+
 								groups.insert(keys.value(row), values.value(row), cap)?;
 							}
 						}
@@ -1284,6 +1300,8 @@ impl Executor {
 		let mut rows = 0usize;
 		let mut groups = PrimitiveInt64Groups::new();
 		while row_limit.map(|limit| rows < limit).unwrap_or(true) {
+			self.context.check()?;
+
 			let pull_stage = open_primitive_stage(vocabulary.as_ref(), "stream_pull", telemetry);
 			let next = stream.next().await;
 			close_primitive_stage(pull_stage, telemetry);
@@ -1322,6 +1340,8 @@ impl Executor {
 						});
 					}
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						groups.insert(keys.value(row), 1, cap)?;
 					}
 					Ok(())
@@ -1401,6 +1421,8 @@ impl Executor {
 				exchange_key,
 				exchange_receipt.as_deref_mut(),
 			)? {
+				self.context.check()?;
+
 				fold_batch(partitioned)?;
 				*folded_input = true;
 			}
@@ -1419,6 +1441,8 @@ impl Executor {
 	) -> Result<Vec<RecordBatch>, ExecutionError> {
 		let mut state = init_global_aggregate_state_for_executor(&self.context, aggr_expr)?;
 		for batch in input_batches {
+			self.context.check()?;
+
 			self.fold_global_aggregate_state(&mut state, aggr_expr, batch)?;
 		}
 		finalize_global_aggregate_state(&state, aggr_expr, output_schema)
@@ -1431,6 +1455,8 @@ impl Executor {
 		batch: &RecordBatch,
 	) -> Result<(), ExecutionError> {
 		for (state, call) in state.iter_mut().zip(aggr_expr.iter()) {
+			self.context.check()?;
+
 			match call.function {
 				AggregateFunction::CountAll => {
 					let AggState::Count(total) = state else {
@@ -1456,6 +1482,8 @@ impl Executor {
 						});
 					};
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						if !arr.is_null(row) {
 							*total =
 								total.checked_add(1).ok_or_else(|| ExecutionError::Kernel {
@@ -1473,6 +1501,8 @@ impl Executor {
 						});
 					};
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						*rows += 1;
 						if *rows > 1 {
 							return Err(ExecutionError::Kernel {
@@ -1492,6 +1522,8 @@ impl Executor {
 					// ADR 475: resolve the array type once, not once per row.
 					let reader = numeric_array_reader(&arr)?;
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						if let Some(value) = reader.value(row) {
 							add_sum_value(state, value)?;
 						}
@@ -1501,6 +1533,8 @@ impl Executor {
 					let arr = self.evaluate_bound_single_root(&call.args, batch, "AVG arg")?;
 					let reader = numeric_array_reader(&arr)?;
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						if let Some(value) = reader.value(row) {
 							add_avg_value(state, value)?;
 						}
@@ -1519,6 +1553,8 @@ impl Executor {
 						});
 					};
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						if let Some(value) = reader.value(row) {
 							spread_accumulate(
 								count,
@@ -1532,12 +1568,16 @@ impl Executor {
 				AggregateFunction::Min => {
 					let arr = self.evaluate_bound_single_root(&call.args, batch, "MIN arg")?;
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						update_min_state(state, &arr, row)?;
 					}
 				}
 				AggregateFunction::Max => {
 					let arr = self.evaluate_bound_single_root(&call.args, batch, "MAX arg")?;
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						update_max_state(state, &arr, row)?;
 					}
 				}
@@ -1545,6 +1585,8 @@ impl Executor {
 					let arr =
 						self.evaluate_bound_single_root(&call.args, batch, "APPROX_QUANTILE arg")?;
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						update_quantile_state(state, &arr, row)?;
 					}
 				}
@@ -1564,6 +1606,8 @@ impl Executor {
 								message: "STRING_AGG requires a value argument".to_string(),
 							})?;
 					for row in 0..batch.num_rows() {
+						local::check_row(self.context.cancel(), row)?;
+
 						string_agg_accumulate_row(state, value_array, key_arrays, row)?;
 					}
 				}
@@ -1611,6 +1655,8 @@ impl Executor {
 		let folded = (|| {
 			let reader = numeric_array_reader(&arr)?;
 			for row in 0..batch.num_rows() {
+				local::check_row(self.context.cancel(), row)?;
+
 				if let Some(value) = reader.value(row) {
 					add_sum_value(state, value)?;
 				}
@@ -2124,6 +2170,8 @@ impl Executor {
 		let mut aggregate_output_types = vec![None; aggr_expr.len()];
 
 		for batch in input_batches {
+			self.context.check()?;
+
 			let group_arrays = group_expr
 				.iter()
 				.map(|expr| self.evaluate_expr(expr, batch))
@@ -2161,6 +2209,8 @@ impl Executor {
 			for (agg_idx, ((function, _), input)) in
 				aggr_expr.iter().zip(aggr_arrays.iter()).enumerate()
 			{
+				self.context.check()?;
+
 				if aggregate_output_types[agg_idx].is_none()
 					&& let Some(array) = input
 				{
@@ -2207,6 +2257,8 @@ impl Executor {
 			let mut key = Vec::with_capacity(group_arrays.len());
 			let mut key_refs = Vec::with_capacity(group_arrays.len());
 			for row in 0..batch.num_rows() {
+				local::check_row(self.context.cancel(), row)?;
+
 				let states = if borrow_single_utf8_group_key
 					&& let [GroupArrayReader::Utf8(array)] = group_readers.as_slice()
 				{
@@ -2218,6 +2270,8 @@ impl Executor {
 				} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
 					key_refs.clear();
 					for reader in group_readers.iter() {
+						self.context.check()?;
+
 						key_refs.push(reader.value_ref(row));
 					}
 					groups.entry_or_init_borrowed(&key_refs, aggr_expr.len(), |_| {
@@ -2226,6 +2280,8 @@ impl Executor {
 				} else {
 					key.clear();
 					for reader in group_readers.iter() {
+						self.context.check()?;
+
 						key.push(reader.value(row));
 					}
 					if count_lookup_keys {
@@ -2240,6 +2296,8 @@ impl Executor {
 					.zip(aggr_arrays.iter())
 					.zip(readers.iter())
 				{
+					self.context.check()?;
+
 					match input {
 						None => {
 							if let AggState::Count(total) = state {
@@ -2319,6 +2377,8 @@ impl Executor {
 		let mut fields = Vec::new();
 
 		for (idx, data_type) in group_types.iter().enumerate() {
+			self.context.check()?;
+
 			columns.push(group_column(&keys, idx, data_type)?);
 			fields.push(arrow::datatypes::Field::new(
 				format!("group_{idx}"),
@@ -2328,6 +2388,8 @@ impl Executor {
 		}
 
 		for (agg_idx, (function, _)) in aggr_expr.iter().enumerate() {
+			self.context.check()?;
+
 			match function {
 				AggregateFunction::ScalarSubqueryValue => {
 					return Err(ExecutionError::NotImplemented {
@@ -2479,6 +2541,8 @@ impl Executor {
 		let fold_stage = open_primitive_stage(vocabulary, "fold", telemetry);
 		let folded = (|| {
 			for batch in input_batches {
+				self.context.check()?;
+
 				self.fold_bound_grouped_aggregate_batch(
 					&mut groups,
 					&mut group_types,
@@ -2742,6 +2806,8 @@ impl Executor {
 			// Phase one: every row's group id, through the unchanged lookup paths.
 			groups.prepare_group_ids(batch.num_rows())?;
 			for row in 0..batch.num_rows() {
+				local::check_row(self.context.cancel(), row)?;
+
 				let entry = if borrow_single_utf8_group_key
 					&& let [GroupArrayReader::Utf8(array)] = group_readers.as_slice()
 				{
@@ -2759,6 +2825,8 @@ impl Executor {
 				} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
 					key_refs.clear();
 					for reader in group_readers.iter() {
+						self.context.check()?;
+
 						key_refs.push(reader.value_ref(row));
 					}
 					groups.entry_index_or_init_borrowed(&key_refs, aggr_expr.len(), |owned| {
@@ -2768,6 +2836,8 @@ impl Executor {
 				} else {
 					key.clear();
 					for reader in group_readers.iter() {
+						self.context.check()?;
+
 						key.push(reader.value(row));
 					}
 					if count_lookup_keys {
@@ -2783,12 +2853,16 @@ impl Executor {
 			// Phase two: each aggregate's typed kernel over the whole batch, in row order.
 			groups.with_group_ids_and_states(|ids, states| {
 				for (index, kernel) in kernels.iter().enumerate() {
+					self.context.check()?;
+
 					fold_kernel::apply_typed_kernel(kernel, index, ids, states)?;
 				}
 				Ok(())
 			})?;
 		} else {
 			for row in 0..batch.num_rows() {
+				local::check_row(self.context.cancel(), row)?;
+
 				let states = if borrow_single_utf8_group_key
 					&& let [GroupArrayReader::Utf8(array)] = group_readers.as_slice()
 				{
@@ -2806,6 +2880,8 @@ impl Executor {
 				} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
 					key_refs.clear();
 					for reader in group_readers.iter() {
+						self.context.check()?;
+
 						key_refs.push(reader.value_ref(row));
 					}
 					groups.entry_or_init_borrowed(&key_refs, aggr_expr.len(), |owned| {
@@ -2815,6 +2891,8 @@ impl Executor {
 				} else {
 					key.clear();
 					for reader in group_readers.iter() {
+						self.context.check()?;
+
 						key.push(reader.value(row));
 					}
 					if count_lookup_keys {
@@ -2831,6 +2909,8 @@ impl Executor {
 					.zip(readers.iter())
 					.enumerate()
 				{
+					self.context.check()?;
+
 					match input {
 						None => {
 							if let AggState::Count(total) = state {
@@ -2944,10 +3024,14 @@ impl Executor {
 				.collect::<Vec<_>>();
 			let mut columns = Vec::new();
 			for (idx, data_type) in group_types.iter().enumerate() {
+				self.context.check()?;
+
 				columns.push(group_column(&keys, idx, data_type)?);
 			}
 
 			for (agg_idx, call) in aggr_expr.iter().enumerate() {
+				self.context.check()?;
+
 				match call.function {
 					AggregateFunction::CountAll | AggregateFunction::Count => {
 						let values = entries

@@ -36,12 +36,15 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_left_semi_join(
 	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	local::check(cancel)?;
 	if kind != JoinKind::LeftSemi || match_filter.is_some() {
 		return Ok(None);
 	}
 
-	let estimated_build_bytes = estimated_build_hash_bytes_for_batches(left_batches, left_keys)?;
+	let estimated_build_bytes =
+		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?;
 
 	if estimated_build_bytes <= task_budget.memory.get() {
 		return Ok(None);
@@ -65,6 +68,8 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_left_semi_join(
 
 	let build_result = async {
 		for batch in left_batches {
+			local::check(cancel)?;
+
 			spilled
 				.write_batch_chunks(batch, key_plan, left_keys, null_safe_keys, task_budget)
 				.await?;
@@ -108,6 +113,7 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_left_semi_join(
 		null_safe_keys,
 		output_schema,
 		task_budget.memory.get(),
+		cancel,
 	)
 	.await;
 
@@ -164,13 +170,19 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 	output_schema: &arrow::datatypes::SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(Vec<RecordBatch>, u64, u64), ExecutionError> {
+	local::check(cancel)?;
 	let mut matched: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
 
 	let mut probe_rows = 0u64;
 
 	for batch in right_batches {
+		local::check(cancel)?;
+
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
+
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 
 			let probe_chunk = batch.slice(offset, len);
@@ -180,12 +192,16 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 			let right_key_arrays = key_arrays(&probe_chunk, right_keys)?;
 
 			for row in 0..probe_chunk.num_rows() {
+				local::check_row(cancel, row)?;
+
 				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
 				else {
 					continue;
 				};
 
-				for build in spilled.lookup(&key).await? {
+				for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate() {
+					local::check_row(cancel, checked_rows)?;
+
 					matched
 						.entry(build.page_index)
 						.or_default()
@@ -202,7 +218,11 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 	let mut output_rows = 0u64;
 
 	for (page_index, rows) in matched {
-		for row in rows {
+		local::check(cancel)?;
+
+		for (checked_rows, row) in rows.into_iter().enumerate() {
+			local::check_row(cancel, checked_rows)?;
+
 			refs.push(SpilledBatchRowRef { page_index, row });
 
 			if refs.len() == CROSS_JOIN_OUTPUT_CHUNK_ROWS {
@@ -211,6 +231,7 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 					&refs,
 					output_schema,
 					memory_cap,
+					cancel,
 				)
 				.await?;
 
@@ -226,9 +247,14 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 	}
 
 	if !refs.is_empty() {
-		let batch =
-			materialize_streamed_spilled_build_rows(spilled, &refs, output_schema, memory_cap)
-				.await?;
+		let batch = materialize_streamed_spilled_build_rows(
+			spilled,
+			&refs,
+			output_schema,
+			memory_cap,
+			cancel,
+		)
+		.await?;
 
 		output_rows = output_rows.saturating_add(batch.num_rows() as u64);
 
@@ -280,12 +306,15 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	local::check(cancel)?;
 	if kind != JoinKind::LeftOuter || match_filter.is_some() {
 		return Ok(None);
 	}
 
-	let estimated_build_bytes = estimated_build_hash_bytes_for_batches(left_batches, left_keys)?;
+	let estimated_build_bytes =
+		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?;
 
 	if estimated_build_bytes <= task_budget.memory.get() {
 		return Ok(None);
@@ -311,6 +340,7 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 				partition_count,
 				null_safe_keys,
 				true,
+				cancel,
 			)
 		})
 		.collect::<Result<Vec<_>, _>>()?;
@@ -324,6 +354,7 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 				partition_count,
 				null_safe_keys,
 				false,
+				cancel,
 			)
 		})
 		.collect::<Result<Vec<_>, _>>()?;
@@ -341,6 +372,8 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 	let mut total_output_rows = 0u64;
 
 	for partition in 0..partition_count {
+		local::check(cancel)?;
+
 		let mut spilled =
 			SpilledInnerJoinBuild::create(task_budget, spill_file_ops.clone(), spill_dir.clone())
 				.await?;
@@ -351,8 +384,10 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 
 		let build_result = async {
 			for (batch, buckets) in left_batches.iter().zip(&left_partition_buckets) {
+				local::check(cancel)?;
+
 				let partitioned =
-					select_join_partition_batch_with_buckets(batch, buckets, partition)?;
+					select_join_partition_batch_with_buckets(batch, buckets, partition, cancel)?;
 
 				spilled
 					.write_preserved_batch_chunks(
@@ -431,6 +466,7 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 			output_schema,
 			task_budget.memory.get(),
 			&mut visit,
+			cancel,
 		)
 		.await
 		{
@@ -515,7 +551,9 @@ pub(in crate::exec) fn select_join_partition_batch(
 	null_safe_keys: bool,
 
 	retain_unkeyed_rows: bool,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	let key_arrays = key_arrays(batch, keys)?;
 
 	let mut scratch = Vec::new();
@@ -523,6 +561,8 @@ pub(in crate::exec) fn select_join_partition_batch(
 	let mut indices = Vec::new();
 
 	for row in 0..batch.num_rows() {
+		local::check_row(cancel, row)?;
+
 		let row_partition = if null_safe_keys {
 			Some(
 				u32::try_from(partition_bucket_with_scratch(
@@ -576,7 +616,9 @@ pub(in crate::exec) fn precompute_join_partition_buckets(
 	null_safe_keys: bool,
 
 	retain_unkeyed_rows: bool,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<Option<u32>>, ExecutionError> {
+	local::check(cancel)?;
 	let key_arrays = key_arrays(batch, keys)?;
 
 	let mut scratch = Vec::new();
@@ -584,6 +626,8 @@ pub(in crate::exec) fn precompute_join_partition_buckets(
 	let mut buckets = Vec::with_capacity(batch.num_rows());
 
 	for row in 0..batch.num_rows() {
+		local::check_row(cancel, row)?;
+
 		let bucket = if null_safe_keys {
 			let bucket =
 				partition_bucket_with_scratch(&key_arrays, row, partition_count, &mut scratch)?;
@@ -614,7 +658,9 @@ pub(in crate::exec) fn select_join_partition_batch_with_buckets(
 	buckets: &[Option<u32>],
 
 	partition: u32,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if buckets.len() != batch.num_rows() {
 		return Err(ExecutionError::InvalidExpression {
 			message: format!(
@@ -628,6 +674,8 @@ pub(in crate::exec) fn select_join_partition_batch_with_buckets(
 	let mut indices = Vec::new();
 
 	for (row, row_partition) in buckets.iter().enumerate() {
+		local::check(cancel)?;
+
 		if *row_partition == Some(partition) {
 			indices.push(Some(join_probe_row_index(row)?));
 		}
@@ -672,10 +720,12 @@ pub(in crate::exec) async fn visit_partitioned_spilled_left_outer_join_chunks<F>
 	memory_cap: u64,
 
 	visit_batch: &mut F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	let mut matched = spilled.empty_page_match_bitmap();
 
 	let mut probe_rows = 0u64;
@@ -693,7 +743,10 @@ where
 	}
 
 	for (batch, buckets) in right_batches.iter().zip(right_partition_buckets) {
-		let partitioned = select_join_partition_batch_with_buckets(batch, buckets, partition)?;
+		local::check(cancel)?;
+
+		let partitioned =
+			select_join_partition_batch_with_buckets(batch, buckets, partition, cancel)?;
 
 		if partitioned.num_rows() == 0 {
 			continue;
@@ -704,6 +757,8 @@ where
 		let right_key_arrays = key_arrays(&partitioned, right_keys)?;
 
 		for offset in (0..partitioned.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
+
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(partitioned.num_rows() - offset);
 
 			let probe_chunk = partitioned.slice(offset, len);
@@ -716,12 +771,16 @@ where
 			let mut matches = Vec::new();
 
 			for row in 0..probe_chunk.num_rows() {
+				local::check_row(cancel, row)?;
+
 				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
 				else {
 					continue;
 				};
 
-				for build in spilled.lookup(&key).await? {
+				for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate() {
+					local::check_row(cancel, checked_rows)?;
+
 					spilled.mark_page_row_matched(&mut matched, build);
 
 					matches.push(SpilledInnerJoinMatch {
@@ -733,12 +792,15 @@ where
 			}
 
 			for chunk in matches.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+				local::check(cancel)?;
+
 				let batch = materialize_streamed_spilled_left_outer_matches(
 					spilled,
 					&probe_chunk,
 					chunk,
 					output_schema,
 					memory_cap,
+					cancel,
 				)
 				.await?;
 
@@ -752,9 +814,13 @@ where
 	let mut unmatched = Vec::new();
 
 	for page_index in 0..spilled.page_count() {
+		local::check(cancel)?;
+
 		let rows = spilled.page_row_count(page_index)?;
 
 		for row in 0..rows {
+			local::check_row(cancel, row)?;
+
 			if spilled.page_row_matched(&matched, page_index, row as usize) {
 				continue;
 			}
@@ -772,6 +838,7 @@ where
 					right_schema,
 					output_schema,
 					memory_cap,
+					cancel,
 				)
 				.await?;
 
@@ -791,6 +858,7 @@ where
 			right_schema,
 			output_schema,
 			memory_cap,
+			cancel,
 		)
 		.await?;
 
@@ -838,7 +906,9 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_inner_join(
 	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	local::check(cancel)?;
 	// ADR0551-SITE: join/try_execute_streamed_spilled_inner_join/Build/1
 
 	let mut build_scope = telemetry.open_operator_transition(PhaseOperatorKind::Build);
@@ -855,6 +925,7 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_inner_join(
 		task_budget,
 		spill_file_ops,
 		spill_dir,
+		cancel,
 	)
 	.await
 	{
@@ -901,6 +972,7 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_inner_join(
 		null_safe_keys,
 		output_schema,
 		task_budget.memory.get(),
+		cancel,
 	);
 
 	let result = result.await;
@@ -968,12 +1040,15 @@ pub(in crate::exec) async fn try_create_streamed_spilled_inner_build(
 	spill_file_ops: Arc<dyn SpillFileOps>,
 
 	spill_dir: PathBuf,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<(SpilledInnerJoinBuild, JoinKeyPlan)>, ExecutionError> {
+	local::check(cancel)?;
 	if kind != JoinKind::Inner || match_filter.is_some() {
 		return Ok(None);
 	}
 
-	let estimated_build_bytes = estimated_build_hash_bytes_for_batches(left_batches, left_keys)?;
+	let estimated_build_bytes =
+		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?;
 
 	if estimated_build_bytes <= task_budget.memory.get() {
 		return Ok(None);
@@ -992,6 +1067,8 @@ pub(in crate::exec) async fn try_create_streamed_spilled_inner_build(
 	spilled.use_compact_resident_index();
 
 	for batch in left_batches {
+		local::check(cancel)?;
+
 		spilled
 			.write_batch_chunks(batch, key_plan, left_keys, null_safe_keys, task_budget)
 			.await?;
@@ -1016,7 +1093,9 @@ pub(in crate::exec) async fn probe_streamed_spilled_inner_join(
 	output_schema: &arrow::datatypes::SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(Vec<RecordBatch>, u64, u64), ExecutionError> {
+	local::check(cancel)?;
 	let mut output = Vec::new();
 
 	let (probe_rows, output_rows) = streaming::visit_streamed_spilled_inner_join_chunks(
@@ -1034,6 +1113,7 @@ pub(in crate::exec) async fn probe_streamed_spilled_inner_join(
 
 			Ok(())
 		},
+		cancel,
 	)
 	.await?;
 
@@ -1066,10 +1146,12 @@ pub(in crate::exec) async fn visit_streamed_spilled_inner_join_filtered_chunks<F
 	memory_cap: u64,
 
 	mut visit_filtered_batch: F,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
+	local::check(cancel)?;
 	streaming::visit_streamed_spilled_inner_join_chunks(
 		spilled,
 		right_batches,
@@ -1091,6 +1173,7 @@ where
 
 			Ok(())
 		},
+		cancel,
 	)
 	.await
 }
@@ -1119,7 +1202,9 @@ pub(in crate::exec) async fn fold_streamed_spilled_inner_join_into_global_aggreg
 	aggregate_state: &mut [AggState],
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError> {
+	local::check(cancel)?;
 	streaming::visit_streamed_spilled_inner_join_chunks(
 		spilled,
 		right_batches,
@@ -1139,6 +1224,7 @@ pub(in crate::exec) async fn fold_streamed_spilled_inner_join_into_global_aggreg
 
 			Ok(())
 		},
+		cancel,
 	)
 	.await
 }
@@ -1151,7 +1237,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_build_rows(
 	output_schema: &arrow::datatypes::SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if refs.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -1160,19 +1248,25 @@ pub(in crate::exec) async fn materialize_streamed_spilled_build_rows(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in refs {
+	for (checked_rows, row) in refs.into_iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources.entry(row.page_index).or_insert(usize::MAX);
 	}
 
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
 	let mut build_pages = Vec::with_capacity(page_sources.len());
 
 	for page_index in page_indices {
+		local::check(cancel)?;
+
 		build_pages.push(spilled.read_batch_page(page_index).await?);
 	}
 
@@ -1191,7 +1285,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_build_rows(
 
 	let mut build_indices = Vec::with_capacity(refs.len());
 
-	for row in refs {
+	for (checked_rows, row) in refs.into_iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.page_index)
@@ -1217,6 +1313,8 @@ pub(in crate::exec) async fn materialize_streamed_spilled_build_rows(
 		.map(RecordBatch::num_columns)
 		.unwrap_or(0)
 	{
+		local::check(cancel)?;
+
 		let source_columns = build_pages
 			.iter()
 			.map(|batch| batch.column(column_index).as_ref())
@@ -1238,7 +1336,9 @@ pub(in crate::exec) async fn materialize_projected_streamed_spilled_build_rows(
 	retained_columns: &[ColumnOrdinal],
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if refs.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -1247,19 +1347,25 @@ pub(in crate::exec) async fn materialize_projected_streamed_spilled_build_rows(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in refs {
+	for (checked_rows, row) in refs.into_iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources.entry(row.page_index).or_insert(usize::MAX);
 	}
 
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
 	let mut build_pages = Vec::with_capacity(page_sources.len());
 
 	for page_index in page_indices {
+		local::check(cancel)?;
+
 		build_pages.push(spilled.read_batch_page(page_index).await?);
 	}
 
@@ -1278,7 +1384,9 @@ pub(in crate::exec) async fn materialize_projected_streamed_spilled_build_rows(
 
 	let mut build_indices = Vec::with_capacity(refs.len());
 
-	for row in refs {
+	for (checked_rows, row) in refs.into_iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.page_index)
@@ -1301,6 +1409,8 @@ pub(in crate::exec) async fn materialize_projected_streamed_spilled_build_rows(
 	let mut columns = Vec::with_capacity(output_schema.fields().len());
 
 	for (column_index, field) in output_schema.fields().iter().enumerate() {
+		local::check(cancel)?;
+
 		if let Some(retained_position) = retained_positions.get(&column_index).copied() {
 			let source_columns = build_pages
 				.iter()
@@ -1329,7 +1439,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 	output_schema: &arrow::datatypes::SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if matches.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -1338,7 +1450,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources
 			.entry(row.build.page_index)
 			.or_insert(usize::MAX);
@@ -1347,12 +1461,16 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
 	let mut build_pages = Vec::with_capacity(page_sources.len());
 
 	for page_index in page_indices {
+		local::check(cancel)?;
+
 		build_pages.push(spilled.read_batch_page(page_index).await?);
 	}
 
@@ -1377,7 +1495,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 
 	let mut probe_indices = Vec::with_capacity(matches.len());
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.build.page_index)
@@ -1406,6 +1526,8 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 		.map(RecordBatch::num_columns)
 		.unwrap_or(0)
 	{
+		local::check(cancel)?;
+
 		let source_columns = build_pages
 			.iter()
 			.map(|batch| batch.column(column_index).as_ref())
@@ -1417,6 +1539,8 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 	let probe_indices = UInt32Array::from(probe_indices);
 
 	for column in probe_batch.columns() {
+		local::check(cancel)?;
+
 		columns.push(take(column, &probe_indices, None)?);
 	}
 
@@ -1433,7 +1557,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 	output_schema: &arrow::datatypes::SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if refs.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -1442,19 +1568,25 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in refs {
+	for (checked_rows, row) in refs.into_iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources.entry(row.page_index).or_insert(usize::MAX);
 	}
 
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
 	let mut build_pages = Vec::with_capacity(page_sources.len());
 
 	for page_index in page_indices {
+		local::check(cancel)?;
+
 		build_pages.push(spilled.read_batch_page(page_index).await?);
 	}
 
@@ -1473,7 +1605,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 
 	let mut build_indices = Vec::with_capacity(refs.len());
 
-	for row in refs {
+	for (checked_rows, row) in refs.into_iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.page_index)
@@ -1494,6 +1628,8 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 		.map(RecordBatch::num_columns)
 		.unwrap_or(0)
 	{
+		local::check(cancel)?;
+
 		let source_columns = build_pages
 			.iter()
 			.map(|batch| batch.column(column_index).as_ref())
@@ -1503,6 +1639,8 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 	}
 
 	for field in right_schema.fields() {
+		local::check(cancel)?;
+
 		columns.push(arrow::array::new_null_array(field.data_type(), refs.len()));
 	}
 
@@ -1519,7 +1657,9 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 	output_schema: &arrow::datatypes::SchemaRef,
 
 	memory_cap: u64,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
 	if matches.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
@@ -1528,7 +1668,9 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 
 	let mut page_sources = BTreeMap::new();
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		page_sources
 			.entry(row.build.page_index)
 			.or_insert(usize::MAX);
@@ -1537,12 +1679,16 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
+		local::check(cancel)?;
+
 		page_sources.insert(page_index, source_index);
 	}
 
 	let mut build_pages = Vec::with_capacity(page_sources.len());
 
 	for page_index in page_indices {
+		local::check(cancel)?;
+
 		build_pages.push(page_map.get(&page_index).cloned().ok_or_else(|| {
 			ExecutionError::Kernel {
 				message: format!("streamed inner join missing preloaded spilled page {page_index}"),
@@ -1571,7 +1717,9 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 
 	let mut probe_indices = Vec::with_capacity(matches.len());
 
-	for row in matches {
+	for (checked_rows, row) in matches.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		let source_index =
 			*page_sources
 				.get(&row.build.page_index)
@@ -1600,6 +1748,8 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 		.map(RecordBatch::num_columns)
 		.unwrap_or(0)
 	{
+		local::check(cancel)?;
+
 		let source_columns = build_pages
 			.iter()
 			.map(|batch| batch.column(column_index).as_ref())
@@ -1611,6 +1761,8 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 	let probe_indices = UInt32Array::from(probe_indices);
 
 	for column in probe_batch.columns() {
+		local::check(cancel)?;
+
 		columns.push(take(column, &probe_indices, None)?);
 	}
 

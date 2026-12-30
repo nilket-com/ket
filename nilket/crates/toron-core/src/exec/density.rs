@@ -48,6 +48,8 @@ impl Executor {
 				})?;
 
 		for batch in input_batches {
+			self.context.check()?;
+
 			let group_array = self
 				.evaluate_bound_program(group_program, batch)?
 				.into_iter()
@@ -63,6 +65,8 @@ impl Executor {
 					message: "KERNEL_DENSITY value expression produced no array".to_string(),
 				})?;
 			for row in 0..batch.num_rows() {
+				local::check_row(self.context.cancel(), row)?;
+
 				let label = super::scalar_value_from_array(&group_array, row, group_type, "group")?;
 				let key = match scalar_literal_key(&label) {
 					ScalarLiteralKeyClassification::Key(key) => Some(key),
@@ -93,7 +97,11 @@ impl Executor {
 
 		let (mut extent_min, mut extent_max) = (f64::INFINITY, f64::NEG_INFINITY);
 		for group in groups.values() {
+			self.context.check()?;
+
 			for &value in &group.values {
+				self.context.check()?;
+
 				extent_min = extent_min.min(value);
 				extent_max = extent_max.max(value);
 			}
@@ -128,6 +136,8 @@ impl Executor {
 		let seed = self.context.quantile_execution_seed;
 		let mut rows = Vec::new();
 		for (key, group) in groups {
+			self.context.check()?;
+
 			if group.values.len() < 2 {
 				continue;
 			}
@@ -155,6 +165,8 @@ impl Executor {
 			};
 
 			for point in 0..points {
+				self.context.check()?;
+
 				let evaluation_value = extent_min + point as f64 * step;
 				let density = if bandwidth.is_nan() {
 					f64::NAN

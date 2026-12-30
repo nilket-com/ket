@@ -1,3 +1,4 @@
+use crate::exec::local;
 use std::collections::HashSet;
 
 use arrow::array::ArrayRef;
@@ -40,7 +41,17 @@ pub(crate) fn build_runtime_filter_fragment_for_ordinal(
 	ordinal: ColumnOrdinal,
 	key_type: RuntimeFilterKeyType,
 ) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
-	let non_null_count = non_null_key_count(batches, ordinal)?;
+	build_cancellable_fragment(batches, ordinal, key_type, None)
+}
+
+pub(super) fn build_cancellable_fragment(
+	batches: &[RecordBatch],
+	ordinal: ColumnOrdinal,
+	key_type: RuntimeFilterKeyType,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
+	local::check(cancel)?;
+	let non_null_count = non_null_key_count(batches, ordinal, cancel)?;
 	let exact_byte_budget =
 		u32::try_from(EXACT_FILTER_MAX_BYTES).expect("exact filter byte budget fits u32");
 	let mut exact_keys = HashSet::new();
@@ -48,8 +59,12 @@ pub(crate) fn build_runtime_filter_fragment_for_ordinal(
 	let mut exact_overflow = false;
 
 	for batch in batches {
+		local::check(cancel)?;
+
 		let array = runtime_filter_key_array(batch, ordinal)?;
 		for row in 0..batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			if let Some(encoded) =
 				encode_runtime_filter_key(array.as_ref(), row).map_err(runtime_filter_error)?
 				&& exact_keys.insert(encoded.clone())
@@ -80,7 +95,7 @@ pub(crate) fn build_runtime_filter_fragment_for_ordinal(
 		}));
 	}
 
-	build_bloom_runtime_filter_fragment(batches, ordinal, key_type, non_null_count)
+	build_bloom_runtime_filter_fragment(batches, ordinal, key_type, non_null_count, cancel)
 }
 
 pub struct RuntimeFilterFragmentBuilder {
@@ -177,13 +192,19 @@ fn build_bloom_runtime_filter_fragment(
 	ordinal: ColumnOrdinal,
 	key_type: RuntimeFilterKeyType,
 	non_null_count: usize,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
+	local::check(cancel)?;
 	if non_null_count > cap_distinct_threshold() {
 		let sizing = bloom_sizing(non_null_count);
 		let mut payload = vec![0u8; sizing.byte_budget];
 		for batch in batches {
+			local::check(cancel)?;
+
 			let array = runtime_filter_key_array(batch, ordinal)?;
 			for row in 0..batch.num_rows() {
+				local::check_row(cancel, row)?;
+
 				if let Some(encoded) =
 					encode_runtime_filter_key(array.as_ref(), row).map_err(runtime_filter_error)?
 				{
@@ -208,8 +229,12 @@ fn build_bloom_runtime_filter_fragment(
 
 	let mut keys = HashSet::new();
 	for batch in batches {
+		local::check(cancel)?;
+
 		let array = runtime_filter_key_array(batch, ordinal)?;
 		for row in 0..batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			if let Some(encoded) =
 				encode_runtime_filter_key(array.as_ref(), row).map_err(runtime_filter_error)?
 			{
@@ -220,7 +245,9 @@ fn build_bloom_runtime_filter_fragment(
 
 	let sizing = bloom_sizing(keys.len());
 	let mut payload = vec![0u8; sizing.byte_budget];
-	for encoded in &keys {
+	for (checked_rows, encoded) in keys.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		insert_key(&mut payload, sizing.bit_count, sizing.hash_count, encoded);
 	}
 
@@ -253,9 +280,13 @@ fn runtime_filter_key_array(
 fn non_null_key_count(
 	batches: &[RecordBatch],
 	ordinal: ColumnOrdinal,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<usize, ExecutionError> {
+	local::check(cancel)?;
 	let mut count = 0usize;
 	for batch in batches {
+		local::check(cancel)?;
+
 		let array = runtime_filter_key_array(batch, ordinal)?;
 		count = count.saturating_add(batch.num_rows().saturating_sub(array.null_count()));
 	}

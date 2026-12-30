@@ -33,6 +33,8 @@ impl Executor {
 	) -> Result<Vec<RecordBatch>, ExecutionError> {
 		let mut output = Vec::with_capacity(batches.len());
 		for batch in batches {
+			self.context.check()?;
+
 			let mask = self.evaluate_bound_single_root(predicate, &batch, context)?;
 			let mask_bool = mask
 				.as_any()
@@ -40,7 +42,9 @@ impl Executor {
 				.ok_or_else(|| ExecutionError::InvalidExpression {
 					message: format!("{context} must return boolean"),
 				})?;
+			self.context.check()?;
 			output.push(filter_record_batch(&batch, mask_bool)?);
+			self.context.check()?;
 		}
 		Ok(output)
 	}
@@ -58,7 +62,10 @@ impl Executor {
 			.ok_or_else(|| ExecutionError::InvalidExpression {
 				message: format!("{context} must return boolean"),
 			})?;
-		Ok(filter_record_batch(&batch, mask_bool)?)
+		self.context.check()?;
+		let filtered = filter_record_batch(&batch, mask_bool)?;
+		self.context.check()?;
+		Ok(filtered)
 	}
 
 	#[cfg(test)]
@@ -401,13 +408,23 @@ impl Executor {
 		program: &BoundExprProgram,
 		batch: &RecordBatch,
 	) -> Result<Vec<ArrayRef>, ExecutionError> {
-		Self::evaluate_bound_program_without_storage(program, batch)
+		Self::evaluate_program(program, batch, self.context.cancel())
 	}
 
 	pub fn evaluate_bound_program_without_storage(
 		program: &BoundExprProgram,
 		batch: &RecordBatch,
 	) -> Result<Vec<ArrayRef>, ExecutionError> {
+		Self::evaluate_program(program, batch, None)
+	}
+
+	fn evaluate_program(
+		program: &BoundExprProgram,
+		batch: &RecordBatch,
+		cancel: Option<&local::LocalCancel>,
+	) -> Result<Vec<ArrayRef>, ExecutionError> {
+		local::check(cancel)?;
+
 		program
 			.validate()
 			.map_err(|error| ExecutionError::InvalidExpression {
@@ -415,6 +432,7 @@ impl Executor {
 			})?;
 		let mut outputs: Vec<Option<ArrayRef>> = vec![None; program.nodes.len()];
 		for (idx, node) in program.nodes.iter().enumerate() {
+			local::check(cancel)?;
 			let output = match node {
 				BoundExprNode::Column(column) => {
 					let ordinal = column.ordinal.0 as usize;
@@ -510,6 +528,7 @@ impl Executor {
 					evaluate_scalar_function(*id, &args, parameter, batch.num_rows())?
 				}
 			};
+			local::check(cancel)?;
 			outputs[idx] = Some(output);
 		}
 		program

@@ -12,13 +12,16 @@ static NEXT_JOIN_SPILL_ID: AtomicU64 = AtomicU64::new(1);
 /// enters the coalescing buffer. A fragment containing no joinable keys was
 /// previously skipped rather than spilled.
 fn batch_has_spillable_join_key(
+	cancel: Option<&local::LocalCancel>,
 	batch: &RecordBatch,
 	key_plan: JoinKeyPlan,
 	build_keys: &[crate::ir::ColumnOrdinal],
 	null_safe_keys: bool,
 ) -> Result<bool, ExecutionError> {
+	local::check(cancel)?;
 	let arrays = key_arrays(batch, build_keys)?;
 	for row in 0..batch.num_rows() {
+		local::check_row(cancel, row)?;
 		if join_key_at(key_plan, &arrays, row, null_safe_keys)?.is_some() {
 			return Ok(true);
 		}
@@ -624,6 +627,9 @@ impl SpilledJoinBuild {
 		task_budget: TaskBudget,
 		file_ops: Arc<dyn SpillFileOps>,
 	) -> Result<Self, ExecutionError> {
+		let token = file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		let spill_dir = path.parent().ok_or_else(|| ExecutionError::Kernel {
 			message: "join spill path has no parent directory".to_string(),
 		})?;
@@ -644,9 +650,7 @@ impl SpilledJoinBuild {
 		let file = file_ops
 			.create_new(&path)
 			.await
-			.map_err(|error| ExecutionError::Kernel {
-				message: format!("join spill open failed: {error}"),
-			})?;
+			.map_err(|error| join_spill_io_error("open", error))?;
 		let key_count = build_rows.len();
 		let all_singleton = build_rows.values().all(|rows| rows.len() == 1);
 		let mut pages = Vec::new();
@@ -657,13 +661,15 @@ impl SpilledJoinBuild {
 		let mut writer_peak = 0u64;
 		let mut next_offset = 0u64;
 
-		for (join_key, rows) in build_rows {
+		for (checked_rows, (join_key, rows)) in build_rows.into_iter().enumerate() {
+			local::check_row(cancel, checked_rows)?;
 			let entry_size = encoded_join_spill_entry_size(&join_key, &rows);
 			if !current_entries.is_empty()
 				&& current_size.saturating_add(entry_size) > JOIN_SPILL_PAGE_SIZE
 			{
 				let page_index = pages.len();
 				let page = write_join_spill_page(
+					cancel,
 					file.as_ref(),
 					&key,
 					spill_id,
@@ -682,7 +688,8 @@ impl SpilledJoinBuild {
 						task_budget.spill_bytes.get(),
 					));
 				}
-				for (key, rows) in &current_entries {
+				for (checked_rows, (key, rows)) in current_entries.iter().enumerate() {
+					local::check_row(cancel, checked_rows)?;
 					index.insert(key, page_index, rows)?;
 				}
 				next_offset = next_offset.saturating_add(page.ciphertext_len as u64);
@@ -698,6 +705,7 @@ impl SpilledJoinBuild {
 		if !current_entries.is_empty() {
 			let page_index = pages.len();
 			let page = write_join_spill_page(
+				cancel,
 				file.as_ref(),
 				&key,
 				spill_id,
@@ -716,7 +724,8 @@ impl SpilledJoinBuild {
 					task_budget.spill_bytes.get(),
 				));
 			}
-			for (key, rows) in &current_entries {
+			for (checked_rows, (key, rows)) in current_entries.iter().enumerate() {
+				local::check_row(cancel, checked_rows)?;
 				index.insert(key, page_index, rows)?;
 			}
 			next_offset = next_offset.saturating_add(page.ciphertext_len as u64);
@@ -776,20 +785,24 @@ impl SpilledJoinBuild {
 		&mut self,
 		join_key: &[u8],
 	) -> Result<JoinSpillRows, ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		match self.index.lookup(join_key)? {
 			JoinSpillLocatorLookup::None => Ok(JoinSpillRows::NoMatch),
 			JoinSpillLocatorLookup::Row(row) => Ok(JoinSpillRows::OneRow(row)),
 			JoinSpillLocatorLookup::Page(page_index) => {
 				let page = self.read_page(page_index).await?;
 				Ok(JoinSpillRows::Rows(decode_join_spill_page_for_key(
-					&page, join_key,
+					cancel, &page, join_key,
 				)?))
 			}
 			JoinSpillLocatorLookup::Pages(page_indices) => {
 				let mut rows = Vec::new();
 				for page_index in page_indices {
+					local::check(cancel)?;
 					let page = self.read_page(page_index).await?;
-					rows.extend(decode_join_spill_page_for_key(&page, join_key)?);
+					rows.extend(decode_join_spill_page_for_key(cancel, &page, join_key)?);
 				}
 				Ok(JoinSpillRows::Rows(rows))
 			}
@@ -800,6 +813,7 @@ impl SpilledJoinBuild {
 		&mut self,
 		page_index: usize,
 	) -> Result<Vec<u8>, ExecutionError> {
+		local::check(self.file_ops.local_cancel())?;
 		#[cfg(test)]
 		{
 			self.page_read_count = self.page_read_count.saturating_add(1);
@@ -1131,10 +1145,14 @@ impl SpilledBatchIndex {
 		}
 	}
 
-	fn finalize(&mut self) -> Result<FinishIndexStats, ExecutionError> {
+	fn finalize(
+		&mut self,
+		cancel: Option<&local::LocalCancel>,
+	) -> Result<FinishIndexStats, ExecutionError> {
+		local::check(cancel)?;
 		match self {
-			Self::Int32(index) => index.finalize(),
-			Self::Int64(index) => index.finalize(),
+			Self::Int32(index) => index.finalize(cancel),
+			Self::Int64(index) => index.finalize(cancel),
 			Self::Hash(_) => Err(ExecutionError::Kernel {
 				message: "finish-built spill index finalized on the hash variant".to_string(),
 			}),
@@ -1167,14 +1185,24 @@ impl SpilledBatchIndex {
 		finish_index_plan(entry_count).map(|(_, bytes)| bytes)
 	}
 
-	fn insert(&mut self, key: JoinKey, row_ref: SpilledBatchRowRef) -> Result<(), ExecutionError> {
+	fn insert(
+		&mut self,
+		cancel: Option<&local::LocalCancel>,
+		key: JoinKey,
+		row_ref: SpilledBatchRowRef,
+	) -> Result<(), ExecutionError> {
+		local::check(cancel)?;
 		match (self, key) {
-			(Self::Int32(index), JoinKey::Int32(key)) => {
-				index.insert(key, CompactSpilledBatchRowRef::try_from_ref(row_ref)?)
-			}
-			(Self::Int64(index), JoinKey::Int64(key)) => {
-				index.insert(key, CompactSpilledBatchRowRef::try_from_ref(row_ref)?)
-			}
+			(Self::Int32(index), JoinKey::Int32(key)) => index.insert(
+				cancel,
+				key,
+				CompactSpilledBatchRowRef::try_from_ref(row_ref)?,
+			),
+			(Self::Int64(index), JoinKey::Int64(key)) => index.insert(
+				cancel,
+				key,
+				CompactSpilledBatchRowRef::try_from_ref(row_ref)?,
+			),
 			(Self::Hash(index), key) => {
 				match index.entry(key) {
 					Entry::Occupied(mut entry) => {
@@ -1437,7 +1465,11 @@ where
 	/// at it); a repeated key pushes its ref onto the earlier entry's overflow list, accounted as
 	/// obtained, and is dropped, its slot free for a later move. Refs stay in insertion order.
 	/// The vector is truncated to the cursor; its capacity is kept and stays accounted.
-	fn finalize(&mut self) -> Result<FinishIndexStats, ExecutionError> {
+	fn finalize(
+		&mut self,
+		cancel: Option<&local::LocalCancel>,
+	) -> Result<FinishIndexStats, ExecutionError> {
+		local::check(cancel)?;
 		let PrimitiveIndexBuild::Collecting { growths } = self.build else {
 			return Err(ExecutionError::Kernel {
 				message: "finish-built spill index finalized twice".to_string(),
@@ -1449,9 +1481,13 @@ where
 		let mut write = 0usize;
 		let mut duplicates = 0u64;
 		for read in 0..self.entries.len() {
+			local::check_row(cancel, read)?;
 			let key = self.entries[read].key;
 			let mut bucket = Self::bucket_for_key(&self.hasher, buckets.len(), key);
+			let mut checked_rows = 0usize;
 			loop {
+				local::check_row(cancel, checked_rows)?;
+				checked_rows += 1;
 				let slot = buckets[bucket];
 				if slot == EMPTY_SPILLED_BATCH_BUCKET {
 					// A new key: the buckets only ever point below the cursor, so the move
@@ -1497,7 +1533,13 @@ where
 		Ok(stats)
 	}
 
-	fn insert(&mut self, key: K, row_ref: CompactSpilledBatchRowRef) -> Result<(), ExecutionError> {
+	fn insert(
+		&mut self,
+		cancel: Option<&local::LocalCancel>,
+		key: K,
+		row_ref: CompactSpilledBatchRowRef,
+	) -> Result<(), ExecutionError> {
+		local::check(cancel)?;
 		match self.build {
 			PrimitiveIndexBuild::Incremental => {}
 			PrimitiveIndexBuild::Collecting { .. } => return self.collect(key, row_ref),
@@ -1512,7 +1554,7 @@ where
 		let entry_index = self.buckets[bucket];
 		if entry_index == EMPTY_SPILLED_BATCH_BUCKET {
 			if self.entries.len().saturating_add(1).saturating_mul(2) > self.buckets.len() {
-				self.resize_buckets(self.buckets.len().saturating_mul(2).max(1))?;
+				self.resize_buckets(cancel, self.buckets.len().saturating_mul(2).max(1))?;
 				bucket = self.find_bucket(key);
 			}
 			let before_capacity = self.entries.capacity();
@@ -1576,18 +1618,27 @@ where
 			.fold(0u64, u64::saturating_add)
 	}
 
-	fn resize_buckets(&mut self, bucket_count: usize) -> Result<(), ExecutionError> {
+	fn resize_buckets(
+		&mut self,
+		cancel: Option<&local::LocalCancel>,
+		bucket_count: usize,
+	) -> Result<(), ExecutionError> {
+		local::check(cancel)?;
 		let old_bucket_bytes = self
 			.buckets
 			.len()
 			.saturating_mul(std::mem::size_of::<u32>());
 		let mut buckets = vec![EMPTY_SPILLED_BATCH_BUCKET; bucket_count.next_power_of_two().max(1)];
 		for (entry_index, entry) in self.entries.iter().enumerate() {
+			local::check_row(cancel, entry_index)?;
 			let entry_index = u32::try_from(entry_index).map_err(|_| ExecutionError::Kernel {
 				message: "compact spill index entry count exceeds u32".to_string(),
 			})?;
 			let mut bucket = Self::bucket_for_key(&self.hasher, buckets.len(), entry.key);
+			let mut checked_rows = 0usize;
 			loop {
+				local::check_row(cancel, checked_rows)?;
+				checked_rows += 1;
 				if buckets[bucket] == EMPTY_SPILLED_BATCH_BUCKET {
 					buckets[bucket] = entry_index;
 					break;
@@ -2198,9 +2249,7 @@ impl SpilledInnerJoinBuild {
 		let file = file_ops
 			.create_new(&path)
 			.await
-			.map_err(|error| ExecutionError::Kernel {
-				message: format!("inner join batch spill open failed: {error}"),
-			})?;
+			.map_err(|error| spill_io_error("inner join batch spill", "open", error))?;
 		let cache_cap = JOIN_SPILL_CACHE_TARGET_BYTES.min(task_budget.memory.get());
 		let throughput_profile = StreamedSpilledLeftOuterProfile::from_env()?.map(Box::new);
 		Ok(Self {
@@ -2364,7 +2413,7 @@ impl SpilledInnerJoinBuild {
 			SpillResidentGuardSite::FinishIndex,
 		)?;
 		let index = self.compact_index.as_mut().expect("checked above");
-		let stats = index.finalize()?;
+		let stats = index.finalize(self.file_ops.local_cancel())?;
 		self.resident_index_bytes = index.accounted_bytes();
 		Ok(stats)
 	}
@@ -2479,6 +2528,9 @@ impl SpilledInnerJoinBuild {
 		null_safe_keys: bool,
 		memory_cap: u64,
 	) -> Result<bool, ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if !self.compact_index_rescue_enabled {
 			return Ok(false);
 		}
@@ -2500,9 +2552,11 @@ impl SpilledInnerJoinBuild {
 		}
 		let index = std::mem::take(&mut self.index);
 		let mut compact = SpilledBatchIndex::for_key_plan(key_plan, null_safe_keys);
-		for (key, refs) in index {
-			for row_ref in refs {
-				compact.insert(key.clone(), row_ref)?;
+		for (checked_rows, (key, refs)) in index.into_iter().enumerate() {
+			local::check_row(cancel, checked_rows)?;
+			for (checked_rows, row_ref) in refs.into_iter().enumerate() {
+				local::check_row(cancel, checked_rows)?;
+				compact.insert(cancel, key.clone(), row_ref)?;
 			}
 		}
 		self.compact_index = Some(compact);
@@ -2543,6 +2597,9 @@ impl SpilledInnerJoinBuild {
 		task_budget: TaskBudget,
 		mut ledger: Option<&mut BuildWriteLedger>,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		self.refuse_write_after_finalization()?;
 		if batch.num_rows() == 0 {
 			return Ok(());
@@ -2554,6 +2611,7 @@ impl SpilledInnerJoinBuild {
 			ledger.rows_kept = ledger.rows_kept.saturating_add(batch.num_rows() as u64);
 		}
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			self.write_page_batch_inner(
@@ -2628,6 +2686,9 @@ impl SpilledInnerJoinBuild {
 		task_budget: TaskBudget,
 		observer: Option<&GroupedChainSpillObserver<'_>>,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		self.refuse_write_after_finalization()?;
 		if batch.num_rows() == 0 {
 			return Ok(());
@@ -2636,6 +2697,7 @@ impl SpilledInnerJoinBuild {
 		self.input_batches_written = self.input_batches_written.saturating_add(1);
 		self.input_rows = self.input_rows.saturating_add(batch.num_rows() as u64);
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			self.buffer_unindexed_page_batch(
@@ -2660,6 +2722,9 @@ impl SpilledInnerJoinBuild {
 		null_safe_keys: bool,
 		task_budget: TaskBudget,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		self.refuse_write_after_finalization()?;
 		if batch.num_rows() == 0 {
 			return Ok(());
@@ -2667,6 +2732,7 @@ impl SpilledInnerJoinBuild {
 		self.input_batches_written = self.input_batches_written.saturating_add(1);
 		self.input_rows = self.input_rows.saturating_add(batch.num_rows() as u64);
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			self.write_page_batch(
@@ -2716,6 +2782,9 @@ impl SpilledInnerJoinBuild {
 		task_budget: TaskBudget,
 		mut ledger: Option<&mut BuildWriteLedger>,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		self.refuse_write_after_finalization()?;
 		if batch.num_rows() == 0 {
 			return Ok(());
@@ -2727,6 +2796,7 @@ impl SpilledInnerJoinBuild {
 			ledger.rows_kept = ledger.rows_kept.saturating_add(batch.num_rows() as u64);
 		}
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			let project_started = BuildWriteLedger::begin(&ledger);
@@ -2760,6 +2830,9 @@ impl SpilledInnerJoinBuild {
 		task_budget: TaskBudget,
 		observer: Option<&GroupedChainSpillObserver<'_>>,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		self.refuse_write_after_finalization()?;
 		if batch.num_rows() == 0 {
 			return Ok(());
@@ -2768,6 +2841,7 @@ impl SpilledInnerJoinBuild {
 		self.input_batches_written = self.input_batches_written.saturating_add(1);
 		self.input_rows = self.input_rows.saturating_add(batch.num_rows() as u64);
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			let projected = project_batch_columns(&chunk, retained_columns)?;
@@ -2802,8 +2876,13 @@ impl SpilledInnerJoinBuild {
 		observer: Option<&GroupedChainSpillObserver<'_>>,
 	) -> Result<(), ExecutionError> {
 		if batch.num_rows() == 0
-			|| !batch_has_spillable_join_key(batch, key_plan, build_keys, null_safe_keys)?
-		{
+			|| !batch_has_spillable_join_key(
+				self.file_ops.local_cancel(),
+				batch,
+				key_plan,
+				build_keys,
+				null_safe_keys,
+			)? {
 			return Ok(());
 		}
 		if self.pending_unindexed_rows > 0
@@ -2925,12 +3004,16 @@ impl SpilledInnerJoinBuild {
 		null_safe_keys: bool,
 		task_budget: TaskBudget,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if batch.num_rows() == 0 {
 			return Ok(());
 		}
 		self.input_batches_written = self.input_batches_written.saturating_add(1);
 		self.input_rows = self.input_rows.saturating_add(batch.num_rows() as u64);
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			let projected = project_batch_columns(&chunk, retained_columns)?;
@@ -2983,6 +3066,9 @@ impl SpilledInnerJoinBuild {
 		observer: Option<&GroupedChainSpillObserver<'_>>,
 		mut ledger: Option<&mut BuildWriteLedger>,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if batch.num_rows() == 0 {
 			return Ok(());
 		}
@@ -3005,6 +3091,7 @@ impl SpilledInnerJoinBuild {
 		refs.clear();
 		refs.reserve(batch.num_rows());
 		for row in 0..batch.num_rows() {
+			local::check_row(cancel, row)?;
 			let Some(key) = join_key_at(key_plan, &key_arrays, row, null_safe_keys)? else {
 				continue;
 			};
@@ -3097,7 +3184,8 @@ impl SpilledInnerJoinBuild {
 					self.compact_index = None;
 				}
 			}
-			for (key, row) in refs.drain(..) {
+			for (checked_rows, (key, row)) in refs.drain(..).enumerate() {
+				local::check_row(cancel, checked_rows)?;
 				#[cfg(test)]
 				{
 					self.candidate_index_insert_attempts = self
@@ -3114,7 +3202,7 @@ impl SpilledInnerJoinBuild {
 				}
 				let row_ref = SpilledBatchRowRef { page_index, row };
 				if let Some(index) = &mut self.compact_index {
-					index.insert(key, row_ref)?;
+					index.insert(cancel, key, row_ref)?;
 				} else {
 					#[cfg(test)]
 					{
@@ -3234,6 +3322,9 @@ impl SpilledInnerJoinBuild {
 		task_budget: TaskBudget,
 		observer: Option<&GroupedChainSpillObserver<'_>>,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		self.index_rebuild_calls =
 			self.index_rebuild_calls
 				.checked_add(1)
@@ -3249,12 +3340,14 @@ impl SpilledInnerJoinBuild {
 		self.resident_index_bytes = 0;
 		self.rows = 0;
 		for page_index in 0..self.pages.len() {
+			local::check(cancel)?;
 			let batch = self.read_batch_page_profiled(page_index, observer).await?;
 			let cpu_timer = observer
 				.map(|observer| observer.begin(GroupedChainSubLeaf::ReadIndexRebuildCpu))
 				.transpose()?;
 			let key_arrays = key_arrays(&batch, build_keys)?;
 			for row in 0..batch.num_rows() {
+				local::check_row(cancel, row)?;
 				let Some(key) = join_key_at(key_plan, &key_arrays, row, null_safe_keys)? else {
 					continue;
 				};
@@ -3263,7 +3356,7 @@ impl SpilledInnerJoinBuild {
 					row: join_build_row_index(row)?,
 				};
 				if let Some(index) = &mut self.compact_index {
-					index.insert(key, row_ref)?;
+					index.insert(cancel, key, row_ref)?;
 				} else {
 					#[cfg(test)]
 					{
@@ -3301,6 +3394,9 @@ impl SpilledInnerJoinBuild {
 		task_budget: TaskBudget,
 		resident_baseline_bytes: u64,
 	) -> Result<PinnedSpilledInnerBuildStats, ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		self.resident_baseline_bytes = resident_baseline_bytes;
 		self.index.clear();
 		self.compact_index = Some(SpilledBatchIndex::for_key_plan(key_plan, null_safe_keys));
@@ -3316,6 +3412,7 @@ impl SpilledInnerJoinBuild {
 
 		let mut page_reads = 0u64;
 		for page_index in 0..self.pages.len() {
+			local::check(cancel)?;
 			let batch = self.read_batch_page(page_index).await?;
 			page_reads = page_reads
 				.checked_add(1)
@@ -3329,6 +3426,7 @@ impl SpilledInnerJoinBuild {
 			let batch_bytes = record_batch_memory_bytes(&batch);
 			let key_arrays = key_arrays(&batch, build_keys)?;
 			for row in 0..batch.num_rows() {
+				local::check_row(cancel, row)?;
 				let Some(key) = join_key_at(key_plan, &key_arrays, row, null_safe_keys)? else {
 					continue;
 				};
@@ -3339,7 +3437,7 @@ impl SpilledInnerJoinBuild {
 				self.compact_index
 					.as_mut()
 					.expect("combined rebuild initialized compact index")
-					.insert(key, row_ref)?;
+					.insert(cancel, key, row_ref)?;
 				self.rows = self.rows.saturating_add(1);
 			}
 			self.resident_index_bytes = self
@@ -3377,8 +3475,12 @@ impl SpilledInnerJoinBuild {
 		&mut self,
 		observer: Option<&GroupedChainSpillObserver<'_>>,
 	) -> Result<Vec<RecordBatch>, ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		let mut pages = Vec::with_capacity(self.pages.len());
 		for page_index in 0..self.pages.len() {
+			local::check(cancel)?;
 			let page = self.read_batch_page_profiled(page_index, observer).await?;
 			let handoff_timer = observer
 				.map(|observer| observer.begin(GroupedChainSubLeaf::ReadMaterialization))
@@ -3403,6 +3505,9 @@ impl SpilledInnerJoinBuild {
 		memory_cap: u64,
 		observer: Option<&GroupedChainSpillObserver<'_>>,
 	) -> Result<PinDecodedPagesOutcome, ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if self.pinned_decoded_pages.is_some() {
 			let outcome = PinDecodedPagesOutcome::Admitted;
 			record_grouped_chain_pin_outcome(observer, outcome)?;
@@ -3444,6 +3549,7 @@ impl SpilledInnerJoinBuild {
 		let mut pages_attempted = 0u64;
 		let mut pages_completed = 0u64;
 		for page_index in 0..self.pages.len() {
+			local::check(cancel)?;
 			pages_attempted =
 				pages_attempted
 					.checked_add(1)
@@ -3924,6 +4030,7 @@ impl SpilledInnerJoinBuild {
 		&mut self,
 		page_index: usize,
 	) -> Result<RecordBatch, ExecutionError> {
+		local::check(self.file_ops.local_cancel())?;
 		self.read_batch_page_profiled(page_index, None).await
 	}
 
@@ -3932,6 +4039,7 @@ impl SpilledInnerJoinBuild {
 		page_index: usize,
 		observer: Option<&GroupedChainSpillObserver<'_>>,
 	) -> Result<RecordBatch, ExecutionError> {
+		local::check(self.file_ops.local_cancel())?;
 		let mut cache_timer = observer
 			.map(|observer| observer.begin(GroupedChainSubLeaf::ReadCacheLru))
 			.transpose()?;
@@ -4019,6 +4127,7 @@ impl SpilledInnerJoinBuild {
 		page_index: usize,
 		observer: Option<&GroupedChainSpillObserver<'_>>,
 	) -> Result<Vec<u8>, ExecutionError> {
+		local::check(self.file_ops.local_cancel())?;
 		let mut cache_timer = observer
 			.map(|observer| observer.begin(GroupedChainSubLeaf::ReadCacheLru))
 			.transpose()?;
@@ -4505,9 +4614,7 @@ impl SpilledSemiAntiExistenceBuild {
 		let file = file_ops
 			.create_new(&path)
 			.await
-			.map_err(|error| ExecutionError::Kernel {
-				message: format!("semi/anti existence spill open failed: {error}"),
-			})?;
+			.map_err(|error| spill_io_error("semi/anti existence spill", "open", error))?;
 		let cache_cap = JOIN_SPILL_CACHE_TARGET_BYTES.min(task_budget.memory.get());
 		Ok(Self {
 			spill_id,
@@ -4537,12 +4644,16 @@ impl SpilledSemiAntiExistenceBuild {
 		full_schema: SchemaRef,
 		retained_columns: Vec<crate::ir::ColumnOrdinal>,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if retained_columns.is_empty() || retained_columns.len() >= full_schema.fields().len() {
 			self.projection = None;
 			return Ok(());
 		}
 		let mut seen = BTreeSet::new();
-		for ordinal in &retained_columns {
+		for (checked_rows, ordinal) in retained_columns.iter().enumerate() {
+			local::check_row(cancel, checked_rows)?;
 			let index = ordinal.0 as usize;
 			if index >= full_schema.fields().len() {
 				return Err(ExecutionError::InvalidExpression {
@@ -4575,12 +4686,16 @@ impl SpilledSemiAntiExistenceBuild {
 		existence_keys: &[crate::ir::ColumnOrdinal],
 		task_budget: TaskBudget,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if batch.num_rows() == 0 {
 			return Ok(());
 		}
 		self.input_batches_written = self.input_batches_written.saturating_add(1);
 		self.input_rows = self.input_rows.saturating_add(batch.num_rows() as u64);
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			self.write_page_batch(&chunk, key_plan, existence_keys, task_budget)
@@ -4596,6 +4711,9 @@ impl SpilledSemiAntiExistenceBuild {
 		projected_existence_keys: &[crate::ir::ColumnOrdinal],
 		task_budget: TaskBudget,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if batch.num_rows() == 0 {
 			return Ok(());
 		}
@@ -4610,6 +4728,7 @@ impl SpilledSemiAntiExistenceBuild {
 		self.input_batches_written = self.input_batches_written.saturating_add(1);
 		self.input_rows = self.input_rows.saturating_add(batch.num_rows() as u64);
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			let projected = project_batch_columns(&chunk, &retained_columns)?;
@@ -4626,12 +4745,16 @@ impl SpilledSemiAntiExistenceBuild {
 		existence_keys: &[crate::ir::ColumnOrdinal],
 		task_budget: TaskBudget,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if batch.num_rows() == 0 {
 			return Ok(());
 		}
 		self.input_batches_written = self.input_batches_written.saturating_add(1);
 		self.input_rows = self.input_rows.saturating_add(batch.num_rows() as u64);
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			self.index_membership_keys(&chunk, key_plan, existence_keys, task_budget)?;
@@ -4646,6 +4769,9 @@ impl SpilledSemiAntiExistenceBuild {
 		projected_existence_keys: &[crate::ir::ColumnOrdinal],
 		task_budget: TaskBudget,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if batch.num_rows() == 0 {
 			return Ok(());
 		}
@@ -4660,6 +4786,7 @@ impl SpilledSemiAntiExistenceBuild {
 		self.input_batches_written = self.input_batches_written.saturating_add(1);
 		self.input_rows = self.input_rows.saturating_add(batch.num_rows() as u64);
 		for offset in (0..batch.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
+			local::check(cancel)?;
 			let len = CROSS_JOIN_OUTPUT_CHUNK_ROWS.min(batch.num_rows() - offset);
 			let chunk = batch.slice(offset, len);
 			let projected = project_batch_columns(&chunk, &retained_columns)?;
@@ -4680,8 +4807,12 @@ impl SpilledSemiAntiExistenceBuild {
 		existence_keys: &[crate::ir::ColumnOrdinal],
 		task_budget: TaskBudget,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		let key_arrays = key_arrays(batch, existence_keys)?;
 		for row in 0..batch.num_rows() {
+			local::check_row(cancel, row)?;
 			let Some(key) = join_key_at(key_plan, &key_arrays, row, false)? else {
 				continue;
 			};
@@ -4698,12 +4829,16 @@ impl SpilledSemiAntiExistenceBuild {
 		existence_keys: &[crate::ir::ColumnOrdinal],
 		task_budget: TaskBudget,
 	) -> Result<(), ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if batch.num_rows() == 0 {
 			return Ok(());
 		}
 		let key_arrays = key_arrays(batch, existence_keys)?;
 		let mut refs = Vec::new();
 		for row in 0..batch.num_rows() {
+			local::check_row(cancel, row)?;
 			let Some(key) = join_key_at(key_plan, &key_arrays, row, false)? else {
 				continue;
 			};
@@ -4734,7 +4869,8 @@ impl SpilledSemiAntiExistenceBuild {
 				task_budget.spill_bytes.get(),
 			));
 		}
-		for (key, row) in refs {
+		for (checked_rows, (key, row)) in refs.into_iter().enumerate() {
+			local::check_row(cancel, checked_rows)?;
 			append_spilled_existence_row_ref(
 				&mut self.index,
 				&mut self.resident_index_bytes,
@@ -4823,11 +4959,16 @@ impl SpilledSemiAntiExistenceBuild {
 		preserved_by_key: &HashMap<JoinKey, Vec<u32>>,
 		match_filter: Option<&BoundExprProgram>,
 	) -> Result<Vec<bool>, ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		if match_filter.is_none() {
 			let mut matched = vec![false; preserved_batch.num_rows()];
-			for (key, preserved_rows) in preserved_by_key {
+			for (checked_rows, (key, preserved_rows)) in preserved_by_key.into_iter().enumerate() {
+				local::check_row(cancel, checked_rows)?;
 				if self.index.contains_key(key) {
-					for preserved_row in preserved_rows {
+					for (checked_rows, preserved_row) in preserved_rows.into_iter().enumerate() {
+						local::check_row(cancel, checked_rows)?;
 						matched[*preserved_row as usize] = true;
 					}
 				}
@@ -4836,18 +4977,22 @@ impl SpilledSemiAntiExistenceBuild {
 		}
 
 		let mut page_work: BTreeMap<usize, Vec<(Vec<u32>, Vec<u32>)>> = BTreeMap::new();
-		for (key, preserved_rows) in preserved_by_key {
+		for (checked_rows, (key, preserved_rows)) in preserved_by_key.into_iter().enumerate() {
+			local::check_row(cancel, checked_rows)?;
 			let Some(row_refs) = self.index.get(key) else {
 				continue;
 			};
 			let mut rows_by_page: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-			for row_ref in row_refs {
+			for (checked_rows, row_ref) in row_refs.into_iter().enumerate() {
+				local::check_row(cancel, checked_rows)?;
 				rows_by_page
 					.entry(row_ref.page_index)
 					.or_default()
 					.push(row_ref.row);
 			}
-			for (page_index, existence_rows) in rows_by_page {
+			for (checked_rows, (page_index, existence_rows)) in rows_by_page.into_iter().enumerate()
+			{
+				local::check_row(cancel, checked_rows)?;
 				page_work
 					.entry(page_index)
 					.or_default()
@@ -4856,7 +5001,8 @@ impl SpilledSemiAntiExistenceBuild {
 		}
 
 		let mut matched = vec![false; preserved_batch.num_rows()];
-		for (page_index, groups) in page_work {
+		for (checked_rows, (page_index, groups)) in page_work.into_iter().enumerate() {
+			local::check_row(cancel, checked_rows)?;
 			let existence_batch = self.read_batch_page(page_index).await?;
 			let existence_batch = if match_filter.is_some() {
 				self.restore_projected_batch(existence_batch)?
@@ -4865,12 +5011,15 @@ impl SpilledSemiAntiExistenceBuild {
 			};
 			let mut residual =
 				JoinMatchResidual::new(match_filter, preserved_batch, &existence_batch);
-			for (preserved_rows, existence_rows) in groups {
-				for preserved_row in preserved_rows {
+			for (checked_rows, (preserved_rows, existence_rows)) in groups.into_iter().enumerate() {
+				local::check_row(cancel, checked_rows)?;
+				for (checked_rows, preserved_row) in preserved_rows.into_iter().enumerate() {
+					local::check_row(cancel, checked_rows)?;
 					if matched[preserved_row as usize] {
 						continue;
 					}
-					for existence_row in &existence_rows {
+					for (checked_rows, existence_row) in existence_rows.iter().enumerate() {
+						local::check_row(cancel, checked_rows)?;
 						if residual.matches(preserved_row, *existence_row)? {
 							matched[preserved_row as usize] = true;
 							break;
@@ -4883,6 +5032,9 @@ impl SpilledSemiAntiExistenceBuild {
 	}
 
 	fn restore_projected_batch(&self, batch: RecordBatch) -> Result<RecordBatch, ExecutionError> {
+		let token = self.file_ops.local_cancel().cloned();
+		let cancel = token.as_ref();
+		local::check(cancel)?;
 		let Some(projection) = &self.projection else {
 			return Ok(batch);
 		};
@@ -4894,6 +5046,7 @@ impl SpilledSemiAntiExistenceBuild {
 			.collect::<BTreeMap<_, _>>();
 		let mut columns = Vec::with_capacity(projection.full_schema.fields().len());
 		for (column_index, field) in projection.full_schema.fields().iter().enumerate() {
+			local::check_row(cancel, column_index)?;
 			if let Some(retained_position) = retained_positions.get(&column_index).copied() {
 				let column = batch
 					.columns()
@@ -4923,6 +5076,7 @@ impl SpilledSemiAntiExistenceBuild {
 		&mut self,
 		page_index: usize,
 	) -> Result<RecordBatch, ExecutionError> {
+		local::check(self.file_ops.local_cancel())?;
 		let bytes = self.read_page(page_index).await?;
 		decode_record_batch_ipc(&bytes)
 	}
@@ -4931,6 +5085,7 @@ impl SpilledSemiAntiExistenceBuild {
 		&mut self,
 		page_index: usize,
 	) -> Result<Vec<u8>, ExecutionError> {
+		local::check(self.file_ops.local_cancel())?;
 		if let Some(cached) = self
 			.cache
 			.get(&page_index)
@@ -5003,6 +5158,7 @@ impl SpilledSemiAntiExistenceBuild {
 }
 
 async fn write_join_spill_page(
+	cancel: Option<&local::LocalCancel>,
 	file: &dyn SpillFile,
 	key: &LessSafeKey,
 	spill_id: u64,
@@ -5010,7 +5166,8 @@ async fn write_join_spill_page(
 	offset: u64,
 	entries: &[(Vec<u8>, Vec<u32>)],
 ) -> Result<JoinSpillPage, ExecutionError> {
-	let plaintext = encode_join_spill_page(entries)?;
+	local::check(cancel)?;
+	let plaintext = encode_join_spill_page(cancel, entries)?;
 	write_join_spill_plaintext_page(file, key, spill_id, page_index, offset, plaintext).await
 }
 
@@ -5149,12 +5306,29 @@ async fn read_plain_exact(
 }
 
 fn join_spill_io_error(operation: &'static str, error: std::io::Error) -> ExecutionError {
+	spill_io_error("join spill", operation, error)
+}
+fn spill_io_error(label: &str, operation: &str, error: std::io::Error) -> ExecutionError {
+	if error
+		.get_ref()
+		.is_some_and(|cause| cause.is::<ExecutionError>())
+	{
+		return *error
+			.into_inner()
+			.unwrap()
+			.downcast::<ExecutionError>()
+			.unwrap();
+	}
 	ExecutionError::Kernel {
-		message: format!("join spill {operation} failed: {error}"),
+		message: format!("{label} {operation} failed: {error}"),
 	}
 }
 
-fn encode_join_spill_page(entries: &[(Vec<u8>, Vec<u32>)]) -> Result<Vec<u8>, ExecutionError> {
+fn encode_join_spill_page(
+	cancel: Option<&local::LocalCancel>,
+	entries: &[(Vec<u8>, Vec<u32>)],
+) -> Result<Vec<u8>, ExecutionError> {
+	local::check(cancel)?;
 	let mut out = Vec::new();
 	out.extend_from_slice(
 		&u32::try_from(entries.len())
@@ -5163,7 +5337,8 @@ fn encode_join_spill_page(entries: &[(Vec<u8>, Vec<u32>)]) -> Result<Vec<u8>, Ex
 			})?
 			.to_le_bytes(),
 	);
-	for (join_key, rows) in entries {
+	for (checked_rows, (join_key, rows)) in entries.into_iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
 		out.extend_from_slice(
 			&u32::try_from(join_key.len())
 				.map_err(|_| ExecutionError::Kernel {
@@ -5179,7 +5354,8 @@ fn encode_join_spill_page(entries: &[(Vec<u8>, Vec<u32>)]) -> Result<Vec<u8>, Ex
 				})?
 				.to_le_bytes(),
 		);
-		for row in rows {
+		for (checked_rows, row) in rows.into_iter().enumerate() {
+			local::check_row(cancel, checked_rows)?;
 			out.extend_from_slice(&row.to_le_bytes());
 		}
 	}
@@ -5187,13 +5363,16 @@ fn encode_join_spill_page(entries: &[(Vec<u8>, Vec<u32>)]) -> Result<Vec<u8>, Ex
 }
 
 fn decode_join_spill_page_for_key(
+	cancel: Option<&local::LocalCancel>,
 	page: &[u8],
 	lookup_key: &[u8],
 ) -> Result<Vec<u32>, ExecutionError> {
+	local::check(cancel)?;
 	let mut cursor = 0usize;
 	let entries = read_u32_le(page, &mut cursor)? as usize;
 	let mut rows = Vec::new();
-	for _ in 0..entries {
+	for (checked_rows, _) in (0..entries).enumerate() {
+		local::check_row(cancel, checked_rows)?;
 		let key_len = read_u32_le(page, &mut cursor)? as usize;
 		let key_end = cursor
 			.checked_add(key_len)
@@ -5203,7 +5382,8 @@ fn decode_join_spill_page_for_key(
 			.ok_or_else(join_spill_decode_error)?;
 		cursor = key_end;
 		let row_count = read_u32_le(page, &mut cursor)? as usize;
-		for _ in 0..row_count {
+		for (checked_rows, _) in (0..row_count).enumerate() {
+			local::check_row(cancel, checked_rows)?;
 			let row = read_u32_le(page, &mut cursor)?;
 			if key == lookup_key {
 				rows.push(row);
@@ -5488,10 +5668,12 @@ mod tests {
 		assert!(index.is_collecting());
 		assert!(index.buckets.is_empty(), "no buckets while collecting");
 		for (key, page, row) in order {
-			index.insert(key, adr601_ref(page, row)).expect("collect");
+			index
+				.insert(None, key, adr601_ref(page, row))
+				.expect("collect");
 		}
 		assert_eq!(index.entries.len(), 12);
-		let stats = index.finalize().expect("finalize");
+		let stats = index.finalize(None).expect("finalize");
 		assert_eq!(
 			(
 				stats.entries,
@@ -5521,7 +5703,7 @@ mod tests {
 		incremental.seed_hasher(seeds);
 		for (key, page, row) in order {
 			incremental
-				.insert(key, adr601_ref(page, row))
+				.insert(None, key, adr601_ref(page, row))
 				.expect("insert");
 		}
 		for key in [a, b, c, d, e, f, g] {
@@ -5538,29 +5720,29 @@ mod tests {
 	#[test]
 	fn adr601_the_states_refuse_what_they_must() {
 		let mut index = PrimitiveSpilledBatchIndex::<i64>::reserved(2);
-		index.insert(1, adr601_ref(0, 0)).expect("collect");
-		index.finalize().expect("finalize");
+		index.insert(None, 1, adr601_ref(0, 0)).expect("collect");
+		index.finalize(None).expect("finalize");
 		assert!(!index.is_collecting());
-		let again = index.finalize().expect_err("a second finalization");
+		let again = index.finalize(None).expect_err("a second finalization");
 		assert!(again.to_string().contains("finalized twice"), "{again}");
 		let write = index
-			.insert(2, adr601_ref(0, 1))
+			.insert(None, 2, adr601_ref(0, 1))
 			.expect_err("a write after finalization");
 		assert!(write.to_string().contains("after finalization"), "{write}");
 		assert_eq!(adr601_refs(&index, 1), vec![(0, 0)]);
 		// An empty collection finalizes to one bucket and misses everything.
 		let mut empty = PrimitiveSpilledBatchIndex::<i64>::reserved(0);
-		let stats = empty.finalize().expect("finalize empty");
+		let stats = empty.finalize(None).expect("finalize empty");
 		assert_eq!((stats.entries, stats.duplicates, stats.buckets), (0, 0, 1));
 		assert!(adr601_refs(&empty, 1).is_empty());
 		// A short reservation grows, counted; the accounting follows the obtained capacity.
 		let mut short = PrimitiveSpilledBatchIndex::<i64>::reserved(1);
 		for key in 0..5 {
 			short
-				.insert(key, adr601_ref(0, key as u32))
+				.insert(None, key, adr601_ref(0, key as u32))
 				.expect("collect");
 		}
-		let stats = short.finalize().expect("finalize");
+		let stats = short.finalize(None).expect("finalize");
 		assert!(stats.growths >= 1, "{stats:?}");
 		assert_eq!(stats.entries, 5);
 		assert_eq!(short.accounted_bytes(), short.computed_bytes());
@@ -5678,6 +5860,48 @@ mod tests {
 		}
 	}
 
+	#[tokio::test]
+	async fn adr0773_zero_spill_refuses_each_create_before_touching_the_root() {
+		let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 0, local::LocalCancel::new());
+		let ctx = execution.test_context();
+		spill_io::prepare(ctx).await.unwrap();
+		let ops = ctx.join_spill_file_ops.clone();
+		let first = SpilledInnerJoinBuild::create(ctx.task_budget, ops.clone(), root.clone())
+			.await
+			.err()
+			.expect("zero spill");
+		let second =
+			SpilledSemiAntiExistenceBuild::create(ctx.task_budget, ops.clone(), root.clone())
+				.await
+				.err()
+				.expect("zero spill");
+		let third = SpilledJoinBuild::write(
+			HashMap::new(),
+			JoinKeyPlan::Generic,
+			ctx.task_budget,
+			ops,
+			root.clone(),
+		)
+		.await
+		.err()
+		.expect("zero spill");
+		for err in [first, second, third] {
+			assert!(
+				matches!(
+					err,
+					ExecutionError::BudgetExhausted {
+						dimension: BudgetDimension::SpillBytes,
+						..
+					}
+				),
+				"{err}"
+			);
+		}
+		spill_io::finish(ctx.local.as_ref().unwrap()).await.unwrap();
+		assert!(!root.exists());
+	}
 	fn test_task_budget() -> TaskBudget {
 		let mut query_budget = QueryBudget::test_default();
 		query_budget.memory_per_task = ByteCount::new(64 * 1024 * 1024);
@@ -6714,6 +6938,7 @@ mod tests {
 			None,
 			false,
 			test_task_budget().memory.get(),
+			None,
 		)
 		.await
 		.expect("probe singleton row locator");
@@ -6780,6 +7005,7 @@ mod tests {
 			Some(&residual),
 			false,
 			test_task_budget().memory.get(),
+			None,
 		)
 		.await
 		.expect("probe row-mode LeftAnti");
@@ -6793,6 +7019,7 @@ mod tests {
 			Some(&residual),
 			false,
 			test_task_budget().memory.get(),
+			None,
 		)
 		.await
 		.expect("probe encoded LeftAnti");
@@ -6950,6 +7177,7 @@ mod tests {
 			JoinTiming::disabled(None),
 			Arc::new(StdSpillFileOps),
 			spill_dir.clone(),
+			None,
 		)
 		.await
 		.expect("primitive production helper must clear the compact-only cap");
@@ -7178,6 +7406,7 @@ mod tests {
 					partition_count,
 					null_safe_keys,
 					retain_unkeyed_rows,
+					None,
 				)
 				.expect("precompute buckets");
 				assert_eq!(buckets.len(), batch.num_rows());
@@ -7212,7 +7441,7 @@ mod tests {
 
 				for partition in 0..partition_count {
 					let cached = super::super::select_join_partition_batch_with_buckets(
-						&batch, &buckets, partition,
+						&batch, &buckets, partition, None,
 					)
 					.expect("cached selector");
 					let recomputed = super::super::select_join_partition_batch(
@@ -7222,6 +7451,7 @@ mod tests {
 						partition,
 						null_safe_keys,
 						retain_unkeyed_rows,
+						None,
 					)
 					.expect("recomputed selector");
 					assert_record_batch_equal(&cached, &recomputed);

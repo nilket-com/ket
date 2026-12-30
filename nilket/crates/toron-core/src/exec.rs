@@ -114,6 +114,7 @@ mod exchange;
 mod expr;
 mod input_processing;
 mod join;
+pub mod local;
 mod spill_io;
 
 /// ADR 554 follow-on and ADR 580: the THREE opt-in join diagnostics — the selection locality probe
@@ -158,6 +159,7 @@ pub struct Executor {
 
 #[derive(Clone)]
 pub struct ExecutionContext {
+	local: Option<Arc<local::LocalState>>,
 	update_fence: Option<crate::storage::ScanFence>,
 	pub session_id: SessionId,
 	pub query_id: QueryId,
@@ -190,34 +192,6 @@ pub struct ExecutionContext {
 	join_spill_dir: PathBuf,
 }
 
-impl fmt::Debug for ExecutionContext {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("ExecutionContext")
-			.field("session_id", &self.session_id)
-			.field("query_id", &self.query_id)
-			.field("tenant_id", &self.tenant_id)
-			.field("read_bound", &self.read_bound)
-			.field("statement_timestamp_nanos", &self.statement_timestamp_nanos)
-			.field("profile_hint", &self.profile_hint)
-			.field("trace_context", &self.trace_context)
-			.field("legacy_table_pins", &self.legacy_table_pins)
-			.field("task_budget", &self.task_budget)
-			.field("quantile_state_allowance", &self.quantile_state_allowance)
-			.field(
-				"join_runtime_observation_mode",
-				&self.join_runtime_observation_mode,
-			)
-			.field("runtime_filter", &self.runtime_filter)
-			.field(
-				"downstream_cancellation",
-				&self.downstream_cancellation.is_some(),
-			)
-			.field("partition_parallelism", &self.partition_parallelism)
-			.field("join_spill_dir", &self.join_spill_dir)
-			.finish_non_exhaustive()
-	}
-}
-
 impl ExecutionContext {
 	pub fn new(
 		session_id: SessionId,
@@ -241,99 +215,22 @@ impl ExecutionContext {
 		read_bound: HlcBound,
 		clock: &dyn StatementClock,
 	) -> Self {
-		let mut quantile_execution_seed = [0_u8; 32];
-		aws_lc_rs::rand::fill(&mut quantile_execution_seed)
-			.expect("system CSPRNG must be available for query execution");
-		Self {
+		Self::configured(
 			session_id,
 			query_id,
 			tenant_id,
 			read_bound,
-			update_fence: None,
-			statement_timestamp_nanos: StatementContext::capture(clock).timestamp_nanos,
-			profile_hint: None,
-			trace_context: None,
-			legacy_table_pins: HashMap::new(),
-			task_budget: TaskBudget::from_query_budget(QueryBudget::test_default()),
-			task_telemetry: None,
-			scan_meter: crate::scan_metering::ScanMeter::disabled(),
-			quantile_execution_seed,
-			quantile_state_allowance: self::aggregate::MAX_QUANTILE_STATES_PER_EXECUTION,
-			quantile_states_admitted: Arc::new(AtomicUsize::new(0)),
-			join_runtime_observation_mode: JoinRuntimeObservationMode::Disabled,
-			runtime_filter: None,
-			downstream_cancellation: None,
-			deadline: None,
-			partition_parallelism: default_partition_parallelism(),
-			join_spill_file_ops: Arc::new(StdSpillFileOps),
-			join_spill_dir: crate::exec::join::default_join_spill_dir(),
-		}
+			StatementContext::capture(clock).timestamp_nanos,
+			TaskBudget::from_query_budget(QueryBudget::test_default()),
+			default_partition_parallelism(),
+			join::default_join_spill_dir(),
+			JoinRuntimeObservationMode::Disabled,
+		)
 	}
 
 	pub(crate) fn for_statement_with_clock(&self, clock: &dyn StatementClock) -> Self {
 		self.clone()
 			.with_statement_timestamp_nanos(StatementContext::capture(clock).timestamp_nanos)
-	}
-
-	pub fn with_statement_timestamp_nanos(mut self, timestamp_nanos: i64) -> Self {
-		self.statement_timestamp_nanos = timestamp_nanos;
-		self
-	}
-
-	pub fn with_quantile_execution(mut self, seed: [u8; 32], state_allowance: usize) -> Self {
-		self.quantile_execution_seed = seed;
-		self.quantile_state_allowance =
-			state_allowance.min(self::aggregate::MAX_QUANTILE_STATES_PER_EXECUTION);
-		self.quantile_states_admitted = Arc::new(AtomicUsize::new(0));
-		self
-	}
-
-	pub fn with_task_budget(mut self, task_budget: TaskBudget) -> Self {
-		self.task_budget = task_budget;
-		self
-	}
-
-	/// Collect a task receipt — and, with it, meter scan acquisition. ADR 551 ties
-	/// the two together here so there is no way to collect a receipt whose scan
-	/// attribution was never measured.
-	/// Override the scan meter, so a control can inject a clock schedule.
-	pub fn with_scan_meter(mut self, meter: crate::scan_metering::ScanMeter) -> Self {
-		self.scan_meter = meter;
-		self
-	}
-
-	pub fn with_task_telemetry(mut self, telemetry: Arc<Mutex<TaskTelemetry>>) -> Self {
-		self.task_telemetry = Some(telemetry);
-		self.scan_meter = crate::scan_metering::ScanMeter::system();
-		self
-	}
-
-	pub fn with_join_runtime_observation_mode(mut self, mode: JoinRuntimeObservationMode) -> Self {
-		self.join_runtime_observation_mode = mode;
-		self
-	}
-
-	pub fn with_downstream_cancellation(
-		mut self,
-		downstream_cancellation: Option<DownstreamCancellationContext>,
-	) -> Self {
-		self.downstream_cancellation = downstream_cancellation;
-		self
-	}
-
-	pub fn with_partition_parallelism(mut self, partition_parallelism: usize) -> Self {
-		self.partition_parallelism = partition_parallelism.max(1);
-		self
-	}
-
-	pub fn with_join_spill_store(
-		mut self,
-		file_ops: Arc<dyn SpillFileOps>,
-		spill_dir: PathBuf,
-	) -> Self {
-		self.join_spill_file_ops = file_ops;
-		self.join_spill_dir = spill_dir;
-		self
 	}
 
 	pub fn local_test() -> Self {
@@ -420,6 +317,7 @@ impl Executor {
 			trace_context: self.context.trace_context,
 			morsel,
 			row_limit: *row_limit,
+			local_cancel: self.context.cancel().cloned(),
 			downstream_cancellation: self.context.downstream_cancellation.clone(),
 			deadline: self.context.deadline,
 		})
@@ -467,6 +365,7 @@ impl Executor {
 						trace_context: self.context.trace_context,
 						morsel,
 						row_limit: None,
+						local_cancel: None,
 						downstream_cancellation: self.context.downstream_cancellation.clone(),
 						deadline: self.context.deadline,
 					};
@@ -827,7 +726,7 @@ impl Executor {
 						return Ok(vec![RecordBatch::new_empty(schema)]);
 					}
 					let input_batches = self.execute(input, morsel).await?;
-					Ok(take_batches(input_batches, *limit))
+					take_batches(input_batches, *limit, self.context.cancel())
 				}
 				LogicalPlan::Join { .. } => Err(ExecutionError::NotImplemented {
 					feature: "unbound logical join execution",
@@ -857,9 +756,11 @@ impl Executor {
 				LogicalPlan::RecursiveRef { .. } => Err(ExecutionError::NotImplemented {
 					feature: "unbound recursive reference execution",
 				}),
-				LogicalPlan::Range { count } => {
-					scan_open::synthesize_range_batches(*count, &crate::ir::range_relation_schema())
-				}
+				LogicalPlan::Range { count } => scan_open::synthesize_range_batches(
+					*count,
+					&crate::ir::range_relation_schema(),
+					None,
+				),
 				LogicalPlan::Explain { .. } => Err(ExecutionError::NotImplemented {
 					feature: "unbound EXPLAIN execution",
 				}),
@@ -902,8 +803,10 @@ impl Executor {
 		Box<dyn std::future::Future<Output = Result<Vec<RecordBatch>, ExecutionError>> + Send + 'b>,
 	> {
 		Box::pin(async move {
+			self.context.check()?;
 			let result = self.execute_bound_node(plan, morsel).await;
 			if result.is_ok() {
+				self.context.check()?;
 				self.publish_task_phase_receipt();
 			}
 			result
@@ -918,6 +821,7 @@ impl Executor {
 		Box<dyn std::future::Future<Output = Result<Vec<RecordBatch>, ExecutionError>> + Send + 'b>,
 	> {
 		Box::pin(async move {
+			self.context.check()?;
 			// The route receipt, recorded before the ledger span and NOT under it:
 			// `enter` returns an inert span when the file diagnostic is off, and this
 			// must be present in an ordinary atlas run. It names the plan variant,
@@ -939,7 +843,7 @@ impl Executor {
 					Ok(vec![materialize_scalar_rows(schema, rows)?])
 				}
 				ExecutionPlan::Range { count, schema } => {
-					scan_open::synthesize_range_batches(*count, schema)
+					scan_open::synthesize_range_batches(*count, schema, self.context.cancel())
 				}
 				ExecutionPlan::Scan { .. } => {
 					let req = self
@@ -983,6 +887,8 @@ impl Executor {
 					self.time_input_processing(|| {
 						let mut output = Vec::new();
 						for batch in input_batches {
+							self.context.check()?;
+
 							let cols = self.evaluate_bound_program(exprs, &batch)?;
 							// A projection preserves cardinality, so carry the input row count
 							// explicitly. An empty projection is legitimate — `COUNT(*)` over a
@@ -1039,6 +945,7 @@ impl Executor {
 						*count_column,
 						output_schema,
 						self.context.task_budget,
+						self.context.cancel(),
 					)
 				}
 				ExecutionPlan::Aggregate {
@@ -1135,6 +1042,7 @@ impl Executor {
 						functions,
 						output_schema,
 						self.context.task_budget,
+						self.context.cancel(),
 					)
 				}
 				ExecutionPlan::Take {
@@ -1146,7 +1054,7 @@ impl Executor {
 						return Ok(vec![RecordBatch::new_empty(output_schema.clone())]);
 					}
 					let input_batches = self.execute_bound_node(input, morsel).await?;
-					Ok(take_batches(input_batches, *limit))
+					take_batches(input_batches, *limit, self.context.cancel())
 				}
 				ExecutionPlan::Join {
 					replay_id,
@@ -1181,6 +1089,7 @@ impl Executor {
 						self.context.join_runtime_observation_mode.clone(),
 						self.context.join_spill_file_ops.clone(),
 						self.context.join_spill_dir.clone(),
+						self.context.cancel(),
 					)
 					.await
 				}
@@ -1226,10 +1135,12 @@ impl Executor {
 		let mut working = self.execute_bound_node(seed, morsel).await?;
 		let mut result = working.clone();
 		for _ in 0..RECURSIVE_CTE_MAX_ITERATIONS {
+			self.context.check()?;
 			if batches_total_rows(&working) == 0 {
 				return Ok(finalize_recursive_result(result, output_schema));
 			}
-			let working_rows = batches_to_scalar_rows(&working, output_schema)?;
+			let working_rows =
+				batches_to_scalar_rows(&working, output_schema, self.context.cancel())?;
 			let injected = substitute_recursive_ref(recursive, &working_rows, output_schema);
 			let next = self.execute_bound_node(&injected, morsel).await?;
 			if batches_total_rows(&next) == 0 {
@@ -1246,54 +1157,17 @@ impl Executor {
 	}
 }
 
-impl Executor {
-	async fn bound_exchange(
-		&self,
-		input: &ExecutionPlan,
-		partition_count: u32,
-		key: &BoundExprProgram,
-		morsel: Option<(MorselId, u32)>,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
-		if partition_count == 0 {
-			return Err(ExecutionError::InvalidExpression {
-				message: "exchange partition_count must be greater than zero".to_string(),
-			});
-		}
+use exchange::finalize_exchange_partitions;
 
-		let input_batches = self.execute_bound_node(input, morsel).await?;
-		self.exchange_input_batches(input_batches, input.schema(), partition_count, key)
-	}
-
-	fn repartition_exchange_batch(
-		&self,
-		batch: &RecordBatch,
-		partition_count: u32,
-		key: &BoundExprProgram,
-	) -> Result<Vec<(usize, RecordBatch)>, ExecutionError> {
-		self.repartition_exchange_batch_profiled(batch, partition_count, key, None)
-	}
-}
-
-fn finalize_exchange_partitions(
-	schema: arrow::datatypes::SchemaRef,
-	partition_batches: Vec<Vec<RecordBatch>>,
+fn take_batches(
+	batches: Vec<RecordBatch>,
+	limit: usize,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
-	partition_batches
-		.into_iter()
-		.map(|batches| {
-			if batches.is_empty() {
-				Ok(RecordBatch::new_empty(schema.clone()))
-			} else {
-				Ok(arrow::compute::concat_batches(&schema, &batches)?)
-			}
-		})
-		.collect()
-}
-
-fn take_batches(batches: Vec<RecordBatch>, limit: usize) -> Vec<RecordBatch> {
 	let mut rows = 0usize;
 	let mut output = Vec::new();
 	for batch in batches {
+		local::check(cancel)?;
 		if rows >= limit {
 			break;
 		}
@@ -1309,7 +1183,7 @@ fn take_batches(batches: Vec<RecordBatch>, limit: usize) -> Vec<RecordBatch> {
 			break;
 		}
 	}
-	output
+	Ok(output)
 }
 
 /// ADR 255: total row count across a set of batches (delta-empty termination test).
@@ -1375,16 +1249,24 @@ fn substitute_recursive_ref(
 fn batches_to_scalar_rows(
 	batches: &[RecordBatch],
 	schema: &SchemaRef,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<Vec<ScalarValue>>, ExecutionError> {
+	local::check(cancel)?;
 	let total = batches_total_rows(batches);
 	let mut rows: Vec<Vec<ScalarValue>> = (0..total)
 		.map(|_| Vec::with_capacity(schema.fields().len()))
 		.collect();
 	let mut row_base = 0;
 	for batch in batches {
+		local::check(cancel)?;
+
 		for (col_index, field) in schema.fields().iter().enumerate() {
+			local::check(cancel)?;
+
 			let array = batch.column(col_index);
 			for row in 0..batch.num_rows() {
+				local::check_row(cancel, row)?;
+
 				let value = scalar_value_from_array(array, row, field.data_type(), field.name())?;
 				rows[row_base + row].push(value);
 			}
@@ -1777,10 +1659,14 @@ fn execute_repeat(
 	count_column: crate::ir::ColumnOrdinal,
 	output_schema: &arrow::datatypes::SchemaRef,
 	task_budget: TaskBudget,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
+	local::check(cancel)?;
 	let count_idx = usize::try_from(count_column.0).expect("column ordinal fits usize");
 	let mut output = Vec::new();
 	for batch in input_batches {
+		local::check(cancel)?;
+
 		let count_values = batch
 			.column(count_idx)
 			.as_any()
@@ -1790,6 +1676,8 @@ fn execute_repeat(
 			})?;
 		let mut output_rows = 0usize;
 		for row in 0..batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			if count_values.is_null(row) {
 				return Err(ExecutionError::InvalidExpression {
 					message: "REPEAT count must not be NULL".to_string(),
@@ -1847,6 +1735,8 @@ fn execute_repeat(
 
 		let mut indices = Vec::with_capacity(output_rows);
 		for row in 0..batch.num_rows() {
+			local::check_row(cancel, row)?;
+
 			let count = usize::try_from(count_values.value(row)).map_err(|_| {
 				ExecutionError::InvalidExpression {
 					message: "REPEAT count does not fit usize".to_string(),
@@ -1889,7 +1779,9 @@ fn execute_sort(
 	offset: usize,
 	output_schema: &arrow::datatypes::SchemaRef,
 	task_budget: TaskBudget,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
+	local::check(cancel)?;
 	let row_count = input_batches
 		.iter()
 		.map(RecordBatch::num_rows)
@@ -1911,7 +1803,9 @@ fn execute_sort(
 		});
 	}
 
+	local::check(cancel)?;
 	let batch = concat_or_empty(input_schema, input_batches)?;
+	local::check(cancel)?;
 	if batch.num_rows() == 0 || offset >= batch.num_rows() {
 		return Ok(vec![RecordBatch::new_empty(output_schema.clone())]);
 	}
@@ -1940,7 +1834,9 @@ fn execute_sort(
 		})
 		.collect::<Result<Vec<_>, ExecutionError>>()?;
 
+	local::check(cancel)?;
 	let sorted_indices = lexsort_to_indices(&sort_columns, None)?;
+	local::check(cancel)?;
 	let remaining = batch.num_rows() - offset;
 	let take_count = limit.unwrap_or(remaining).min(remaining);
 	let selected = sorted_indices
@@ -1951,11 +1847,7 @@ fn execute_sort(
 		.copied()
 		.collect::<Vec<_>>();
 	let indices = UInt32Array::from(selected);
-	let columns = batch
-		.columns()
-		.iter()
-		.map(|column| take(column, &indices, None))
-		.collect::<Result<Vec<_>, _>>()?;
+	let columns = take_all(batch.columns(), &indices, cancel)?;
 
 	Ok(vec![RecordBatch::try_new(output_schema.clone(), columns)?])
 }
@@ -2000,8 +1892,11 @@ fn execute_window(
 	functions: &[BoundWindowCall],
 	output_schema: &arrow::datatypes::SchemaRef,
 	task_budget: TaskBudget,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
+	local::check(cancel)?;
 	let batch = concat_or_empty(input_schema, input_batches)?;
+	local::check(cancel)?;
 	let rows = batch.num_rows();
 	if rows == 0 {
 		return Ok(vec![RecordBatch::new_empty(output_schema.clone())]);
@@ -2048,6 +1943,8 @@ fn execute_window(
 		})
 		.collect::<Vec<_>>();
 	for (key, values) in order_by.iter().zip(&order_arrays) {
+		local::check(cancel)?;
+
 		sort_columns.push(SortColumn {
 			values: values.clone(),
 			options: Some(SortOptions {
@@ -2060,6 +1957,8 @@ fn execute_window(
 	// deterministic. Peer detection below still uses only `order_by`, so RANK/DENSE_RANK ties are
 	// unaffected by the tiebreakers.
 	for column in batch.columns() {
+		local::check(cancel)?;
+
 		sort_columns.push(SortColumn {
 			values: column.clone(),
 			options: Some(SortOptions {
@@ -2068,21 +1967,20 @@ fn execute_window(
 			}),
 		});
 	}
+	local::check(cancel)?;
 	let sorted_indices = if sort_columns.is_empty() {
 		(0..u32::try_from(rows).unwrap_or(u32::MAX)).collect::<Vec<u32>>()
 	} else {
 		lexsort_to_indices(&sort_columns, None)?.values().to_vec()
 	};
+	local::check(cancel)?;
 	let indices = UInt32Array::from(sorted_indices);
 
-	let mut columns = batch
-		.columns()
-		.iter()
-		.map(|column| take(column, &indices, None))
-		.collect::<Result<Vec<_>, _>>()?;
-	let sorted_partition = take_all(&partition_arrays, &indices)?;
-	let sorted_order = take_all(&order_arrays, &indices)?;
+	let mut columns = take_all(batch.columns(), &indices, cancel)?;
+	let sorted_partition = take_all(&partition_arrays, &indices, cancel)?;
+	let sorted_order = take_all(&order_arrays, &indices, cancel)?;
 	let partition_rows = window_comparison_rows(&sorted_partition)?;
+	local::check(cancel)?;
 	let order_rows = window_comparison_rows(&sorted_order)?;
 
 	// Partition + peer-group boundaries (peers detected on the user ORDER BY keys only). These drive
@@ -2091,6 +1989,8 @@ fn execute_window(
 	let mut is_new_partition = vec![false; rows];
 	let mut is_new_peer_group = vec![false; rows];
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		let new_partition = row == 0 || !window_rows_equal(&partition_rows, row, row - 1);
 		// A new peer group starts at a partition boundary or when the ORDER BY value changes.
 		let new_peer_group = new_partition || !window_rows_equal(&order_rows, row, row - 1);
@@ -2099,6 +1999,8 @@ fn execute_window(
 	}
 	let mut is_peer_group_end = vec![false; rows];
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		is_peer_group_end[row] = row + 1 == rows || is_new_peer_group[row + 1];
 	}
 
@@ -2106,6 +2008,8 @@ fn execute_window(
 	let mut partition_start = vec![0_usize; rows];
 	let mut current_start = 0_usize;
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		if is_new_partition[row] {
 			current_start = row;
 		}
@@ -2113,7 +2017,9 @@ fn execute_window(
 	}
 	let mut partition_end = vec![rows - 1; rows];
 	let mut current_end = rows - 1;
-	for row in (0..rows).rev() {
+	for (checked_rows, row) in (0..rows).rev().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		if row + 1 == rows || is_new_partition[row + 1] {
 			current_end = row;
 		}
@@ -2124,6 +2030,8 @@ fn execute_window(
 	let mut peer_start = vec![0_usize; rows];
 	let mut current_peer_start = 0_usize;
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		if is_new_peer_group[row] {
 			current_peer_start = row;
 		}
@@ -2131,7 +2039,9 @@ fn execute_window(
 	}
 	let mut peer_end = vec![rows - 1; rows];
 	let mut current_peer_end = rows - 1;
-	for row in (0..rows).rev() {
+	for (checked_rows, row) in (0..rows).rev().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
 		if row + 1 == rows || is_new_peer_group[row + 1] {
 			current_peer_end = row;
 		}
@@ -2155,6 +2065,8 @@ fn execute_window(
 	let mut dense_rank = vec![0_i64; rows];
 	let (mut rn, mut rk, mut dr) = (0_i64, 0_i64, 0_i64);
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		if is_new_partition[row] {
 			rn = 0;
 			rk = 0;
@@ -2172,6 +2084,8 @@ fn execute_window(
 
 	let input_columns = batch.num_columns();
 	for (call_idx, call) in functions.iter().enumerate() {
+		local::check(cancel)?;
+
 		match &call.function {
 			WindowFunction::RowNumber => {
 				columns.push(Arc::new(Int64Array::from(row_number.clone())) as ArrayRef);
@@ -2219,6 +2133,7 @@ fn execute_window(
 					&partition_end,
 					rows,
 					output_type,
+					cancel,
 				)?;
 				columns.push(column);
 			}
@@ -2249,6 +2164,7 @@ fn execute_window(
 					rows,
 					output_type,
 					call.ignore_nulls,
+					cancel,
 				)?;
 				columns.push(column);
 			}
@@ -2272,7 +2188,9 @@ fn execute_window_aggregate(
 	partition_end: &[usize],
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<ArrayRef, ExecutionError> {
+	local::check(cancel)?;
 	match frame {
 		None => execute_window_aggregate_default(
 			function,
@@ -2281,6 +2199,7 @@ fn execute_window_aggregate(
 			is_peer_group_end,
 			rows,
 			output_type,
+			cancel,
 		),
 		Some(frame) => match frame.unit {
 			WindowFrameUnit::Rows => execute_window_aggregate_rows(
@@ -2291,6 +2210,7 @@ fn execute_window_aggregate(
 				partition_end,
 				rows,
 				output_type,
+				cancel,
 			),
 			WindowFrameUnit::Range => {
 				let range = range.ok_or_else(|| ExecutionError::InvalidExpression {
@@ -2305,6 +2225,7 @@ fn execute_window_aggregate(
 					partition_end,
 					rows,
 					output_type,
+					cancel,
 				)
 			}
 			WindowFrameUnit::Groups => execute_window_aggregate_groups(
@@ -2316,6 +2237,7 @@ fn execute_window_aggregate(
 				partition_end,
 				rows,
 				output_type,
+				cancel,
 			),
 		},
 	}
@@ -2330,13 +2252,17 @@ fn execute_window_aggregate_default(
 	is_peer_group_end: &[bool],
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<ArrayRef, ExecutionError> {
+	local::check(cancel)?;
 	let arg_type = sorted_arg.map(|array| array.data_type().clone());
 	let mut count: i64 = 0;
 	let mut state = fresh_window_agg_state(function, arg_type.as_ref())?;
 	let mut group_arrays: Vec<ArrayRef> = Vec::new();
 	let mut group_len: usize = 0;
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		if is_new_partition[row] {
 			count = 0;
 			state = fresh_window_agg_state(function, arg_type.as_ref())?;
@@ -2363,16 +2289,22 @@ fn execute_window_aggregate_rows(
 	partition_end: &[usize],
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<ArrayRef, ExecutionError> {
+	local::check(cancel)?;
 	let arg_type = sorted_arg.map(|array| array.data_type().clone());
 	let mut row_arrays: Vec<ArrayRef> = Vec::with_capacity(rows);
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		let mut count: i64 = 0;
 		let mut state = fresh_window_agg_state(function, arg_type.as_ref())?;
 		if let Some((lo, hi)) =
 			window_frame_slice(frame, row, partition_start[row], partition_end[row])
 		{
 			for slot in lo..=hi {
+				local::check_row(cancel, slot)?;
+
 				window_agg_add(function, &mut state, &mut count, sorted_arg, slot)?;
 			}
 		}
@@ -2408,15 +2340,21 @@ fn execute_window_aggregate_range(
 	partition_end: &[usize],
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<ArrayRef, ExecutionError> {
+	local::check(cancel)?;
 	let arg_type = sorted_arg.map(|array| array.data_type().clone());
-	let slices = range_frame_slices(frame, range, partition_start, partition_end, rows)?;
+	let slices = range_frame_slices(frame, range, partition_start, partition_end, rows, cancel)?;
 	let mut row_arrays: Vec<ArrayRef> = Vec::with_capacity(rows);
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		let mut count: i64 = 0;
 		let mut state = fresh_window_agg_state(function, arg_type.as_ref())?;
 		if let Some((lo, hi)) = slices[row] {
 			for slot in lo..=hi {
+				local::check_row(cancel, slot)?;
+
 				window_agg_add(function, &mut state, &mut count, sorted_arg, slot)?;
 			}
 		}
@@ -2435,7 +2373,9 @@ fn range_frame_slices(
 	partition_start: &[usize],
 	partition_end: &[usize],
 	rows: usize,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<Option<(usize, usize)>>, ExecutionError> {
+	local::check(cancel)?;
 	// One RowConverter (direction + nulls matching the partition sort) encodes both the key and the
 	// computed bound values, so comparisons reduce to byte-ordered row comparisons and the encoded key is
 	// non-decreasing with row position inside a partition.
@@ -2463,6 +2403,8 @@ fn range_frame_slices(
 
 	let mut slices: Vec<Option<(usize, usize)>> = Vec::with_capacity(rows);
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		let p_start = partition_start[row];
 		let p_end = partition_end[row];
 		let key_is_null = key_encoding
@@ -2709,7 +2651,9 @@ fn execute_window_aggregate_groups(
 	partition_end: &[usize],
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<ArrayRef, ExecutionError> {
+	local::check(cancel)?;
 	let arg_type = sorted_arg.map(|array| array.data_type().clone());
 	let slices = groups_frame_slices(
 		frame,
@@ -2717,13 +2661,18 @@ fn execute_window_aggregate_groups(
 		partition_start,
 		partition_end,
 		rows,
-	);
+		cancel,
+	)?;
 	let mut row_arrays: Vec<ArrayRef> = Vec::with_capacity(rows);
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		let mut count: i64 = 0;
 		let mut state = fresh_window_agg_state(function, arg_type.as_ref())?;
 		if let Some((lo, hi)) = slices[row] {
 			for slot in lo..=hi {
+				local::check_row(cancel, slot)?;
+
 				window_agg_add(function, &mut state, &mut count, sorted_arg, slot)?;
 			}
 		}
@@ -2742,13 +2691,15 @@ fn groups_frame_slices(
 	partition_start: &[usize],
 	partition_end: &[usize],
 	rows: usize,
-) -> Vec<Option<(usize, usize)>> {
+	cancel: Option<&local::LocalCancel>,
+) -> Result<Vec<Option<(usize, usize)>>, ExecutionError> {
 	// A new group starts at row 0 or right after a peer-group end (a partition boundary, also a peer-group
 	// end, starts a fresh group), so group ids are partition-aligned.
 	let mut group_id = vec![0_usize; rows];
 	let mut group_start_row: Vec<usize> = Vec::new();
 	let mut group_end_row: Vec<usize> = Vec::new();
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
 		if row == 0 || is_peer_group_end[row - 1] {
 			group_start_row.push(row);
 			group_end_row.push(row);
@@ -2760,6 +2711,7 @@ fn groups_frame_slices(
 
 	let mut slices: Vec<Option<(usize, usize)>> = Vec::with_capacity(rows);
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
 		let g = group_id[row] as i64;
 		let first_group = group_id[partition_start[row]] as i64;
 		let last_group = group_id[partition_end[row]] as i64;
@@ -2775,7 +2727,7 @@ fn groups_frame_slices(
 		};
 		slices.push(slice);
 	}
-	slices
+	Ok(slices)
 }
 
 /// Resolve a `GROUPS` frame bound to a peer-group ordinal, relative to the current group `g` and the
@@ -2808,7 +2760,9 @@ fn value_frame_slices(
 	partition_start: &[usize],
 	partition_end: &[usize],
 	rows: usize,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<Option<(usize, usize)>>, ExecutionError> {
+	local::check(cancel)?;
 	Ok(match frame {
 		None => (0..rows)
 			.map(|row| Some((partition_start[row], range.peer_end[row])))
@@ -2818,7 +2772,7 @@ fn value_frame_slices(
 				.map(|row| window_frame_slice(frame, row, partition_start[row], partition_end[row]))
 				.collect(),
 			WindowFrameUnit::Range => {
-				range_frame_slices(frame, range, partition_start, partition_end, rows)?
+				range_frame_slices(frame, range, partition_start, partition_end, rows, cancel)?
 			}
 			WindowFrameUnit::Groups => groups_frame_slices(
 				frame,
@@ -2826,7 +2780,8 @@ fn value_frame_slices(
 				partition_start,
 				partition_end,
 				rows,
-			),
+				cancel,
+			)?,
 		},
 	})
 }
@@ -2883,7 +2838,9 @@ fn execute_window_value(
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
 	ignore_nulls: bool,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<ArrayRef, ExecutionError> {
+	local::check(cancel)?;
 	let mut targets: Vec<Option<usize>> = Vec::with_capacity(rows);
 	match value_fn {
 		ValueFunction::Lag { offset, .. } | ValueFunction::Lead { offset, .. } => {
@@ -2891,6 +2848,8 @@ fn execute_window_value(
 			let offset_steps = *offset as usize;
 			let offset = i64::try_from(*offset).unwrap_or(i64::MAX);
 			for row in 0..rows {
+				local::check_row(cancel, row)?;
+
 				let target = if ignore_nulls {
 					// ADR 252: step `offset` NON-NULL rows toward the partition edge.
 					nth_non_null_step(
@@ -2923,8 +2882,11 @@ fn execute_window_value(
 				partition_start,
 				partition_end,
 				rows,
+				cancel,
 			)?;
-			for slice in &slices {
+			for (checked_rows, slice) in slices.iter().enumerate() {
+				local::check_row(cancel, checked_rows)?;
+
 				targets.push(slice.and_then(|(lo, hi)| {
 					if ignore_nulls {
 						// ADR 252: first / last / n-th NON-NULL row in the frame slice.
@@ -2992,10 +2954,20 @@ fn execute_window_value(
 	}
 }
 
-fn take_all(arrays: &[ArrayRef], indices: &UInt32Array) -> Result<Vec<ArrayRef>, ExecutionError> {
+fn take_all(
+	arrays: &[ArrayRef],
+	indices: &UInt32Array,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<Vec<ArrayRef>, ExecutionError> {
+	local::check(cancel)?;
 	arrays
 		.iter()
-		.map(|array| take(array, indices, None).map_err(ExecutionError::from))
+		.map(|array| {
+			local::check(cancel)?;
+			let result = take(array, indices, None)?;
+			local::check(cancel)?;
+			Ok(result)
+		})
 		.collect()
 }
 
@@ -4398,6 +4370,7 @@ mod tests {
 			JoinRuntimeObservationMode::Disabled,
 			context.join_spill_file_ops,
 			context.join_spill_dir,
+			None,
 		)
 		.await
 		.expect("partitioned left outer should execute")
@@ -4425,6 +4398,7 @@ mod tests {
 			JoinRuntimeObservationMode::Disabled,
 			ExecutionContext::local_test().join_spill_file_ops,
 			ExecutionContext::local_test().join_spill_dir,
+			None,
 		)
 		.await
 		.expect("materialized left outer");
@@ -5728,6 +5702,7 @@ mod tests {
 			&output_schema,
 			1024 * 1024,
 			false,
+			None,
 		)
 		.expect("reoriented materialization");
 
@@ -5803,6 +5778,7 @@ mod tests {
 			JoinStrategy::HashPartitioned,
 			&None,
 			&JoinRuntimeObservationMode::Disabled,
+			None,
 		)
 		.expect_err("cross materialization must use the shared guard");
 
@@ -7432,6 +7408,7 @@ mod tests {
 			existence_batch.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build existence rows")
 		.expect("in-memory existence rows");
@@ -7486,7 +7463,7 @@ mod tests {
 				partition_batches[partition].push(partitioned);
 			}
 		}
-		finalize_exchange_partitions(schema, partition_batches)
+		finalize_exchange_partitions(schema, partition_batches, None)
 	}
 
 	async fn materialized_join_filter(

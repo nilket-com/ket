@@ -171,6 +171,7 @@ mod tests {
 			trace_context,
 			morsel,
 			row_limit: None,
+			local_cancel: None,
 			downstream_cancellation: None,
 			deadline: None,
 		}

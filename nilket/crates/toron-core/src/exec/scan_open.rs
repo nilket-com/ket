@@ -5,6 +5,7 @@
 //! path calls `StorageScan::scan`, so the span and the origin-classified
 //! interval live here rather than at each of the routes that acquire rows.
 
+use crate::exec::local;
 use futures::StreamExt;
 #[allow(unused_imports)]
 use futures::stream::StreamExt as _;
@@ -44,6 +45,8 @@ impl Executor {
 		req: ScanRequest,
 	) -> Result<crate::scan_metering::MeteredScanStream, crate::error::StorageError> {
 		let mut req = req;
+		let cancel = req.local_cancel.clone();
+		local::check(cancel.as_ref())?;
 		if let Some(fence) = self
 			.context
 			.update_fence()
@@ -57,10 +60,13 @@ impl Executor {
 			req.update_fence = Some(fence);
 		}
 		let span = crate::scan_trace::storage_scan_span(&req);
-		self.context
+		let stream = self
+			.context
 			.scan_meter
 			.open(self.storage.scan(req).instrument(span))
-			.await
+			.await?;
+		local::check(cancel.as_ref())?;
+		Ok(stream.with_local_cancel(cancel))
 	}
 
 	pub(in crate::exec) async fn materialize_scan_stream_with_budget(
@@ -77,6 +83,8 @@ impl Executor {
 		let mut output_bytes = 0u64;
 		let mut batches = Vec::new();
 		while row_limit.map(|limit| rows < limit).unwrap_or(true) {
+			self.context.check()?;
+
 			let Some(batch) = stream.next().await else {
 				break;
 			};
@@ -114,6 +122,9 @@ impl Executor {
 
 #[cfg(test)]
 mod tests {
+	use crate::error::StorageError;
+	use crate::exec::local::{LocalCancel, LocalExecution};
+
 	use std::sync::{Arc, Mutex};
 
 	use arrow::array::Int64Array;
@@ -333,6 +344,327 @@ mod tests {
 			TaskPhaseReceipt::Withheld(faults) if faults.clock_regressions == 1
 		));
 	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn adr0773_idle_cancellation_never_polls_the_reader() {
+		for metered in [false, true] {
+			let meter = if metered {
+				ScanMeter::system()
+			} else {
+				ScanMeter::disabled()
+			};
+			let token = LocalCancel::new();
+			let inner = futures::stream::once(async { Ok(row_batch()) })
+				.chain(futures::stream::poll_fn(|_| panic!("polled after stop")));
+			let stream = ScanStream::new(
+				schema(),
+				crate::ir::SessionId(1),
+				crate::ir::QueryId::from_u128(1),
+				ScanOrigin::BaseRelation,
+				inner.boxed(),
+			);
+			let mut stream = crate::scan_metering::MeteredScanStream::new(stream, &meter)
+				.with_local_cancel(Some(token.clone()));
+			assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 3);
+			token.cancel();
+			assert!(matches!(
+				stream.next().await,
+				Some(Err(StorageError::Cancelled))
+			));
+			assert!(stream.next().await.is_none());
+		}
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn adr0773_parked_read_reaps_before_stop() {
+		for metered in [false, true] {
+			for completion in 0..3 {
+				let clock = Arc::new(ManualClock::new());
+				let ledger = Arc::new(ScanAcquisitionLedger::new());
+				let meter = if metered {
+					ScanMeter::new(
+						clock.clone(),
+						ledger.clone(),
+						Arc::new(crate::phase_ledger::TaskPhaseLedger::new(clock.clone())),
+					)
+				} else {
+					ScanMeter::disabled()
+				};
+				let token = LocalCancel::new();
+				let reader = token.clone();
+				let (release, gate) = tokio::sync::oneshot::channel::<()>();
+				let (finished, reaped) = tokio::sync::oneshot::channel();
+				let work = tokio::task::spawn_blocking(move || gate.blocking_recv().unwrap());
+				let pending = async move {
+					reader.cancelled().await;
+					work.await.unwrap();
+					finished.send(()).unwrap();
+					match completion {
+						0 => Some(Ok(row_batch())),
+						1 => None,
+						_ => Some(Err(StorageError::Internal {
+							message: "read failure".into(),
+						})),
+					}
+				};
+				let inner = futures::stream::once(pending)
+					.filter_map(futures::future::ready)
+					.boxed();
+				let stream = ScanStream::new(
+					schema(),
+					crate::ir::SessionId(1),
+					crate::ir::QueryId::from_u128(1),
+					ScanOrigin::BaseRelation,
+					inner,
+				);
+				let mut stream = crate::scan_metering::MeteredScanStream::new(stream, &meter)
+					.with_local_cancel(Some(token.clone()));
+				assert!(futures::poll!(stream.next()).is_pending());
+				token.cancel();
+				assert!(futures::poll!(stream.next()).is_pending());
+				clock.advance(7);
+				release.send(()).unwrap();
+				let error = stream.next().await.unwrap().unwrap_err();
+				reaped.await.unwrap();
+				if completion == 2 {
+					assert!(matches!(error, StorageError::Internal { .. }));
+				} else {
+					assert!(matches!(error, StorageError::Cancelled));
+				}
+				assert!(stream.next().await.is_none());
+				assert_eq!(ledger.base_relation_micros(), if metered { 7 } else { 0 });
+			}
+		}
+	}
+
+	#[cfg(panic = "unwind")]
+	struct PanicScan {
+		state: Arc<local::LocalState>,
+		release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+	}
+
+	#[cfg(panic = "unwind")]
+	#[async_trait::async_trait]
+	impl StorageScan for PanicScan {
+		async fn scan(&self, _: ScanRequest) -> Result<ScanStream, StorageError> {
+			let registration = self.state.register();
+			let pending = self.release.lock().unwrap().take().unwrap();
+			tokio::task::spawn_blocking(move || {
+				let _job = registration;
+				pending.blocking_recv().unwrap();
+			});
+			panic!("parent scan panic")
+		}
+	}
+
+	#[cfg(panic = "unwind")]
+	#[tokio::test(flavor = "current_thread")]
+	async fn adr0773_parent_unwind_drains_before_cleanup_and_isolates_other_collect() {
+		use futures::FutureExt;
+		let token = LocalCancel::new();
+		let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+		let mut owner = LocalExecution::fixture(root.clone(), 8, token.clone());
+		let state = owner.test_context().local.clone().unwrap();
+		let (release, pending) = tokio::sync::oneshot::channel();
+		let scan = Arc::new(PanicScan {
+			state: state.clone(),
+			release: Mutex::new(Some(pending)),
+		});
+		let plan = scan_plan();
+		let mut run =
+			Box::pin(std::panic::AssertUnwindSafe(owner.execute_bound(scan, &plan)).catch_unwind());
+		tokio::select! {
+			_ = token.cancelled() => {},
+			_ = &mut run => panic!("returned before reaping worker"),
+			_ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("unwind watchdog"),
+		}
+		assert_eq!(state.outstanding(), 1);
+		let dir = state.directory.lock().unwrap().clone().unwrap();
+		let sibling = LocalExecution::fixture(root.clone(), 8, LocalCancel::new());
+		let result = sibling
+			.execute_bound(
+				Arc::new(ScriptedStorage {
+					clock: Arc::new(ManualClock::new()),
+				}),
+				&plan,
+			)
+			.await
+			.unwrap();
+		assert_eq!(result[0].num_rows(), 3);
+		assert!(dir.exists());
+		release.send(()).unwrap();
+		let panic = run.await.unwrap_err();
+		assert_eq!(panic.downcast_ref::<&str>(), Some(&"parent scan panic"));
+		assert_eq!(state.outstanding(), 0);
+		std::fs::remove_dir(root).unwrap();
+	}
+
+	#[derive(Debug)]
+	struct StopScan {
+		after: usize,
+		opens: std::sync::atomic::AtomicUsize,
+	}
+
+	#[async_trait::async_trait]
+	impl StorageScan for StopScan {
+		async fn scan(&self, req: ScanRequest) -> Result<ScanStream, StorageError> {
+			self.opens
+				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let token = req.local_cancel.expect("bound local request");
+			let after = self.after;
+			if after == 0 {
+				token.cancel();
+			}
+			let mut step = 0;
+			let batches = futures::stream::poll_fn(move |_| {
+				step += 1;
+				if step == after {
+					token.cancel();
+				}
+				std::task::Poll::Ready((step <= 2).then(|| Ok(row_batch())))
+			});
+			Ok(ScanStream::new(
+				schema(),
+				req.session_id,
+				req.query_id,
+				ScanOrigin::BaseRelation,
+				batches.boxed(),
+			))
+		}
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn adr0773_local_stops_at_scan_boundaries() {
+		let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+		for plan in [scan_plan(), fused_plan()] {
+			for after in [0, 1, 2, 3, 4] {
+				let token = LocalCancel::new();
+				let collect = LocalExecution::fixture(root.clone(), 0, token.clone());
+				let storage = Arc::new(StopScan {
+					after,
+					opens: Default::default(),
+				});
+				if after == 4 {
+					token.cancel();
+				}
+				let result = collect.execute_bound(storage.clone(), &plan).await;
+				assert!(matches!(
+					result,
+					Err(ExecutionError::Storage(StorageError::Cancelled))
+				));
+				assert_eq!(
+					storage.opens.load(std::sync::atomic::Ordering::Relaxed),
+					usize::from(after != 4)
+				);
+				let next = LocalExecution::fixture(root.clone(), 0, LocalCancel::new());
+				assert!(
+					!next
+						.execute_bound(
+							Arc::new(ScriptedStorage {
+								clock: Arc::new(ManualClock::new())
+							}),
+							&plan
+						)
+						.await
+						.unwrap()
+						.is_empty()
+				);
+			}
+		}
+		assert!(!root.exists());
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn adr0773_explicit_context_and_grouped_answers() {
+		if std::env::var_os("ADR0773_CHILD").is_none() {
+			for disable in [false, true] {
+				let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+				child
+					.arg("adr0773_explicit_context_and_grouped_answers")
+					.env("ADR0773_CHILD", "1")
+					.env("TORON_PARTITION_PARALLELISM", "19")
+					.env("TORON_JOIN_SPILL_DIR", "conflicting");
+				for name in [
+					"TORON_LOCAL_GROUPED_EXCHANGE_BYPASS",
+					"TORON_TPCH_BORROW_SINGLE_UTF8_GROUP_KEY",
+					"TORON_EXEC_PRIMITIVE_INT64_COUNT",
+				] {
+					if disable {
+						child.env(name, "0");
+					} else {
+						child.env_remove(name);
+					}
+				}
+				assert!(child.status().unwrap().success());
+			}
+			return;
+		}
+		let legacy = ExecutionContext::local_test();
+		assert_eq!(legacy.partition_parallelism, 19);
+		assert_eq!(legacy.join_spill_dir, std::path::Path::new("conflicting"));
+		assert!(legacy.cancel().is_none());
+		let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+		let mut execution = LocalExecution::fixture(root.clone(), 12345, LocalCancel::new())
+			.with_quantile_seed([7; 32]);
+		let clock = execution.statement_timestamp_nanos();
+		let ctx = execution.test_context();
+		assert_eq!(clock, ctx.statement_timestamp_nanos);
+		assert_eq!(ctx.partition_parallelism, 2);
+		assert_eq!(ctx.join_spill_dir, root);
+		assert_eq!(ctx.task_budget.memory.get(), 128 * 1024 * 1024);
+		assert_eq!(ctx.task_budget.spill_bytes.get(), 12345);
+		assert_eq!(ctx.task_budget.shuffle_bytes.get(), 0);
+		assert_eq!(ctx.quantile_execution_seed, [7; 32]);
+		assert!(!root.exists());
+		let mut plan = fused_plan();
+		let ExecutionPlan::Aggregate {
+			group_expr,
+			output_schema,
+			..
+		} = &mut plan
+		else {
+			unreachable!()
+		};
+		let mut expr = crate::ir::BoundExprProgramBuilder::new();
+		let key = expr.append_column(crate::ir::ResolvedColumn {
+			name: crate::ir::ColumnName("k".into()),
+			ordinal: ColumnOrdinal(0),
+			data_type: DataType::Int64,
+			nullable: false,
+			pbc_eligible: false,
+		});
+		expr.push_root(key);
+		*group_expr = expr.build();
+		*output_schema = Arc::new(Schema::new(vec![
+			Field::new("k", DataType::Int64, false),
+			Field::new("count", DataType::Int64, false),
+		]));
+		let batches = execution
+			.execute_bound(
+				Arc::new(ScriptedStorage {
+					clock: Arc::new(ManualClock::new()),
+				}),
+				&plan,
+			)
+			.await
+			.unwrap();
+		let mut rows = Vec::new();
+		for batch in batches {
+			let col = |index| {
+				batch
+					.column(index)
+					.as_any()
+					.downcast_ref::<Int64Array>()
+					.unwrap()
+			};
+			for row in 0..batch.num_rows() {
+				rows.push((col(0).value(row), col(1).value(row)));
+			}
+		}
+		rows.sort();
+		assert_eq!(rows, [(1, 1), (2, 1), (3, 1)]);
+		std::fs::remove_dir(root).unwrap();
+	}
 }
 
 #[cfg(test)]
@@ -353,7 +685,7 @@ mod range_shape_tests {
 		// 8,192 is the batch width, so 20,000 rows is three batches with a
 		// short tail — the case where a row count inferred from arrays (there
 		// are none) would silently read as zero.
-		let batches = synthesize_range_batches(20_000, &pruned()).expect("pruned range");
+		let batches = synthesize_range_batches(20_000, &pruned(), None).expect("pruned range");
 		assert_eq!(batches.len(), 3, "20,000 rows split at 8,192");
 		assert_eq!(
 			batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
@@ -367,7 +699,7 @@ mod range_shape_tests {
 
 	#[test]
 	fn adr0578_the_canonical_shape_still_emits_ordinals() {
-		let batches = synthesize_range_batches(3, &canonical()).expect("canonical range");
+		let batches = synthesize_range_batches(3, &canonical(), None).expect("canonical range");
 		let ordinals = batches[0]
 			.column(0)
 			.as_any()
@@ -387,7 +719,7 @@ mod range_shape_tests {
 				DataType::Utf8,
 				true,
 			)]));
-		let error = synthesize_range_batches(4, &malformed)
+		let error = synthesize_range_batches(4, &malformed, None)
 			.expect_err("a non-canonical, non-empty range schema must refuse");
 		let ExecutionError::InvalidExpression { message } = error else {
 			panic!("the refusal must be typed, not a generic failure");
@@ -407,7 +739,7 @@ mod range_shape_tests {
 				std::sync::Arc::new(Schema::new(vec![field]));
 			assert!(
 				matches!(
-					synthesize_range_batches(4, &near_miss),
+					synthesize_range_batches(4, &near_miss, None),
 					Err(ExecutionError::InvalidExpression { .. })
 				),
 				"a near-miss ordinal must refuse rather than be treated as canonical"
@@ -455,7 +787,9 @@ fn range_shape(schema: &arrow::datatypes::SchemaRef) -> Result<RangeShape, Execu
 pub(super) fn synthesize_range_batches(
 	count: i64,
 	schema: &arrow::datatypes::SchemaRef,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
+	local::check(cancel)?;
 	const RANGE_BATCH_ROWS: i64 = 8_192;
 	if count > crate::ir::RANGE_MAX_CARDINALITY {
 		return Err(ExecutionError::InvalidExpression {
@@ -473,6 +807,8 @@ pub(super) fn synthesize_range_batches(
 		Vec::with_capacity(((count + RANGE_BATCH_ROWS - 1) / RANGE_BATCH_ROWS) as usize);
 	let mut start = 0_i64;
 	while start < count {
+		local::check(cancel)?;
+
 		let end = (start + RANGE_BATCH_ROWS).min(count);
 		let batch = match shape {
 			RangeShape::Ordinals => {

@@ -291,6 +291,11 @@ pub(crate) fn adr176_no_runtime_or_wire_surface_change() {
 				"crates/toron-core/src/error.rs",
 				"crates/toron/src/exec.rs",
 				"crates/toron-core/src/exec.rs",
+				// ADR 0773 local execution, scan propagation and spill ownership.
+				"crates/toron-core/src/scan_trace.rs",
+				"crates/toron-core/src/exec/local.rs",
+				"crates/toron-core/src/exec/exchange.rs",
+				"crates/toron-core/src/exec/spill_io.rs",
 				// ADR 350: semantic executor decomposition moves join substrate out of exec.rs.
 				"crates/toron/src/exec/join.rs",
 				"crates/toron-core/src/exec/join.rs",

@@ -886,7 +886,58 @@ pub(crate) fn adr026_try_cast_supports_numeric_primitive_lattice() {
 #[test]
 pub(crate) fn adr026_try_cast_nulls_only_data_domain_failures() {
 	let exec = exec_source();
-	assert!(!exec.contains("catch_unwind"));
+	// ADR 0773 permits only the local cleanup boundary and its unwind test.
+	assert_eq!(exec.matches("catch_unwind").count(), 2);
+	assert_eq!(exec.matches("resume_unwind").count(), 1);
+	let owners = brace_blocks_after_marker(&exec, "impl LocalExecution {");
+	let methods: Vec<_> = owners
+		.iter()
+		.flat_map(|(_, body)| brace_blocks_after_marker(body, "pub async fn execute_bound("))
+		.collect();
+	assert_eq!(methods.len(), 1);
+	let mut tail = methods[0].1.as_str();
+	for step in [
+		"AssertUnwindSafe(run).catch_unwind().await",
+		"if outcome.is_err() {",
+		"state.cancel.cancel()",
+		"tracing::error!",
+		"state.drain().await",
+		"spill_io::finish(&state).await",
+		"resume_unwind(panic)",
+	] {
+		tail = tail
+			.split_once(step)
+			.unwrap_or_else(|| panic!("missing or out of order: {step}"))
+			.1;
+	}
+	// Pin the complete match. An early return of an error or NULL from the
+	// panic arm must fail even if the resume call is still present.
+	let outcomes = brace_blocks_after_marker(&methods[0].1, "match outcome {");
+	assert_eq!(outcomes.len(), 1);
+	let expected = r#"match outcome {
+		Ok(result) => result,
+		Err(panic) => {
+			if let Err(error) = cleanup {
+				tracing::error!(%error, "local cleanup failed during unwind");
+			}
+			std::panic::resume_unwind(panic)
+		}
+	}"#;
+	let compact = |s: &str| s.split_whitespace().collect::<String>();
+	assert_eq!(compact(&outcomes[0].1), compact(expected));
+	let tests = brace_blocks_after_marker(
+		&exec,
+		"async fn adr0773_parent_unwind_drains_before_cleanup_and_isolates_other_collect(",
+	);
+	assert_eq!(tests.len(), 1);
+	assert!(
+		tests[0]
+			.1
+			.contains("AssertUnwindSafe(owner.execute_bound(scan, &plan)).catch_unwind()")
+	);
+	for (_, cast) in brace_blocks_after_marker(&exec, "fn try_cast_") {
+		assert!(!cast.contains("catch_unwind"));
+	}
 	for kernel in [
 		"fn try_cast_i64_to_i32",
 		"fn try_cast_f64_to_f32",

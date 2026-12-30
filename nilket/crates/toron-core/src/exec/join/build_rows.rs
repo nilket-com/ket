@@ -1,11 +1,154 @@
+use crate::exec::local;
 use std::collections::HashMap;
+use std::time::Instant;
 
 use ahash::RandomState;
 use arrow::array::{Array, ArrayRef, Int32Array, Int64Array};
 
 use crate::error::ExecutionError;
 
-use super::{JoinKey, JoinKeyPlan};
+use super::{
+	InMemoryProbeProfile, JoinKey, JoinKeyPlan, JoinKind, JoinMatchResidual, JoinOutputRow,
+	append_join_matches_for_kind, append_unmatched_probe_row, join_key_bytes,
+	join_key_bytes_null_safe,
+};
+
+pub(in crate::exec) fn join_key_at(
+	join_key_plan: JoinKeyPlan,
+	key_arrays: &[ArrayRef],
+	row: usize,
+	null_safe_keys: bool,
+) -> Result<Option<JoinKey>, ExecutionError> {
+	Ok(match join_key_plan {
+		JoinKeyPlan::Int32 => {
+			let values = single_join_key_array::<Int32Array>(key_arrays, "Int32")?;
+			if values.is_null(row) {
+				None
+			} else {
+				Some(JoinKey::Int32(values.value(row)))
+			}
+		}
+
+		JoinKeyPlan::Int64 => {
+			let values = single_join_key_array::<Int64Array>(key_arrays, "Int64")?;
+			if values.is_null(row) {
+				None
+			} else {
+				Some(JoinKey::Int64(values.value(row)))
+			}
+		}
+
+		JoinKeyPlan::Generic if null_safe_keys => {
+			Some(JoinKey::Generic(join_key_bytes_null_safe(key_arrays, row)?))
+		}
+
+		JoinKeyPlan::Generic => join_key_bytes(key_arrays, row)?.map(JoinKey::Generic),
+	})
+}
+
+/// ADR 497: drive one primitive-key probe arm through the staged batch window
+/// (or the historical one-key-at-a-time lookup under the ablation), leaving
+/// per-row match handling identical to the scalar loop it replaces.
+pub(super) fn probe_primitive_key_rows<'table, K: Copy>(
+	kind: JoinKind,
+	rows: usize,
+	key_at: impl Fn(usize) -> Option<K>,
+	lookup_scalar: impl Fn(K) -> Option<&'table BuildRowList>,
+	lookup_window: impl Fn(&[Option<K>], &mut Vec<Option<&'table BuildRowList>>),
+	matched_build_rows: &mut Option<Vec<u64>>,
+	selection: &mut Vec<JoinOutputRow>,
+	residual: &mut JoinMatchResidual,
+	mut profile: Option<&mut InMemoryProbeProfile>,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<(), ExecutionError> {
+	local::check(cancel)?;
+	let batched = batched_probe_prefetch_enabled();
+	let window = if batched { PROBE_BATCH_WINDOW } else { 1 };
+	let mut window_keys = Vec::with_capacity(window);
+	let mut window_lookups = Vec::with_capacity(window);
+	let mut row = 0usize;
+	while row < rows {
+		local::check(cancel)?;
+		let end = (row + window).min(rows);
+		window_lookups.clear();
+		let scalar_key = (!batched).then(|| key_at(row));
+		if batched {
+			window_keys.clear();
+			window_keys.extend((row..end).map(&key_at));
+		}
+
+		if let Some(profile) = profile.as_deref_mut() {
+			let keys = if batched {
+				window_keys.iter().filter(|key| key.is_some()).count()
+			} else {
+				usize::from(scalar_key.flatten().is_some())
+			};
+			profile.record_lookup_window(keys);
+		}
+
+		let lookup_started = profile.as_ref().map(|_| Instant::now());
+		if batched {
+			lookup_window(&window_keys, &mut window_lookups);
+		} else {
+			window_lookups.push(scalar_key.flatten().and_then(&lookup_scalar));
+		}
+
+		if let (Some(profile), Some(started)) = (profile.as_deref_mut(), lookup_started) {
+			profile.record_lookup_duration(started.elapsed());
+		}
+
+		let match_started = profile.as_ref().map(|_| Instant::now());
+		for (offset, lookup) in window_lookups.iter().enumerate() {
+			local::check(cancel)?;
+			let row = row + offset;
+			let matched = if let Some(matches) = lookup {
+				append_join_matches_for_kind(
+					kind,
+					row,
+					matches.rows(),
+					matched_build_rows.as_deref_mut(),
+					selection,
+					residual,
+					cancel,
+				)?
+			} else {
+				false
+			};
+			if !matched {
+				append_unmatched_probe_row(kind, row, selection)?;
+			}
+		}
+
+		if let (Some(profile), Some(started)) = (profile.as_deref_mut(), match_started) {
+			profile.record_match_expand_duration(started.elapsed());
+		}
+
+		row = end;
+	}
+
+	Ok(())
+}
+
+pub(in crate::exec) fn single_join_key_array<'a, T: 'static>(
+	key_arrays: &'a [ArrayRef],
+	label: &'static str,
+) -> Result<&'a T, ExecutionError> {
+	key_arrays[0]
+		.as_any()
+		.downcast_ref::<T>()
+		.ok_or_else(|| ExecutionError::InvalidExpression {
+			message: format!("join key array is not {label}"),
+		})
+}
+
+#[inline(always)]
+pub(in crate::exec) fn insert_join_build_row(
+	build_rows: &mut JoinBuildRows,
+	key: JoinKey,
+	row: u32,
+) {
+	build_rows.insert(key, row);
+}
 
 #[derive(Debug, Clone)]
 pub(in crate::exec) struct BuildRowList {
@@ -247,7 +390,9 @@ pub(in crate::exec) fn build_primitive_key_rows<K: Copy>(
 	key_at: impl Fn(usize) -> Option<K>,
 	insert_window: impl Fn(&mut JoinBuildRows, &[K], &[u32]),
 	insert_scalar: impl Fn(&mut JoinBuildRows, K, u32),
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<()>, ExecutionError> {
+	local::check(cancel)?;
 	let window = mode.window();
 	let mut key_window: Vec<K> = Vec::with_capacity(window);
 	let mut row_window: Vec<u32> = Vec::with_capacity(window);
@@ -256,6 +401,8 @@ pub(in crate::exec) fn build_primitive_key_rows<K: Copy>(
 		BuildInsertMode::Scalar => insert_scalar(build_rows, keys[0], row_ids[0]),
 	};
 	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
 		let Some(key) = key_at(row) else {
 			continue;
 		};
@@ -292,7 +439,9 @@ pub(in crate::exec) fn build_in_memory_join_rows(
 	rows: usize,
 	memory_cap: u64,
 	null_safe_keys: bool,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<JoinBuildRows>, ExecutionError> {
+	local::check(cancel)?;
 	build_in_memory_join_rows_with_insert_mode(
 		join_key_plan,
 		left_key_arrays,
@@ -300,6 +449,7 @@ pub(in crate::exec) fn build_in_memory_join_rows(
 		memory_cap,
 		null_safe_keys,
 		build_insert_mode(),
+		cancel,
 	)
 }
 
@@ -313,8 +463,10 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_insert_mode(
 	memory_cap: u64,
 	null_safe_keys: bool,
 	insert_mode: BuildInsertMode,
+	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<JoinBuildRows>, ExecutionError> {
-	build_in_memory_join_rows_with_storage(
+	local::check(cancel)?;
+	build_in_memory_join_rows_with_storage_with_cancel(
 		join_key_plan,
 		left_key_arrays,
 		rows,
@@ -322,11 +474,13 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_insert_mode(
 		null_safe_keys,
 		insert_mode,
 		GENERIC_BUILD_KEY_STORAGE,
+		cancel,
 	)
 }
 
 /// ADR 621: the build with the `Generic` key storage named by the caller, so a test can build both
 /// forms in one process. Production goes through the latched token above.
+#[cfg(test)]
 pub(in crate::exec) fn build_in_memory_join_rows_with_storage(
 	join_key_plan: JoinKeyPlan,
 	left_key_arrays: &[ArrayRef],
@@ -336,6 +490,29 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_storage(
 	insert_mode: BuildInsertMode,
 	storage: GenericBuildKeyStorage,
 ) -> Result<Option<JoinBuildRows>, ExecutionError> {
+	build_in_memory_join_rows_with_storage_with_cancel(
+		join_key_plan,
+		left_key_arrays,
+		rows,
+		memory_cap,
+		null_safe_keys,
+		insert_mode,
+		storage,
+		None,
+	)
+}
+
+pub(in crate::exec) fn build_in_memory_join_rows_with_storage_with_cancel(
+	join_key_plan: JoinKeyPlan,
+	left_key_arrays: &[ArrayRef],
+	rows: usize,
+	memory_cap: u64,
+	null_safe_keys: bool,
+	insert_mode: BuildInsertMode,
+	storage: GenericBuildKeyStorage,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<Option<JoinBuildRows>, ExecutionError> {
+	local::check(cancel)?;
 	let inline_eligible = matches!(join_key_plan, JoinKeyPlan::Generic)
 		&& generic_inline_eligible(left_key_arrays, null_safe_keys);
 	let inline = inline_eligible && storage == GenericBuildKeyStorage::Inline;
@@ -363,6 +540,7 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_storage(
 				|build_rows, key, row| {
 					super::insert_join_build_row(build_rows, JoinKey::Int32(key), row)
 				},
+				cancel,
 			)?
 			.is_none()
 			{
@@ -383,6 +561,7 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_storage(
 				|build_rows, key, row| {
 					super::insert_join_build_row(build_rows, JoinKey::Int64(key), row)
 				},
+				cancel,
 			)?
 			.is_none()
 			{
@@ -394,6 +573,8 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_storage(
 			// key column skips the row, exactly as `join_key_bytes` does for a non-null-safe build.
 			let mut scratch = Vec::with_capacity(INLINE_JOIN_KEY_BYTES);
 			'rows: for row in 0..rows {
+				local::check_row(cancel, row)?;
+
 				scratch.clear();
 				for array in left_key_arrays {
 					if array.is_null(row) {
@@ -422,6 +603,8 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_storage(
 		}
 		JoinKeyPlan::Generic => {
 			for row in 0..rows {
+				local::check_row(cancel, row)?;
+
 				let key = if null_safe_keys {
 					super::join_key_bytes_null_safe(left_key_arrays, row)?
 				} else {
@@ -1167,6 +1350,7 @@ mod tests {
 			build.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build")
 		.expect("in-memory build");
@@ -1196,6 +1380,7 @@ mod tests {
 			&probe,
 			false,
 			Some(&mut profile),
+			None,
 		)
 		.expect("profiled probe");
 
@@ -1218,6 +1403,7 @@ mod tests {
 			build.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build")
 		.expect("in-memory build");
@@ -1247,6 +1433,7 @@ mod tests {
 			&probe,
 			false,
 			Some(&mut profile),
+			None,
 		)
 		.expect("profiled probe");
 
@@ -1282,6 +1469,7 @@ mod tests {
 			build.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build")
 		.expect("in-memory build");
@@ -1298,6 +1486,7 @@ mod tests {
 			&probe,
 			false,
 			Some(&mut profile),
+			None,
 		)
 		.expect("profiled generic probe");
 		let expected = probe_in_memory_join_rows(
@@ -1432,6 +1621,7 @@ mod tests {
 				u64::MAX,
 				false,
 				BuildInsertMode::Windowed,
+				None,
 			)
 			.expect("windowed build")
 			.expect("windowed build fits in memory");
@@ -1442,6 +1632,7 @@ mod tests {
 				u64::MAX,
 				false,
 				BuildInsertMode::Scalar,
+				None,
 			)
 			.expect("scalar build")
 			.expect("scalar build fits in memory");
@@ -1487,6 +1678,7 @@ mod tests {
 				u64::MAX,
 				false,
 				BuildInsertMode::Windowed,
+				None,
 			)
 			.expect("build")
 			.expect("fits in memory");
@@ -1529,6 +1721,7 @@ mod tests {
 					cap,
 					false,
 					mode,
+					None,
 				)
 				.expect("bail is not an error");
 				assert!(
@@ -1553,6 +1746,7 @@ mod tests {
 				cap,
 				false,
 				BuildInsertMode::Windowed,
+				None,
 			)
 			.expect("build")
 			.expect("a cap sized for every row must not bail");
@@ -1590,6 +1784,7 @@ mod tests {
 					u64::MAX,
 					false,
 					mode,
+					None,
 				)
 				.expect("build")
 				.expect("fits in memory");
@@ -1639,9 +1834,10 @@ mod tests {
 		let key_arrays =
 			vec![Arc::new(Int64Array::from((0_i64..32).collect::<Vec<_>>())) as ArrayRef];
 
-		let rows = build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 32, u64::MAX, false)
-			.expect("build rows")
-			.expect("in memory rows");
+		let rows =
+			build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 32, u64::MAX, false, None)
+				.expect("build rows")
+				.expect("in memory rows");
 
 		assert!(rows.is_int64_table());
 		assert!(rows.capacity() >= 32);
@@ -1653,9 +1849,10 @@ mod tests {
 		let key_arrays =
 			vec![Arc::new(Int32Array::from(vec![Some(1), None, Some(1), Some(2)])) as ArrayRef];
 
-		let rows = build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 4, u64::MAX, false)
-			.expect("build rows")
-			.expect("in memory rows");
+		let rows =
+			build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 4, u64::MAX, false, None)
+				.expect("build rows")
+				.expect("in memory rows");
 
 		assert!(rows.is_int32_table());
 		assert_eq!(
@@ -1690,9 +1887,10 @@ mod tests {
 				.expect("non-null key"),
 		);
 
-		let rows = build_in_memory_join_rows(JoinKeyPlan::Generic, &key_arrays, 3, u64::MAX, false)
-			.expect("build rows")
-			.expect("in memory rows");
+		let rows =
+			build_in_memory_join_rows(JoinKeyPlan::Generic, &key_arrays, 3, u64::MAX, false, None)
+				.expect("build rows")
+				.expect("in memory rows");
 
 		assert_eq!(
 			rows.get(&a_key)
@@ -1715,19 +1913,19 @@ mod tests {
 		let key_arrays = vec![Arc::new(Int32Array::from(vec![Some(1), Some(2)])) as ArrayRef];
 
 		let int32_rows =
-			build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 2, u64::MAX, false)
+			build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 2, u64::MAX, false, None)
 				.expect("build rows")
 				.expect("in memory rows");
 		assert!(int32_rows.is_int32_table());
 
 		let null_safe_rows =
-			build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 2, u64::MAX, true)
+			build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 2, u64::MAX, true, None)
 				.expect("build rows")
 				.expect("in memory rows");
 		assert!(!null_safe_rows.is_int32_table());
 
 		let generic_rows =
-			build_in_memory_join_rows(JoinKeyPlan::Generic, &key_arrays, 2, u64::MAX, false)
+			build_in_memory_join_rows(JoinKeyPlan::Generic, &key_arrays, 2, u64::MAX, false, None)
 				.expect("build rows")
 				.expect("in memory rows");
 		assert!(!generic_rows.is_int32_table());
@@ -1745,6 +1943,7 @@ mod tests {
 			left.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build rows")
 		.expect("in memory rows");
@@ -1783,6 +1982,7 @@ mod tests {
 			left.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build rows")
 		.expect("in memory rows");
@@ -1816,13 +2016,13 @@ mod tests {
 		let two_row_cap = estimated_build_hash_bytes(&key_arrays, 2);
 
 		let accepted =
-			build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 2, two_row_cap, false)
+			build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 2, two_row_cap, false, None)
 				.expect("build rows")
 				.expect("two rows fit");
 		assert!(accepted.is_int32_table());
 
 		assert!(
-			build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 3, two_row_cap, false)
+			build_in_memory_join_rows(JoinKeyPlan::Int32, &key_arrays, 3, two_row_cap, false, None)
 				.expect("build rows")
 				.is_none(),
 			"Int32 primitive table must keep the existing hash-estimate guard decision"
@@ -1841,6 +2041,7 @@ mod tests {
 			left.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build rows")
 		.expect("in memory rows");
@@ -1857,19 +2058,19 @@ mod tests {
 		let key_arrays = vec![Arc::new(Int64Array::from(vec![Some(1), Some(2)])) as ArrayRef];
 
 		let int64_rows =
-			build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 2, u64::MAX, false)
+			build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 2, u64::MAX, false, None)
 				.expect("build rows")
 				.expect("in memory rows");
 		assert!(int64_rows.is_int64_table());
 
 		let null_safe_rows =
-			build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 2, u64::MAX, true)
+			build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 2, u64::MAX, true, None)
 				.expect("build rows")
 				.expect("in memory rows");
 		assert!(!null_safe_rows.is_int64_table());
 
 		let generic_rows =
-			build_in_memory_join_rows(JoinKeyPlan::Generic, &key_arrays, 2, u64::MAX, false)
+			build_in_memory_join_rows(JoinKeyPlan::Generic, &key_arrays, 2, u64::MAX, false, None)
 				.expect("build rows")
 				.expect("in memory rows");
 		assert!(!generic_rows.is_int64_table());
@@ -1887,6 +2088,7 @@ mod tests {
 			left.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build rows")
 		.expect("in memory rows");
@@ -1925,6 +2127,7 @@ mod tests {
 			left.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build rows")
 		.expect("in memory rows");
@@ -1958,13 +2161,13 @@ mod tests {
 		let two_row_cap = estimated_build_hash_bytes(&key_arrays, 2);
 
 		let accepted =
-			build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 2, two_row_cap, false)
+			build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 2, two_row_cap, false, None)
 				.expect("build rows")
 				.expect("two rows fit");
 		assert!(accepted.is_int64_table());
 
 		assert!(
-			build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 3, two_row_cap, false)
+			build_in_memory_join_rows(JoinKeyPlan::Int64, &key_arrays, 3, two_row_cap, false, None)
 				.expect("build rows")
 				.is_none(),
 			"Int64 primitive table must keep the existing hash-estimate guard decision"
@@ -1983,6 +2186,7 @@ mod tests {
 			left.num_rows(),
 			u64::MAX,
 			false,
+			None,
 		)
 		.expect("build rows")
 		.expect("in memory rows");
@@ -2074,5 +2278,71 @@ mod tests {
 			false,
 		)
 		.expect("probe rows")
+	}
+}
+
+#[cfg(test)]
+mod adr0773 {
+	use super::*;
+	use crate::error::StorageError;
+	use arrow::record_batch::RecordBatch;
+	use std::cell::Cell;
+
+	#[test]
+	fn serial_build_observes_stop_within_one_interval() {
+		let token = local::LocalCancel::new();
+		let visited = Cell::new(0);
+		let mut table = new_int64_join_build_rows(2048);
+		let result = build_primitive_key_rows(
+			&mut table,
+			2048,
+			u64::MAX,
+			&[],
+			&mut 0,
+			BuildInsertMode::Scalar,
+			|row| {
+				visited.set(row + 1);
+				if row == 1 {
+					token.cancel();
+				}
+				Some(row as i64)
+			},
+			|_, _, _| unreachable!(),
+			|table, key, row| table.insert(JoinKey::Int64(key), row),
+			Some(&token),
+		);
+		assert!(matches!(
+			result,
+			Err(ExecutionError::Storage(StorageError::Cancelled))
+		));
+		assert_eq!(visited.get(), local::CHECK_INTERVAL);
+	}
+
+	#[test]
+	fn duplicate_expansion_counts_iterations_even_for_repeated_row_ids() {
+		let token = local::LocalCancel::new();
+		let batch = RecordBatch::new_empty(std::sync::Arc::new(arrow::datatypes::Schema::empty()));
+		let mut residual = JoinMatchResidual::new(None, &batch, &batch);
+		let mut selection = Vec::new();
+		let rows = (0..4096).map(|n| {
+			if n == 2 {
+				token.cancel();
+			}
+			7u32
+		});
+		let result = append_join_matches_for_kind(
+			JoinKind::Inner,
+			0,
+			rows,
+			None,
+			&mut selection,
+			&mut residual,
+			Some(&token),
+		);
+		assert!(matches!(
+			result,
+			Err(ExecutionError::Storage(StorageError::Cancelled))
+		));
+		assert_eq!(selection.len(), local::CHECK_INTERVAL);
 	}
 }

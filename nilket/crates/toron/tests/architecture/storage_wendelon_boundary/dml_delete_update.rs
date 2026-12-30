@@ -162,25 +162,47 @@ pub(crate) fn adr031_pbc_reads_bound_expr_program() {
 #[test]
 pub(crate) fn adr031_executor_evaluates_program_linearly() {
 	let exec = exec_source();
-	let method = brace_blocks_after_marker(&exec, "pub fn evaluate_bound_program")
-		.into_iter()
-		.next()
-		.expect("evaluate_bound_program block")
-		.1;
-	let evaluate =
-		brace_blocks_after_marker(&exec, "pub fn evaluate_bound_program_without_storage")
-			.into_iter()
-			.next()
-			.expect("evaluate_bound_program_without_storage block")
-			.1;
-	assert!(method.contains("Self::evaluate_bound_program_without_storage"));
-	assert!(evaluate.contains("program.nodes.iter().enumerate()"));
+	let body = |marker: &str| {
+		let blocks = brace_blocks_after_marker(&exec, marker);
+		assert_eq!(blocks.len(), 1, "expected one {marker}");
+		blocks[0]
+			.1
+			.split_once('{')
+			.unwrap()
+			.1
+			.strip_suffix('}')
+			.unwrap()
+			.split_whitespace()
+			.collect::<String>()
+	};
+	// The complete bodies must be single forwards. Neither wrapper may grow
+	// its own node loop or call the evaluator a second time.
 	assert_eq!(
-		evaluate
-			.matches("evaluate_bound_program_without_storage(")
-			.count(),
+		body("pub fn evaluate_bound_program("),
+		"Self::evaluate_program(program,batch,self.context.cancel())"
+	);
+	assert_eq!(
+		body("pub fn evaluate_bound_program_without_storage("),
+		"Self::evaluate_program(program,batch,None)"
+	);
+	let evaluate = body("fn evaluate_program(");
+	assert_eq!(
+		evaluate.matches("program.nodes.iter().enumerate()").count(),
 		1
 	);
+	assert!(
+		evaluate.contains("for(idx,node)inprogram.nodes.iter().enumerate(){local::check(cancel)?;")
+	);
+	for call in [
+		"evaluate_program(",
+		"evaluate_bound_program(",
+		"evaluate_bound_program_without_storage(",
+	] {
+		assert!(
+			!evaluate.contains(call),
+			"recursive expression evaluation via {call}"
+		);
+	}
 }
 
 #[test]
