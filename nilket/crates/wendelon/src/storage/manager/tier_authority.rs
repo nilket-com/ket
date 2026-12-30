@@ -113,10 +113,15 @@ pub(super) struct TierAuthority {
 	/// because its readers hold at least that view. Only rises.
 	comparison_read_index: std::sync::RwLock<Option<u64>>,
 	/// A reopen found tier or retire operations with no durable decision. Only
-	/// their receipts can resolve them, so nothing is served until they do.
+	/// their receipts can resolve them. Until then the store is not ready and no read authority; its
+	/// own appends and reads do not ask this.
 	pub(super) unresolved_op_fence: AtomicBool,
-	/// A follower holding unresolved operations (ADR 0697 §6 step 4).
+	/// A follower holding unresolved operations it may not act on (ADR 0697 §6 step 4).
 	pub(super) awaiting_leadership: AtomicBool,
+	/// Operations that a follower which may act left for the lead. A report, not a refusal.
+	pub(super) waiting_for_leadership: AtomicUsize,
+	/// Operations at their run drop whose evidence this open has checked again, by sequence.
+	confirmed_dropped_runs: std::sync::Mutex<BTreeSet<u64>>,
 	snapshot_reconciliation: std::sync::Mutex<Option<SnapshotReconciliation>>,
 	retirements: DashMap<SlabId, Option<u64>>,
 	snapshot_retirements: DashMap<SlabId, (u64, Option<u64>)>,
@@ -241,6 +246,8 @@ impl TierAuthority {
 			comparison_read_index: std::sync::RwLock::new(None),
 			unresolved_op_fence: AtomicBool::new(false),
 			awaiting_leadership: AtomicBool::new(false),
+			waiting_for_leadership: AtomicUsize::new(0),
+			confirmed_dropped_runs: Default::default(),
 			snapshot_reconciliation: std::sync::Mutex::new(None),
 			retirements: DashMap::new(),
 			snapshot_retirements: DashMap::new(),
@@ -773,6 +780,21 @@ impl TierAuthority {
 			authority: self,
 			finished: false,
 		})
+	}
+
+	/// Whether this open has checked again what the operation at its run drop rests on.
+	pub(super) fn dropped_run_is_confirmed(&self, op_seq: u64) -> bool {
+		self.confirmed_dropped_runs
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.contains(&op_seq)
+	}
+
+	pub(super) fn confirm_dropped_run(&self, op_seq: u64) {
+		self.confirmed_dropped_runs
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.insert(op_seq);
 	}
 
 	pub(super) fn notify_publication_change(&self) {

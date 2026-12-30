@@ -11345,7 +11345,8 @@ fn every_slab_path_installer_uses_a_fresh_id_or_links_without_replacing() {
 			// Recovery of an abandoned install: reads and a rejected output's source, a live
 			// run's existing file, and the output its sidecars are prepared from. None installs
 			// anything at a slab path.
-			("op_recovery.rs".to_string(), 6),
+			// A following owner asks whether a dropped run's original is gone: a stat.
+			("op_recovery.rs".to_string(), 7),
 			// open-time discovery (no manager yet)
 			("open.rs".to_string(), 4),
 			// A test hook asking whether a file exists: it installs nothing.

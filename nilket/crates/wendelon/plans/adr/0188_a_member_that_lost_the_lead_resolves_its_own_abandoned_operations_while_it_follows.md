@@ -1,8 +1,8 @@
 # ADR 0188 - A member that lost the lead resolves its own abandoned operations while it follows
 
 ## Status
-Proposed (DC-396). Base: main a50d25c1. The number follows the landing order. Changes ADR 0697 section 6
-point 4, and ADR 0725 (its point on the operation driver, and the last sentence of "What stays leader-only").
+Built on main a50d25c1, not landed (DC-396). Changes ADR 0697 section 6 point 4, and ADR 0725 (its point on the
+operation driver, and the last sentence of "What stays leader-only").
 
 ## Context
 A leader compacts, marks slabs for deletion and removes them. Each such job first leaves a durable intent, then asks
@@ -114,3 +114,31 @@ A leader with the same rows does not raise S4, so what S4 refuses is refused for
 ## Not known
 - How often a change of leader meets a job by itself.
 - Why main's own keyed lane failed without this text. That is another defect or none, and not part of this.
+
+## As built (differences from the voted text)
+The voted text is above, draft 3 (sha256 0a39e201), its lines wrapped anew, its title numbered and its Status brought
+up to date. The decisions are built as voted. A follower runs `OpDriver::drive_once`, the pass of the leader; ADR
+0725's separate follower pass is removed. `confirm_dropped_run` does decision 4.
+
+1. **A consequence of S3 that decision 4 does not name.** `append_refusal_clears_by_itself` asks S3 as well: while S3
+   stands, an append that another, passing fence refuses is refused at once and not waited out.
+2. **A third existing test changed**, which the Verification does not name:
+   `every_slab_path_installer_uses_a_fresh_id_or_links_without_replacing` counts one more place in `op_recovery.rs`, a
+   stat that installs nothing.
+3. **Tests added while building it:** a claim the deposed leader lost to a tier, its Cancel unanswered; a retirement
+   held for an install, with and without its operation row; a completed removal whose file is not the recorded one (it
+   is not purged); a store that another has replaced; a run that is still there; the four states of a completed
+   removal one by one; the two passes meeting in the other order.
+
+**The tests** are in `storage/manager/following_owner/tests.rs` and
+`node/parent_decisions_cluster_tests/install_after_deposition.rs`.
+
+**Shown before the SOURCE vote** (bigfoot, debug): the 38 tests pass in three rounds; on main's product code 27 of
+them fail, and the other 11 are guards and controls. Of 23 mutations 21 were caught. Two were not, and were accepted:
+the hand-off loop left out of a follower's pass (the recovery of tier operations just before it does the same), and
+the later owner check in the output cleanup (`preflight` refuses a replaced store first).
+
+**Not shown:** a removal on a live cluster, and DC-369's keyed lane with this code, which is owed after the landing.
+
+**To follow:** a Complete recorded as Cancelled at `QuarantineRecorded` contradicts its row. A leader says so; a
+follower says nothing until it leads. It is to say so too.

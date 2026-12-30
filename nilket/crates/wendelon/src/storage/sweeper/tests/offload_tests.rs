@@ -474,12 +474,11 @@ async fn a_lost_applied_answer_resolves_to_its_record_and_keeps_its_live_object(
 	node.close().await;
 }
 
-/// The same recovery with another, leader-only operation unresolved: the first
-/// publication still resolves, the other intent is neither sent nor dropped,
-/// and the store stays unready on both counts.
+/// The same recovery with a retirement unresolved as well: the first publication resolves, the
+/// retirement, which was never sent, is cancelled, and the store is ready while it follows.
 #[tokio::test]
-async fn a_leader_only_intent_keeps_a_follower_unready_after_its_first_publication_resolves() {
-	let node = follower("leader-only").await;
+async fn a_follower_resolves_a_retirement_it_never_sent_beside_its_first_publication() {
+	let node = follower("retirement").await;
 	let info = node.sealed(1).await;
 	let other = node.sealed(2).await;
 	node.ring.lose_next_answer.store(true, Ordering::Release);
@@ -503,7 +502,7 @@ async fn a_leader_only_intent_keeps_a_follower_unready_after_its_first_publicati
 		.manager
 		.require_op_index()
 		.unwrap()
-		.allocate_ops(vec![retire.clone()], None)
+		.allocate_ops(vec![retire], None)
 		.await
 		.unwrap()
 		.first
@@ -512,30 +511,24 @@ async fn a_leader_only_intent_keeps_a_follower_unready_after_its_first_publicati
 	node.manager.fence_unresolved_op_for_test();
 	let _ = node.driver.drive_once().await;
 	let intents = node.intents().await;
-	assert!(
-		matches!(
-			intents.as_slice(),
-			[LoadedOp::Submittable(ticket)]
-				if ticket.key().op_seq == held && ticket.command() == &retire
-		),
-		"only the leader-only intent remains: {intents:?}"
-	);
+	assert!(intents.is_empty(), "both are resolved: {intents:?}");
 	assert!(matches!(
 		node.recorded(first).await.0,
 		None | Some((RecordedOutcome::Applied { .. }, _))
 	));
-	assert!(node.recorded(held).await.0.is_none(), "it was never sent");
-	assert!(!node.ring.kinds().contains(&"cancel"));
+	assert!(matches!(
+		node.recorded(held).await.0,
+		None | Some((RecordedOutcome::Rejected { .. }, _))
+	));
+	let kinds = node.ring.kinds();
+	let sent = |kind| kinds.iter().filter(|sent| **sent == kind).count();
 	assert_eq!(
-		node.manager.tier_authority_readiness_reason().as_deref(),
-		Some("AwaitingLeadership")
+		(sent("submit"), sent("cancel")),
+		(1, 1),
+		"the publication, and the retirement's Cancel: {kinds:?}"
 	);
-	// Under that report the reopen fence itself is still raised.
-	node.manager.note_awaiting_leadership(false);
-	assert_eq!(
-		node.manager.tier_authority_readiness_reason().as_deref(),
-		Some("UnresolvedOpIntent")
-	);
+	assert_eq!(node.manager.tier_authority_readiness_reason(), None);
+	assert!(!node.committer.should_propose(), "it followed throughout");
 	node.close().await;
 }
 

@@ -568,20 +568,32 @@ async fn a_following_owner_serves_with_a_removal_reopened_before_its_complete_wa
 }
 
 /// A removal the ring has completed needs nothing from the lead: the follower ends it.
+async fn assert_a_completed_removal_is_finished(stop: GcStop) {
+	let node = Following::new(in_new_logs(reopen_gc_at(stop)).await).await;
+	node.serves(&format!("{stop:?}")).await;
+	node.gc.assert_finished(stop).await;
+	assert_eq!(node.ring.completes_sent(), 0, "{stop:?}: nothing submitted");
+	node.gc.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_following_owner_finishes_a_removal_that_was_completed() {
-	for stop in [
-		GcStop::CompleteAppliedAnswerLost,
-		GcStop::PurgeAuthorizedEntryPresent,
-		GcStop::PurgeAuthorizedEntryGone,
-		GcStop::Purged,
-	] {
-		let node = Following::new(in_new_logs(reopen_gc_at(stop)).await).await;
-		node.serves(&format!("{stop:?}")).await;
-		node.gc.assert_finished(stop).await;
-		assert_eq!(node.ring.completes_sent(), 0, "{stop:?}: nothing submitted");
-		node.gc.close().await;
-	}
+async fn a_following_owner_finishes_a_completed_removal_whose_answer_was_lost() {
+	assert_a_completed_removal_is_finished(GcStop::CompleteAppliedAnswerLost).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_finishes_a_completed_removal_before_its_purge() {
+	assert_a_completed_removal_is_finished(GcStop::PurgeAuthorizedEntryPresent).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_finishes_a_completed_removal_after_its_purge() {
+	assert_a_completed_removal_is_finished(GcStop::PurgeAuthorizedEntryGone).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_finishes_a_completed_removal_that_recorded_its_purge() {
+	assert_a_completed_removal_is_finished(GcStop::Purged).await;
 }
 
 /// T8: a removal that is only reserved, its mark handed off. It holds nothing.
@@ -628,6 +640,214 @@ async fn a_following_owner_stays_fenced_when_the_quarantined_file_is_not_the_rec
 	}
 }
 
+async fn assert_the_fence_stands(node: &Following, label: &str) {
+	let before = node.gc.rows().await;
+	for attempt in 0..3 {
+		let _ = node.driver.drive_once().await;
+		let stops = stops(&node.gc.mgr, attempt).await;
+		assert!(node.gc.mgr.raw_op_fence(), "{label}: {stops:?}");
+		assert!(
+			stops.iter().any(|stop| stop.starts_with("readiness: ")),
+			"{label}: the store is not ready: {stops:?}"
+		);
+	}
+	assert_eq!(node.gc.rows().await, before, "{label}: the row moved");
+	assert_eq!(node.ring.completes_sent(), 0, "{label}");
+}
+
+/// T11: so does a claim that another job holds, of a removal and of an output cleanup. A control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_stays_fenced_when_the_claim_is_another_jobs() {
+	let gc = in_new_logs(reopen_gc_at(GcStop::RunDroppedReserved)).await;
+	let slab = gc.slab_id;
+	let removal = (Following::new(gc).await, slab, "a removal");
+	let (node, slab) = cleanup_at_its_run_drop().await;
+	for (node, slab, label) in [removal, (node, slab, "an output cleanup")] {
+		let sm = &node.gc.cluster.state_machines[0];
+		let slab = node.gc.mgr.owner_ref().unwrap().slab(slab);
+		let mut state = sm.state_snapshot().await;
+		let claimed = &mut state.slab_terminal.get_mut(&slab.owner()).unwrap().claimed;
+		let held = claimed.insert(slab.local_id(), CompactionJobId::new(0x396));
+		assert!(held.is_some(), "{label}: premise: the slab is claimed");
+		sm.seed_complete_snapshot_state_for_test(state).await;
+		assert_the_fence_stands(&node, label).await;
+		node.gc.close().await;
+	}
+}
+
+/// T11: so does an original that is still there, though its run is dropped. A control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_stays_fenced_when_the_original_is_still_there() {
+	let gc = in_new_logs(reopen_gc_at(GcStop::RunDroppedReserved)).await;
+	std::fs::hard_link(gc.entry(), gc.original()).unwrap();
+	let node = Following::new(gc).await;
+	assert_the_fence_stands(&node, "the original is there").await;
+	node.gc.close().await;
+}
+
+/// So does a completed removal whose quarantined file is not the recorded one: it is not purged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_stays_fenced_when_the_file_to_purge_is_not_the_recorded_one() {
+	let gc = in_new_logs(reopen_gc_at(GcStop::PurgeAuthorizedEntryPresent)).await;
+	let mut bytes = std::fs::read(gc.entry()).unwrap();
+	bytes[0] ^= 0xff;
+	std::fs::write(gc.entry(), &bytes).unwrap();
+	let node = Following::new(gc).await;
+	assert_the_fence_stands(&node, "another file to purge").await;
+	assert_eq!(std::fs::read(node.gc.entry()).unwrap(), bytes, "it is kept");
+	node.gc.close().await;
+}
+
+/// A claim the deposed leader lost to a tier, its Complete's Cancel sent and the answer lost: the
+/// follower asks again, ends both operations, and acknowledges them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_ends_a_claim_it_lost_to_a_tier() {
+	let (_dirs, mgr, cluster, _watching) = in_new_logs(rejected_claim_fixture("dc396-claim")).await;
+	let index = mgr.require_op_index().unwrap();
+	let before = index
+		.load_rejected_claims()
+		.await
+		.unwrap()
+		.remove(0)
+		.pre_run;
+	let (committer, ring) = follow(&cluster, &mgr).await;
+	let driver = op_driver(&cluster, &mgr, committer);
+	driver.drive_once().await.unwrap();
+	// The tier that won waited for the claim to end: the store's own retry applies it, on its
+	// backoff, as on a leader.
+	tokio::time::timeout(Duration::from_secs(30), async {
+		while !mgr.unapplied_tier_pointers.is_empty() {
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("the tier that won is applied");
+	assert_serves_under(2, &cluster, &mgr, &driver, "a lost claim").await;
+	assert!(
+		index.load_rejected_claims().await.unwrap().is_empty(),
+		"the claim is ended"
+	);
+	assert_eq!(
+		ring.cancels.load(Ordering::Acquire),
+		1,
+		"its Complete's Cancel is asked again"
+	);
+	assert_eq!(ring.completes_sent(), 0, "and the Complete never sent");
+	assert_eq!(
+		mgr.compaction_manifest_snapshot().run(before.slab_id),
+		Some(&before),
+		"the run is as before the mark"
+	);
+	driver.drive_once().await.unwrap();
+	assert!(
+		index.load_ack_pending().await.unwrap().is_empty(),
+		"what ended is acknowledged"
+	);
+}
+
+/// A retirement held for an install that has ended since. With `own_row` its operation's row still
+/// stands beside it; without, only what the store owes brings it back.
+async fn assert_a_held_retirement_is_applied(own_row: bool) {
+	let fix = in_new_logs(install_over_tiered_input(
+		ControlLsmInstallCut::AfterAcceptance,
+	))
+	.await;
+	let (mgr, pointer) = (&fix.mgr, &fix.pointer);
+	let index = mgr.require_op_index().unwrap();
+	let retire = propose_held_retirement(mgr, &fix.plain, pointer).await;
+	assert_retirement_held(mgr, pointer, fix.key, retire).await;
+	if !own_row {
+		let rows = index.load_op_intents().await.unwrap();
+		let row = rows.iter().find(|op| op.key() == retire).unwrap();
+		index.hand_off_op(retire, row.digest(), None).await.unwrap();
+	}
+	fix.release.add_permits(8);
+	fix.task.await.unwrap().unwrap();
+	assert_eq!(
+		mgr.tier_pointer(pointer.slab_id).await.as_ref(),
+		Some(pointer),
+		"premise: it is still held"
+	);
+	let (committer, ring) = follow(&fix.cluster, mgr).await;
+	let driver = op_driver(&fix.cluster, mgr, committer);
+	assert_serves_under(2, &fix.cluster, mgr, &driver, "a held retirement").await;
+	assert!(
+		mgr.tier_pointer(pointer.slab_id).await.is_none(),
+		"it applied"
+	);
+	assert!(index.load_deferred_retirements().await.unwrap().is_empty());
+	let rows = index.load_op_intents().await.unwrap();
+	assert!(
+		rows.iter().all(|op| op.key() != retire),
+		"and is handed off"
+	);
+	assert!(
+		ring.submitted.lock().unwrap().is_empty(),
+		"nothing new was submitted"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_applies_a_retirement_held_for_an_install() {
+	assert_a_held_retirement_is_applied(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_applies_a_held_retirement_that_has_no_operation_row() {
+	assert_a_held_retirement_is_applied(false).await;
+}
+
+/// So does a store that another has replaced, of a removal and of an output cleanup: what the ring
+/// still holds under its name grants it nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_stays_fenced_when_another_store_has_replaced_it() {
+	let gc = in_new_logs(reopen_gc_at(GcStop::RunDroppedReserved)).await;
+	let removal = (Following::new(gc).await, "a removal");
+	let cleanup = (cleanup_at_its_run_drop().await.0, "an output cleanup");
+	for (node, label) in [removal, cleanup] {
+		let sm = &node.gc.cluster.state_machines[0];
+		let owner = node.gc.mgr.owner_ref().unwrap();
+		let mut state = sm.state_snapshot().await;
+		let registry = state.incarnations.get_mut(&owner.node()).unwrap();
+		assert_eq!(
+			registry.current,
+			Some(owner.incarnation()),
+			"{label}: premise"
+		);
+		registry.current = Some(crate::consensus::StoreIncarnation::from_raw(0x396));
+		registry.retired.insert(owner.incarnation());
+		sm.seed_complete_snapshot_state_for_test(state).await;
+		assert_the_fence_stands(&node, label).await;
+		node.gc.close().await;
+	}
+}
+
+/// So does a run that is still in the manifest, though its drop is recorded. A control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_stays_fenced_when_the_run_is_still_there() {
+	let gc = in_new_logs(reopen_gc_at(GcStop::RunDroppedReserved)).await;
+	let node = Following::new(gc).await;
+	let slab_id = node.gc.slab_id;
+	let manifest = node.gc.mgr.compaction_manifest_snapshot();
+	assert!(
+		manifest.run(slab_id).is_none(),
+		"premise: its run is dropped"
+	);
+	recover_rwlock_write(&node.gc.mgr.compaction_manifest, "compaction_manifest").insert_live_run(
+		LsmRunSummary::new(
+			slab_id,
+			CompactionLevelIndex::L0,
+			hlc(1),
+			hlc(1),
+			ByteCount::new(1),
+			RowCount::new(1),
+			manifest.manifest_epoch,
+		),
+	);
+	assert_the_fence_stands(&node, "the run is there").await;
+	node.gc.close().await;
+}
+
 /// T9: with no leader known nothing is cancelled and nothing moves; once one is, the store serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_following_owner_waits_until_a_leader_is_known() {
@@ -635,7 +855,8 @@ async fn a_following_owner_waits_until_a_leader_is_known() {
 	node.ring.leader_known.store(false, Ordering::Release);
 	let before = node.gc.rows().await;
 	for _ in 0..3 {
-		let _ = node.driver.drive_once().await;
+		let pass = node.driver.drive_once().await;
+		pass.expect("the pass ends before it asks the ring anything");
 	}
 	assert_eq!(node.gc.rows().await, before, "no row moved");
 	assert_eq!(node.ring.cancels.load(Ordering::Acquire), 0);
@@ -648,6 +869,16 @@ async fn a_following_owner_waits_until_a_leader_is_known() {
 /// once, and a later sweep removes the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lead_that_returns_during_the_followers_pass_resolves_the_mark_once() {
+	assert_a_returning_lead_resolves_the_mark_once(false).await;
+}
+
+/// The same, and the leader's own pass runs while the follower's still holds the operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leaders_pass_that_meets_the_followers_pass_leaves_the_mark_to_it() {
+	assert_a_returning_lead_resolves_the_mark_once(true).await;
+}
+
+async fn assert_a_returning_lead_resolves_the_mark_once(passes_meet: bool) {
 	let node = Following::new(mark_never_sent("dc396-lead-returns").await).await;
 	let (reached, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
 	*node.ring.hold_cancel.lock().unwrap() = Some((reached.clone(), release.clone()));
@@ -663,6 +894,14 @@ async fn a_lead_that_returns_during_the_followers_pass_resolves_the_mark_once() 
 		.unwrap()
 		.forget();
 	gc.cluster.elect(1).await;
+	if passes_meet {
+		let before = gc.rows().await;
+		let _ = tokio::time::timeout(Duration::from_secs(20), driver.drive_once())
+			.await
+			.expect("the leader's pass does not wait for the follower's");
+		assert_eq!(gc.rows().await, before, "the held rows stay");
+		assert_eq!(ring.cancels.load(Ordering::Acquire), 1, "one Cancel");
+	}
 	release.add_permits(1);
 	let _ = tokio::time::timeout(Duration::from_secs(60), pass)
 		.await

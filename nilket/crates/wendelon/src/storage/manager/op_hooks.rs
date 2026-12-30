@@ -172,7 +172,17 @@ impl SlabManager {
 		} else {
 			Ok(None)
 		};
-		let clear = matches!(&rows, Ok(Some(loaded)) if !loaded.iter().any(op_needs_receipt));
+		// A dropped run whose Complete waits for the lead stops counting once this open has
+		// established again what its phase rests on.
+		let holds = |op: &LoadedOp| {
+			use crate::storage::index::OpProgress;
+			op_needs_receipt(op)
+				&& !(matches!(op.progress(), Some(OpProgress::RunDropped(_)))
+					&& self
+						.tier_authority
+						.dropped_run_is_confirmed(op.key().op_seq))
+		};
+		let clear = matches!(&rows, Ok(Some(loaded)) if !loaded.iter().any(holds));
 		// Serialize only the test record with its store, so a reader that observed
 		// the cleared bit can also retrieve the check that performed the store.
 		#[cfg(test)]

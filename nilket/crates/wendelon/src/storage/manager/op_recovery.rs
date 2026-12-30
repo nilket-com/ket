@@ -1,26 +1,89 @@
 //! ADR 0697 §6: resolving an operation a live workflow no longer holds. The driver's
 //! pass acquires a row's ownership, rereads it, reads its decision together with what
 //! it names, and only then acts. A view is evidence; each phase revalidates authority.
-//! Recovery here is leader-only, and a store that is not its node's current incarnation
-//! recovers nothing: history answers what happened, and grants no authority.
+//! A leader recovers, and so does a follower that may act, which submits nothing. A store that is
+//! not its node's current incarnation recovers nothing: history answers what happened, and grants
+//! no authority.
 
 use super::tiered_io::is_tier_publication_superseded;
 use super::*;
 use crate::consensus::slab_ops::{
-	RecordedOutcome, RunIdentity, SlabCommand, SlabStanding, TierGeneration, ViewOutcome,
+	OpKey, RecordedOutcome, RunIdentity, SlabCommand, SlabStanding, TierGeneration, ViewOutcome,
 };
-use crate::storage::index::{LoadedOp, LsmInstallIntent, OpProgress, OpTicket};
+use crate::storage::index::{GcFileIdentity, LoadedOp, LsmInstallIntent, OpProgress, OpTicket};
 
 fn fenced(reason: String) -> Error {
 	Error::new(ErrorKind::WouldBlock, reason)
 }
 
+/// Whether this node follows and may still act on its own operations. It reads, cancels, finishes
+/// and acknowledges; it never submits. False for every node that may not, which does nothing here.
+pub(super) fn follows(committer: &dyn crate::storage::TierCommitter) -> bool {
+	!committer.should_propose() && committer.may_offload()
+}
+
 impl SlabManager {
+	/// A row at its run drop that was never sent, and that this open has confirmed: nothing about it
+	/// can have been decided, so there is nothing to read.
+	pub(super) fn waits_confirmed(&self, op: &LoadedOp) -> bool {
+		matches!(op, LoadedOp::Reserved(_))
+			&& matches!(op.progress(), Some(OpProgress::RunDropped(_)))
+			&& self
+				.tier_authority
+				.dropped_run_is_confirmed(op.key().op_seq)
+	}
+
 	/// §6 step 4's typed status, from the driver's role check.
 	pub(crate) fn note_awaiting_leadership(&self, unresolved: bool) {
 		self.tier_authority
 			.awaiting_leadership
 			.store(unresolved, Ordering::Release);
+	}
+
+	/// How many operations a follower's pass left for the lead: what needs a submission.
+	pub(crate) fn note_waiting_for_leadership(&self, waiting: usize) {
+		let before = self
+			.tier_authority
+			.waiting_for_leadership
+			.swap(waiting, Ordering::AcqRel);
+		if before != waiting {
+			tracing::info!(
+				waiting,
+				"operations of this store wait for its node to lead"
+			);
+		}
+	}
+
+	/// A removal or an output cleanup whose run is dropped and whose Complete is undecided, at a
+	/// node that may not send it. Its caller read, in one view, that this owner is current and that
+	/// the claim is still this job's. The rest of what a restart lost is established here, once per
+	/// open: no run, no original, and a quarantined file that is the recorded one by content. From
+	/// then on the row waits for the lead and no longer holds the reopen fence.
+	pub(super) async fn confirm_dropped_run(
+		&self,
+		key: OpKey,
+		slab_id: SlabId,
+		job_id: CompactionJobId,
+		original: &Path,
+		file: Option<&GcFileIdentity>,
+	) -> std::io::Result<()> {
+		if self.tier_authority.dropped_run_is_confirmed(key.op_seq) {
+			return Ok(());
+		}
+		if self.compaction_manifest_snapshot().run(slab_id).is_some()
+			|| super::gc_disposal::gc_path_present(original)?
+		{
+			return Err(fenced(format!(
+				"removal {} dropped its run, and the run or its file is still here; it remains fenced",
+				key.op_seq
+			)));
+		}
+		if let Some(file) = file {
+			let entry = super::gc_disposal::gc_quarantine_path(&self.config.dir, slab_id, job_id);
+			super::gc_disposal::RecordedFile::verify(&entry, file).await?;
+		}
+		self.tier_authority.confirm_dropped_run(key.op_seq);
+		Ok(())
 	}
 
 	/// Every abandoned GC mark. A row in the hands of a live workflow is skipped.
@@ -293,6 +356,9 @@ impl SlabManager {
 				intent.commit.job_id == remove.job_id && intent.ops.contains(&key)
 			});
 		let progress = loaded.progress().cloned();
+		if follows(committer) && self.waits_confirmed(&loaded) {
+			return Ok(());
+		}
 		// Handed off by its mark and not begun: the sweep's local stage starts it.
 		if progress.is_none() && linked.is_none() {
 			return Ok(());
@@ -382,6 +448,12 @@ impl SlabManager {
 			}
 			// The same key and digest, whichever side of its first submission it is on.
 			(ViewOutcome::None, Some(OpProgress::RunDropped(file))) => {
+				if follows(committer) {
+					let original = slab_path(&self.config.dir, slab_id);
+					return self
+						.confirm_dropped_run(key, slab_id, remove.job_id, &original, file.as_ref())
+						.await;
+				}
 				// A reopen holds no evidence: the entry's content is read again, and the
 				// entry that was read is held until Complete has been sent for it. Its name
 				// is bound to it at the send, after the preparation below.
@@ -1703,26 +1775,6 @@ impl SlabManager {
 		self: &Arc<Self>,
 		committer: &dyn crate::storage::TierCommitter,
 	) -> std::io::Result<()> {
-		self.recover_abandoned_tier_ops_where(committer, |_| true)
-			.await
-	}
-
-	/// ADR 0725: the same recovery for a follower, which may resolve only a
-	/// slab's first, uncertified publication. Replacements and retirements keep
-	/// their intents until this node leads.
-	pub(crate) async fn recover_abandoned_first_publications(
-		self: &Arc<Self>,
-		committer: &dyn crate::storage::TierCommitter,
-	) -> std::io::Result<()> {
-		self.recover_abandoned_tier_ops_where(committer, SlabCommand::is_first_publication)
-			.await
-	}
-
-	async fn recover_abandoned_tier_ops_where(
-		self: &Arc<Self>,
-		committer: &dyn crate::storage::TierCommitter,
-		selected: impl Fn(&SlabCommand) -> bool,
-	) -> std::io::Result<()> {
 		let index = self.require_op_index()?;
 		let mut first_error = None;
 		for loaded in index.load_op_intents().await? {
@@ -1732,8 +1784,7 @@ impl SlabManager {
 			if !matches!(
 				ticket.command(),
 				SlabCommand::Tier(_) | SlabCommand::Retire(_)
-			) || !selected(ticket.command())
-			{
+			) {
 				continue;
 			}
 			if let Err(error) = self.recover_abandoned_tier_op(ticket, committer).await {

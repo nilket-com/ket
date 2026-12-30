@@ -5777,15 +5777,16 @@ fn raft_role(cluster: &Cluster, id: u32) -> (openraft::ServerState, u64, Option<
 /// released and publishes with exactly the obsolete versions elided; the leader's GC is held at
 /// its disposal entry for a delete-pending input; the leader closes in order and records clean.
 /// Another member leads before the owner reopens. The reopen succeeds; a read before recovery
-/// is exact or refused retryably. Following that member's instance in one term, the owner keeps
-/// exactly the interrupted removal and its store reports `AwaitingLeadership`. Elected, it leads
-/// and its ordinary services resolve the removal under that leadership; reads are then exact
+/// is exact or refused retryably. Following that member's instance in one term, the owner takes
+/// the interrupted removal as far as its run drop, and its store is ready. Elected, it leads and
+/// its ordinary services complete the removal under that leadership; reads are then exact
 /// everywhere, every winner is stored once and the obsolete versions are gone; a second close
 /// and reopen answer the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_reopens_and_recovers()
 {
-	use crate::metrics::observability::ReadinessReporter;
+	use crate::consensus::slab_ops::SlabCommand;
+	use crate::storage::index::{LoadedOp, OpProgress};
 	use openraft::ServerState::Follower;
 	let HeldGcClose {
 		mut cluster,
@@ -5833,7 +5834,7 @@ async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_re
 	early_read(cl, owner, &descriptor, &expected, "the first reopen").await;
 	let restarted = cl.node(owner).slab.clone();
 	let store = &restarted;
-	// Following: the same removal stands, and the store says what it waits for. The whole
+	// Following: the same removal waits at its run drop, and the store is ready. The whole
 	// follower observation is one phase.
 	let deadline = phase();
 	phase_within(
@@ -5845,25 +5846,10 @@ async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_re
 				raft_role(cl, owner),
 			)
 		},
-		|(reason, _)| reason.as_deref() == Some("AwaitingLeadership"),
+		|(reason, _)| reason.is_none(),
 	)
 	.await
-	.unwrap_or_else(|failure| {
-		panic!("the following owner never reported AwaitingLeadership: {failure}")
-	});
-	let readiness = time_advance::within(
-		deadline,
-		"the following owner's node readiness",
-		cl.node(owner).readiness_reporter().snapshot(),
-	)
-	.await
-	.unwrap_or_else(|failure| panic!("{failure}"))
-	.degraded_reason;
-	eprintln!("owner {owner} following: node readiness {readiness:?}");
-	assert!(
-		readiness.is_some(),
-		"a following owner with a removal is not ready"
-	);
+	.unwrap_or_else(|failure| panic!("the following owner's store is never ready: {failure}"));
 	let held = time_advance::within(
 		deadline,
 		"the following owner's durable intents",
@@ -5872,13 +5858,28 @@ async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_re
 	.await
 	.unwrap_or_else(|failure| panic!("{failure}"))
 	.lsm_install_intents;
-	assert_eq!(
-		held, intents,
-		"the following owner keeps exactly the interrupted removal"
+	assert!(held.is_empty(), "its intent went with the run: {held:?}");
+	let job = intents[0].commit.job_id;
+	let waiting = store
+		.require_op_index()
+		.unwrap()
+		.load_op_intents()
+		.await
+		.unwrap();
+	let of_the_job = |row: &LoadedOp| matches!(row.command(), SlabCommand::GcRemove(remove) if remove.job_id == job);
+	let (interrupted, others): (Vec<_>, Vec<_>) = waiting.iter().partition(|row| of_the_job(row));
+	assert!(
+		matches!(interrupted.as_slice(), [row] if matches!(row, LoadedOp::Reserved(_))
+			&& matches!(row.progress(), Some(OpProgress::RunDropped(_)))),
+		"the interrupted removal is at its run drop, its Complete never sent: {waiting:?}"
 	);
-	assert_eq!(
-		store.tier_authority_readiness_reason().as_deref(),
-		Some("AwaitingLeadership")
+	assert!(
+		others.iter().all(|row| {
+			matches!(row, LoadedOp::Reserved(_))
+				&& matches!(row.command(), SlabCommand::GcRemove(_))
+				&& row.progress().is_none()
+		}),
+		"every other removal is only reserved: {waiting:?}"
 	);
 	assert_eq!(
 		raft_role(cl, owner),
@@ -5890,43 +5891,41 @@ async fn an_orderly_close_with_the_leaders_gc_held_after_a_certified_lsm_step_re
 		"the follower observation outlasted its phase"
 	);
 
-	// Elected, it leads; its ordinary services resolve the removal under that leadership.
+	// Elected, it leads; its ordinary services complete the removal under that leadership.
 	let leading = election.elect_owner(cl, owner, phase()).await;
 	eprintln!("owner {owner} leading {leading:?}");
-	let recorded = &intents;
+	let recorded = &waiting;
 	let (resolved_under, _, _) = phase_within(
 		phase(),
 		"the removal resolves",
 		move || async move {
-			let ops = match store.require_op_index() {
-				Ok(index) => index.load_op_intents().await.map(|ops| format!("{ops:?}")),
-				Err(error) => Err(error),
-			};
 			let now = store
-				.durable_index_snapshot_for_test()
+				.require_op_index()
+				.unwrap()
+				.load_op_intents()
 				.await
-				.lsm_install_intents;
+				.unwrap();
 			(
 				raft_role(cl, owner),
 				now,
-				(store.tier_authority_readiness_reason(), ops),
+				store.tier_authority_readiness_reason(),
 			)
 		},
 		|(role, now, _)| {
 			assert_eq!(
 				*role,
 				leading,
-				"the leadership premise was lost before the removal resolved; remaining intents \
-				 are the recorded ones: {}; {now:?}",
+				"the leadership premise was lost before the removal resolved; the remaining \
+				 operations are the recorded ones: {}; {now:?}",
 				now == recorded
 			);
-			now.is_empty()
+			!now.iter().any(of_the_job)
 		},
 	)
 	.await
 	.unwrap_or_else(|failure| {
 		panic!(
-			"no in-time observation of an empty intent set after election {leading:?}: {failure}"
+			"no in-time observation without the interrupted removal after election {leading:?}: {failure}"
 		)
 	});
 	eprintln!("owner {owner}: the removal resolved while leading {resolved_under:?}");

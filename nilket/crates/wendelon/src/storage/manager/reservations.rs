@@ -6,7 +6,7 @@ use super::gc_disposal::{
 	RecordedFile, gc_path_present, gc_quarantine_path, gc_recorded_file_named,
 };
 use super::*;
-use crate::consensus::slab_ops::SlabRejection;
+use crate::consensus::slab_ops::{SlabRejection, SlabStanding};
 use crate::storage::index::{
 	AbandonedOutput, GcFileIdentity, LoadedOp, MAX_RESERVED_OUTPUTS_PER_JOB, OpOwnership,
 	OpProgress, OpProgressUpdate, OpTicket, ReservationRefused, ReservedIdState, ReservedOp,
@@ -240,14 +240,21 @@ impl SlabManager {
 
 	/// A dead job's ids. Liveness first: a row still owned is left alone. Each
 	/// decision rechecks the durable state in its own transaction.
+	///
+	/// A follower that may act takes only a cleanup already begun, and of it only what needs no
+	/// submission. An id that waits holds no refusal of its own.
 	pub(crate) async fn drive_reserved_ids(
 		self: &Arc<Self>,
 		committer: &dyn crate::storage::TierCommitter,
 	) -> std::io::Result<()> {
 		let index = self.require_op_index()?;
+		let follows = super::op_recovery::follows(committer);
 		let mut first_error = None;
 		for (id, state) in index.load_reserved_ids().await? {
 			if self.live_reservations.contains(&id) {
+				continue;
+			}
+			if follows && !matches!(state, ReservedIdState::Cleaning { .. }) {
 				continue;
 			}
 			let step = match state {
@@ -533,6 +540,16 @@ impl SlabManager {
 		let Some(complete_row) = find(complete.op_seq) else {
 			return fence("its Complete has no row".into());
 		};
+		let follows = super::op_recovery::follows(committer);
+		// Never sent, so nothing about it is decided: it is at its run drop and confirmed, or it is
+		// earlier, holds nothing, and needs a submission next.
+		if follows
+			&& matches!(complete_row, LoadedOp::Reserved(_))
+			&& (self.waits_confirmed(complete_row)
+				|| !matches!(complete_row.progress(), Some(OpProgress::RunDropped(_))))
+		{
+			return Ok(());
+		}
 		let original = if output.relocated {
 			abandoned_output_path(&self.config.dir, id)
 		} else {
@@ -550,8 +567,20 @@ impl SlabManager {
 		}
 		use crate::consensus::slab_ops::{RecordedOutcome, ViewOutcome};
 		let phase = complete_row.progress().cloned();
+		let job_claims = view.slabs.iter().any(|(slab, standing)| {
+			slab.local_id() == id && *standing == SlabStanding::Claimed(job_id)
+		});
 		match (view.outcome, phase) {
 			(ViewOutcome::Conflict, _) => fence("Complete was decided under another digest".into()),
+			// What follows asks for the claim's answer by sending it again: the lead's.
+			(
+				ViewOutcome::Recorded(RecordedOutcome::Rejected {
+					reason: SlabRejection::Cancelled,
+					..
+				})
+				| ViewOutcome::None,
+				None | Some(OpProgress::QuarantineRecorded(_)),
+			) if follows => Ok(()),
 			// Its Cancel landed and its handoff did not. The claim's own answer still decides.
 			(
 				ViewOutcome::Recorded(RecordedOutcome::Rejected {
@@ -630,6 +659,14 @@ impl SlabManager {
 			(ViewOutcome::None, Some(OpProgress::RunDropped(file))) => {
 				if let Some(LoadedOp::Submittable(claim)) = claim_row {
 					index.hand_off_op(claim.key(), claim.digest(), None).await?;
+				}
+				if follows {
+					if !job_claims {
+						return fence("its claim is gone, and its Complete is undecided".into());
+					}
+					return self
+						.confirm_dropped_run(complete, id, job_id, &original, file.as_ref())
+						.await;
 				}
 				// A reopen holds no evidence: the entry's content is read again, and the
 				// entry that was read is held until Complete has been sent for it. Its name
