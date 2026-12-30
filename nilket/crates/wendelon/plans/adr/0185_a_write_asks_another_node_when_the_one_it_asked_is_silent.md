@@ -2,8 +2,8 @@
 
 ## Status
 Built on main f1a89b38 and landed on main on 2026-12-29 as 1bf005a7 (plan bba805e8, RED tests 1feeb315). It closes
-DC-381. The text below this paragraph is the voted plan, unchanged. What was built differently, the live run and the
-landing are in the last section, "As built".
+DC-381. ADR 0189 changes decision 5 and takes back note 9 of "As built". The text below this paragraph is the voted
+plan, unchanged. What was built differently, the live run and the landing are in the last section, "As built".
 
 Draft 3 for the plan vote (Claude wrote it). Draft 2 (sha256 7fcac69c) had three yes; draft 3 changes the end of
 decision 2 and adds T11, nothing else. Draft 1 (sha256 bf9eefa7) had Fable's changes (chatd 69118), which are in this

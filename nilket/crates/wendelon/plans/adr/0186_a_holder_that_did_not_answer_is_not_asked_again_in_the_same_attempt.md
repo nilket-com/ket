@@ -1,7 +1,7 @@
 # ADR 0186 - A holder that did not answer is not asked again in the same attempt
 
 ## Status
-Built on main a50d25c1, not landed (DC-388).
+Built on main a50d25c1 and landed on main on 2026-12-30 as 1cad0f22 (plan bd2e14b8, tests d3c06d7c). It closes DC-388.
 
 ## Context
 `write_children` (`network/data_server/coordinator.rs`) sends the children of one parent one after the other. A child

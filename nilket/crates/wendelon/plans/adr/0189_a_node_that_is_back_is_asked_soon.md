@@ -1,8 +1,8 @@
 # ADR 0189 - A node that is back is asked soon
 
 ## Status
-Built on main a50d25c1 with ADRs 0186 to 0188, not landed (DC-397). Changes decision 5 of ADR 0185, and takes back note
-9 of its "As built".
+Built on main a50d25c1 with ADRs 0186 to 0188 and landed with them on 2026-12-30 as 1a2945d8 (plan 8d0422e6, tests
+29e32ef9). It closes DC-397. Changes decision 5 of ADR 0185, and takes back note 9 of its "As built".
 
 ## Context
 A client keeps the nodes that gave it no stream or no answer (`SilentNodes`, client/write_route.rs). A write passes
@@ -105,3 +105,7 @@ there anew. The node did answer a moment before, and the next write finds out.
 
 **Not shown:** a machine that drops packets, on a live cluster. The INSERTs that fail while a node is away stay until
 DC-391.
+
+**In the landing's counted lane** (bigfoot, ten rounds of the stopping tests) 2 to 13 INSERTs failed in a round, 85 in
+all; in the ten rounds of the landing before it 5 to 343, 1,353 in all. That test prints no timeline, so it does not
+show whether the bursts 1.24 s after a node is back came again.

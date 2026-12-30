@@ -1,7 +1,8 @@
 # ADR 0188 - A member that lost the lead resolves its own abandoned operations while it follows
 
 ## Status
-Built on main a50d25c1, not landed (DC-396). Changes ADR 0697 section 6 point 4, and ADR 0725 (its point on the
+Built on main a50d25c1 and landed on main on 2026-12-30 as 58001196 (plan 2bdc72da, tests 0fec7cf5). It closes DC-396.
+Changes ADR 0697 section 6 point 4, and ADR 0725 (its point on the
 operation driver, and the last sentence of "What stays leader-only").
 
 ## Context

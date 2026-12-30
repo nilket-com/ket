@@ -1,7 +1,8 @@
 # ADR 0187 - An UPDATE's read barrier is asked for until its time is up
 
 ## Status
-Built on main a50d25c1, not landed (DC-395, the client's half). Changes ADR 0183 D4.
+Built on main a50d25c1 and landed on main on 2026-12-30 as 38984fd7 (plan 5721fa09, tests 4aff8a91). It is the client's
+half of DC-395; Toron's half, the text of the error, is open. Changes ADR 0183 D4.
 
 ## Context
 Before an UPDATE reads or writes, Toron asks for a read barrier: `WendelonClient::update_fence` (`client/core.rs`).
