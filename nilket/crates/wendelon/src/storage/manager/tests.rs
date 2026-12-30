@@ -50486,6 +50486,8 @@ fn a_block_reset_keeps_its_starting_headroom_through_a_refund() {
 struct ControlCluster {
 	nodes: Vec<crate::consensus::WendelonRaft>,
 	state_machines: Vec<crate::consensus::WendelonStateMachine>,
+	/// Where node 1's events go, for a ring made under [`NEW_LOGS`].
+	relay: Option<Arc<following_owner_tests::ObserverRelay>>,
 	_network: b1t_network::Network,
 	_logs: Vec<crate::consensus::WendelonLogStore>,
 	_dirs: Vec<crate::test_support::TestDir>,
@@ -50618,6 +50620,7 @@ async fn control_cluster(observer: u32, manager: &Arc<SlabManager>) -> ControlCl
 	ControlCluster {
 		nodes,
 		state_machines,
+		relay: None,
 		_network: network,
 		_logs: logs,
 		_dirs: dirs,
@@ -51276,9 +51279,22 @@ async fn dc160_tiering_one_data_nodes_slab_leaves_anothers_same_id_slab_untouche
 	assert_eq!(a.read(location_a).await.unwrap(), b"node-a-row");
 }
 
+tokio::task_local! {
+	/// While set, a [`control_cluster_observing`] ring opens its logs for ParentDecisions, and node 1's
+	/// observer goes through the relay. The states begin without decisions as they do otherwise: the
+	/// test gives them those itself.
+	static NEW_LOGS: Arc<following_owner_tests::ObserverRelay>;
+}
+
 /// [`control_cluster`] with a manager observer on each listed voter.
 async fn control_cluster_observing(observers: &[(u32, &Arc<SlabManager>)]) -> ControlCluster {
+	use crate::consensus::decision_mode::DecisionMode;
 	use crate::consensus::{WendelonLogStore, WendelonRaft};
+	let relay = NEW_LOGS.try_with(Arc::clone).ok();
+	let mode = match relay {
+		Some(_) => DecisionMode::ParentDecisions,
+		None => DecisionMode::Today,
+	};
 	let network = b1t_network::Network::default();
 	let config = Arc::new(
 		crate::consensus::retention::ControlRetention::default()
@@ -51290,16 +51306,26 @@ async fn control_cluster_observing(observers: &[(u32, &Arc<SlabManager>)]) -> Co
 	let mut state_machines = Vec::new();
 	for node_id in 1_u32..=3 {
 		let dir = fresh_dir("dc160-control-cluster-wal");
-		let log = WendelonLogStore::open_for_retention_test(&dir, 64 * 4096, None)
+		let log = WendelonLogStore::open_in_mode_for_test(&dir, 64 * 4096, mode)
 			.await
 			.unwrap();
 		let mut sm = log.recovered_state_machine().await.unwrap();
+		if mode != DecisionMode::Today {
+			let mut state = sm.state_snapshot().await;
+			state.decisions = None;
+			sm.seed_complete_snapshot_state_for_test(state).await;
+		}
 		if let Some((_, manager)) = observers.iter().find(|(id, _)| *id == node_id) {
 			// ADR 0697: the observing store serves this node.
 			manager.bind_control_node(node_id).unwrap();
-			sm = sm.with_tier_observer(Arc::new(crate::storage::ManagerTierObserver::new(
-				(*manager).clone(),
-			)));
+			let observer = Arc::new(crate::storage::ManagerTierObserver::new((*manager).clone()));
+			sm = match &relay {
+				Some(relay) if node_id == 1 => {
+					relay.follow(observer);
+					sm.with_tier_observer(relay.clone())
+				}
+				_ => sm.with_tier_observer(observer),
+			};
 		}
 		state_machines.push(sm.clone());
 		let raft = WendelonRaft::new(node_id, config.clone(), network.clone(), log.clone(), sm)
@@ -51332,6 +51358,7 @@ async fn control_cluster_observing(observers: &[(u32, &Arc<SlabManager>)]) -> Co
 	ControlCluster {
 		nodes,
 		state_machines,
+		relay,
 		_network: network,
 		_logs: logs,
 		_dirs: dirs,
@@ -74328,6 +74355,9 @@ mod verifier_frames_tests;
 
 #[path = "held_selection/tests.rs"]
 mod held_selection_tests;
+
+#[path = "following_owner/tests.rs"]
+mod following_owner_tests;
 
 #[path = "survivor_check/tests.rs"]
 mod survivor_check_tests;

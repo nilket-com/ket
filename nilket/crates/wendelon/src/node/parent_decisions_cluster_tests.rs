@@ -7851,6 +7851,8 @@ mod drop_prepare;
 mod fresh_write_order;
 #[path = "parent_decisions_cluster_tests/holder_retirement_wait_tests.rs"]
 mod holder_retirement_wait;
+#[path = "parent_decisions_cluster_tests/install_after_deposition.rs"]
+mod install_after_deposition;
 #[path = "parent_decisions_cluster_tests/lease_late_apply_tests.rs"]
 mod lease_late_apply;
 #[path = "parent_decisions_cluster_tests/maintenance_drain.rs"]

@@ -1239,6 +1239,28 @@ impl WendelonLogStore {
 		.await
 	}
 
+	/// [`Self::open_for_retention_test`] of a store in `decision_mode`.
+	#[cfg(test)]
+	pub(crate) async fn open_in_mode_for_test(
+		dir: &Path,
+		segment_bytes: u64,
+		decision_mode: DecisionMode,
+	) -> std::io::Result<Self> {
+		Self::open_with_options_and_retention(
+			dir.join("control.wal"),
+			dir.join("vote.wnd"),
+			dir.join("snapshot.wnd"),
+			Arc::new(crate::storage::BlockingFileOps),
+			WalOptions {
+				segment_bytes,
+				decision_mode,
+			},
+			None,
+			None,
+		)
+		.await
+	}
+
 	/// The file name a WAL segment starting at `start_index` has in `dir`.
 	#[cfg(test)]
 	pub(crate) fn segment_path_for_retention_test(dir: &Path, start_index: u64) -> PathBuf {

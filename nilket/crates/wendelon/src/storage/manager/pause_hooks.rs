@@ -176,6 +176,26 @@ impl SlabManager {
 		(entered, release)
 	}
 
+	/// Holds the next LSM installation after its outputs are renamed and before it is submitted:
+	/// (reached, release). It holds one installation; [`Self::hold_no_lsm_install_for_test`]
+	/// lets later ones pass.
+	pub(crate) fn hold_lsm_install_before_submit_for_test(
+		&self,
+	) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+		let reached = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*self.lsm_control_install_hold.lock().unwrap() = Some((
+			lsm_driver::ControlLsmInstallCut::AfterRename,
+			reached.clone(),
+			release.clone(),
+		));
+		(reached, release)
+	}
+
+	pub(crate) fn hold_no_lsm_install_for_test(&self) {
+		*self.lsm_control_install_hold.lock().unwrap() = None;
+	}
+
 	/// Refuse every append from the `(skip+1)`th on at its head, as readiness would, until cleared.
 	pub(crate) fn refuse_append_after_for_test(&self, skip: u64) {
 		self.continuity_test_holds
