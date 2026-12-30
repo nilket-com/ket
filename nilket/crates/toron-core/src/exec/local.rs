@@ -94,6 +94,10 @@ struct Stop {
 }
 
 /// Clones share a sticky stop signal. Use a fresh handle for each collect.
+///
+/// A failing worker also cancels the caller's handle to stop the other workers.
+/// After an error, a `true` result from [`Self::is_cancelled`] does not tell
+/// you whether the user stopped the query.
 #[derive(Clone, Default, Debug)]
 // Only the execution-local clone carries this non-owning link. The caller's
 // stop signal can be shared by independent collects without sharing a budget.

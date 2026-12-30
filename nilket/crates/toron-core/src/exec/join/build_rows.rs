@@ -1446,8 +1446,20 @@ enum BuildRowOverflowRows<'a> {
 	Heap(std::slice::Iter<'a, u32>),
 }
 
+impl ExactSizeIterator for BuildRowListRows<'_> {}
+
 impl Iterator for BuildRowListRows<'_> {
 	type Item = u32;
+
+	fn size_hint(&self) -> (usize, Option<usize>) {
+		let remaining = usize::from(self.first.is_some())
+			+ match &self.overflow {
+				BuildRowOverflowRows::Empty => 0,
+				BuildRowOverflowRows::Inline { len, index, .. } => len - index,
+				BuildRowOverflowRows::Heap(rows) => rows.len(),
+			};
+		(remaining, Some(remaining))
+	}
 
 	#[inline(always)]
 	fn next(&mut self) -> Option<Self::Item> {
@@ -2603,5 +2615,131 @@ mod adr0773 {
 			Err(ExecutionError::Storage(StorageError::Cancelled))
 		));
 		assert_eq!(selection.len(), local::CHECK_INTERVAL);
+	}
+}
+
+#[test]
+fn adr0774_duplicate_run_reserves_before_expansion() {
+	use super::JoinOutputRow;
+	use local::memory::{QueryMemory, RetainedVec};
+	let mut rows = BuildRowList::new(0);
+	for row in 1..64 {
+		rows.push(row);
+		let mut iter = rows.rows();
+		for i in 0..=row {
+			assert_eq!(iter.len(), (row + 1 - i) as usize);
+			assert_eq!(iter.next(), Some(i));
+		}
+		assert_eq!(iter.len(), 0);
+	}
+	let width = size_of::<JoinOutputRow>() as u64;
+	let peak = 192 * width;
+	for limit in [peak - 1, peak] {
+		let owner = QueryMemory::new(limit);
+		let cancel = local::LocalCancel::with_memory(&owner);
+		let mut pairs = RetainedVec::new(Some(&cancel), "join selection");
+		let run = |right| {
+			rows.rows()
+				.map(move |left| JoinOutputRow::Paired { left, right })
+		};
+		pairs.extend_checked(run(0), Some(&cancel)).unwrap();
+		let result = pairs.extend_checked(run(1), Some(&cancel));
+		if limit == peak {
+			result.unwrap();
+			assert_eq!(owner.snapshot(), (128 * width, peak, 0));
+			assert_eq!(pairs.len(), 128);
+			assert_eq!(pairs[127], JoinOutputRow::Paired { left: 63, right: 1 });
+		} else {
+			assert!(
+				matches!(result, Err(ExecutionError::BudgetExhausted { producer: "join selection", requested, available, .. }) if requested.get()==peak && available.get()==limit)
+			);
+			assert_eq!(pairs.len(), 64);
+			assert_eq!(owner.snapshot(), (64 * width, 64 * width, 0));
+		}
+		drop(pairs);
+		assert_eq!(owner.snapshot().0, 0);
+	}
+}
+
+#[test]
+fn adr0774_duplicate_run_checks_cancellation_by_iteration() {
+	let owner = local::memory::QueryMemory::new(1 << 20);
+	let cancel = local::LocalCancel::with_memory(&owner);
+	let mut pairs = local::memory::RetainedVec::new(Some(&cancel), "join selection");
+	let rows = (0..4096usize).map(|i| {
+		if i == 2 {
+			cancel.cancel();
+		}
+		7u32
+	});
+	let result = pairs.extend_checked(rows, Some(&cancel));
+	assert!(matches!(
+		result,
+		Err(ExecutionError::Storage(
+			crate::error::StorageError::Cancelled
+		))
+	));
+	assert_eq!(pairs.len(), local::CHECK_INTERVAL);
+}
+
+#[test]
+fn adr0774_full_outer_reserves_before_marking_and_preserves_unmatched_rows() {
+	use super::{JoinOutputRow, Selection, append_build_side_after_probe_rows};
+	use arrow::record_batch::RecordBatch;
+	let batch = RecordBatch::new_empty(std::sync::Arc::new(arrow::datatypes::Schema::empty()));
+	let mut residual = JoinMatchResidual::new(None, &batch, &batch);
+	let kind = JoinKind::FullOuter;
+	let exact = 4 * size_of::<JoinOutputRow>() as u64;
+	for limit in [exact - 1, exact, 3 * exact] {
+		let owner = local::memory::QueryMemory::new(limit);
+		let token = local::LocalCancel::with_memory(&owner);
+		let mut selection = Selection::new(Some(&token), "join selection");
+		let mut bitmap = [0u64];
+		let rows = [0u32, 0, 2, 2];
+		let result = append_join_matches_for_kind(
+			kind,
+			3,
+			rows.into_iter(),
+			Some(&mut bitmap),
+			&mut selection,
+			&mut residual,
+			Some(&token),
+		);
+		if limit < exact {
+			assert!(matches!(
+				result,
+				Err(ExecutionError::BudgetExhausted { .. })
+			));
+			assert!(selection.is_empty());
+			assert_eq!(bitmap, [0]);
+		} else {
+			assert!(result.unwrap());
+			assert_eq!(owner.snapshot().0, exact);
+			assert_eq!(bitmap, [0b101]);
+			assert_eq!(
+				&*selection,
+				&rows.map(|left| JoinOutputRow::Paired { left, right: 3 })
+			);
+			if limit > exact {
+				append_unmatched_probe_row(kind, 4, &mut selection).unwrap();
+				append_build_side_after_probe_rows(
+					kind,
+					3,
+					Some(&bitmap),
+					&mut selection,
+					Some(&token),
+				)
+				.unwrap();
+				assert_eq!(
+					&selection[4..],
+					&[
+						JoinOutputRow::RightFillNull { right: 4 },
+						JoinOutputRow::LeftFillNull { left: 1 }
+					]
+				);
+			}
+		}
+		drop(selection);
+		assert_eq!(owner.snapshot().0, 0);
 	}
 }

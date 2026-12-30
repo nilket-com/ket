@@ -1747,31 +1747,13 @@ pub(super) fn materialize_join_selection_with_cancel(
 						memory,
 					)?;
 
-					for (checked_rows, row) in selection.iter().enumerate() {
-						local::check_row(cancel, checked_rows)?;
-
-						match *row {
-							JoinOutputRow::Paired { left, right } => {
-								left_indices.try_push(Some(left))?;
-								right_indices.try_push(Some(right))?;
-							}
-
-							JoinOutputRow::LeftFillNull { left } => {
-								left_indices.try_push(Some(left))?;
-								right_indices.try_push(None)?;
-							}
-
-							JoinOutputRow::RightFillNull { right } => {
-								left_indices.try_push(None)?;
-								right_indices.try_push(Some(right))?;
-							}
-
-							JoinOutputRow::LeftPreserved { .. }
-							| JoinOutputRow::RightPreserved { .. } => {
-								return Err(invalid_join_selection(kind, row));
-							}
-						}
-					}
+					LazyIndexBuilder::fill_pair(
+						kind,
+						selection,
+						cancel,
+						&mut left_indices,
+						&mut right_indices,
+					)?;
 
 					// Inside the bracket on purpose: the `UInt32Array` and its null
 					// buffer are built here when they are built at all, and not
@@ -2609,7 +2591,7 @@ pub(super) fn append_join_matches_for_kind(
 
 	probe_row: usize,
 
-	matches: impl Iterator<Item = u32>,
+	matches: impl ExactSizeIterator<Item = u32>,
 
 	mut matched_build_rows: Option<&mut [u64]>,
 
@@ -2619,6 +2601,33 @@ pub(super) fn append_join_matches_for_kind(
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<bool, ExecutionError> {
 	let right_index = join_probe_row_index(probe_row)?;
+
+	// Only an unfiltered, pair-emitting join knows the exact output count.
+	// Reserve before marking matches, including for the outer join bitmap.
+	if residual.program.is_none()
+		&& matches!(
+			kind,
+			JoinKind::Inner
+				| JoinKind::Cross
+				| JoinKind::LeftOuter
+				| JoinKind::RightOuter
+				| JoinKind::FullOuter
+		) {
+		let matched = matches.len() != 0;
+		selection.extend_checked(
+			matches.map(|left| {
+				if let Some(bitmap) = matched_build_rows.as_deref_mut() {
+					set_build_row_matched(bitmap, left);
+				}
+				JoinOutputRow::Paired {
+					left,
+					right: right_index,
+				}
+			}),
+			cancel,
+		)?;
+		return Ok(matched);
+	}
 
 	let mut matched = false;
 
@@ -2724,10 +2733,9 @@ impl<'a> JoinMatchResidual<'a> {
 
 		let owner = local::ledger(cancel);
 		let memory = local::memory::Memory(owner.as_ref());
-		let _pair = memory.batch(&batch, "join predicate pair")?;
 		let mut leases = Vec::new();
 		let mut roots =
-			Executor::evaluate_program(program, &batch, (cancel, memory, &mut leases))?.into_iter();
+			Executor::evaluate_join_pair(program, &batch, cancel, memory, &mut leases)?.into_iter();
 
 		let Some(root) = roots.next() else {
 			return Err(ExecutionError::InvalidExpression {

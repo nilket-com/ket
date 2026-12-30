@@ -668,10 +668,59 @@ impl<T> RetainedVec<T> {
 			site,
 		}
 	}
+	// The caller knows the number of matches before expansion. Keep the
+	// old charge through reserve, even when the allocator can grow in place.
+	#[cold]
+	fn reserve_run(&mut self, additional: usize) -> Result<()> {
+		let Some(owner) = self.charge.owner.as_ref() else {
+			return Ok(());
+		};
+		let needed = self
+			.data
+			.len()
+			.checked_add(additional)
+			.ok_or_else(|| owner.exhausted(self.site, u64::MAX))?;
+		let capacity = needed.max(self.data.capacity().saturating_mul(2)).max(4);
+		let mut next = Memory(Some(owner)).reserve::<T>(capacity, self.site)?;
+		self.data
+			.try_reserve_exact(capacity - self.data.len())
+			.map_err(|_| owner.exhausted(self.site, u64::MAX))?;
+		// Even reserve_exact may return excess capacity. On refusal do not
+		// retain a buffer that exceeds the charge while propagating the error.
+		if let Err(error) = next.resize(
+			self.data.capacity().saturating_mul(size_of::<T>()),
+			self.site,
+		) {
+			self.data = Vec::new();
+			self.charge.resize(0, self.site)?;
+			return Err(error);
+		}
+		self.charge = next;
+		Ok(())
+	}
+
+	pub(in crate::exec) fn extend_checked(
+		&mut self,
+		mut items: impl ExactSizeIterator<Item = T>,
+		cancel: Option<&LocalCancel>,
+	) -> Result<()> {
+		let count = items.len();
+		if count > self.data.capacity() - self.data.len() && self.charge.active() {
+			super::check(cancel)?;
+			self.reserve_run(count)?;
+		}
+		for i in 0..count {
+			super::check_row(cancel, i)?;
+			self.data
+				.push(items.next().expect("exact-size match iterator"));
+		}
+		Ok(())
+	}
+
+	#[inline]
 	pub(in crate::exec) fn push(&mut self, item: T) -> Result<()> {
 		if self.data.len() == self.data.capacity() && self.charge.active() {
-			let owner = self.charge.owner.clone();
-			Memory(owner.as_ref()).grow(&mut self.data, &mut self.charge, 1, self.site)?;
+			self.reserve_run(1)?;
 		}
 		self.data.push(item);
 		Ok(())

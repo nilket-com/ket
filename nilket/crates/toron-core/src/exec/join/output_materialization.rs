@@ -256,6 +256,59 @@ pub(super) struct LazyIndexBuilder {
 }
 
 impl LazyIndexBuilder {
+	pub(super) fn fill_pair(
+		kind: JoinKind,
+		selection: &[JoinOutputRow],
+		cancel: Option<&local::LocalCancel>,
+		left: &mut Self,
+		right: &mut Self,
+	) -> Result<(), ExecutionError> {
+		// A whole-source slice is impossible on either side. Both vectors
+		// already have room for the entire selection, including nulls.
+		if left.rows != left.source_rows && right.rows != right.source_rows {
+			let li = left.indices.as_mut().expect("eager left indices");
+			let ri = right.indices.as_mut().expect("eager right indices");
+			assert!(
+				li.is_empty()
+					&& ri.is_empty()
+					&& selection.len() == left.rows
+					&& selection.len() == right.rows
+			);
+			Self::visit_pairs(kind, selection, cancel, |l, r| {
+				li.push(l);
+				ri.push(r);
+				Ok(())
+			})?;
+			left.accepted = selection.len();
+			right.accepted = selection.len();
+			return Ok(());
+		}
+		Self::visit_pairs(kind, selection, cancel, |l, r| {
+			left.try_push(l)?;
+			right.try_push(r)
+		})
+	}
+
+	fn visit_pairs(
+		kind: JoinKind,
+		selection: &[JoinOutputRow],
+		cancel: Option<&local::LocalCancel>,
+		mut push: impl FnMut(Option<u32>, Option<u32>) -> Result<(), ExecutionError>,
+	) -> Result<(), ExecutionError> {
+		for (i, row) in selection.iter().enumerate() {
+			local::check_row(cancel, i)?;
+			match *row {
+				JoinOutputRow::Paired { left, right } => push(Some(left), Some(right))?,
+				JoinOutputRow::LeftFillNull { left } => push(Some(left), None)?,
+				JoinOutputRow::RightFillNull { right } => push(None, Some(right))?,
+				JoinOutputRow::LeftPreserved { .. } | JoinOutputRow::RightPreserved { .. } => {
+					return Err(invalid_join_selection(kind, row));
+				}
+			}
+		}
+		Ok(())
+	}
+
 	#[cfg(test)]
 	pub(super) fn new(rows: usize, source_rows: usize, deferrable: bool) -> Self {
 		Self::retained(
@@ -1108,5 +1161,34 @@ fn adr0774_deferred_indices_charge_before_backfill() {
 		}
 		drop(builder);
 		assert_eq!(owner.snapshot().0, 0);
+	}
+}
+
+#[test]
+fn adr0774_eager_pair_charges_both_sides_before_filling() {
+	let pairs = [
+		JoinOutputRow::Paired { left: 0, right: 1 },
+		JoinOutputRow::LeftFillNull { left: 0 },
+		JoinOutputRow::RightFillNull { right: 0 },
+	];
+	let bytes = size_of::<Option<u32>>() as u64 * pairs.len() as u64;
+	for limit in [2 * bytes - 1, 2 * bytes] {
+		let owner = local::memory::QueryMemory::new(limit);
+		let memory = local::memory::Memory(Some(&owner));
+		let mut left = LazyIndexBuilder::retained(pairs.len(), 1, true, memory).unwrap();
+		let right = LazyIndexBuilder::retained(pairs.len(), 2, true, memory);
+		if limit < 2 * bytes {
+			assert!(
+				matches!(right, Err(ExecutionError::BudgetExhausted {producer: "join indices", requested, available, ..}) if requested.get()==2*bytes && available.get()==limit)
+			);
+			assert!(left.indices.as_ref().unwrap().is_empty());
+		} else {
+			let mut right = right.unwrap();
+			LazyIndexBuilder::fill_pair(JoinKind::FullOuter, &pairs, None, &mut left, &mut right)
+				.unwrap();
+			assert_eq!(owner.snapshot(), (limit, limit, 0));
+			assert_eq!(left.indices.unwrap(), [Some(0), Some(0), None]);
+			assert_eq!(right.indices.unwrap(), [Some(1), None, Some(0)]);
+		}
 	}
 }

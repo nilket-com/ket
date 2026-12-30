@@ -3,11 +3,13 @@ use super::*;
 // A retaining consumer supplies the lease list beside its stop token. Public
 // expression callers receive their arrays directly at the kernel boundary.
 type ColumnLeases = Vec<Option<Arc<local::memory::Lease>>>;
-type Evaluation<'a> = (
-	Option<&'a local::LocalCancel>,
-	Memory<'a>,
-	Option<&'a mut ColumnLeases>,
-);
+pub(super) enum Retention<'a> {
+	None,
+	Roots(&'a mut ColumnLeases),
+	JoinPair(&'a mut ColumnLeases),
+}
+
+type Evaluation<'a> = (Option<&'a local::LocalCancel>, Memory<'a>, Retention<'a>);
 
 pub(super) trait EvaluationScope {
 	fn parts(&mut self) -> Evaluation<'_>;
@@ -15,13 +17,22 @@ pub(super) trait EvaluationScope {
 
 impl EvaluationScope for Option<&local::LocalCancel> {
 	fn parts(&mut self) -> Evaluation<'_> {
-		(*self, Memory::default(), None)
+		(*self, Memory::default(), Retention::None)
 	}
 }
 
 impl EvaluationScope for (Option<&local::LocalCancel>, Memory<'_>, &mut ColumnLeases) {
 	fn parts(&mut self) -> Evaluation<'_> {
-		(self.0, self.1, Some(self.2))
+		(self.0, self.1, Retention::Roots(self.2))
+	}
+}
+
+struct JoinPairLeases<'a>(&'a mut ColumnLeases);
+
+impl EvaluationScope for (Option<&local::LocalCancel>, Memory<'_>, JoinPairLeases<'_>) {
+	fn parts(&mut self) -> Evaluation<'_> {
+		let (cancel, memory, JoinPairLeases(leases)) = self;
+		(*cancel, *memory, Retention::JoinPair(leases))
 	}
 }
 
@@ -474,13 +485,34 @@ impl Executor {
 		Self::evaluate_program(program, batch, None)
 	}
 
+	// The predicate consumes its result before releasing this pair. Hold the
+	// input and all computed nodes together until then. Column nodes and
+	// returned roots are aliases of those buffers, even for variable-width data.
+	pub(super) fn evaluate_join_pair(
+		program: &BoundExprProgram,
+		batch: &RecordBatch,
+		cancel: Option<&local::LocalCancel>,
+		memory: Memory<'_>,
+		leases: &mut ColumnLeases,
+	) -> Result<Vec<ArrayRef>, ExecutionError> {
+		if let Some(pair) = memory.batch(batch, "join predicate pair")? {
+			leases.push(Some(pair));
+		}
+		Self::evaluate_program(program, batch, (cancel, memory, JoinPairLeases(leases)))
+	}
+
 	pub(super) fn evaluate_program(
 		program: &BoundExprProgram,
 		batch: &RecordBatch,
 		mut scope: impl EvaluationScope,
 	) -> Result<Vec<ArrayRef>, ExecutionError> {
-		let (cancel, memory, retained) = scope.parts();
-		let mut leases = Vec::new();
+		let (cancel, memory, retention) = scope.parts();
+		let mut temporary = Vec::new();
+		let (leases, retained, input_held) = match retention {
+			Retention::None => (&mut temporary, None, false),
+			Retention::Roots(roots) => (&mut temporary, Some(roots), false),
+			Retention::JoinPair(pair) => (pair, None, true),
+		};
 		local::check(cancel)?;
 
 		program
@@ -587,7 +619,9 @@ impl Executor {
 				}
 			};
 			local::check(cancel)?;
-			memory.keep(&mut leases, &output, "expression column")?;
+			if !input_held || !matches!(node, BoundExprNode::Column(_)) {
+				memory.keep(leases, &output, "expression column")?;
+			}
 			outputs[idx] = Some(output);
 		}
 		let roots = program
@@ -5544,4 +5578,56 @@ mod tests {
 			assert_eq!(out.null_count(), 2, "a null seed or key yields null");
 		}
 	}
+}
+
+#[test]
+fn adr0774_predicate_holds_large_pair_and_computed_result_until_consumed() {
+	use crate::ir::{BoundExprProgramBuilder, ColumnName, ResolvedColumn};
+	let text = "x".repeat(65536);
+	let array: ArrayRef = Arc::new(arrow::array::StringArray::from(vec![text.as_str()]));
+	let batch = RecordBatch::try_from_iter([("value", array)]).unwrap();
+	let mut builder = BoundExprProgramBuilder::new();
+	let col = builder.append_column(ResolvedColumn {
+		name: ColumnName("value".into()),
+		ordinal: ColumnOrdinal(0),
+		data_type: DataType::Utf8,
+		nullable: false,
+		pbc_eligible: false,
+	});
+	let root = builder.append_binary(BoundBinaryOp::Eq, col, col, DataType::Boolean);
+	builder.push_root(root);
+	let program = builder.build();
+	let evaluate = |limit, fits| {
+		let owner = local::memory::QueryMemory::new(limit);
+		let mut leases = Vec::new();
+		let result =
+			Executor::evaluate_join_pair(&program, &batch, None, Memory(Some(&owner)), &mut leases);
+		let used = owner.snapshot().0;
+		assert!(used >= text.len() as u64);
+		if fits {
+			let roots = result.unwrap();
+			assert_eq!(leases.len(), 2);
+			assert!(
+				roots[0]
+					.as_any()
+					.downcast_ref::<arrow::array::BooleanArray>()
+					.unwrap()
+					.value(0)
+			);
+		} else {
+			assert!(matches!(
+				result,
+				Err(ExecutionError::BudgetExhausted {
+					producer: "expression column",
+					..
+				})
+			));
+		}
+		drop(leases);
+		assert_eq!(owner.snapshot().0, 0);
+		used
+	};
+	let exact = evaluate(u64::MAX, true);
+	assert_eq!(evaluate(exact, true), exact);
+	assert!(evaluate(exact - 1, false) < exact);
 }
