@@ -40,6 +40,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+mod fence_again;
 mod silent_write;
 
 const TIER: TransportTier = TransportTier::QuicIoUring;
@@ -142,6 +143,12 @@ enum Read {
 	FirstFrameOnly,
 	/// A write's answer after this time.
 	Says(Duration, silent_write::Say),
+	/// A read barrier is unavailable until this long after the start of the case.
+	AbleFrom(Duration),
+	/// A read barrier is unavailable, which the node says after this time.
+	UnavailableAfter(Duration),
+	/// A read barrier's answer under another stream's number.
+	WrongStream,
 }
 
 const ANSWER: Read = Read::AnswerAfter(Duration::ZERO);
@@ -312,17 +319,25 @@ impl HrftService for Node {
 				Read::Silence => return std::future::pending().await,
 				Read::AnswerAfter(delay) => tokio::time::sleep(delay).await,
 				Read::Cut => return Err(cut()),
-				Read::Stopping => {}
+				Read::Stopping | Read::AbleFrom(_) | Read::WrongStream => {}
+				Read::UnavailableAfter(delay) => tokio::time::sleep(delay).await,
 				Read::Malformed => {
 					return Ok(Some(frame(MsgType::STATUS_RESP, 0, Vec::new(), None)));
 				}
 				_ => panic!("unexpected fence script {step:?}"),
 			}
-			let answer =
-				(!matches!(step, Read::Stopping)).then_some(fence::UpdateFenceOutcome::Retired);
+			let able = match step {
+				Read::Stopping | Read::UnavailableAfter(_) => false,
+				Read::AbleFrom(at) => self.script.started.elapsed() >= at,
+				_ => true,
+			};
+			let answer = able.then_some(fence::UpdateFenceOutcome::Retired);
 			let meta = fence::encode((request, answer))?;
 			let mut reply = frame(MsgType::UPDATE_FENCE_RESP, 0, meta, None);
 			reply.header = fence::header(MsgType::UPDATE_FENCE_RESP, 0, reply.meta.len());
+			if matches!(step, Read::WrongStream) {
+				reply.header.stream_id = 1;
+			}
 			return Ok(Some(reply));
 		}
 		if msg_type == MsgType::STATUS_REQ {
@@ -457,7 +472,9 @@ impl HrftService for Node {
 				// An empty first frame that does not end its stream.
 				data_answer(self.id, request, 0, ReadStatus::KEY_NOT_FOUND, 0)
 			}
-			Read::Says(..) => panic!("unexpected read script {read:?}"),
+			Read::Says(..) | Read::AbleFrom(_) | Read::UnavailableAfter(_) | Read::WrongStream => {
+				panic!("unexpected read script {read:?}")
+			}
 		}))
 	}
 }
@@ -483,7 +500,8 @@ struct Setup {
 	cancels: Option<TableQueryCancelStatus>,
 	/// This node resets the second stream of every connection, and only that one.
 	refuses_second_stream: Option<u32>,
-	denies_stream: Option<u32>,
+	/// This node denies every stream after so many.
+	denies_stream: Option<(u32, usize)>,
 	/// How the first stream to a node takes what is sent.
 	upload: Option<(u32, silent_write::Upload)>,
 }
@@ -584,7 +602,7 @@ fn dc380_fence_limits_concurrency_and_refills_only_retryable_attempts() {
 		(vec![Read::Silence; 2], vec![1, 2, 3], None, 3333, 3400),
 		(
 			vec![Read::Silence; 3],
-			vec![1, 2, 3],
+			vec![1, 2, 3, 1, 2, 3],
 			Some(ErrorKind::TimedOut),
 			10000,
 			10005,
@@ -595,7 +613,11 @@ fn dc380_fence_limits_concurrency_and_refills_only_retryable_attempts() {
 				reads: steps
 					.into_iter()
 					.enumerate()
-					.map(|(i, step)| (i as u32 + 1, vec![step]))
+					// A silent node stays silent when it is asked again.
+					.map(|(i, step)| {
+						let again = if matches!(step, Read::Silence) { 9 } else { 1 };
+						(i as u32 + 1, vec![step; again])
+					})
 					.collect(),
 				..Setup::default()
 			});
@@ -715,7 +737,7 @@ fn start(setup: Setup) -> Fixture {
 struct RefusingProvider {
 	inner: SimulatedTransportProvider,
 	refuses: Option<u32>,
-	denies: Option<u32>,
+	denies: Option<(u32, usize)>,
 	active_streams: Arc<AtomicUsize>,
 	lives: Arc<silent_write::Lives>,
 	upload: Mutex<Option<(u32, silent_write::Upload)>>,
@@ -747,7 +769,10 @@ impl TransportProvider for RefusingProvider {
 		Ok(Arc::new(RefusingConnection {
 			inner,
 			refuses: self.refuses == Some(target.id),
-			denies: self.denies == Some(target.id),
+			denies: self
+				.denies
+				.filter(|(node, _)| *node == target.id)
+				.map(|(_, after)| after),
 			opened: AtomicUsize::new(0),
 			active_streams: self.active_streams.clone(),
 			target: target.id,
@@ -761,7 +786,7 @@ impl TransportProvider for RefusingProvider {
 struct RefusingConnection {
 	inner: Arc<dyn TransportConnection>,
 	refuses: bool,
-	denies: bool,
+	denies: Option<usize>,
 	opened: AtomicUsize,
 	active_streams: Arc<AtomicUsize>,
 	target: u32,
@@ -774,7 +799,10 @@ struct RefusingConnection {
 #[async_trait::async_trait]
 impl TransportConnection for RefusingConnection {
 	async fn open_bi(&self) -> std::io::Result<Box<dyn TransportStream>> {
-		if self.denies {
+		if self
+			.denies
+			.is_some_and(|after| self.opened.load(Ordering::SeqCst) >= after)
+		{
 			return Err(std::io::Error::new(
 				ErrorKind::PermissionDenied,
 				"scripted stream admission",
@@ -875,7 +903,7 @@ fn dc380_fence_permission_failure_is_fatal_while_another_attempt_waits() {
 	paused(async {
 		let fixture = start(Setup {
 			reads: vec![(1, vec![Read::Silence])],
-			denies_stream: Some(2),
+			denies_stream: Some((2, 0)),
 			..Setup::default()
 		});
 		let id = crate::schema::ClientWriteId {
