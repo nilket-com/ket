@@ -1,6 +1,6 @@
 # ADR 0774 — Limit retained query data across local execution
 
-Draft 1 for review, 2026-12-30. Provisional number. ADR 0771 part 1, L0c2, on `d1b8ef6bc4d9e89044beb796ce46bf499701311e`. Depends on 0773. ADR 0775 D6 supplies registered Arrow tables. Recheck the base, paths and guards at landing.
+Draft 1 for review, 2026-12-30. Provisional number. ADR 0771 part 1, L0c2, on `d1b8ef6bc4d9e89044beb796ce46bf499701311e`. Depends on 0773. ADR 0775 D6 supplies registered Arrow tables. Recheck the base, paths and guards at landing. The local memory limit is incomplete until ADRs 0777 through 0780 are implemented.
 
 ## Decision
 
