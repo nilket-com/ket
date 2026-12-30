@@ -1,7 +1,7 @@
 # ADR 0187 - An UPDATE's read barrier is asked for until its time is up
 
 ## Status
-Proposed (DC-395, the client's half). Base: main 9a6d389a. The number follows the landing order. Changes ADR 0183 D4.
+Built on main a50d25c1, not landed (DC-395, the client's half). Changes ADR 0183 D4.
 
 ## Context
 Before an UPDATE reads or writes, Toron asks for a read barrier: `WendelonClient::update_fence` (`client/core.rs`).
@@ -88,3 +88,26 @@ Nothing on the wire, on the server or in Toron changes.
 - **Mutations:** never ask again; no limit for a question; the limit under 3 s; ask a node twice at once; always the
   lowest node; no pause; go on after a final error; old topology.
 - **Live:** DC-391's next packet: no "unknown" after a stop in order, the limit as it was.
+
+## As built (differences from the voted text)
+The voted text is above, draft 2 (sha256 77b869c4), its lines wrapped anew, its title numbered and its Status brought
+up to date. The decisions are built as voted, in `client/core.rs` only. The limits are 3.5 s (decision 3) for one
+question, 50 ms for the first pause and 500 ms for the longest.
+
+1. **A change of the topology ends a wait.** Decision 4 takes the nodes at the moment of asking. The call also wakes
+   when they change, so a node that joins is asked at once and not after the pause.
+2. **The test on a live cluster covers the barrier, not the whole UPDATE** as the Verification says. 40 barriers begin
+   while the leader stops in order, and each is given. The write after the barrier needs DC-391; the whole UPDATE is
+   in its next live run.
+
+**The tests.** T1 to T9 are in `client/read_route/tests/fence_again.rs`, on scripted nodes with the client's own time;
+the changed row is in `client/read_route/tests.rs`; the live cluster is in
+`node/parent_decisions_cluster_tests/update_fence.rs`. One test was added after the RED commit,
+`the_node_that_was_asked_longest_ago_is_next`: with three nodes and two places never more than one node may be asked,
+so the order of decision 2 did not show, and the mutation "always the lowest node" survived.
+
+**Shown before the SOURCE vote** (bigfoot, scratch builds): on main 12 tests of the client fail, those of this unit,
+and with the code all 80 pass in 100 of 100 rounds. On the live cluster main gives no round of 20 in which all 40
+barriers are given, the code 20 of 20, the longest barrier 0.76 s. Ten mutations were each caught.
+
+**Still open in DC-395:** Toron's words when the time does run out, a unit of its own.

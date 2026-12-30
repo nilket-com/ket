@@ -551,3 +551,60 @@ async fn conditional_table_write_below_the_fold_is_refused_without_a_record() {
 	assert_eq!(uncertain.write_refusal().unwrap(), None);
 	assert!(record_of(&cluster, key_of(&d, &other)).await.is_none());
 }
+
+/// DC-395: UPDATEs begin while the leader stops in order. A node that has no barrier to give
+/// while a new leader is elected is asked again, so each call has its answer in its ten seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn update_fences_begun_while_the_leader_stops_are_given() {
+	const CALLS: u32 = 40;
+	const EVERY: std::time::Duration = std::time::Duration::from_millis(25);
+	let (mut cluster, leader, d) = ready().await;
+	let actor = ActorIdentity::data_node(NodeId {
+		id: 99,
+		_reserved: 0,
+	});
+	let client = backup_restore::client_advertised(&cluster, actor, 0).await;
+	let began = tokio::time::Instant::now();
+	let calls: Vec<_> = (0..CALLS)
+		.map(|call| {
+			let (client, table, generation) =
+				(client.clone(), d.table_object_id, d.schema_generation);
+			let id = write_meta(&d, 1, uuid_v7()).parent_write_id;
+			tokio::spawn(async move {
+				tokio::time::sleep_until(began + EVERY * call).await;
+				let asked = tokio::time::Instant::now();
+				let answer = client
+					.update_fence(TenantId::ZERO, table, generation, id)
+					.await;
+				(call, asked.elapsed(), answer)
+			})
+		})
+		.collect();
+	tokio::time::sleep_until(began + EVERY * 8).await;
+	cluster.stop(leader, false).await;
+	let mut without = Vec::new();
+	let mut longest = std::time::Duration::ZERO;
+	for call in calls {
+		let (call, took, answer) = call.await.unwrap();
+		longest = longest.max(took);
+		if !matches!(answer, Ok(Fresh(_))) {
+			without.push((call, took, answer));
+		}
+	}
+	let after = cluster.leader().await;
+	super::write_deadline::shut_down(cluster).await;
+	println!(
+		"DC395 longest {longest:?}, without an answer {}",
+		without.len()
+	);
+	assert_ne!(after, leader, "another node leads");
+	assert!(
+		without.is_empty(),
+		"{} of {CALLS} without a barrier: {without:?}",
+		without.len()
+	);
+	assert!(
+		longest < crate::client::core::MUTATION_RESOLVE_BUDGET,
+		"{longest:?}"
+	);
+}

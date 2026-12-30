@@ -164,6 +164,33 @@ fn nodes_that_fall_silent_later_do_not_hold_both_places_to_the_end() {
 	});
 }
 
+/// With more nodes than places the order decides. Four nodes take their time to say that they
+/// have no barrier, and could hold both places in turn: the fifth is asked before any of them is
+/// asked again, and once more before any of them is asked a third time.
+#[test]
+fn the_node_that_was_asked_longest_ago_is_next() {
+	paused(async {
+		let slow = Read::UnavailableAfter(ms(600));
+		let mut reads: Vec<_> = (1..=4).map(|id| (id, vec![slow; ALWAYS])).collect();
+		// Not at once, or the next node is asked at the same instant and neither is the older.
+		reads.push((5, vec![Read::UnavailableAfter(ms(10)), ANSWER]));
+		let fixture = start(Setup {
+			members: [1, 2, 3, 4, 5].map(|id| (id, both())).into(),
+			reads,
+			..Setup::default()
+		});
+		let asked = ask(&fixture).await;
+		asked.answered_by(2500);
+		let order: Vec<u32> = asked.questions.iter().map(|(_, node)| *node).collect();
+		assert_eq!(
+			order,
+			[1, 2, 3, 4, 5, 1, 2, 3, 4, 5],
+			"{:?}",
+			asked.questions
+		);
+	});
+}
+
 /// A server may take three seconds to say that it has no barrier. It is heard.
 #[test]
 fn a_node_that_says_unavailable_after_three_seconds_is_not_cut_off() {

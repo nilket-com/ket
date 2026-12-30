@@ -150,6 +150,22 @@ pub(crate) const MUTATION_RESOLVE_BUDGET: Duration = Duration::from_secs(10);
 /// Give a prompt fence reply time to arrive without spending a silent node's full share.
 const UPDATE_FENCE_HEDGE_DELAY: Duration = Duration::from_millis(25);
 
+/// The longest an UPDATE fence question stays open: a little over the time a server may take
+/// to say that it has no barrier (`PD_RESOLVE_READ_BUDGET`).
+const UPDATE_FENCE_QUESTION_LIMIT: Duration = Duration::from_millis(3500);
+
+/// The pause before a node that failed is asked again: it doubles with each failure.
+const UPDATE_FENCE_FIRST_PAUSE: Duration = Duration::from_millis(50);
+const UPDATE_FENCE_LONGEST_PAUSE: Duration = Duration::from_millis(500);
+
+/// What one UPDATE fence call knows of a node that it has asked.
+struct FenceNode {
+	asked: tokio::time::Instant,
+	open: bool,
+	pause: Duration,
+	again: tokio::time::Instant,
+}
+
 /// The time that the client's waits run on.
 fn now() -> Instant {
 	tokio::time::Instant::now().into_std()
@@ -1064,41 +1080,83 @@ impl WendelonClient {
 		let deadline = tokio::time::Instant::now() + MUTATION_RESOLVE_BUDGET;
 		let request = fence::Request::new(tenant, table, generation, operation_id);
 		let meta = fence::encode(request)?;
-		let mut targets = self.mutation_resolution_targets().into_iter();
 		let mut failure = Error::new(ErrorKind::NotConnected, "no Data node for UPDATE fence");
+		let mut topology = self.topology_tx.subscribe();
+		if self.mutation_resolution_targets().is_empty() {
+			return Err(failure);
+		}
+		let mut asked: HashMap<NodeId, FenceNode> = HashMap::new();
 		// Own both attempts here. Returning or cancelling drops only their streams.
 		let mut pending = Vec::with_capacity(2);
+		// An unanswered question opens the second place at this time. A failure opens it at once.
 		let mut hedge = None;
 		loop {
 			let now = tokio::time::Instant::now();
 			if now >= deadline {
-				return Err(Error::new(ErrorKind::TimedOut, "UPDATE fence deadline"));
+				return Err(if pending.is_empty() {
+					failure
+				} else {
+					Error::new(ErrorKind::TimedOut, "UPDATE fence deadline")
+				});
 			}
-			if pending.len() < 2 && targets.len() > 0 && hedge.is_none() {
-				let share = deadline.saturating_duration_since(now) / targets.len() as u32;
-				let target = targets.next().expect("remaining target");
-				let meta = &meta;
-				let receive = async move {
-					let conn = self.factory.get_connection(target).await?;
-					let mut stream = conn.open_bi().await?;
-					let header = fence::header(MsgType::UPDATE_FENCE_REQ, 0, meta.len());
-					write_frame(&mut *stream, &header, meta, None, None).await?;
-					stream
-						.finish()
-						.await
-						.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-					read_frame(&mut *stream, &self.pool).await
-				};
-				pending.push(Box::pin(tokio::time::timeout_at(now + share, receive)));
-				if pending.len() == 1 && targets.len() > 0 {
-					hedge = Some(now + UPDATE_FENCE_HEDGE_DELAY);
+			let mut wake = deadline;
+			if pending.len() < 2 {
+				if let Some(at) = hedge.filter(|at| *at > now) {
+					wake = wake.min(at);
+				} else {
+					// In ascending order, so the first of equals is the lowest.
+					let targets = self.mutation_resolution_targets();
+					let next = targets
+						.iter()
+						.filter(|node| {
+							asked
+								.get(node)
+								.is_none_or(|state| !state.open && state.again <= now)
+						})
+						.min_by_key(|node| asked.get(node).map(|state| state.asked));
+					if let Some(&target) = next {
+						let unasked = targets.iter().filter(|node| !asked.contains_key(node));
+						let limit = if asked.contains_key(&target) {
+							UPDATE_FENCE_QUESTION_LIMIT
+						} else {
+							let left = deadline.saturating_duration_since(now);
+							(left / unasked.count() as u32).min(UPDATE_FENCE_QUESTION_LIMIT)
+						};
+						let state = asked.entry(target).or_insert(FenceNode {
+							asked: now,
+							open: true,
+							pause: UPDATE_FENCE_FIRST_PAUSE,
+							again: now,
+						});
+						state.asked = now;
+						state.open = true;
+						let meta = &meta;
+						let receive = async move {
+							let conn = self.factory.get_connection(target).await?;
+							let mut stream = conn.open_bi().await?;
+							let header = fence::header(MsgType::UPDATE_FENCE_REQ, 0, meta.len());
+							write_frame(&mut *stream, &header, meta, None, None).await?;
+							stream
+								.finish()
+								.await
+								.map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
+							read_frame(&mut *stream, &self.pool).await
+						};
+						let until = deadline.min(now + limit);
+						pending.push((target, Box::pin(tokio::time::timeout_at(until, receive))));
+						hedge = (pending.len() == 1).then(|| now + UPDATE_FENCE_HEDGE_DELAY);
+						continue;
+					}
+					// Nobody may be asked now: wait for the first who may.
+					for state in targets.iter().filter_map(|node| asked.get(node)) {
+						if !state.open {
+							wake = wake.min(state.again);
+						}
+					}
 				}
 			}
-			if pending.is_empty() {
-				return Err(failure);
-			}
 			let next = std::future::poll_fn(|cx| {
-				for (i, attempt) in pending.iter_mut().enumerate() {
+				for (i, (_, attempt)) in pending.iter_mut().enumerate() {
 					if let std::task::Poll::Ready(reply) = attempt.as_mut().poll(cx) {
 						return std::task::Poll::Ready((i, reply));
 					}
@@ -1108,12 +1166,12 @@ impl WendelonClient {
 			let (i, reply) = tokio::select! {
 				biased;
 				ready = next => ready,
-				_ = tokio::time::sleep_until(hedge.unwrap_or(deadline)), if hedge.is_some() => {
-					hedge = None;
-					continue;
-				}
+				_ = tokio::time::sleep_until(wake) => continue,
+				// A node may have joined. The sender lives as long as this client.
+				_ = topology.changed() => continue,
 			};
-			drop(pending.swap_remove(i));
+			let (target, attempt) = pending.swap_remove(i);
+			drop(attempt);
 			hedge = None;
 			match reply {
 				Ok(Ok(frame)) => {
@@ -1139,6 +1197,10 @@ impl WendelonClient {
 				Ok(Err(e)) => failure = e,
 				Err(_) => failure = Error::new(ErrorKind::TimedOut, "UPDATE fence deadline"),
 			}
+			let state = asked.get_mut(&target).expect("an open question's node");
+			state.open = false;
+			state.again = tokio::time::Instant::now() + state.pause;
+			state.pause = (state.pause * 2).min(UPDATE_FENCE_LONGEST_PAUSE);
 		}
 	}
 
