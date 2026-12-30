@@ -38,6 +38,32 @@ pub(in crate::exec) fn optional<T>(result: Result<T>) -> Result<Option<T>> {
 }
 
 impl Memory<'_> {
+	pub(in crate::exec) fn cache_bytes(self, capacity: usize) -> Result<Charge> {
+		let Some(owner) = self.0 else {
+			return Ok(Charge::default());
+		};
+		let bytes = capacity as u64;
+		owner.admit(
+			&mut owner.state.lock().unwrap(),
+			bytes,
+			"encoded spill cache",
+			owner.cache_ceiling(),
+		)?;
+		Ok(Charge {
+			owner: Some(owner.clone()),
+			bytes,
+		})
+	}
+	pub(in crate::exec) fn cache_batch(self, batch: &RecordBatch) -> Result<Option<Arc<Lease>>> {
+		let Some(owner) = self.0 else { return Ok(None) };
+		owner.hold_transferring(
+			batch.columns().iter().map(|a| a.as_ref()),
+			"decoded spill cache",
+			&mut Charge::default(),
+			owner.cache_ceiling(),
+		)
+	}
+
 	pub(in crate::exec) fn try_local<T>(self, result: Result<T>) -> Result<Option<T>> {
 		if self.0.is_some() {
 			optional(result)
@@ -65,12 +91,18 @@ impl QueryMemory {
 		join::budget_exhausted(BudgetDimension::Memory, site, requested, self.limit)
 	}
 
-	fn admit(&self, state: &mut State, bytes: u64, site: Site) -> Result<()> {
+	// A local cache insertion must leave at least one quarter of the
+	// query limit for required work. Check under the admission lock.
+	fn cache_ceiling(&self) -> u64 {
+		self.limit - self.limit.div_ceil(4)
+	}
+
+	fn admit(&self, state: &mut State, bytes: u64, site: Site, ceiling: u64) -> Result<()> {
 		let total = state
 			.used
 			.checked_add(bytes)
 			.ok_or_else(|| self.exhausted(site, u64::MAX))?;
-		if total > self.limit {
+		if total > ceiling {
 			return Err(self.exhausted(site, total));
 		}
 		state.used = total;
@@ -145,7 +177,7 @@ impl QueryMemory {
 		arrays: impl IntoIterator<Item = &'a dyn Array>,
 		site: Site,
 	) -> Result<Option<Arc<Lease>>> {
-		self.hold_transferring(arrays, site, &mut Charge::default())
+		self.hold_transferring(arrays, site, &mut Charge::default(), self.limit)
 	}
 
 	fn hold_transferring<'a>(
@@ -153,6 +185,7 @@ impl QueryMemory {
 		arrays: impl IntoIterator<Item = &'a dyn Array>,
 		site: Site,
 		credit: &mut Charge,
+		ceiling: u64,
 	) -> Result<Option<Arc<Lease>>> {
 		let mut pins = Pins::new();
 		for array in arrays {
@@ -187,7 +220,7 @@ impl QueryMemory {
 		// Transfer owned vector backing into Arrow without briefly releasing
 		// the budget to a worker or charging the same allocation twice.
 		let moved = credit.bytes.min(bytes);
-		self.admit(&mut state, bytes - moved, site)?;
+		self.admit(&mut state, bytes - moved, site, ceiling)?;
 		credit.bytes -= moved;
 		for &key in &keys {
 			match state.live.entry(key) {
@@ -254,8 +287,12 @@ impl Charge {
 		let Some(owner) = self.owner.clone() else {
 			return Memory(None).single(batch, site);
 		};
-		let lease =
-			owner.hold_transferring(batch.columns().iter().map(|a| a.as_ref()), site, &mut self)?;
+		let lease = owner.hold_transferring(
+			batch.columns().iter().map(|a| a.as_ref()),
+			site,
+			&mut self,
+			owner.limit,
+		)?;
 		Ok(Batches {
 			batches: vec![batch],
 			leases: vec![lease],
@@ -315,7 +352,12 @@ impl Charge {
 		};
 		let bytes = u64::try_from(bytes).map_err(|_| owner.exhausted(site, u64::MAX))?;
 		if bytes > self.bytes {
-			owner.admit(&mut owner.state.lock().unwrap(), bytes - self.bytes, site)?;
+			owner.admit(
+				&mut owner.state.lock().unwrap(),
+				bytes - self.bytes,
+				site,
+				owner.limit,
+			)?;
 		} else if bytes < self.bytes {
 			owner.state.lock().unwrap().used -= self.bytes - bytes;
 		}
@@ -691,6 +733,26 @@ mod adr0774 {
    if producer==site && requested.get()==total && available.get()==limit),
 			"{error:?}"
 		);
+	}
+
+	#[test]
+	fn optional_cache_leaves_a_quarter_for_required_work() {
+		let owner = QueryMemory::new(1024);
+		let memory = Memory(Some(&owner));
+		let batch = RecordBatch::try_from_iter([(
+			"k",
+			Arc::new(Int64Array::from(vec![1; 32])) as ArrayRef,
+		)])
+		.unwrap();
+		let cache = memory.cache_bytes(512).unwrap();
+		let page = memory.cache_batch(&batch).unwrap();
+		assert_eq!(owner.snapshot().0, 768);
+		assert!(optional(memory.cache_bytes(1)).unwrap().is_none());
+		let required = memory.reserve::<u8>(256, "required").unwrap();
+		drop(page);
+		assert!(optional(memory.cache_batch(&batch)).unwrap().is_none());
+		drop((cache, required));
+		assert_eq!(owner.snapshot(), (0, 1024, 0));
 	}
 
 	#[test]

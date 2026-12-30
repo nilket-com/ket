@@ -1,5 +1,26 @@
 use super::*;
 
+// A one-batch input aliases its backing. A local multi-batch build
+// retains the original inputs through a second copy of the payload.
+fn local_concat_bytes(batches: &[RecordBatch], cancel: Option<&local::LocalCancel>) -> u64 {
+	if batches.len() < 2 || local::ledger(cancel).is_none() {
+		return 0;
+	}
+	batches
+		.iter()
+		.flat_map(RecordBatch::columns)
+		.map(|column| {
+			// Estimate only the slice copied by concat. Registered scan
+			// morsels can all share one much larger allocation.
+			column
+				.to_data()
+				.get_slice_memory_size()
+				.map(|n| n as u64)
+				.unwrap_or(0)
+		})
+		.fold(0u64, u64::saturating_add)
+}
+
 #[allow(clippy::too_many_arguments)]
 
 pub(in crate::exec) async fn try_execute_streamed_spilled_left_semi_join(
@@ -44,7 +65,8 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_left_semi_join(
 	}
 
 	let estimated_build_bytes =
-		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?;
+		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?
+			.saturating_add(local_concat_bytes(left_batches, cancel));
 
 	if estimated_build_bytes
 		<= local::memory::Memory(local::ledger(cancel).as_ref()).remaining(task_budget.memory.get())
@@ -336,7 +358,8 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 	}
 
 	let estimated_build_bytes =
-		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?;
+		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?
+			.saturating_add(local_concat_bytes(left_batches, cancel));
 
 	if estimated_build_bytes
 		<= local::memory::Memory(local::ledger(cancel).as_ref()).remaining(task_budget.memory.get())
@@ -1110,7 +1133,8 @@ pub(in crate::exec) async fn try_create_streamed_spilled_inner_build(
 	}
 
 	let estimated_build_bytes =
-		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?;
+		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?
+			.saturating_add(local_concat_bytes(left_batches, cancel));
 
 	if estimated_build_bytes
 		<= local::memory::Memory(local::ledger(cancel).as_ref()).remaining(task_budget.memory.get())

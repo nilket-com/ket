@@ -971,8 +971,7 @@ impl SpilledJoinBuild {
 		}
 		let owner = local::ledger(self.file_ops.local_cancel());
 		let Some(encoded) = local::memory::optional(
-			local::memory::Memory(owner.as_ref())
-				.reserve::<u8>(bytes.capacity(), "encoded spill cache"),
+			local::memory::Memory(owner.as_ref()).cache_bytes(bytes.capacity()),
 		)?
 		else {
 			self.cache.clear();
@@ -2763,12 +2762,12 @@ impl SpilledInnerJoinBuild {
 		Ok(())
 	}
 
-	/// Disable caching for a resident single-touch drain. The streamed probe path
-	/// deliberately leaves the cache enabled because it may revisit pages.
 	pub(in crate::exec) fn restore_page_cache(&mut self, memory_cap: u64) {
 		self.cache_cap = JOIN_SPILL_CACHE_TARGET_BYTES.min(memory_cap);
 	}
 
+	/// Disable caching for a resident single-touch drain. The streamed probe path
+	/// deliberately leaves the cache enabled because it may revisit pages.
 	pub(in crate::exec) fn disable_page_cache(&mut self) {
 		self.cache_cap = 0;
 		self.cache.clear();
@@ -4617,8 +4616,7 @@ impl SpilledInnerJoinBuild {
 		}
 		let owner = local::ledger(self.file_ops.local_cancel());
 		let Some(encoded) = local::memory::optional(
-			local::memory::Memory(owner.as_ref())
-				.reserve::<u8>(bytes.capacity(), "encoded spill cache"),
+			local::memory::Memory(owner.as_ref()).cache_bytes(bytes.capacity()),
 		)?
 		else {
 			self.cache.clear();
@@ -4674,9 +4672,8 @@ impl SpilledInnerJoinBuild {
 			.as_ref()
 			.map(|_| u64::try_from(cached.bytes.len()).unwrap_or(u64::MAX));
 		let owner = local::ledger(self.file_ops.local_cancel());
-		let Some(decoded) = local::memory::optional(
-			local::memory::Memory(owner.as_ref()).batch(&batch, "decoded spill cache"),
-		)?
+		let Some(decoded) =
+			local::memory::optional(local::memory::Memory(owner.as_ref()).cache_batch(&batch))?
 		else {
 			self.cache.clear();
 			self.lru.clear();
@@ -5595,8 +5592,7 @@ impl SpilledSemiAntiExistenceBuild {
 		}
 		let owner = local::ledger(self.file_ops.local_cancel());
 		let Some(encoded) = local::memory::optional(
-			local::memory::Memory(owner.as_ref())
-				.reserve::<u8>(bytes.capacity(), "encoded spill cache"),
+			local::memory::Memory(owner.as_ref()).cache_bytes(bytes.capacity()),
 		)?
 		else {
 			self.cache.clear();

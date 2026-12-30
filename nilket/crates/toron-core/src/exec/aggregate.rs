@@ -2270,7 +2270,7 @@ pub(in crate::exec) fn finalize_global_aggregate_state(
 				};
 				let output_type = output_schema.field(results_cols.len()).data_type().clone();
 				results_cols.push(string_agg_column(
-					vec![string_agg_finalize(state, call_payload.as_ref())],
+					vec![string_agg_finalize(state, call_payload.as_ref(), memory)?],
 					&output_type,
 				)?);
 			}
@@ -3277,7 +3277,8 @@ impl Executor {
 							.iter()
 							.map(|entry| match &entry.states[agg_idx] {
 								AggState::StringAgg(state) => {
-									let value = string_agg_finalize(state, payload.as_ref());
+									let value =
+										string_agg_finalize(state, payload.as_ref(), memory)?;
 									if let Some(value) = &value {
 										text.add(value.capacity(), "group strings")?;
 									}
@@ -6623,10 +6624,13 @@ pub(in crate::exec) fn string_agg_accumulate_row(
 pub(in crate::exec) fn string_agg_finalize(
 	state: &StringAggState,
 	call: &crate::ir::StringAggCall,
-) -> Option<String> {
+	memory: Memory<'_>,
+) -> Result<Option<String>, ExecutionError> {
 	if state.rows.is_empty() {
-		return None;
+		return Ok(None);
 	}
+	let _order = memory
+		.reserve::<&(Vec<SortKeyValue>, String)>(state.rows.len(), "string aggregate order")?;
 	let mut ordered: Vec<&(Vec<SortKeyValue>, String)> = state.rows.iter().collect();
 	ordered.sort_by(|left, right| {
 		for (index, (left_key, right_key)) in left.0.iter().zip(right.0.iter()).enumerate() {
@@ -6640,13 +6644,14 @@ pub(in crate::exec) fn string_agg_finalize(
 		}
 		std::cmp::Ordering::Equal
 	});
-	Some(
+	let _pieces = memory.reserve::<&str>(ordered.len(), "string aggregate slices")?;
+	Ok(Some(
 		ordered
 			.iter()
 			.map(|(_, value)| value.as_str())
 			.collect::<Vec<_>>()
 			.join(&call.separator),
-	)
+	))
 }
 
 /// Builds the output column at the schema's width, so a `LargeUtf8` value does
@@ -6719,12 +6724,14 @@ mod adr562_string_agg_tests {
 			descending: vec![false],
 		};
 		assert_eq!(
-			string_agg_finalize(&state, &call).as_deref(),
+			string_agg_finalize(&state, &call, Memory::default())
+				.unwrap()
+				.as_deref(),
 			Some("alpha-beta"),
 			"the NULL value row contributes neither element nor separator"
 		);
 		let column = string_agg_column(
-			vec![string_agg_finalize(&state, &call)],
+			vec![string_agg_finalize(&state, &call, Memory::default()).unwrap()],
 			&DataType::LargeUtf8,
 		)
 		.expect("LargeUtf8 output column");

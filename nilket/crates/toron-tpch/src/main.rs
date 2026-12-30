@@ -5455,116 +5455,116 @@ const ADR587_LINE_CLASSES: [Adr587LineRange; 17] = [
 	// ADR 589: construction, entry room, and reservation of the order-aware build.
 	Adr587LineRange {
 		class: "ordered",
-		start: 1726,
-		end: 1821,
+		start: 1760,
+		end: 1856,
 		anchor: "fn new_ordered() -> Self {",
 	},
 	// ADR 589: the order-aware row path, fast and fallback, and the entry push.
 	Adr587LineRange {
 		class: "ordered",
-		start: 1822,
-		end: 2001,
+		start: 1857,
+		end: 2044,
 		anchor: "fn insert_ordered<const INSTRUMENTED: bool>(",
 	},
 	// ADR 589: the once-built index (its own windows; classed here for samples outside them).
 	Adr587LineRange {
 		class: "finish",
-		start: 2002,
-		end: 2130,
+		start: 2045,
+		end: 2175,
 		anchor: "fn finish_index(",
 	},
 	// insert_with: entry, row count, last-key compare, cache-hit branch, the ordered route.
 	Adr587LineRange {
 		class: "shared",
-		start: 2155,
-		end: 2189,
+		start: 2200,
+		end: 2234,
 		anchor: "fn insert_with<const INSTRUMENTED: bool>(",
 	},
 	// insert_with: the lookup counters, the lookup, and the found path.
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2190,
-		end: 2212,
+		start: 2235,
+		end: 2257,
 		anchor: "if INSTRUMENTED {",
 	},
 	// insert_with: the capacity check that precedes growth (growth itself is a window).
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2213,
-		end: 2224,
+		start: 2258,
+		end: 2269,
 		anchor: "let grew = self.entries.len() == self.entry_limit;",
 	},
 	// insert_with: the second walk and the append.
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2225,
-		end: 2269,
+		start: 2270,
+		end: 2314,
 		anchor: "let entry_index =",
 	},
 	Adr587LineRange {
 		class: "shared",
-		start: 2270,
-		end: 2279,
+		start: 2315,
+		end: 2324,
 		anchor: "fn observe_value(&mut self, entry_index: usize, value: i64) {",
 	},
 	// write_batch_with: the column checks, the row loop, and the ADR 589 census around it.
 	Adr587LineRange {
 		class: "shared",
-		start: 2375,
-		end: 2504,
+		start: 2420,
+		end: 2549,
 		anchor: "fn write_batch_with<const INSTRUMENTED: bool>(",
 	},
 	Adr587LineRange {
 		class: "growth_other",
-		start: 2505,
-		end: 2545,
+		start: 2550,
+		end: 2590,
 		anchor: "fn grow(&mut self, baseline_bytes: u64, cap: u64) -> Result<(), ExecutionError> {",
 	},
 	Adr587LineRange {
 		class: "growth_other",
-		start: 2546,
-		end: 2641,
+		start: 2591,
+		end: 2688,
 		anchor: "fn resize_capacity(",
 	},
 	Adr587LineRange {
 		class: "rehash",
-		start: 2642,
-		end: 2649,
+		start: 2689,
+		end: 2696,
 		anchor: "for (entry_index, entry) in self.entries.iter().enumerate() {",
 	},
 	Adr587LineRange {
 		class: "growth_other",
-		start: 2650,
-		end: 2664,
+		start: 2697,
+		end: 2712,
 		anchor: "",
 	},
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2665,
-		end: 2695,
+		start: 2713,
+		end: 2743,
 		anchor: "fn lookup_entry_index(&self, key: i64) -> Option<usize> {",
 	},
 	Adr587LineRange {
 		class: "hash_and_probe",
-		start: 2696,
-		end: 2754,
+		start: 2744,
+		end: 2802,
 		anchor: "fn find_bucket(&self, key: i64) -> Result<usize, ExecutionError> {",
 	},
 	Adr587LineRange {
 		class: "shared",
-		start: 2755,
-		end: 2764,
+		start: 2803,
+		end: 2812,
 		anchor: "fn is_multi(&self, entry_index: usize) -> bool {",
 	},
 	Adr587LineRange {
 		class: "shared",
-		start: 2765,
-		end: 2772,
+		start: 2813,
+		end: 2820,
 		anchor: "fn set_multi(&mut self, entry_index: usize) {",
 	},
 ];
 /// Lines inside `resize_capacity` that copy or initialise the grown arrays.
-const ADR587_COPY_LINES: [u32; 4] = [2582, 2608, 2610, 2640];
+const ADR587_COPY_LINES: [u32; 4] = [2627, 2654, 2656, 2687];
 
 fn adr587_is_copy_symbol(symbol: &str) -> bool {
 	[
@@ -18637,18 +18637,18 @@ mod tests {
 	fn adr587_binner_places_samples_by_thread_window_and_class() {
 		let windows = adr587_test_windows();
 		let samples = vec![
-			adr587_sample(7, 1_000, "poll", Some(2_161)), // start edge: inside, shared
-			adr587_sample(7, 2_000, "poll", Some(2_161)), // end edge: outside
-			adr587_sample(9, 1_500, "poll", Some(2_161)), // other thread: outside every window
-			adr587_sample(7, 1_250, "poll", Some(2_161)), // inside growth: growth, not shared
+			adr587_sample(7, 1_000, "poll", Some(2_206)), // start edge: inside, shared
+			adr587_sample(7, 2_000, "poll", Some(2_206)), // end edge: outside
+			adr587_sample(9, 1_500, "poll", Some(2_206)), // other thread: outside every window
+			adr587_sample(7, 1_250, "poll", Some(2_206)), // inside growth: growth, not shared
 			adr587_sample(7, 1_300, "__memmove_avx_unaligned_erms", None), // growth copy
-			adr587_sample(7, 1_350, "NeqExistenceSummary::find_bucket_in", Some(2_241)), // rehash
-			adr587_sample(7, 1_500, "NeqExistenceSummary::find_bucket_in", Some(2_241)), // rows: probe
-			adr587_sample(7, 1_600, "poll", Some(2_241)), // append lines: probe
-			adr587_sample(7, 1_700, "poll", Some(2_291)), // matches(): unclassified line: other
+			adr587_sample(7, 1_350, "NeqExistenceSummary::find_bucket_in", Some(2_286)), // rehash
+			adr587_sample(7, 1_500, "NeqExistenceSummary::find_bucket_in", Some(2_286)), // rows: probe
+			adr587_sample(7, 1_600, "poll", Some(2_286)), // append lines: probe
+			adr587_sample(7, 1_700, "poll", Some(2_336)), // matches(): unclassified line: other
 			adr587_sample(7, 1_800, "poll", None),        // unresolved line: other
-			adr587_sample(7, 3_500, "poll", Some(2_273)), // observe_value: shared
-			adr587_sample(7, 2_500, "poll", Some(2_161)), // between windows: on-thread outside
+			adr587_sample(7, 3_500, "poll", Some(2_318)), // observe_value: shared
+			adr587_sample(7, 2_500, "poll", Some(2_206)), // between windows: on-thread outside
 		];
 		// The fixture lines must sit in the classes the comments claim, under the current table.
 		let class_of = |line: u32| {
@@ -18657,11 +18657,11 @@ mod tests {
 				.find(|range| line >= range.start && line <= range.end)
 				.map(|range| range.class)
 		};
-		assert_eq!(class_of(2_161), Some("shared"));
-		assert_eq!(class_of(2_241), Some("hash_and_probe"));
-		assert_eq!(class_of(2_273), Some("shared"));
-		assert_eq!(class_of(2_291), None, "matches() is unclassified");
-		assert_eq!(class_of(2_241), Some("hash_and_probe"));
+		assert_eq!(class_of(2_206), Some("shared"));
+		assert_eq!(class_of(2_286), Some("hash_and_probe"));
+		assert_eq!(class_of(2_318), Some("shared"));
+		assert_eq!(class_of(2_336), None, "matches() is unclassified");
+		assert_eq!(class_of(2_286), Some("hash_and_probe"));
 		let bin = adr587_bin_summary(&samples, &windows);
 		assert_eq!(bin["thread_present"], true);
 		assert_eq!(bin["tids"], serde_json::json!([7]));
@@ -18754,16 +18754,16 @@ mod tests {
 			tid: 8,
 		});
 		let samples = vec![
-			adr587_sample(7, 1_500, "poll", Some(2_161)),
-			adr587_sample(7, 3_500, "poll", Some(2_161)),
+			adr587_sample(7, 1_500, "poll", Some(2_206)),
+			adr587_sample(7, 3_500, "poll", Some(2_206)),
 		];
 		let bin = adr587_bin_summary(&samples, &windows);
 		assert_eq!(bin["tids"], serde_json::json!([7, 8]));
 		assert_eq!(bin["thread_present"], false);
 		assert_eq!(bin["missing_tids"], serde_json::json!([8]));
 		let samples = vec![
-			adr587_sample(7, 1_500, "poll", Some(2_161)),
-			adr587_sample(8, 5_500, "poll", Some(2_161)),
+			adr587_sample(7, 1_500, "poll", Some(2_206)),
+			adr587_sample(8, 5_500, "poll", Some(2_206)),
 		];
 		let bin = adr587_bin_summary(&samples, &windows);
 		assert_eq!(bin["thread_present"], true);
@@ -18815,7 +18815,7 @@ mod tests {
 	#[test]
 	fn adr587_binner_reports_an_absent_thread() {
 		let windows = adr587_test_windows();
-		let samples = vec![adr587_sample(9, 1_500, "poll", Some(2_161))];
+		let samples = vec![adr587_sample(9, 1_500, "poll", Some(2_206))];
 		let bin = adr587_bin_summary(&samples, &windows);
 		assert_eq!(bin["thread_present"], false);
 		assert_eq!(bin["rows_inclusive"]["samples"], 0);

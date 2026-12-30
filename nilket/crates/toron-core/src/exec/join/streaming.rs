@@ -8905,6 +8905,7 @@ fn partition_group_bounds(
 }
 
 fn parallel_partition_plan(
+	memory: local::memory::Memory<'_>,
 	#[cfg(test)] host: Option<usize>,
 	partitioned_builds: &[Option<SpilledInnerJoinBuild>],
 
@@ -8936,7 +8937,7 @@ fn parallel_partition_plan(
 		})
 		.fold(0u64, u64::max);
 
-	let budget = join_spill_retained_footprint_memory_cap(memory_cap).max(1);
+	let budget = memory.remaining(join_spill_retained_footprint_memory_cap(memory_cap).max(1));
 
 	bounded_parallel_partition_plan(configured, available, resident_peak, budget)
 }
@@ -10720,8 +10721,16 @@ impl Executor {
 			}
 		};
 
-		let _build_lease = match self.context.memory().batch(&build_batch, "streaming build") {
-			Ok(lease) => lease,
+		let _build_lease = match self
+			.context
+			.memory()
+			.try_local(self.context.memory().batch(&build_batch, "streaming build"))
+		{
+			Ok(Some(lease)) => lease,
+			Ok(None) => {
+				build_scope.discard_before_measurement();
+				return Ok(None);
+			}
 			Err(error) => {
 				build_scope.discard_before_measurement();
 				return Err(error);
@@ -15242,10 +15251,13 @@ impl Executor {
 			&left_batches,
 			|| concat_or_empty(left.schema(), &left_batches),
 		)?;
-		let _left_batch_lease = self
+		let Some(_left_batch_lease) = self
 			.context
 			.memory()
-			.batch(&left_batch, "streaming concat")?;
+			.try_local(self.context.memory().batch(&left_batch, "streaming concat"))?
+		else {
+			return Ok(None);
+		};
 
 		let right_batch = time_join_replay_input_materialization(
 			&self.context.task_telemetry,
@@ -15254,10 +15266,14 @@ impl Executor {
 			&right_batches,
 			|| concat_or_empty(right.schema(), &right_batches),
 		)?;
-		let _right_batch_lease = self
-			.context
-			.memory()
-			.batch(&right_batch, "streaming concat")?;
+		let Some(_right_batch_lease) = self.context.memory().try_local(
+			self.context
+				.memory()
+				.batch(&right_batch, "streaming concat"),
+		)?
+		else {
+			return Ok(None);
+		};
 
 		let left_key_arrays = key_arrays(&left_batch, left_keys)?;
 
@@ -15725,10 +15741,13 @@ impl Executor {
 		let left_batches = self.execute_bound_node(left, morsel).await?;
 
 		let left_batch = concat_or_empty(left.schema(), &left_batches)?;
-		let _left_batch_lease = self
+		let Some(_left_batch_lease) = self
 			.context
 			.memory()
-			.batch(&left_batch, "streaming concat")?;
+			.try_local(self.context.memory().batch(&left_batch, "streaming concat"))?
+		else {
+			return Ok(None);
+		};
 
 		let left_key_arrays = key_arrays(&left_batch, left_keys)?;
 
@@ -19325,10 +19344,14 @@ impl Executor {
 		let derived_schema = derived_batches[0].schema();
 
 		let derived_batch = concat_or_empty(derived_schema.clone(), &derived_batches)?;
-		let _derived_batch_lease = self
-			.context
-			.memory()
-			.batch(&derived_batch, "streaming concat")?;
+		let Some(_derived_batch_lease) = self.context.memory().try_local(
+			self.context
+				.memory()
+				.batch(&derived_batch, "streaming concat"),
+		)?
+		else {
+			return Ok(None);
+		};
 
 		let derived_key_arrays = key_arrays(&derived_batch, &runtime_probe_keys)?;
 
@@ -19522,10 +19545,14 @@ impl Executor {
 		let derived_schema = derived_batches[0].schema();
 
 		let derived_batch = concat_or_empty(derived_schema.clone(), &derived_batches)?;
-		let _derived_batch_lease = self
-			.context
-			.memory()
-			.batch(&derived_batch, "streaming concat")?;
+		let Some(_derived_batch_lease) = self.context.memory().try_local(
+			self.context
+				.memory()
+				.batch(&derived_batch, "streaming concat"),
+		)?
+		else {
+			return Ok(None);
+		};
 
 		let derived_key_arrays = key_arrays(&derived_batch, &runtime_probe_keys)?;
 
@@ -20185,10 +20212,13 @@ impl Executor {
 		let left_batches = self.execute_bound_node(left.as_ref(), morsel).await?;
 
 		let left_batch = concat_or_empty(left.schema(), &left_batches)?;
-		let _left_batch_lease = self
+		let Some(_left_batch_lease) = self
 			.context
 			.memory()
-			.batch(&left_batch, "streaming concat")?;
+			.try_local(self.context.memory().batch(&left_batch, "streaming concat"))?
+		else {
+			return Ok(None);
+		};
 
 		let left_key_arrays = key_arrays(&left_batch, left_keys)?;
 
@@ -22626,6 +22656,7 @@ impl Executor {
 
 		let mut total_output_rows = 0u64;
 
+		let mut declined = false;
 		let result = async {
 			let Some(first_base_batch) = base_batches.first() else {
 				return Ok::<(), ExecutionError>(());
@@ -22640,10 +22671,14 @@ impl Executor {
 				.transpose()?;
 
 			let base_batch = concat_or_empty(first_base_batch.schema(), base_batches)?;
-			let _base_batch_lease = self
+			let Some(_base_batch_lease) = self
 				.context
 				.memory()
-				.batch(&base_batch, "streaming concat")?;
+				.try_local(self.context.memory().batch(&base_batch, "streaming concat"))?
+			else {
+				declined = true;
+				return Ok(());
+			};
 
 			if let Some(timer) = base_concat_timer {
 				timer.finish_with(
@@ -22785,6 +22820,9 @@ impl Executor {
 		}
 
 		result?;
+		if declined {
+			return Ok(false);
+		}
 
 		if let ReorientedInnerJoinBuild::PartitionedScan {
 			observed_build_rows,
@@ -23189,16 +23227,23 @@ impl Executor {
 				let right_batches = self.execute_bound_node(right, morsel).await?;
 
 				let left_batch = concat_or_empty(left.schema(), &left_batches)?;
-				let _left_batch_lease = self
+				let Some(_left_batch_lease) = self
 					.context
 					.memory()
-					.batch(&left_batch, "streaming concat")?;
+					.try_local(self.context.memory().batch(&left_batch, "streaming concat"))?
+				else {
+					return Ok(None);
+				};
 
 				let right_batch = concat_or_empty(right.schema(), &right_batches)?;
-				let _right_batch_lease = self
-					.context
-					.memory()
-					.batch(&right_batch, "streaming concat")?;
+				let Some(_right_batch_lease) = self.context.memory().try_local(
+					self.context
+						.memory()
+						.batch(&right_batch, "streaming concat"),
+				)?
+				else {
+					return Ok(None);
+				};
 
 				let left_key_arrays = key_arrays(&left_batch, left_keys)?;
 
@@ -24500,10 +24545,13 @@ impl Executor {
 			&left_batches,
 			|| concat_or_empty(left.schema(), &left_batches),
 		)?;
-		let _left_batch_lease = self
+		let Some(_left_batch_lease) = self
 			.context
 			.memory()
-			.batch(&left_batch, "streaming concat")?;
+			.try_local(self.context.memory().batch(&left_batch, "streaming concat"))?
+		else {
+			return Ok(None);
+		};
 
 		let left_key_arrays = key_arrays(&left_batch, left_keys)?;
 
@@ -28614,6 +28662,7 @@ impl Executor {
 				}
 
 				let parallel_plan = parallel_partition_plan(
+					self.context.memory(),
 					#[cfg(test)]
 					self.context.local.as_ref().and_then(|s| s.test_host),
 					&partitioned_builds,
@@ -32466,6 +32515,7 @@ mod tests {
 		let builds = vec![Some(small), Some(large)];
 
 		let plan = parallel_partition_plan(
+			local::memory::Memory(None),
 			None,
 			&builds,
 			&[(0, probe.clone()), (1, probe)],
@@ -32486,6 +32536,177 @@ mod tests {
 		}
 
 		let _ = std::fs::remove_dir_all(spill_dir);
+	}
+
+	#[tokio::test]
+	async fn adr0774_registered_slices_join_without_spill() {
+		let build = RecordBatch::try_from_iter([
+			(
+				"id",
+				Arc::new(Int64Array::from_iter_values(0..16384)) as ArrayRef,
+			),
+			(
+				"text",
+				Arc::new(arrow::array::StringArray::from(vec!["value"; 16384])) as ArrayRef,
+			),
+		])
+		.unwrap();
+		let probe = RecordBatch::try_from_iter([(
+			"probe",
+			Arc::new(Int64Array::from(vec![7, 16383])) as ArrayRef,
+		)])
+		.unwrap();
+		let mut execution = local::LocalExecution::fixture_limits(
+			std::env::temp_dir(),
+			4 << 20,
+			0,
+			local::LocalCancel::new(),
+		)
+		.with_registered_batches([&build, &probe])
+		.unwrap();
+		let telemetry = Arc::new(Mutex::new(TaskTelemetry::default()));
+		let ctx = execution
+			.test_context()
+			.clone()
+			.with_task_telemetry(telemetry.clone());
+		let memory = ctx.memory();
+		let slices = (0..64).map(|i| build.slice(i * 256, 256)).collect();
+		let input = memory.wrap(slices, "registered slices").unwrap();
+		assert_eq!(memory.0.unwrap().snapshot().0, 0);
+		let keys = [ColumnOrdinal(0)];
+		let schema = concat_test_schema(&build.schema(), &probe.schema());
+		let output = execute_hash_join(
+			build.schema(),
+			probe.schema(),
+			&input,
+			std::slice::from_ref(&probe),
+			JoinKind::Inner,
+			&keys,
+			&keys,
+			None,
+			false,
+			JoinReplayId(1),
+			JoinStrategy::HashPartitioned,
+			&schema,
+			ctx.task_budget,
+			JoinTiming::from_context(&ctx),
+			JoinRuntimeObservationMode::Disabled,
+			ctx.join_spill_file_ops.clone(),
+			ctx.join_spill_dir.clone(),
+			ctx.cancel(),
+		)
+		.await
+		.unwrap();
+		let key = probe.column(0).clone();
+		let expected = RecordBatch::try_new(
+			schema,
+			vec![
+				key.clone(),
+				Arc::new(arrow::array::StringArray::from(vec!["value"; 2])),
+				key,
+			],
+		)
+		.unwrap();
+		assert_eq!(&output[..], &[expected]);
+		assert_eq!(telemetry.lock().unwrap().counters.spill_bytes, 0);
+		drop(output);
+		let (used, peak, _) = memory.0.unwrap().snapshot();
+		assert_eq!(used, 0);
+		assert!(peak <= ctx.task_budget.memory.get());
+	}
+
+	#[tokio::test]
+	async fn adr0774_wide_build_avoids_concat_before_hash_join() {
+		let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 8 << 20, local::LocalCancel::new());
+		let telemetry = Arc::new(Mutex::new(TaskTelemetry::default()));
+		let ctx = execution.test_context();
+		spill_io::prepare(ctx).await.unwrap();
+		let ctx = ctx.clone().with_task_telemetry(telemetry.clone());
+		let memory = ctx.memory();
+		let text = "x".repeat(512);
+		let batches = (0..16)
+			.map(|i| {
+				let mut keys = vec![0i64; 256];
+				keys[0] = i + 1;
+				RecordBatch::try_from_iter([
+					("id", Arc::new(Int64Array::from(keys)) as ArrayRef),
+					(
+						"text",
+						Arc::new(arrow::array::StringArray::from(vec![text.as_str(); 256]))
+							as ArrayRef,
+					),
+				])
+				.unwrap()
+			})
+			.collect();
+		let input = memory.wrap(batches, "wide input").unwrap();
+		let probe = RecordBatch::try_from_iter([(
+			"probe",
+			Arc::new(Int64Array::from(vec![12])) as ArrayRef,
+		)])
+		.unwrap();
+		let probes = memory.single(probe, "probe").unwrap();
+		let keys = [ColumnOrdinal(0)];
+		let left = memory.remaining(0);
+		let pressure = memory
+			.reserve::<u8>(left as usize - (1536 << 10), "live sibling")
+			.unwrap();
+		let estimate = estimated_build_hash_bytes_for_batches(&input, &keys, ctx.cancel()).unwrap();
+		assert!(estimate < memory.remaining(0));
+		assert!(memory.remaining(0) < (16 * 256 * text.len()) as u64);
+		let output = execute_hash_join(
+			input[0].schema(),
+			probes[0].schema(),
+			&input,
+			&probes,
+			JoinKind::Inner,
+			&keys,
+			&keys,
+			None,
+			false,
+			JoinReplayId(1),
+			JoinStrategy::HashPartitioned,
+			&concat_test_schema(&input[0].schema(), &probes[0].schema()),
+			ctx.task_budget,
+			JoinTiming::from_context(&ctx),
+			JoinRuntimeObservationMode::Disabled,
+			ctx.join_spill_file_ops.clone(),
+			ctx.join_spill_dir.clone(),
+			ctx.cancel(),
+		)
+		.await
+		.unwrap();
+		assert_eq!(output.len(), 1);
+		assert_eq!(output[0].num_rows(), 1);
+		for i in [0, 2] {
+			assert_eq!(
+				output[0]
+					.column(i)
+					.as_any()
+					.downcast_ref::<Int64Array>()
+					.unwrap()
+					.value(0),
+				12
+			);
+		}
+		assert_eq!(
+			output[0]
+				.column(1)
+				.as_any()
+				.downcast_ref::<arrow::array::StringArray>()
+				.unwrap()
+				.value(0),
+			text
+		);
+		assert!(telemetry.lock().unwrap().counters.spill_bytes > 0);
+		drop((pressure, input, probes, output));
+		let (used, peak, _) = memory.0.unwrap().snapshot();
+		assert_eq!(used, 0);
+		assert!(peak <= ctx.task_budget.memory.get());
+		spill_io::finish(ctx.local.as_ref().unwrap()).await.unwrap();
+		std::fs::remove_dir(root).unwrap();
 	}
 
 	#[tokio::test]
@@ -32810,9 +33031,10 @@ mod tests {
 			let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
 			let mut expected = None;
 			for outcome in [
-				"serial", "parallel", "stop", "error", "memory", "panic", "parallel",
+				"serial", "limited", "parallel", "stop", "error", "memory", "panic", "parallel",
 			] {
 				let token = local::LocalCancel::new();
+				let serial = matches!(outcome, "serial" | "limited");
 				let mut owner =
 					local::LocalExecution::fixture(root.clone(), 64 << 20, token.clone());
 				let context = owner.test_context();
@@ -32821,6 +33043,16 @@ mod tests {
 				}
 				let ledger = context.memory().0.unwrap().clone();
 				let worker_ledger = ledger.clone();
+				let pressure = if outcome == "limited" {
+					Some(
+						context
+							.memory()
+							.reserve::<u8>((128 << 20) - (100 << 10), "live sibling")
+							.unwrap(),
+					)
+				} else {
+					None
+				};
 				let state = Arc::get_mut(context.local.as_mut().unwrap()).unwrap();
 				state.test_host = Some(2);
 				let arrivals = Arc::new(AtomicUsize::new(0));
@@ -32884,7 +33116,7 @@ mod tests {
 					&mut tracker,
 				);
 				let release = async {
-					if outcome == "serial" {
+					if serial {
 						return;
 					}
 					ready.notified().await;
@@ -32899,13 +33131,21 @@ mod tests {
 				let receipt = &tracker.observation;
 				assert_eq!(receipt.work_items_started, receipt.work_items_completed);
 				assert_eq!(state.outstanding(), 0);
-				if outcome != "serial" {
+				if outcome == "limited" {
+					assert_eq!(receipt.planned_k, 1);
+					assert_eq!(arrivals.load(Ordering::SeqCst), 0);
+					assert!(receipt.resident_peak_bytes <= receipt.resident_budget_bytes);
+					assert!(receipt.resident_peak_bytes * 2 > receipt.resident_budget_bytes);
+					assert!(ledger.snapshot().1 <= 128 << 20);
+				}
+				drop(pressure);
+				if !serial {
 					assert_eq!(receipt.planned_k, 2);
 					assert!(arrivals.load(Ordering::SeqCst) >= 2);
 				}
 				match outcome {
 					"serial" => expected = Some(result.unwrap().0),
-					"parallel" => {
+					"parallel" | "limited" => {
 						assert_record_batches_equal(expected.as_ref().unwrap(), &result.unwrap().0)
 					}
 					"stop" => assert!(matches!(
