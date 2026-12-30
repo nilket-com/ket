@@ -12,6 +12,8 @@ use crate::schema::{
 };
 use arrow::array::{Int64Array, RecordBatch};
 
+mod back_soon;
+
 /// The caller's deadline of every write here.
 const DEADLINE: u64 = 10_000;
 /// Quiet for `FIRST_ANSWER_QUIET`, then `STATUS_WAIT` without an answer.

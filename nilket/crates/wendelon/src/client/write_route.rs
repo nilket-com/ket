@@ -628,7 +628,7 @@ impl WendelonClient {
 
 	/// Notes that `node` gave no answer `over` this connection, which leaves the cache and is
 	/// not closed: what runs on it goes on, and the next request dials the node anew.
-	fn found_silent(&self, node: NodeId, over: Option<Arc<dyn TransportConnection>>) {
+	pub(super) fn found_silent(&self, node: NodeId, over: Option<Arc<dyn TransportConnection>>) {
 		if let Some(over) = over {
 			self.factory().discard(node, &over);
 		}
