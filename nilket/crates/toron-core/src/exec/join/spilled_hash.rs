@@ -27,10 +27,14 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 
 	spill_dir: PathBuf,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<RecordBatch>, ExecutionError> {
+) -> Result<crate::exec::Batches, ExecutionError> {
 	local::check(cancel)?;
 	let key_plan = JoinKeyPlan::from_key_arrays(left_key_arrays, right_key_arrays, null_safe_keys);
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut slots = memory.reserve::<u8>(0, "spill slots")?;
+	let mut payload = memory.reserve::<u8>(0, "spill payload")?;
 	let mut build_rows: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
 
 	// ADR0551-SITE: join/execute_spilled_hash_join/Build/1
@@ -51,12 +55,15 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 				key
 			};
 
-			build_rows
-				.entry(key)
-				.or_default()
-				.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
-					message: "join build row index exceeds UInt32 take index".to_string(),
-				})?);
+			if owner.is_some() && !build_rows.contains_key(&key) {
+				memory.hash_capacity(&mut build_rows, &mut slots, "spill slots")?;
+				payload.add(key.capacity(), "spill key")?;
+			}
+			let rows = build_rows.entry(key).or_default();
+			memory.grow_shared(rows, &mut payload, "spill rows")?;
+			rows.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
+				message: "join build row index exceeds UInt32 take index".to_string(),
+			})?);
 		}
 
 		Ok(())
@@ -75,7 +82,8 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 	build_scope.commit_after_write();
 
 	if build_rows.is_empty() {
-		let mut selection = Vec::new();
+		let _bitmap = super::bitmap_charge(kind, left_batch.num_rows(), cancel)?;
+		let mut selection = crate::exec::join::Selection::new(cancel, "join selection");
 
 		for row in 0..right_batch.num_rows() {
 			local::check_row(cancel, row)?;
@@ -91,24 +99,31 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 			cancel,
 		)?;
 
-		return Ok(vec![materialize_join_selection_with_cancel(
-			kind,
-			left_batch,
-			right_batch,
-			&selection,
-			output_schema,
-			task_budget.memory.get(),
-			crate::exec::join::SideTakeTiming::AccountedElsewhere,
-			cancel,
-		)?]);
+		let mut gathered = Vec::new();
+		return local::memory::Memory(local::ledger(cancel).as_ref()).single(
+			materialize_join_selection_with_cancel(
+				kind,
+				left_batch,
+				right_batch,
+				&selection,
+				output_schema,
+				task_budget.memory.get(),
+				crate::exec::join::SideTakeTiming::AccountedElsewhere,
+				cancel,
+				&mut gathered,
+			)?,
+			"join output",
+		);
 	}
 
-	guard_spill_retained_entry_memory(
-		left_batch,
-		right_batch,
-		&build_rows,
-		task_budget.memory.get(),
-	)?;
+	if owner.is_none() {
+		guard_spill_retained_entry_memory(
+			left_batch,
+			right_batch,
+			&build_rows,
+			task_budget.memory.get(),
+		)?;
+	}
 
 	// ADR0551-SITE: join/execute_spilled_hash_join/Spill/1
 
@@ -126,6 +141,7 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 				return Err(error);
 			}
 		};
+	drop((slots, payload));
 
 	record_task_telemetry(&telemetry, |task| {
 		spill_scope.finish_at_measurement();
@@ -212,6 +228,10 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 	local::check(cancel)?;
 	let key_plan = JoinKeyPlan::from_key_arrays(left_key_arrays, right_key_arrays, null_safe_keys);
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut slots = memory.reserve::<u8>(0, "spill slots")?;
+	let mut payload = memory.reserve::<u8>(0, "spill payload")?;
 	let mut build_rows: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
 
 	// ADR0551-SITE: join/execute_spilled_hash_join_into_global_aggregate/Build/1
@@ -232,12 +252,15 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 				key
 			};
 
-			build_rows
-				.entry(key)
-				.or_default()
-				.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
-					message: "join build row index exceeds UInt32 take index".to_string(),
-				})?);
+			if owner.is_some() && !build_rows.contains_key(&key) {
+				memory.hash_capacity(&mut build_rows, &mut slots, "spill slots")?;
+				payload.add(key.capacity(), "spill key")?;
+			}
+			let rows = build_rows.entry(key).or_default();
+			memory.grow_shared(rows, &mut payload, "spill rows")?;
+			rows.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
+				message: "join build row index exceeds UInt32 take index".to_string(),
+			})?);
 		}
 
 		Ok(())
@@ -256,7 +279,8 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 	build_scope.commit_after_write();
 
 	if build_rows.is_empty() {
-		let mut selection = Vec::new();
+		let _bitmap = super::bitmap_charge(kind, left_batch.num_rows(), cancel)?;
+		let mut selection = crate::exec::join::Selection::new(cancel, "join selection");
 
 		for row in 0..right_batch.num_rows() {
 			local::check_row(cancel, row)?;
@@ -291,12 +315,14 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 		return Ok(output_rows);
 	}
 
-	guard_spill_retained_entry_memory(
-		left_batch,
-		right_batch,
-		&build_rows,
-		task_budget.memory.get(),
-	)?;
+	if owner.is_none() {
+		guard_spill_retained_entry_memory(
+			left_batch,
+			right_batch,
+			&build_rows,
+			task_budget.memory.get(),
+		)?;
+	}
 
 	// ADR0551-SITE: join/execute_spilled_hash_join_into_global_aggregate/Spill/1
 
@@ -314,6 +340,7 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 				return Err(error);
 			}
 		};
+	drop((slots, payload));
 
 	record_task_telemetry(&telemetry, |task| {
 		spill_scope.finish_at_measurement();
@@ -403,6 +430,10 @@ where
 	local::check(cancel)?;
 	let key_plan = JoinKeyPlan::from_key_arrays(left_key_arrays, right_key_arrays, null_safe_keys);
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut slots = memory.reserve::<u8>(0, "spill slots")?;
+	let mut payload = memory.reserve::<u8>(0, "spill payload")?;
 	let mut build_rows: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
 
 	// ADR0551-SITE: join/visit_spilled_hash_join_filtered_chunks/Build/1
@@ -423,12 +454,15 @@ where
 				key
 			};
 
-			build_rows
-				.entry(key)
-				.or_default()
-				.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
-					message: "join build row index exceeds UInt32 take index".to_string(),
-				})?);
+			if owner.is_some() && !build_rows.contains_key(&key) {
+				memory.hash_capacity(&mut build_rows, &mut slots, "spill slots")?;
+				payload.add(key.capacity(), "spill key")?;
+			}
+			let rows = build_rows.entry(key).or_default();
+			memory.grow_shared(rows, &mut payload, "spill rows")?;
+			rows.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
+				message: "join build row index exceeds UInt32 take index".to_string(),
+			})?);
 		}
 
 		Ok(())
@@ -447,7 +481,8 @@ where
 	build_scope.commit_after_write();
 
 	if build_rows.is_empty() {
-		let mut selection = Vec::new();
+		let _bitmap = super::bitmap_charge(kind, left_batch.num_rows(), cancel)?;
+		let mut selection = crate::exec::join::Selection::new(cancel, "join selection");
 
 		for row in 0..right_batch.num_rows() {
 			local::check_row(cancel, row)?;
@@ -481,12 +516,14 @@ where
 		return Ok(output_rows);
 	}
 
-	guard_spill_retained_entry_memory(
-		left_batch,
-		right_batch,
-		&build_rows,
-		task_budget.memory.get(),
-	)?;
+	if owner.is_none() {
+		guard_spill_retained_entry_memory(
+			left_batch,
+			right_batch,
+			&build_rows,
+			task_budget.memory.get(),
+		)?;
+	}
 
 	// ADR0551-SITE: join/visit_spilled_hash_join_filtered_chunks/Spill/1
 
@@ -504,6 +541,7 @@ where
 				return Err(error);
 			}
 		};
+	drop((slots, payload));
 
 	record_task_telemetry(&telemetry, |task| {
 		spill_scope.finish_at_measurement();
@@ -571,9 +609,10 @@ pub(in crate::exec) async fn probe_spilled_hash_join(
 
 	memory_cap: u64,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<RecordBatch>, ExecutionError> {
+) -> Result<crate::exec::Batches, ExecutionError> {
 	local::check(cancel)?;
-	let mut selection = Vec::new();
+	let _bitmap = super::bitmap_charge(kind, left_batch.num_rows(), cancel)?;
+	let mut selection = crate::exec::join::Selection::new(cancel, "join selection");
 
 	let mut matched_build_rows = build_match_bitmap(kind, left_batch.num_rows());
 
@@ -619,16 +658,21 @@ pub(in crate::exec) async fn probe_spilled_hash_join(
 		cancel,
 	)?;
 
-	Ok(vec![materialize_join_selection_with_cancel(
-		kind,
-		left_batch,
-		right_batch,
-		&selection,
-		output_schema,
-		memory_cap,
-		crate::exec::join::SideTakeTiming::AccountedElsewhere,
-		cancel,
-	)?])
+	let mut gathered = Vec::new();
+	local::memory::Memory(local::ledger(cancel).as_ref()).single(
+		materialize_join_selection_with_cancel(
+			kind,
+			left_batch,
+			right_batch,
+			&selection,
+			output_schema,
+			memory_cap,
+			crate::exec::join::SideTakeTiming::AccountedElsewhere,
+			cancel,
+			&mut gathered,
+		)?,
+		"join output",
+	)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -662,7 +706,8 @@ pub(in crate::exec) async fn probe_spilled_hash_join_into_global_aggregate(
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<u64, ExecutionError> {
 	local::check(cancel)?;
-	let mut selection = Vec::new();
+	let _bitmap = super::bitmap_charge(kind, left_batch.num_rows(), cancel)?;
+	let mut selection = crate::exec::join::Selection::new(cancel, "join selection");
 
 	let mut matched_build_rows = build_match_bitmap(kind, left_batch.num_rows());
 
@@ -759,7 +804,8 @@ where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
 	local::check(cancel)?;
-	let mut selection = Vec::new();
+	let _bitmap = super::bitmap_charge(kind, left_batch.num_rows(), cancel)?;
+	let mut selection = crate::exec::join::Selection::new(cancel, "join selection");
 
 	let mut matched_build_rows = build_match_bitmap(kind, left_batch.num_rows());
 
@@ -851,6 +897,7 @@ pub(in crate::exec) fn fold_join_selection_chunks_into_global_aggregate(
 	for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
 		local::check(cancel)?;
 
+		let mut gathered = Vec::new();
 		let batch = materialize_join_selection_with_cancel(
 			kind,
 			left_batch,
@@ -860,6 +907,7 @@ pub(in crate::exec) fn fold_join_selection_chunks_into_global_aggregate(
 			memory_cap,
 			crate::exec::join::SideTakeTiming::AccountedElsewhere,
 			cancel,
+			&mut gathered,
 		)?;
 
 		let batch = if let Some(predicate) = filter_predicate {
@@ -903,6 +951,7 @@ where
 	for chunk in selection.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
 		local::check(cancel)?;
 
+		let mut gathered = Vec::new();
 		let batch = materialize_join_selection_with_cancel(
 			kind,
 			left_batch,
@@ -912,6 +961,7 @@ where
 			memory_cap,
 			crate::exec::join::SideTakeTiming::AccountedElsewhere,
 			cancel,
+			&mut gathered,
 		)?;
 
 		let batch = if let Some(predicate) = filter_predicate {

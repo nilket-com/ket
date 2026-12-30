@@ -215,16 +215,20 @@ impl SpillResidentState {
 	}
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CachedJoinSpillPage {
+	encoded: local::memory::Charge,
+	decoded: Option<Arc<local::memory::Lease>>,
 	bytes: Vec<u8>,
 	decoded_batch: Option<RecordBatch>,
 	decoded_bytes: u64,
 }
 
 impl CachedJoinSpillPage {
-	fn new(bytes: Vec<u8>) -> Self {
+	fn new(bytes: Vec<u8>, encoded: local::memory::Charge) -> Self {
 		Self {
+			encoded,
+			decoded: None,
 			bytes,
 			decoded_batch: None,
 			decoded_bytes: 0,
@@ -404,6 +408,27 @@ impl JoinSpillPageLocator {
 		}
 	}
 
+	fn insert_retained(
+		&mut self,
+		key: &[u8],
+		page: usize,
+		rows: &[u32],
+		charge: &mut local::memory::Charge,
+	) -> Result<(), ExecutionError> {
+		if charge.active()
+			&& let JoinSpillPageLocatorStorage::Encoded(map) = &mut self.storage
+		{
+			// Input is the unique set of build keys, one page per key.
+			charge.add(
+				key.len().saturating_add(size_of::<usize>()),
+				"spill locator payload",
+			)?;
+			map.insert(key.to_vec(), vec![page]);
+			return Ok(());
+		}
+		self.insert(key, page, rows)
+	}
+
 	fn insert(
 		&mut self,
 		encoded_key: &[u8],
@@ -528,6 +553,7 @@ fn invalid_compact_join_spill_key(expected: &str, encoded_key: &[u8]) -> Executi
 }
 
 pub(in crate::exec) struct SpilledJoinBuild {
+	_resident: local::memory::Charge,
 	spill_id: u64,
 	path: PathBuf,
 	file_ops: Arc<dyn SpillFileOps>,
@@ -654,7 +680,65 @@ impl SpilledJoinBuild {
 		let key_count = build_rows.len();
 		let all_singleton = build_rows.values().all(|rows| rows.len() == 1);
 		let mut pages = Vec::new();
+		let owner = local::ledger(cancel);
+		let memory = local::memory::Memory(owner.as_ref());
+		let mut page_charge = local::memory::Charge::default();
+		let mut entries = local::memory::Charge::default();
+		let mut payload = memory.reserve::<u8>(0, "spill locator payload")?;
+		let mut resident = memory.reserve::<u8>(0, "spill locator")?;
+		if owner.is_some() {
+			let width = match key_plan {
+				JoinKeyPlan::Int32 => size_of::<CompactJoinSpillPageEntry<i32>>(),
+				JoinKeyPlan::Int64 => size_of::<CompactJoinSpillPageEntry<i64>>(),
+				JoinKeyPlan::Generic => size_of::<(Vec<u8>, Vec<usize>)>() + 16,
+			};
+			let buckets = if key_plan == JoinKeyPlan::Generic {
+				0
+			} else {
+				key_count
+					.saturating_mul(2)
+					.checked_next_power_of_two()
+					.unwrap_or(usize::MAX)
+			};
+			resident.resize(
+				buckets
+					.saturating_mul(size_of::<u32>())
+					.saturating_add(key_count.saturating_mul(width)),
+				"spill locator",
+			)?;
+		}
 		let mut index = JoinSpillPageLocator::for_key_plan(key_plan, key_count, all_singleton);
+		if owner.is_some() {
+			let allocation = |e: std::collections::TryReserveError| ExecutionError::Kernel {
+				message: e.to_string(),
+			};
+			match &mut index.storage {
+				JoinSpillPageLocatorStorage::Encoded(map) => {
+					map.try_reserve(key_count).map_err(allocation)?;
+					resident.resize(
+						map.capacity()
+							.saturating_mul(size_of::<(Vec<u8>, Vec<usize>)>() + 16),
+						"spill locator",
+					)?;
+				}
+				JoinSpillPageLocatorStorage::Int32Pages(table)
+				| JoinSpillPageLocatorStorage::Int32Rows(table) => {
+					table
+						.entries
+						.try_reserve_exact(key_count)
+						.map_err(allocation)?;
+					resident.set(table.accounted_bytes(), "spill locator")?;
+				}
+				JoinSpillPageLocatorStorage::Int64Pages(table)
+				| JoinSpillPageLocatorStorage::Int64Rows(table) => {
+					table
+						.entries
+						.try_reserve_exact(key_count)
+						.map_err(allocation)?;
+					resident.set(table.accounted_bytes(), "spill locator")?;
+				}
+			}
+		}
 		let mut current_entries: Vec<(Vec<u8>, Vec<u32>)> = Vec::new();
 		let mut current_size = std::mem::size_of::<u32>();
 		let mut spill_bytes = 0u64;
@@ -690,15 +774,17 @@ impl SpilledJoinBuild {
 				}
 				for (checked_rows, (key, rows)) in current_entries.iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
-					index.insert(key, page_index, rows)?;
+					index.insert_retained(key, page_index, rows, &mut payload)?;
 				}
 				next_offset = next_offset.saturating_add(page.ciphertext_len as u64);
+				memory.grow(&mut pages, &mut page_charge, 1, "spill pages")?;
 				pages.push(page);
 				current_entries.clear();
 				current_size = std::mem::size_of::<u32>();
 			}
 
 			current_size = current_size.saturating_add(entry_size);
+			memory.grow(&mut current_entries, &mut entries, 1, "spill entries")?;
 			current_entries.push((join_key, rows));
 		}
 
@@ -726,9 +812,10 @@ impl SpilledJoinBuild {
 			}
 			for (checked_rows, (key, rows)) in current_entries.iter().enumerate() {
 				local::check_row(cancel, checked_rows)?;
-				index.insert(key, page_index, rows)?;
+				index.insert_retained(key, page_index, rows, &mut payload)?;
 			}
 			next_offset = next_offset.saturating_add(page.ciphertext_len as u64);
+			memory.grow(&mut pages, &mut page_charge, 1, "spill pages")?;
 			pages.push(page);
 		}
 		file.set_len(next_offset)
@@ -742,7 +829,9 @@ impl SpilledJoinBuild {
 		let resident_without_cache = index_bytes
 			.saturating_add(writer_peak)
 			.saturating_add(JOIN_SPILL_PAGE_SIZE as u64);
-		if resident_without_cache > task_budget.memory.get() {
+		resident.merge(page_charge);
+		resident.merge(payload);
+		if owner.is_none() && resident_without_cache > task_budget.memory.get() {
 			return Err(budget_exhausted(
 				BudgetDimension::Memory,
 				"join spill writer resident state",
@@ -765,6 +854,7 @@ impl SpilledJoinBuild {
 			key,
 			pages,
 			index,
+			_resident: resident,
 			cache: HashMap::new(),
 			lru: VecDeque::new(),
 			cache_bytes: 0,
@@ -854,7 +944,7 @@ impl SpilledJoinBuild {
 				message: format!("join spill decrypt failed: {error:?}"),
 			})?
 			.to_vec();
-		self.insert_cache_entry(page_index, plaintext.clone());
+		self.insert_cache_entry(page_index, plaintext.clone())?;
 		Ok(plaintext)
 	}
 
@@ -870,17 +960,32 @@ impl SpilledJoinBuild {
 		self.lru.push_back(page_index);
 	}
 
-	pub(in crate::exec) fn insert_cache_entry(&mut self, page_index: usize, bytes: Vec<u8>) {
+	pub(in crate::exec) fn insert_cache_entry(
+		&mut self,
+		page_index: usize,
+		bytes: Vec<u8>,
+	) -> Result<(), ExecutionError> {
 		let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
 		if self.cache_cap == 0 || bytes_len > self.cache_cap {
-			return;
+			return Ok(());
 		}
+		let owner = local::ledger(self.file_ops.local_cancel());
+		let Some(encoded) = local::memory::optional(
+			local::memory::Memory(owner.as_ref())
+				.reserve::<u8>(bytes.capacity(), "encoded spill cache"),
+		)?
+		else {
+			self.cache.clear();
+			self.lru.clear();
+			self.cache_bytes = 0;
+			return Ok(());
+		};
 		if let Some(page) = self.cache.remove(&page_index) {
 			self.cache_bytes = self.cache_bytes.saturating_sub(page.total_bytes());
 		}
 		self.cache_bytes = self.cache_bytes.saturating_add(bytes_len);
 		self.cache
-			.insert(page_index, CachedJoinSpillPage::new(bytes));
+			.insert(page_index, CachedJoinSpillPage::new(bytes, encoded));
 		self.touch_cache_entry(page_index);
 		evict_join_spill_cache(
 			&mut self.cache,
@@ -889,6 +994,7 @@ impl SpilledJoinBuild {
 			self.cache_cap,
 			false,
 		);
+		Ok(())
 	}
 }
 
@@ -1033,6 +1139,27 @@ impl SpilledBatchRefList {
 		}
 	}
 
+	fn push_retained(
+		&mut self,
+		row_ref: CompactSpilledBatchRowRef,
+		charge: &mut local::memory::Charge,
+	) -> Result<u64, ExecutionError> {
+		if !charge.active() {
+			return Ok(self.push(row_ref));
+		}
+		let mut delta = 0;
+		if self.overflow.is_none() {
+			delta = size_of::<Vec<CompactSpilledBatchRowRef>>();
+			charge.add(delta, "compact reference list")?;
+		}
+		let rows = self.overflow.get_or_insert_with(Box::default);
+		let before = rows.capacity();
+		let owner = charge.memory().0.cloned();
+		local::memory::Memory(owner.as_ref()).grow_shared(rows, charge, "compact duplicates")?;
+		rows.push(row_ref);
+		Ok((delta + (rows.capacity() - before) * size_of::<CompactSpilledBatchRowRef>()) as u64)
+	}
+
 	fn push(&mut self, row_ref: CompactSpilledBatchRowRef) -> u64 {
 		match &mut self.overflow {
 			Some(rows) => {
@@ -1099,8 +1226,53 @@ impl SpilledBatchRefList {
 	}
 }
 
+// Hash slots and owned keys/reference lists have different growth cycles.
+#[derive(Default)]
+struct IndexStorage {
+	slots: local::memory::Charge,
+	payload: local::memory::Charge,
+}
+
+impl IndexStorage {
+	fn insert<R>(
+		&mut self,
+		index: &mut HashMap<JoinKey, Vec<R>>,
+		key: JoinKey,
+		row: Option<R>,
+		mut source: Option<&mut local::memory::Charge>,
+		owner: &Arc<local::memory::QueryMemory>,
+	) -> Result<(), ExecutionError> {
+		let memory = local::memory::Memory(Some(owner));
+		if !self.payload.active() {
+			self.payload = memory.reserve::<u8>(0, "spill refs")?;
+		}
+		let mut duplicate = 0;
+		if !index.contains_key(&key) {
+			memory.hash_capacity(index, &mut self.slots, "spill hash slots")?;
+			if let JoinKey::Generic(bytes) = &key {
+				if let Some(source) = source.as_deref_mut() {
+					self.payload.take_from(source, bytes.capacity());
+				} else {
+					self.payload.add(bytes.capacity(), "spill index key")?;
+				}
+			}
+		} else if let JoinKey::Generic(bytes) = &key {
+			duplicate = bytes.capacity();
+		}
+		let refs = index.entry(key).or_default();
+		if let Some(source) = source {
+			source.release(duplicate);
+		}
+		if let Some(row) = row {
+			memory.grow_shared(refs, &mut self.payload, "spill refs")?;
+			refs.push(row);
+		}
+		Ok(())
+	}
+}
+
 enum SpilledBatchIndex {
-	Hash(HashMap<JoinKey, Vec<SpilledBatchRowRef>>),
+	Hash(HashMap<JoinKey, Vec<SpilledBatchRowRef>>, IndexStorage),
 	Int32(PrimitiveSpilledBatchIndex<i32>),
 	Int64(PrimitiveSpilledBatchIndex<i64>),
 }
@@ -1118,7 +1290,7 @@ impl SpilledBatchIndex {
 	}
 
 	fn new_hash() -> Self {
-		Self::Hash(HashMap::new())
+		Self::Hash(HashMap::new(), IndexStorage::default())
 	}
 
 	fn finish_built_admitted(key_plan: JoinKeyPlan, null_safe_keys: bool) -> bool {
@@ -1144,7 +1316,7 @@ impl SpilledBatchIndex {
 		match self {
 			Self::Int32(index) => index.is_collecting(),
 			Self::Int64(index) => index.is_collecting(),
-			Self::Hash(_) => false,
+			Self::Hash(..) => false,
 		}
 	}
 
@@ -1156,7 +1328,7 @@ impl SpilledBatchIndex {
 		match self {
 			Self::Int32(index) => index.finalize(cancel),
 			Self::Int64(index) => index.finalize(cancel),
-			Self::Hash(_) => Err(ExecutionError::Kernel {
+			Self::Hash(..) => Err(ExecutionError::Kernel {
 				message: "finish-built spill index finalized on the hash variant".to_string(),
 			}),
 		}
@@ -1166,7 +1338,7 @@ impl SpilledBatchIndex {
 		match self {
 			Self::Int32(index) => index.finish_stats(),
 			Self::Int64(index) => index.finish_stats(),
-			Self::Hash(_) => None,
+			Self::Hash(..) => None,
 		}
 	}
 
@@ -1174,7 +1346,7 @@ impl SpilledBatchIndex {
 		match self {
 			Self::Int32(index) => index.capacity_growths(),
 			Self::Int64(index) => index.capacity_growths(),
-			Self::Hash(_) => 0,
+			Self::Hash(..) => 0,
 		}
 	}
 
@@ -1183,7 +1355,7 @@ impl SpilledBatchIndex {
 		let entry_count = match self {
 			Self::Int32(index) => index.entries.len(),
 			Self::Int64(index) => index.entries.len(),
-			Self::Hash(_) => 0,
+			Self::Hash(..) => 0,
 		};
 		finish_index_plan(entry_count).map(|(_, bytes)| bytes)
 	}
@@ -1193,6 +1365,15 @@ impl SpilledBatchIndex {
 		cancel: Option<&local::LocalCancel>,
 		key: JoinKey,
 		row_ref: SpilledBatchRowRef,
+	) -> Result<(), ExecutionError> {
+		self.insert_transferring(cancel, key, row_ref, None)
+	}
+	fn insert_transferring(
+		&mut self,
+		cancel: Option<&local::LocalCancel>,
+		key: JoinKey,
+		row_ref: SpilledBatchRowRef,
+		source: Option<&mut local::memory::Charge>,
 	) -> Result<(), ExecutionError> {
 		match (self, key) {
 			(Self::Int32(index), JoinKey::Int32(key)) => index.insert(
@@ -1205,7 +1386,10 @@ impl SpilledBatchIndex {
 				key,
 				CompactSpilledBatchRowRef::try_from_ref(row_ref)?,
 			),
-			(Self::Hash(index), key) => {
+			(Self::Hash(index, storage), key) => {
+				if let Some(owner) = local::ledger(cancel) {
+					return storage.insert(index, key, Some(row_ref), source, &owner);
+				}
 				match index.entry(key) {
 					Entry::Occupied(mut entry) => {
 						entry.get_mut().push(row_ref);
@@ -1229,7 +1413,7 @@ impl SpilledBatchIndex {
 		match (self, join_key) {
 			(Self::Int32(index), JoinKey::Int32(key)) => index.lookup(*key, form),
 			(Self::Int64(index), JoinKey::Int64(key)) => index.lookup(*key, form),
-			(Self::Hash(index), key) => {
+			(Self::Hash(index, _), key) => {
 				SpilledLookupMatches::from_vec(index.get(key).cloned().unwrap_or_default())
 			}
 			(Self::Int32(_) | Self::Int64(_), _) => SpilledLookupMatches::Miss,
@@ -1240,7 +1424,7 @@ impl SpilledBatchIndex {
 		match self {
 			Self::Int32(index) => index.accounted_bytes(),
 			Self::Int64(index) => index.accounted_bytes(),
-			Self::Hash(index) => spilled_batch_join_hash_index_bytes(index),
+			Self::Hash(index, _) => spilled_batch_join_hash_index_bytes(index),
 		}
 	}
 
@@ -1249,7 +1433,7 @@ impl SpilledBatchIndex {
 		match self {
 			Self::Int32(_) => "int32",
 			Self::Int64(_) => "int64",
-			Self::Hash(_) => "hash",
+			Self::Hash(..) => "hash",
 		}
 	}
 
@@ -1257,7 +1441,7 @@ impl SpilledBatchIndex {
 		match self {
 			Self::Int32(index) => index.row_ref_count(),
 			Self::Int64(index) => index.row_ref_count(),
-			Self::Hash(index) => index
+			Self::Hash(index, _) => index
 				.values()
 				.map(|refs| u64::try_from(refs.len()).unwrap_or(u64::MAX))
 				.fold(0u64, u64::saturating_add),
@@ -1269,7 +1453,7 @@ impl SpilledBatchIndex {
 		match self {
 			Self::Int32(index) => index.computed_bytes(),
 			Self::Int64(index) => index.computed_bytes(),
-			Self::Hash(index) => spilled_batch_join_hash_index_bytes(index),
+			Self::Hash(index, _) => spilled_batch_join_hash_index_bytes(index),
 		}
 	}
 
@@ -1280,6 +1464,7 @@ impl SpilledBatchIndex {
 }
 
 struct PrimitiveSpilledBatchIndex<K> {
+	charge: local::memory::Charge,
 	buckets: Vec<u32>,
 	entries: Vec<PrimitiveSpilledBatchIndexEntry<K>>,
 	hasher: RandomState,
@@ -1388,6 +1573,7 @@ where
 			entries,
 			hasher: RandomState::new(),
 			accounted_bytes,
+			charge: Default::default(),
 			build: PrimitiveIndexBuild::Incremental,
 		}
 	}
@@ -1402,6 +1588,7 @@ where
 			entries,
 			hasher: RandomState::new(),
 			accounted_bytes,
+			charge: Default::default(),
 			build: PrimitiveIndexBuild::Collecting { growths: 0 },
 		}
 	}
@@ -1446,6 +1633,14 @@ where
 			*growths = growths.saturating_add(1);
 		}
 		let before_capacity = self.entries.capacity();
+		if self.charge.active() && self.entries.len() == self.entries.capacity() {
+			let owner = self.charge.memory().0.cloned();
+			local::memory::Memory(owner.as_ref()).grow_shared(
+				&mut self.entries,
+				&mut self.charge,
+				"compact entries",
+			)?;
+		}
 		self.entries.push(PrimitiveSpilledBatchIndexEntry {
 			key,
 			refs: SpilledBatchRefList::new(row_ref),
@@ -1478,6 +1673,8 @@ where
 			});
 		};
 		let (bucket_count, bucket_bytes) = finish_index_plan(self.entries.len())?;
+		self.charge
+			.add(bucket_bytes as usize, "spill finalize buckets")?;
 		let mut buckets = vec![EMPTY_SPILLED_BATCH_BUCKET; bucket_count];
 		self.accounted_bytes = self.accounted_bytes.saturating_add(bucket_bytes);
 		let mut write = 0usize;
@@ -1515,7 +1712,9 @@ where
 					// A repeated key: the earlier entry (below the cursor) takes the ref, in
 					// insertion order; this slot is dropped and free for a later move.
 					let row_ref = self.entries[read].refs.first;
-					let delta = self.entries[slot].refs.push(row_ref);
+					let delta = self.entries[slot]
+						.refs
+						.push_retained(row_ref, &mut self.charge)?;
 					self.accounted_bytes = self.accounted_bytes.saturating_add(delta);
 					duplicates = duplicates.saturating_add(1);
 					break;
@@ -1541,6 +1740,12 @@ where
 		key: K,
 		row_ref: CompactSpilledBatchRowRef,
 	) -> Result<(), ExecutionError> {
+		if !self.charge.active()
+			&& let Some(owner) = local::ledger(cancel)
+		{
+			self.charge = local::memory::Memory(Some(&owner))
+				.reserve::<u8>(self.accounted_bytes as usize, "compact index")?;
+		}
 		match self.build {
 			PrimitiveIndexBuild::Incremental => {}
 			PrimitiveIndexBuild::Collecting { .. } => return self.collect(key, row_ref),
@@ -1563,6 +1768,14 @@ where
 				u32::try_from(self.entries.len()).map_err(|_| ExecutionError::Kernel {
 					message: "compact spill index entry count exceeds u32".to_string(),
 				})?;
+			if self.charge.active() && self.entries.len() == self.entries.capacity() {
+				let owner = self.charge.memory().0.cloned();
+				local::memory::Memory(owner.as_ref()).grow_shared(
+					&mut self.entries,
+					&mut self.charge,
+					"compact entries",
+				)?;
+			}
 			self.entries.push(PrimitiveSpilledBatchIndexEntry {
 				key,
 				refs: SpilledBatchRefList::new(row_ref),
@@ -1579,7 +1792,9 @@ where
 			let entry_index = usize::try_from(entry_index).map_err(|_| ExecutionError::Kernel {
 				message: "compact spill index bucket entry does not fit usize".to_string(),
 			})?;
-			let delta = self.entries[entry_index].refs.push(row_ref);
+			let delta = self.entries[entry_index]
+				.refs
+				.push_retained(row_ref, &mut self.charge)?;
 			self.accounted_bytes = self.accounted_bytes.saturating_add(delta);
 		}
 		Ok(())
@@ -1629,7 +1844,12 @@ where
 			.buckets
 			.len()
 			.saturating_mul(std::mem::size_of::<u32>());
-		let mut buckets = vec![EMPTY_SPILLED_BATCH_BUCKET; bucket_count.next_power_of_two().max(1)];
+		let count = bucket_count.next_power_of_two().max(1);
+		let pending = self
+			.charge
+			.memory()
+			.reserve::<u32>(count, "compact buckets")?;
+		let mut buckets = vec![EMPTY_SPILLED_BATCH_BUCKET; count];
 		for (entry_index, entry) in self.entries.iter().enumerate() {
 			local::check_row(cancel, entry_index)?;
 			let entry_index = u32::try_from(entry_index).map_err(|_| ExecutionError::Kernel {
@@ -1662,6 +1882,8 @@ where
 			);
 		}
 		self.buckets = buckets;
+		self.charge.merge(pending);
+		self.charge.release(old_bucket_bytes);
 		Ok(())
 	}
 
@@ -2085,6 +2307,8 @@ impl BuildWriteLedger {
 }
 
 pub(in crate::exec) struct SpilledInnerJoinBuild {
+	storage: IndexStorage,
+	pages_charge: local::memory::Charge,
 	spill_id: u64,
 	path: PathBuf,
 	file_ops: Arc<dyn SpillFileOps>,
@@ -2100,7 +2324,7 @@ pub(in crate::exec) struct SpilledInnerJoinBuild {
 	cache_bytes: u64,
 	cache_cap: u64,
 	cache_peak_bytes: u64,
-	pinned_decoded_pages: Option<Vec<RecordBatch>>,
+	pinned_decoded_pages: Option<crate::exec::Batches>,
 	pinned_decoded_bytes: u64,
 	pin_decoded_outcome: Option<PinDecodedPagesOutcome>,
 	spill_bytes: u64,
@@ -2108,7 +2332,7 @@ pub(in crate::exec) struct SpilledInnerJoinBuild {
 	// Only the unindexed reservoir writer uses this buffer. Indexed writers publish
 	// page references as they write, so changing their page boundaries would change
 	// the meaning of already-recorded row references.
-	pending_unindexed_batches: Vec<RecordBatch>,
+	pending_unindexed_batches: crate::exec::Batches,
 	pending_unindexed_rows: usize,
 	pending_unindexed_bytes: u64,
 	rows: u64,
@@ -2130,6 +2354,9 @@ pub(in crate::exec) struct SpilledInnerJoinBuild {
 	compact_index_enabled: bool,
 	compact_index_rescue_enabled: bool,
 	next_offset: u64,
+	scratch_charge: local::memory::Charge,
+	refs_charge: local::memory::Charge,
+	page_rows_charge: local::memory::Charge,
 	scratch_plaintext: Vec<u8>,
 	scratch_refs: Vec<(JoinKey, u32)>,
 	/// ADR 597: how many times the write guard released the scratch instead of refusing.
@@ -2264,6 +2491,8 @@ impl SpilledInnerJoinBuild {
 			index: HashMap::new(),
 			compact_index: None,
 			resident_index_bytes: 0,
+			storage: IndexStorage::default(),
+			pages_charge: Default::default(),
 			cache: HashMap::new(),
 			lru: VecDeque::new(),
 			cache_bytes: 0,
@@ -2274,7 +2503,7 @@ impl SpilledInnerJoinBuild {
 			pin_decoded_outcome: None,
 			spill_bytes: 0,
 			writer_peak: 0,
-			pending_unindexed_batches: Vec::new(),
+			pending_unindexed_batches: crate::exec::Batches::default(),
 			pending_unindexed_rows: 0,
 			pending_unindexed_bytes: 0,
 			rows: 0,
@@ -2296,6 +2525,9 @@ impl SpilledInnerJoinBuild {
 			compact_index_enabled: false,
 			compact_index_rescue_enabled: false,
 			next_offset: 0,
+			scratch_charge: Default::default(),
+			refs_charge: Default::default(),
+			page_rows_charge: Default::default(),
 			scratch_plaintext: Vec::new(),
 			write_scratch_releases: 0,
 			finish_built_expected_rows: None,
@@ -2336,7 +2568,12 @@ impl SpilledInnerJoinBuild {
 
 	pub(in crate::exec) fn use_compact_resident_index(&mut self) {
 		self.compact_index_enabled = true;
-		self.index.clear();
+		if self.storage.payload.active() {
+			self.index = HashMap::new();
+			self.storage = IndexStorage::default();
+		} else {
+			self.index.clear();
+		}
 		self.compact_index = None;
 		self.resident_index_bytes = 0;
 	}
@@ -2373,7 +2610,12 @@ impl SpilledInnerJoinBuild {
 			JoinKeyPlan::Int32 => reserved_entry_bytes::<i32>(expected)?,
 			_ => reserved_entry_bytes::<i64>(expected)?,
 		};
-		self.index.clear();
+		if self.storage.payload.active() {
+			self.index = HashMap::new();
+			self.storage = IndexStorage::default();
+		} else {
+			self.index.clear();
+		}
 		self.compact_index = None;
 		self.resident_index_bytes = 0;
 		self.guard_planned_resident_bytes(
@@ -2381,7 +2623,16 @@ impl SpilledInnerJoinBuild {
 			task_budget.memory.get(),
 			SpillResidentGuardSite::Reserve,
 		)?;
-		let index = SpilledBatchIndex::reserved(key_plan, expected)?;
+		let owner = local::ledger(self.file_ops.local_cancel());
+		let mut charge = local::memory::Memory(owner.as_ref())
+			.reserve::<u8>(planned as usize, "spill entries")?;
+		let mut index = SpilledBatchIndex::reserved(key_plan, expected)?;
+		charge.set(index.accounted_bytes(), "spill entries")?;
+		match &mut index {
+			SpilledBatchIndex::Int32(i) => i.charge = charge,
+			SpilledBatchIndex::Int64(i) => i.charge = charge,
+			SpilledBatchIndex::Hash(..) => unreachable!("primitive plan"),
+		}
 		self.resident_index_bytes = index.accounted_bytes();
 		self.compact_index = Some(index);
 		self.compact_index_enabled = true;
@@ -2462,6 +2713,10 @@ impl SpilledInnerJoinBuild {
 		site: SpillResidentGuardSite,
 	) -> Result<(), ExecutionError> {
 		let state = self.resident_state();
+		if local::ledger(self.file_ops.local_cancel()).is_some() {
+			// Local storage is admitted by the owning table at allocation.
+			return Ok(());
+		}
 		let resident = state.total().saturating_add(planned);
 		let cap = join_spill_retained_footprint_memory_cap(memory_cap);
 		if resident > cap {
@@ -2510,6 +2765,10 @@ impl SpilledInnerJoinBuild {
 
 	/// Disable caching for a resident single-touch drain. The streamed probe path
 	/// deliberately leaves the cache enabled because it may revisit pages.
+	pub(in crate::exec) fn restore_page_cache(&mut self, memory_cap: u64) {
+		self.cache_cap = JOIN_SPILL_CACHE_TARGET_BYTES.min(memory_cap);
+	}
+
 	pub(in crate::exec) fn disable_page_cache(&mut self) {
 		self.cache_cap = 0;
 		self.cache.clear();
@@ -2560,6 +2819,7 @@ impl SpilledInnerJoinBuild {
 				compact.insert(cancel, key.clone(), row_ref)?;
 			}
 		}
+		self.storage = IndexStorage::default();
 		self.compact_index = Some(compact);
 		self.compact_index_enabled = true;
 		self.resident_index_bytes = self
@@ -2920,7 +3180,11 @@ impl SpilledInnerJoinBuild {
 		self.pending_unindexed_bytes = self
 			.pending_unindexed_bytes
 			.saturating_add(record_batch_memory_bytes(batch));
-		self.pending_unindexed_batches.push(batch.clone());
+		self.pending_unindexed_batches.push(
+			batch.clone(),
+			local::memory::Memory(local::ledger(self.file_ops.local_cancel()).as_ref()),
+			"pending spill",
+		)?;
 		// This is deliberately a high-water value: the retained-footprint guard
 		// must see the live buffer, and keeping its peak preserves the existing
 		// preflight accounting after a flush.
@@ -2978,10 +3242,13 @@ impl SpilledInnerJoinBuild {
 		self.pending_unindexed_rows = 0;
 		self.pending_unindexed_bytes = 0;
 		let batch = if pending.len() == 1 {
-			pending.into_iter().next().expect("one pending spill batch")
+			pending[0].clone()
 		} else {
 			arrow::compute::concat_batches(&pending[0].schema(), pending.iter())?
 		};
+		let _lease = local::memory::Memory(local::ledger(self.file_ops.local_cancel()).as_ref())
+			.batch(&batch, "coalesced spill page")?;
+		drop(pending);
 		self.write_page_batch_inner(
 			&batch,
 			key_plan,
@@ -3088,14 +3355,29 @@ impl SpilledInnerJoinBuild {
 			})
 			.transpose()?;
 		let key_arrays = key_arrays(batch, build_keys)?;
+		let owner = local::ledger(cancel);
+		let memory = local::memory::Memory(owner.as_ref());
+		let mut keys = memory.reserve::<u8>(0, "scratch keys")?;
 		let mut refs = std::mem::take(&mut self.scratch_refs);
 		refs.clear();
-		refs.reserve(batch.num_rows());
+		if owner.is_some() {
+			memory.grow(
+				&mut refs,
+				&mut self.refs_charge,
+				batch.num_rows(),
+				"spill row references",
+			)?;
+		} else {
+			refs.reserve(batch.num_rows());
+		}
 		for row in 0..batch.num_rows() {
 			local::check_row(cancel, row)?;
 			let Some(key) = join_key_at(key_plan, &key_arrays, row, null_safe_keys)? else {
 				continue;
 			};
+			if let JoinKey::Generic(bytes) = &key {
+				keys.add(bytes.capacity(), "scratch key")?;
+			}
 			refs.push((key, join_build_row_index(row)?));
 		}
 		let keyed_rows = refs.len() as u64;
@@ -3121,6 +3403,11 @@ impl SpilledInnerJoinBuild {
 			.transpose()?;
 		let encode_started = BuildWriteLedger::begin(&ledger);
 		encode_record_batch_ipc_into(&mut self.scratch_plaintext, batch)?;
+		if !self.scratch_charge.active() {
+			self.scratch_charge = memory.reserve::<u8>(0, "spill encoding")?;
+		}
+		self.scratch_charge
+			.resize(self.scratch_plaintext.capacity(), "spill encoding")?;
 		BuildWriteLedger::finish(&mut ledger, BuildWriteChild::Encode, encode_started);
 		if let Some(timer) = encode_timer {
 			timer.finish_with(
@@ -3152,6 +3439,8 @@ impl SpilledInnerJoinBuild {
 				.saturating_add(page.ciphertext_len as u64);
 		}
 		plaintext.clear();
+		self.scratch_charge
+			.resize(plaintext.capacity(), "spill encoding")?;
 		self.scratch_plaintext = plaintext;
 		self.spill_bytes = self.spill_bytes.saturating_add(page.ciphertext_len as u64);
 		self.writer_peak = self.writer_peak.max(page.plaintext_len as u64);
@@ -3170,7 +3459,12 @@ impl SpilledInnerJoinBuild {
 		if index_rows {
 			if self.rows == 0 {
 				if self.compact_index_enabled {
-					self.index.clear();
+					if self.storage.payload.active() {
+						self.index = HashMap::new();
+						self.storage = IndexStorage::default();
+					} else {
+						self.index.clear();
+					}
 					// ADR 601: a finish-built index (collecting, or finalized — though the writer's
 					// boundary refuses before this point) is kept; the incremental one is
 					// constructed here, on the first page.
@@ -3181,7 +3475,12 @@ impl SpilledInnerJoinBuild {
 							Some(SpilledBatchIndex::for_key_plan(key_plan, null_safe_keys));
 					}
 				} else {
-					self.index.clear();
+					if self.storage.payload.active() {
+						self.index = HashMap::new();
+						self.storage = IndexStorage::default();
+					} else {
+						self.index.clear();
+					}
 					self.compact_index = None;
 				}
 			}
@@ -3203,19 +3502,29 @@ impl SpilledInnerJoinBuild {
 				}
 				let row_ref = SpilledBatchRowRef { page_index, row };
 				if let Some(index) = &mut self.compact_index {
-					index.insert(cancel, key, row_ref)?;
+					index.insert_transferring(cancel, key, row_ref, Some(&mut keys))?;
 				} else {
 					#[cfg(test)]
 					{
 						self.legacy_index_insert_count =
 							self.legacy_index_insert_count.saturating_add(1);
 					}
-					append_spilled_batch_row_ref(
-						&mut self.index,
-						&mut self.resident_index_bytes,
-						key,
-						row_ref,
-					);
+					if let Some(owner) = local::ledger(cancel) {
+						self.storage.insert(
+							&mut self.index,
+							key,
+							Some(row_ref),
+							Some(&mut keys),
+							&owner,
+						)?;
+					} else {
+						append_spilled_batch_row_ref(
+							&mut self.index,
+							&mut self.resident_index_bytes,
+							key,
+							row_ref,
+						);
+					}
 				}
 				self.rows = self.rows.saturating_add(1);
 			}
@@ -3236,7 +3545,14 @@ impl SpilledInnerJoinBuild {
 		refs.clear();
 		self.scratch_refs = refs;
 		self.next_offset = self.next_offset.saturating_add(page.ciphertext_len as u64);
+		memory.grow(
+			&mut self.page_rows,
+			&mut self.page_rows_charge,
+			1,
+			"spill page row counts",
+		)?;
 		self.page_rows.push(join_build_row_index(batch.num_rows())?);
+		memory.grow(&mut self.pages, &mut self.pages_charge, 1, "spill pages")?;
 		self.pages.push(page);
 		if index_rows {
 			self.indexed_flush_pages =
@@ -3332,7 +3648,12 @@ impl SpilledInnerJoinBuild {
 				.ok_or_else(|| ExecutionError::Kernel {
 					message: "spill index rebuild call count overflowed".to_string(),
 				})?;
-		self.index.clear();
+		if self.storage.payload.active() {
+			self.index = HashMap::new();
+			self.storage = IndexStorage::default();
+		} else {
+			self.index.clear();
+		}
 		self.compact_index = if self.compact_index_enabled {
 			Some(SpilledBatchIndex::for_key_plan(key_plan, null_safe_keys))
 		} else {
@@ -3343,6 +3664,8 @@ impl SpilledInnerJoinBuild {
 		for page_index in 0..self.pages.len() {
 			local::check(cancel)?;
 			let batch = self.read_batch_page_profiled(page_index, observer).await?;
+			let owner = local::ledger(cancel);
+			let _decoded = local::memory::Memory(owner.as_ref()).batch(&batch, "reindex page")?;
 			let cpu_timer = observer
 				.map(|observer| observer.begin(GroupedChainSubLeaf::ReadIndexRebuildCpu))
 				.transpose()?;
@@ -3364,12 +3687,17 @@ impl SpilledInnerJoinBuild {
 						self.legacy_index_insert_count =
 							self.legacy_index_insert_count.saturating_add(1);
 					}
-					append_spilled_batch_row_ref(
-						&mut self.index,
-						&mut self.resident_index_bytes,
-						key,
-						row_ref,
-					);
+					if let Some(owner) = local::ledger(cancel) {
+						self.storage
+							.insert(&mut self.index, key, Some(row_ref), None, &owner)?;
+					} else {
+						append_spilled_batch_row_ref(
+							&mut self.index,
+							&mut self.resident_index_bytes,
+							key,
+							row_ref,
+						);
+					}
 				}
 				self.rows = self.rows.saturating_add(1);
 			}
@@ -3399,7 +3727,12 @@ impl SpilledInnerJoinBuild {
 		let cancel = token.as_ref();
 		local::check(cancel)?;
 		self.resident_baseline_bytes = resident_baseline_bytes;
-		self.index.clear();
+		if self.storage.payload.active() {
+			self.index = HashMap::new();
+			self.storage = IndexStorage::default();
+		} else {
+			self.index.clear();
+		}
 		self.compact_index = Some(SpilledBatchIndex::for_key_plan(key_plan, null_safe_keys));
 		self.compact_index_enabled = true;
 		self.resident_index_bytes = 0;
@@ -3408,13 +3741,16 @@ impl SpilledInnerJoinBuild {
 		self.lru.clear();
 		self.cache_bytes = 0;
 		self.pinned_decoded_bytes = 0;
-		self.pinned_decoded_pages = Some(Vec::with_capacity(self.pages.len()));
+		self.pinned_decoded_pages = Some(crate::exec::Batches::default());
 		self.pin_decoded_outcome = Some(PinDecodedPagesOutcome::Admitted);
 
 		let mut page_reads = 0u64;
 		for page_index in 0..self.pages.len() {
 			local::check(cancel)?;
 			let batch = self.read_batch_page(page_index).await?;
+			let owner = local::ledger(cancel);
+			let _decoded =
+				local::memory::Memory(owner.as_ref()).batch(&batch, "pinned reindex page")?;
 			page_reads = page_reads
 				.checked_add(1)
 				.ok_or_else(|| ExecutionError::Kernel {
@@ -3449,7 +3785,11 @@ impl SpilledInnerJoinBuild {
 			self.pinned_decoded_pages
 				.as_mut()
 				.expect("combined rebuild initialized pinned pages")
-				.push(batch);
+				.push(
+					batch,
+					local::memory::Memory(local::ledger(cancel).as_ref()),
+					"pinned spill page",
+				)?;
 			self.guard_resident_state(
 				task_budget.memory.get(),
 				SpillResidentGuardSite::PinDecodedPages,
@@ -3468,25 +3808,30 @@ impl SpilledInnerJoinBuild {
 
 	pub(in crate::exec) async fn read_all_batch_pages(
 		&mut self,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<crate::exec::Batches, ExecutionError> {
 		self.read_all_batch_pages_profiled(None).await
 	}
 
 	pub(in crate::exec) async fn read_all_batch_pages_profiled(
 		&mut self,
 		observer: Option<&GroupedChainSpillObserver<'_>>,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<crate::exec::Batches, ExecutionError> {
 		let token = self.file_ops.local_cancel().cloned();
 		let cancel = token.as_ref();
 		local::check(cancel)?;
-		let mut pages = Vec::with_capacity(self.pages.len());
+		let owner = local::ledger(cancel);
+		let mut pages = crate::exec::Batches::default();
 		for page_index in 0..self.pages.len() {
 			local::check(cancel)?;
 			let page = self.read_batch_page_profiled(page_index, observer).await?;
 			let handoff_timer = observer
 				.map(|observer| observer.begin(GroupedChainSubLeaf::ReadMaterialization))
 				.transpose()?;
-			pages.push(page);
+			pages.push(
+				page,
+				crate::exec::Memory(owner.as_ref()),
+				"loaded join pages",
+			)?;
 			if let Some(timer) = handoff_timer {
 				timer.finish_with(0, 0, 1)?;
 			}
@@ -3521,7 +3866,9 @@ impl SpilledInnerJoinBuild {
 		if let Some(profile) = &mut self.throughput_profile {
 			profile.set_operation_phase(ThroughputOperationPhase::Preload);
 		}
-		let cap = join_spill_retained_footprint_memory_cap(memory_cap);
+		let owner = local::ledger(cancel);
+		let memory = local::memory::Memory(owner.as_ref());
+		let cap = memory.remaining(join_spill_retained_footprint_memory_cap(memory_cap));
 		let loaded_page_estimate = self.loaded_page_bytes_estimate();
 		let estimated_resident = self
 			.resident_baseline_bytes
@@ -3529,7 +3876,12 @@ impl SpilledInnerJoinBuild {
 			.saturating_add(self.writer_peak)
 			.saturating_add(JOIN_SPILL_PAGE_SIZE as u64)
 			.saturating_add(loaded_page_estimate);
-		if estimated_resident > cap {
+		if (if owner.is_some() {
+			loaded_page_estimate
+		} else {
+			estimated_resident
+		}) > cap
+		{
 			let outcome = PinDecodedPagesOutcome::RejectedPreflight;
 			self.record_pin_decoded_pages_outcome(
 				memory_cap,
@@ -3545,7 +3897,7 @@ impl SpilledInnerJoinBuild {
 			return Ok(outcome);
 		}
 
-		let mut pages = Vec::with_capacity(self.pages.len());
+		let mut pages = crate::exec::Batches::default();
 		let mut decoded_bytes = 0u64;
 		let mut pages_attempted = 0u64;
 		let mut pages_completed = 0u64;
@@ -3573,7 +3925,15 @@ impl SpilledInnerJoinBuild {
 				.saturating_add(self.writer_peak)
 				.saturating_add(JOIN_SPILL_PAGE_SIZE as u64)
 				.saturating_add(decoded_bytes);
-			if resident > cap {
+			if (owner.is_none() && resident > cap)
+				|| local::memory::optional(pages.push(batch, memory, "pinned spill page"))?
+					.is_none()
+			{
+				if owner.is_some() {
+					self.cache.clear();
+					self.lru.clear();
+					self.cache_bytes = 0;
+				}
 				let outcome = PinDecodedPagesOutcome::RejectedMidDecode;
 				self.record_pin_decoded_pages_outcome(
 					memory_cap,
@@ -3588,7 +3948,6 @@ impl SpilledInnerJoinBuild {
 				record_grouped_chain_pin_outcome(observer, outcome)?;
 				return Ok(outcome);
 			}
-			pages.push(batch);
 		}
 		self.cache.clear();
 		self.lru.clear();
@@ -3646,6 +4005,8 @@ impl SpilledInnerJoinBuild {
 	pub(in crate::exec) fn release_write_scratch(&mut self) {
 		self.scratch_plaintext = Vec::new();
 		self.scratch_refs = Vec::new();
+		self.scratch_charge = Default::default();
+		self.refs_charge = Default::default();
 		self.writer_peak = 0;
 		self.write_scratch_releases = self.write_scratch_releases.saturating_add(1);
 	}
@@ -3777,6 +4138,10 @@ impl SpilledInnerJoinBuild {
 		memory_cap: u64,
 		site: SpillResidentGuardSite,
 	) -> Result<(), ExecutionError> {
+		if local::ledger(self.file_ops.local_cancel()).is_some() {
+			// Local page lists, indexes, scratch and cache own their reservations.
+			return Ok(());
+		}
 		let state = self.resident_state();
 		let resident = state.total();
 		let cap = join_spill_retained_footprint_memory_cap(memory_cap);
@@ -3793,6 +4158,9 @@ impl SpilledInnerJoinBuild {
 	}
 
 	fn guard_resident_state_after_write(&mut self, memory_cap: u64) -> Result<(), ExecutionError> {
+		if local::ledger(self.file_ops.local_cancel()).is_some() {
+			return Ok(());
+		}
 		let cap = join_spill_retained_footprint_memory_cap(memory_cap);
 		if self.resident_state().total() > cap && self.writer_peak > 0 {
 			self.release_write_scratch();
@@ -3856,7 +4224,7 @@ impl SpilledInnerJoinBuild {
 				index.overflow_heap_bytes(),
 				index.accounted_bytes(),
 			)),
-			SpilledBatchIndex::Hash(_) => None,
+			SpilledBatchIndex::Hash(..) => None,
 		}
 	}
 
@@ -3998,6 +4366,20 @@ impl SpilledInnerJoinBuild {
 			})
 	}
 
+	pub(in crate::exec) fn bitmap_reservation(
+		&self,
+	) -> Result<local::memory::Charge, ExecutionError> {
+		let owner = local::ledger(self.file_ops.local_cancel());
+		if owner.is_none() {
+			return Ok(Default::default());
+		}
+		let bytes = self.page_rows.iter().fold(
+			self.page_rows.len().saturating_mul(size_of::<Vec<u64>>()),
+			|bytes, n| bytes.saturating_add((*n as usize).div_ceil(64) * size_of::<u64>()),
+		);
+		local::memory::Memory(owner.as_ref()).reserve::<u8>(bytes, "spill match bitmap")
+	}
+
 	pub(in crate::exec) fn empty_page_match_bitmap(&self) -> Vec<Vec<u64>> {
 		self.page_rows
 			.iter()
@@ -4116,7 +4498,7 @@ impl SpilledInnerJoinBuild {
 		let cache_timer = observer
 			.map(|observer| observer.begin(GroupedChainSubLeaf::ReadCacheLru))
 			.transpose()?;
-		self.insert_decoded_cache_entry(page_index, batch.clone());
+		self.insert_decoded_cache_entry(page_index, batch.clone())?;
 		if let Some(timer) = cache_timer {
 			timer.finish()?;
 		}
@@ -4205,7 +4587,7 @@ impl SpilledInnerJoinBuild {
 		let cache_timer = observer
 			.map(|observer| observer.begin(GroupedChainSubLeaf::ReadCacheLru))
 			.transpose()?;
-		self.insert_cache_entry(page_index, plaintext.clone());
+		self.insert_cache_entry(page_index, plaintext.clone())?;
 		if let Some(timer) = cache_timer {
 			timer.finish()?;
 		}
@@ -4224,11 +4606,26 @@ impl SpilledInnerJoinBuild {
 		self.lru.push_back(page_index);
 	}
 
-	pub(in crate::exec) fn insert_cache_entry(&mut self, page_index: usize, bytes: Vec<u8>) {
+	pub(in crate::exec) fn insert_cache_entry(
+		&mut self,
+		page_index: usize,
+		bytes: Vec<u8>,
+	) -> Result<(), ExecutionError> {
 		let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
 		if self.cache_cap == 0 || bytes_len > self.cache_cap {
-			return;
+			return Ok(());
 		}
+		let owner = local::ledger(self.file_ops.local_cancel());
+		let Some(encoded) = local::memory::optional(
+			local::memory::Memory(owner.as_ref())
+				.reserve::<u8>(bytes.capacity(), "encoded spill cache"),
+		)?
+		else {
+			self.cache.clear();
+			self.lru.clear();
+			self.cache_bytes = 0;
+			return Ok(());
+		};
 		if let Some(page) = self.cache.remove(&page_index) {
 			self.cache_bytes = self.cache_bytes.saturating_sub(page.total_bytes());
 			if let Some(profile) = &mut self.throughput_profile {
@@ -4241,7 +4638,7 @@ impl SpilledInnerJoinBuild {
 			profile.record_plaintext_insert(bytes_len);
 		}
 		self.cache
-			.insert(page_index, CachedJoinSpillPage::new(bytes));
+			.insert(page_index, CachedJoinSpillPage::new(bytes, encoded));
 		self.touch_cache_entry(page_index);
 		let evictions = evict_join_spill_cache(
 			&mut self.cache,
@@ -4253,29 +4650,46 @@ impl SpilledInnerJoinBuild {
 		if let Some(profile) = &mut self.throughput_profile {
 			profile.record_cache_evictions(evictions);
 		}
+		Ok(())
 	}
 
 	pub(in crate::exec) fn insert_decoded_cache_entry(
 		&mut self,
 		page_index: usize,
 		batch: RecordBatch,
-	) {
+	) -> Result<(), ExecutionError> {
 		if self.cache_cap == 0 {
-			return;
+			return Ok(());
 		}
 		let decoded_bytes = record_batch_memory_bytes(&batch);
 		if decoded_bytes > self.cache_cap {
-			return;
+			return Ok(());
 		}
 		let Some(cached) = self.cache.get_mut(&page_index) else {
-			return;
+			return Ok(());
 		};
 		let old_total = cached.total_bytes();
 		let removed_plaintext_bytes = self
 			.throughput_profile
 			.as_ref()
 			.map(|_| u64::try_from(cached.bytes.len()).unwrap_or(u64::MAX));
-		cached.bytes.clear();
+		let owner = local::ledger(self.file_ops.local_cancel());
+		let Some(decoded) = local::memory::optional(
+			local::memory::Memory(owner.as_ref()).batch(&batch, "decoded spill cache"),
+		)?
+		else {
+			self.cache.clear();
+			self.lru.clear();
+			self.cache_bytes = 0;
+			return Ok(());
+		};
+		cached.decoded = decoded;
+		if owner.is_some() {
+			cached.bytes = Vec::new();
+			cached.encoded = local::memory::Charge::default();
+		} else {
+			cached.bytes.clear();
+		}
 		cached.decoded_batch = Some(batch);
 		cached.decoded_bytes = decoded_bytes;
 		let new_total = cached.total_bytes();
@@ -4302,6 +4716,7 @@ impl SpilledInnerJoinBuild {
 		if let Some(profile) = &mut self.throughput_profile {
 			profile.record_cache_evictions(evictions);
 		}
+		Ok(())
 	}
 
 	#[cfg(test)]
@@ -4541,6 +4956,8 @@ pub(super) struct SpilledExistenceRowRef {
 }
 
 pub(in crate::exec) struct SpilledSemiAntiExistenceBuild {
+	storage: IndexStorage,
+	pages_charge: local::memory::Charge,
 	spill_id: u64,
 	path: PathBuf,
 	file_ops: Arc<dyn SpillFileOps>,
@@ -4627,6 +5044,8 @@ impl SpilledSemiAntiExistenceBuild {
 			pages: Vec::new(),
 			index: HashMap::new(),
 			resident_index_bytes: 0,
+			storage: IndexStorage::default(),
+			pages_charge: Default::default(),
 			cache: HashMap::new(),
 			lru: VecDeque::new(),
 			cache_bytes: 0,
@@ -4817,7 +5236,12 @@ impl SpilledSemiAntiExistenceBuild {
 			let Some(key) = join_key_at(key_plan, &key_arrays, row, false)? else {
 				continue;
 			};
-			index_membership_key(&mut self.index, &mut self.resident_index_bytes, key);
+			if let Some(owner) = local::ledger(cancel) {
+				self.storage
+					.insert(&mut self.index, key, None, None, &owner)?;
+			} else {
+				index_membership_key(&mut self.index, &mut self.resident_index_bytes, key);
+			}
 			self.rows = self.rows.saturating_add(1);
 		}
 		self.guard_resident_state(task_budget.memory.get())
@@ -4837,12 +5261,20 @@ impl SpilledSemiAntiExistenceBuild {
 			return Ok(());
 		}
 		let key_arrays = key_arrays(batch, existence_keys)?;
+		let owner = local::ledger(cancel);
+		let memory = local::memory::Memory(owner.as_ref());
 		let mut refs = Vec::new();
+		let mut refs_charge = local::memory::Charge::default();
+		let mut keys = memory.reserve::<u8>(0, "membership keys")?;
 		for row in 0..batch.num_rows() {
 			local::check_row(cancel, row)?;
 			let Some(key) = join_key_at(key_plan, &key_arrays, row, false)? else {
 				continue;
 			};
+			memory.grow(&mut refs, &mut refs_charge, 1, "membership row references")?;
+			if let JoinKey::Generic(bytes) = &key {
+				keys.add(bytes.capacity(), "membership keys")?;
+			}
 			refs.push((key, join_build_row_index(row)?));
 		}
 		if refs.is_empty() {
@@ -4851,6 +5283,7 @@ impl SpilledSemiAntiExistenceBuild {
 
 		let page_index = self.pages.len();
 		let plaintext = encode_record_batch_ipc(batch)?;
+		let _encoded = memory.reserve::<u8>(plaintext.capacity(), "membership encoding")?;
 		let page = write_join_spill_plaintext_page(
 			self.file.as_ref(),
 			&self.key,
@@ -4872,15 +5305,26 @@ impl SpilledSemiAntiExistenceBuild {
 		}
 		for (checked_rows, (key, row)) in refs.into_iter().enumerate() {
 			local::check_row(cancel, checked_rows)?;
-			append_spilled_existence_row_ref(
-				&mut self.index,
-				&mut self.resident_index_bytes,
-				key,
-				SpilledExistenceRowRef { page_index, row },
-			);
+			if let Some(owner) = local::ledger(cancel) {
+				self.storage.insert(
+					&mut self.index,
+					key,
+					Some(SpilledExistenceRowRef { page_index, row }),
+					Some(&mut keys),
+					&owner,
+				)?;
+			} else {
+				append_spilled_existence_row_ref(
+					&mut self.index,
+					&mut self.resident_index_bytes,
+					key,
+					SpilledExistenceRowRef { page_index, row },
+				);
+			}
 			self.rows = self.rows.saturating_add(1);
 		}
 		self.next_offset = self.next_offset.saturating_add(page.ciphertext_len as u64);
+		memory.grow(&mut self.pages, &mut self.pages_charge, 1, "spill pages")?;
 		self.pages.push(page);
 		self.guard_resident_state(task_budget.memory.get())?;
 		Ok(())
@@ -4905,6 +5349,10 @@ impl SpilledSemiAntiExistenceBuild {
 		&self,
 		memory_cap: u64,
 	) -> Result<(), ExecutionError> {
+		if local::ledger(self.file_ops.local_cancel()).is_some() {
+			// Local page lists, indexes, scratch and cache own their reservations.
+			return Ok(());
+		}
 		let resident = self
 			.resident_index_bytes
 			.saturating_add(self.writer_peak)
@@ -5021,7 +5469,7 @@ impl SpilledSemiAntiExistenceBuild {
 					}
 					for (checked_rows, existence_row) in existence_rows.iter().enumerate() {
 						local::check_row(cancel, checked_rows)?;
-						if residual.matches(preserved_row, *existence_row)? {
+						if residual.matches(preserved_row, *existence_row, cancel)? {
 							matched[preserved_row as usize] = true;
 							break;
 						}
@@ -5120,7 +5568,7 @@ impl SpilledSemiAntiExistenceBuild {
 				message: format!("semi/anti existence spill decrypt failed: {error:?}"),
 			})?
 			.to_vec();
-		self.insert_cache_entry(page_index, plaintext.clone());
+		self.insert_cache_entry(page_index, plaintext.clone())?;
 		Ok(plaintext)
 	}
 
@@ -5136,17 +5584,32 @@ impl SpilledSemiAntiExistenceBuild {
 		self.lru.push_back(page_index);
 	}
 
-	pub(in crate::exec) fn insert_cache_entry(&mut self, page_index: usize, bytes: Vec<u8>) {
+	pub(in crate::exec) fn insert_cache_entry(
+		&mut self,
+		page_index: usize,
+		bytes: Vec<u8>,
+	) -> Result<(), ExecutionError> {
 		let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
 		if self.cache_cap == 0 || bytes_len > self.cache_cap {
-			return;
+			return Ok(());
 		}
+		let owner = local::ledger(self.file_ops.local_cancel());
+		let Some(encoded) = local::memory::optional(
+			local::memory::Memory(owner.as_ref())
+				.reserve::<u8>(bytes.capacity(), "encoded spill cache"),
+		)?
+		else {
+			self.cache.clear();
+			self.lru.clear();
+			self.cache_bytes = 0;
+			return Ok(());
+		};
 		if let Some(page) = self.cache.remove(&page_index) {
 			self.cache_bytes = self.cache_bytes.saturating_sub(page.total_bytes());
 		}
 		self.cache_bytes = self.cache_bytes.saturating_add(bytes_len);
 		self.cache
-			.insert(page_index, CachedJoinSpillPage::new(bytes));
+			.insert(page_index, CachedJoinSpillPage::new(bytes, encoded));
 		self.touch_cache_entry(page_index);
 		evict_join_spill_cache(
 			&mut self.cache,
@@ -5155,6 +5618,7 @@ impl SpilledSemiAntiExistenceBuild {
 			self.cache_cap,
 			false,
 		);
+		Ok(())
 	}
 }
 
@@ -7718,6 +8182,91 @@ mod tests {
 
 		build.cleanup().await;
 		let _ = std::fs::remove_dir_all(spill_dir);
+	}
+
+	#[tokio::test]
+	async fn adr0774_cache_reindex_and_pin() {
+		let root = test_spill_dir("local_reindex");
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new());
+		let ctx = execution.test_context();
+		spill_io::prepare(ctx).await.unwrap();
+		let owner = ctx.memory().0.unwrap().clone();
+		let budget = ctx.task_budget;
+		let mut build = SpilledInnerJoinBuild::create(
+			budget,
+			ctx.join_spill_file_ops.clone(),
+			ctx.join_spill_dir.clone(),
+		)
+		.await
+		.unwrap();
+		let input = batch_with_keys(&[2, 1, 3, 2, 2, 2, 2, 2, 2, 2]);
+		build
+			.write_batch_chunks_unindexed(
+				&input,
+				JoinKeyPlan::Int64,
+				&[ColumnOrdinal(0)],
+				false,
+				budget,
+			)
+			.await
+			.unwrap();
+		build.finish(budget).await.unwrap();
+		build.release_write_scratch();
+		let empty = owner.snapshot().0;
+		let memory = local::memory::Memory(Some(&owner));
+		// Leave room for the index alone. A failed optional cache fill
+		// must not turn the read into a memory refusal.
+		let pressure = memory
+			.reserve::<u8>(memory.remaining(0) as usize, "pressure")
+			.unwrap();
+		assert_eq!(build.read_batch_page(0).await.unwrap(), input);
+		assert_eq!(build.cache_bytes, 0);
+		assert_eq!(
+			build
+				.try_pin_decoded_pages(budget.memory.get())
+				.await
+				.unwrap(),
+			PinDecodedPagesOutcome::RejectedPreflight
+		);
+		drop(pressure);
+		build.pin_decoded_outcome = None;
+		assert_eq!(owner.snapshot().0, empty);
+		assert_eq!(build.read_batch_page(0).await.unwrap(), input);
+		let cached = owner.snapshot().0;
+		assert!(cached > empty);
+		assert_eq!(build.read_batch_page(0).await.unwrap(), input);
+		assert_eq!(owner.snapshot().0, cached);
+		let stats = build
+			.rebuild_compact_index_and_pin_pages(
+				JoinKeyPlan::Int64,
+				&[ColumnOrdinal(0)],
+				false,
+				budget,
+				0,
+			)
+			.await
+			.unwrap();
+		assert_eq!(stats.rows, 10);
+		assert_eq!(build.lookup(&JoinKey::Int64(2)).await.unwrap().len(), 8);
+		assert_eq!(
+			owner.snapshot().0,
+			empty
+				+ stats.index_bytes
+				+ build.pinned_decoded_pages.as_ref().unwrap()[0]
+					.columns()
+					.iter()
+					.map(|a| a
+						.to_data()
+						.buffers()
+						.iter()
+						.map(|b| b.capacity() as u64)
+						.sum::<u64>())
+					.sum::<u64>()
+		);
+		build.cleanup().await;
+		assert_eq!(owner.snapshot().0, 0);
+		let _ = std::fs::remove_dir_all(root);
 	}
 
 	#[tokio::test]

@@ -316,6 +316,70 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn adr0774_join_holds_both_children_and_selection_growth_is_atomic() {
+		use crate::exec::join::JoinOutputRow;
+		use crate::ir::{BroadcastReplayEligibility, JoinKind, JoinReplayId, JoinStrategy};
+		let plan = ExecutionPlan::Join {
+			replay_id: JoinReplayId::SYNTHETIC,
+			replay_eligibility: BroadcastReplayEligibility::Terminal,
+			left: Box::new(scan_plan()),
+			right: Box::new(scan_plan()),
+			kind: JoinKind::Inner,
+			left_keys: vec![ColumnOrdinal(0)],
+			right_keys: vec![ColumnOrdinal(0)],
+			match_filter: None,
+			null_safe_keys: false,
+			strategy: JoinStrategy::HashPartitioned,
+			output_schema: Arc::new(Schema::new(vec![
+				Field::new("l", DataType::Int64, false),
+				Field::new("r", DataType::Int64, false),
+			])),
+		};
+		let independent = Arc::new(ScriptedStorage {
+			clock: Arc::new(ManualClock::new()),
+		});
+		refusal(
+			collect(47)
+				.execute_bound(independent.clone(), &plan)
+				.await
+				.unwrap_err(),
+			"scan output accumulator",
+			48,
+			47,
+		);
+		let result = collect(1 << 20)
+			.execute_bound(independent, &plan)
+			.await
+			.unwrap();
+		assert_eq!(result[0].num_rows(), 3);
+		assert_eq!(result[0].column(0), result[0].column(1));
+		let width = size_of::<JoinOutputRow>() as u64;
+		for limit in [12 * width - 1, 12 * width] {
+			let mut execution = collect(limit);
+			let ctx = execution.test_context();
+			let owner = ctx.memory().0.unwrap();
+			let mut selection =
+				crate::exec::local::memory::RetainedVec::new(ctx.cancel(), "join selection");
+			for left in 0..4 {
+				selection
+					.push(JoinOutputRow::LeftFillNull { left })
+					.unwrap();
+			}
+			let next = selection.push(JoinOutputRow::Paired { left: 3, right: 9 });
+			if limit < 12 * width {
+				refusal(next.unwrap_err(), "join selection", 12 * width, limit);
+				assert_eq!(selection.len(), 4);
+				assert_eq!(owner.snapshot(), (4 * width, 4 * width, 0));
+			} else {
+				next.unwrap();
+				assert_eq!(owner.snapshot(), (8 * width, 12 * width, 0));
+			}
+			drop(selection);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[tokio::test]
 	async fn adr0774_registered_copies_and_sort() {
 		let fixed = Arc::new(Fixed(vec![row_batch(), row_batch()]));
 		let cast = project(scan_plan(), true);
@@ -398,6 +462,64 @@ mod tests {
 				.unwrap(),
 			storage.0
 		);
+	}
+
+	#[tokio::test]
+	async fn adr0774_predicate_intermediates_and_release() {
+		use crate::ir::{
+			BoundBinaryOp, BoundExprProgramBuilder, ColumnName, FilterDisposition, ResolvedColumn,
+		};
+		let mut b = BoundExprProgramBuilder::new();
+		let k = b.append_column(ResolvedColumn {
+			name: ColumnName("k".into()),
+			ordinal: ColumnOrdinal(0),
+			data_type: DataType::Int64,
+			nullable: false,
+			pbc_eligible: false,
+		});
+		let cast = b.append_cast(k, DataType::Float64, DataType::Float64);
+		let predicate = b.append_binary(BoundBinaryOp::Gt, cast, cast, DataType::Boolean);
+		b.push_root(predicate);
+		let plan = ExecutionPlan::Filter {
+			input: Box::new(scan_plan()),
+			predicate: b.build(),
+			disposition: FilterDisposition::EvaluateInToron,
+		};
+		let values = Arc::new(Int64Array::from(vec![5i64; 512])) as arrow::array::ArrayRef;
+		let storage = Arc::new(Fixed(vec![
+			RecordBatch::try_new(schema(), vec![values.clone()]).unwrap(),
+		]));
+		let capacity = arrow::compute::cast(&values, &DataType::Float64)
+			.unwrap()
+			.to_data()
+			.buffers()[0]
+			.capacity() as u64;
+		for (limit, stop) in [
+			(capacity - 1, false),
+			(capacity * 4, false),
+			(capacity * 4, true),
+		] {
+			let mut execution = collect(limit).with_registered_batches(&storage.0).unwrap();
+			let context = execution.test_context();
+			let owner = context.memory().0.unwrap().clone();
+			if stop {
+				context.cancel().unwrap().cancel();
+			}
+			let result = execution.execute_bound(storage.clone(), &plan).await;
+			if stop {
+				assert!(matches!(
+					result,
+					Err(ExecutionError::Storage(StorageError::Cancelled))
+				));
+			} else if limit < capacity {
+				refusal(result.unwrap_err(), "expression column", capacity, limit);
+			} else {
+				assert_eq!(result.unwrap()[0].num_rows(), 0);
+			}
+			let (used, peak, refs) = owner.snapshot();
+			assert_eq!((used, refs), (0, 0));
+			assert!(peak <= limit);
+		}
 	}
 
 	#[tokio::test]

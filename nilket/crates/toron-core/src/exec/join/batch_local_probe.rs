@@ -136,7 +136,7 @@ pub(super) fn try_batch_local_inner_join(
 	telemetry: &JoinTiming,
 	join_runtime_observation_mode: &JoinRuntimeObservationMode,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+) -> Result<Option<crate::exec::Batches>, ExecutionError> {
 	local::check(cancel)?;
 	let left_key_arrays = key_arrays(left_batch, left_keys)?;
 
@@ -145,7 +145,7 @@ pub(super) fn try_batch_local_inner_join(
 	// queries spill. When it says spill, this route declines and the caller's
 	// path runs unchanged.
 	if estimated_build_hash_bytes(&left_key_arrays, left_batch.num_rows())
-		> task_budget.memory.get()
+		> local::memory::Memory(local::ledger(cancel).as_ref()).remaining(task_budget.memory.get())
 	{
 		return Ok(None);
 	}
@@ -162,7 +162,7 @@ pub(super) fn try_batch_local_inner_join(
 
 	let mut build_scope = telemetry.open_operator_transition(PhaseOperatorKind::Build);
 
-	let build_rows = match build_in_memory_join_rows(
+	let build_rows = match try_build_in_memory_join_rows(
 		join_key_plan,
 		&left_key_arrays,
 		left_batch.num_rows(),
@@ -173,7 +173,8 @@ pub(super) fn try_batch_local_inner_join(
 		Ok(Some(build_rows)) => build_rows,
 
 		Ok(None) => {
-			// UNREACHABLE, and recorded rather than assumed. The admission gate
+			// Local execution can decline on actual capacity or another worker's
+			// reservation. On the server this remains unreachable. The admission gate
 			// above checked the estimate for the WHOLE build, and the build's own
 			// per-row check tests the same estimate for a row count that never
 			// exceeds it, so a decline here contradicts the gate.
@@ -226,7 +227,9 @@ pub(super) fn try_batch_local_inner_join(
 		build_micros,
 	);
 
-	let mut output = Vec::with_capacity(right_batches.len());
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut output = crate::exec::Batches::default();
 	let mut probe_rows = 0u64;
 	let mut matched_rows = 0u64;
 
@@ -236,7 +239,7 @@ pub(super) fn try_batch_local_inner_join(
 	// the fresh arm's probe was indistinguishable from probing one concatenated
 	// batch. Only this route reuses; `probe_in_memory_join_rows` still allocates
 	// for every other caller.
-	let mut selection: Vec<JoinOutputRow> = Vec::new();
+	let mut selection = crate::exec::join::Selection::new(cancel, "join selection");
 
 	for right_batch in right_batches {
 		local::check(cancel)?;
@@ -281,6 +284,7 @@ pub(super) fn try_batch_local_inner_join(
 		probe_rows = probe_rows.saturating_add(right_batch.num_rows() as u64);
 		matched_rows = matched_rows.saturating_add(selection.len() as u64);
 
+		let mut gathered = Vec::new();
 		let batch = time_join_output_materialization(telemetry, || {
 			materialize_join_selection_with_cancel(
 				kind,
@@ -291,6 +295,7 @@ pub(super) fn try_batch_local_inner_join(
 				task_budget.memory.get(),
 				SideTakeTiming::Charged(telemetry),
 				cancel,
+				&mut gathered,
 			)
 		})?;
 
@@ -299,7 +304,7 @@ pub(super) fn try_batch_local_inner_join(
 		// never emitted one, so emitting them here would be a shape this engine has
 		// never returned rather than the multi-batch shape it already does.
 		if batch.num_rows() > 0 {
-			output.push(batch);
+			output.push(batch, memory, "join output")?;
 		}
 	}
 
@@ -308,7 +313,11 @@ pub(super) fn try_batch_local_inner_join(
 	// "what is this join's schema" for anything that reads the first batch to find
 	// out.
 	if output.is_empty() {
-		output.push(RecordBatch::new_empty(output_schema.clone()));
+		output.push(
+			RecordBatch::new_empty(output_schema.clone()),
+			memory,
+			"join output",
+		)?;
 	}
 
 	record_task_telemetry(telemetry, |task| {
@@ -403,6 +412,7 @@ fn verify_against_concatenated_route(
 		cancel,
 	)?;
 	let _ = left_key_arrays;
+	let mut gathered = Vec::new();
 	let reference = materialize_join_selection_with_cancel(
 		kind,
 		left_batch,
@@ -412,6 +422,7 @@ fn verify_against_concatenated_route(
 		task_budget.memory.get(),
 		SideTakeTiming::AccountedElsewhere,
 		cancel,
+		&mut gathered,
 	)?;
 
 	// Row ORDER is part of the claim: the batch-local route walks batch 0's rows,

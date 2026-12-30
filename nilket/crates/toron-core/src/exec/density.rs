@@ -19,6 +19,8 @@ const QUANTILE_BYTES_PER_GROUP: u64 = 5_601 * 8 + 512;
 
 #[derive(Debug)]
 struct DensityGroup {
+	_entry: local::memory::Charge,
+	samples: local::memory::Charge,
 	label: ScalarValue,
 	values: Vec<f64>,
 	non_finite: bool,
@@ -32,7 +34,8 @@ impl Executor {
 		value_program: &BoundExprProgram,
 		points: usize,
 		output_schema: &SchemaRef,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
+		let memory = self.context.memory();
 		let mut groups = BTreeMap::<Option<ScalarLiteralKey>, DensityGroup>::new();
 		let group_type =
 			group_program
@@ -50,20 +53,27 @@ impl Executor {
 		for batch in input_batches {
 			self.context.check()?;
 
-			let group_array = self
-				.evaluate_bound_program(group_program, batch)?
-				.into_iter()
-				.next()
-				.ok_or_else(|| ExecutionError::InvalidExpression {
-					message: "KERNEL_DENSITY group expression produced no array".to_string(),
-				})?;
-			let value_array = self
-				.evaluate_bound_program(value_program, batch)?
-				.into_iter()
-				.next()
-				.ok_or_else(|| ExecutionError::InvalidExpression {
-					message: "KERNEL_DENSITY value expression produced no array".to_string(),
-				})?;
+			let mut leases = Vec::new();
+			let group_array = Self::evaluate_program(
+				group_program,
+				batch,
+				(self.context.cancel(), memory, &mut leases),
+			)?
+			.into_iter()
+			.next()
+			.ok_or_else(|| ExecutionError::InvalidExpression {
+				message: "KERNEL_DENSITY group expression produced no array".to_string(),
+			})?;
+			let value_array = Self::evaluate_program(
+				value_program,
+				batch,
+				(self.context.cancel(), memory, &mut leases),
+			)?
+			.into_iter()
+			.next()
+			.ok_or_else(|| ExecutionError::InvalidExpression {
+				message: "KERNEL_DENSITY value expression produced no array".to_string(),
+			})?;
 			for row in 0..batch.num_rows() {
 				local::check_row(self.context.cancel(), row)?;
 
@@ -78,16 +88,31 @@ impl Executor {
 						});
 					}
 				};
-				let entry = groups.entry(key).or_insert_with(|| DensityGroup {
-					label: label.clone(),
-					values: Vec::new(),
-					non_finite: false,
-				});
+				let entry = match groups.entry(key) {
+					std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+					std::collections::btree_map::Entry::Vacant(e) => {
+						let strings = match e.key() {
+							Some(ScalarLiteralKey::Utf8(k)) => k.capacity().saturating_add(k.len()),
+							_ => 0,
+						};
+						let bytes = size_of::<(Option<ScalarLiteralKey>, DensityGroup)>()
+							.saturating_sub(2 * size_of::<local::memory::Charge>())
+							.saturating_add(strings);
+						e.insert(DensityGroup {
+							label,
+							values: Vec::new(),
+							non_finite: false,
+							_entry: memory.reserve::<u8>(bytes, "density group")?,
+							samples: local::memory::Charge::default(),
+						})
+					}
+				};
 				if value_array.is_null(row) {
 					continue;
 				}
 				let value = numeric_value_from_array(&value_array, row, value_type)?;
 				if value.is_finite() {
+					memory.grow(&mut entry.values, &mut entry.samples, 1, "density samples")?;
 					entry.values.push(value);
 				} else {
 					entry.non_finite = true;
@@ -107,7 +132,10 @@ impl Executor {
 			}
 		}
 		if !extent_min.is_finite() || !extent_max.is_finite() || extent_min == extent_max {
-			return Ok(vec![super::materialize_scalar_rows(output_schema, &[])?]);
+			return memory.single(
+				super::materialize_scalar_rows(output_schema, &[])?,
+				"empty density",
+			);
 		}
 		let quantile_groups = groups
 			.values()
@@ -117,7 +145,7 @@ impl Executor {
 			return Err(super::aggregate::quantile_state_cap_error(quantile_groups));
 		}
 		let declared_bytes = (quantile_groups as u64).saturating_mul(QUANTILE_BYTES_PER_GROUP);
-		if declared_bytes > self.context.task_budget.memory.get() {
+		if memory.0.is_none() && declared_bytes > self.context.task_budget.memory.get() {
 			return Err(ExecutionError::BudgetExhausted {
 				dimension: BudgetDimension::Memory,
 				producer: "KERNEL_DENSITY declared accumulator footprint",
@@ -134,6 +162,8 @@ impl Executor {
 
 		let step = (extent_max - extent_min) / (points - 1) as f64;
 		let seed = self.context.quantile_execution_seed;
+		let mut row_capacity = local::memory::Charge::default();
+		let mut payload = memory.reserve::<u8>(0, "density output")?;
 		let mut rows = Vec::new();
 		for (index, (key, group)) in groups.into_iter().enumerate() {
 			local::check_row(self.context.cancel(), index)?;
@@ -150,6 +180,8 @@ impl Executor {
 					}
 				})?)
 				.as_bytes();
+				let _sketch =
+					memory.reserve::<u8>(QUANTILE_BYTES_PER_GROUP as usize, "density sketch")?;
 				let (first_quartile, third_quartile, p10, p90) =
 					approximate_spans(&group.values, seed, identity)?;
 				let spread = third_quartile - first_quartile;
@@ -182,6 +214,15 @@ impl Executor {
 						})
 						.sum()
 				};
+				memory.grow(&mut rows, &mut row_capacity, 1, "density rows")?;
+				payload.add(
+					3 * size_of::<ScalarValue>()
+						+ match &group.label {
+							ScalarValue::Utf8(Some(s)) => s.len(),
+							_ => 0,
+						},
+					"density output",
+				)?;
 				rows.push(vec![
 					group.label.clone(),
 					ScalarValue::Float64(Some(evaluation_value)),
@@ -191,7 +232,11 @@ impl Executor {
 		}
 
 		quantile_reservation.commit();
-		Ok(vec![super::materialize_scalar_rows(output_schema, &rows)?])
+		let mut leases = Vec::new();
+		memory.single(
+			super::materialize_retained_rows(output_schema, &rows, memory, &mut leases)?,
+			"density output",
+		)
 	}
 }
 
@@ -269,4 +314,69 @@ fn approximate_spans(
 		})
 	};
 	Ok((query(0.25)?, query(0.75)?, query(0.10)?, query(0.90)?))
+}
+
+#[test]
+fn adr0774_density_samples_and_one_live_sketch() {
+	use crate::ir::{BoundExprProgramBuilder, ColumnName, ResolvedColumn};
+	use arrow::datatypes::Field;
+	let column = |index| {
+		let mut b = BoundExprProgramBuilder::new();
+		let expr = b.append_column(ResolvedColumn {
+			name: ColumnName("k".into()),
+			ordinal: ColumnOrdinal(index),
+			data_type: DataType::Int64,
+			nullable: false,
+			pbc_eligible: false,
+		});
+		b.push_root(expr);
+		b.build()
+	};
+	let input = RecordBatch::try_from_iter([
+		("k", Arc::new(Int64Array::from(vec![1i64; 4])) as ArrayRef),
+		(
+			"v",
+			Arc::new(Int64Array::from(vec![1i64, 2, 3, 4])) as ArrayRef,
+		),
+	])
+	.unwrap();
+	let schema = Arc::new(Schema::new(vec![
+		Field::new("k", DataType::Int64, false),
+		Field::new("x", DataType::Float64, false),
+		Field::new("d", DataType::Float64, false),
+	]));
+	let group = size_of::<(Option<ScalarLiteralKey>, DensityGroup)>()
+		- 2 * size_of::<local::memory::Charge>();
+	let bytes = (group + 4 * size_of::<f64>()) as u64 + QUANTILE_BYTES_PER_GROUP;
+	for limit in [bytes - 1, bytes] {
+		let mut execution = local::LocalExecution::test_limit(limit)
+			.with_registered_batches([&input])
+			.unwrap();
+		let executor = Executor::with_context(
+			Arc::new(crate::storage::InMemoryStorageScan {
+				table_data: input.clone(),
+			}),
+			execution.test_context().clone(),
+		);
+		let owner = executor.context.memory().0.unwrap();
+		let result = executor.execute_kernel_density(
+			std::slice::from_ref(&input),
+			&column(0),
+			&column(1),
+			3,
+			&schema,
+		);
+		if limit == bytes {
+			let output = result.unwrap();
+			assert_eq!(owner.snapshot().1, bytes);
+			assert_eq!(output[0].num_rows(), 3);
+		} else {
+			assert!(
+				matches!(result,Err(ExecutionError::BudgetExhausted{producer:"density sketch",dimension:BudgetDimension::Memory,requested,available,..}) if requested.get()==bytes&&available.get()==limit)
+			);
+		}
+		let (used, high, refs) = owner.snapshot();
+		assert_eq!((used, refs), (0, 0));
+		assert!(high <= limit);
+	}
 }

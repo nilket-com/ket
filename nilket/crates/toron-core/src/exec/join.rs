@@ -8,7 +8,7 @@ use crate::phase_ledger::OperatorKind as PhaseOperatorKind;
 mod build_profile;
 
 mod build_rows;
-use build_rows::probe_primitive_key_rows;
+use build_rows::{probe_primitive_key_rows, try_build_in_memory_join_rows};
 
 mod columns;
 
@@ -27,6 +27,7 @@ mod spill;
 mod spill_placement;
 
 mod spilled_hash;
+type Selection = crate::exec::local::memory::RetainedVec<JoinOutputRow>;
 
 mod streamed_spill;
 
@@ -150,7 +151,6 @@ pub(super) fn grouped_aggregate_is_order_insensitive(aggr_expr: &[BoundAggregate
 
 pub(super) fn projected_schema_for_columns(
 	schema: &SchemaRef,
-
 	columns: &[ColumnOrdinal],
 ) -> Result<SchemaRef, ExecutionError> {
 	let fields = columns
@@ -171,7 +171,6 @@ pub(super) fn projected_schema_for_columns(
 
 pub(super) fn project_batch_columns(
 	batch: &RecordBatch,
-
 	columns: &[ColumnOrdinal],
 ) -> Result<RecordBatch, ExecutionError> {
 	let projected_schema = projected_schema_for_columns(&batch.schema(), columns)?;
@@ -194,7 +193,6 @@ pub(super) fn project_batch_columns(
 
 pub(super) fn remap_column_ordinals(
 	projection: &[ColumnOrdinal],
-
 	ordinals: &[ColumnOrdinal],
 ) -> Result<Vec<ColumnOrdinal>, ExecutionError> {
 	ordinals
@@ -213,24 +211,16 @@ pub(super) fn remap_column_ordinals(
 
 pub(super) fn default_array_for_unused_column(
 	data_type: &DataType,
-
 	rows: usize,
 ) -> Result<ArrayRef, ExecutionError> {
 	Ok(match data_type {
 		DataType::Boolean => Arc::new(BooleanArray::from(vec![false; rows])) as ArrayRef,
-
 		DataType::Int32 => Arc::new(Int32Array::from(vec![0; rows])) as ArrayRef,
-
 		DataType::Int64 => Arc::new(Int64Array::from(vec![0; rows])) as ArrayRef,
-
 		DataType::Float32 => Arc::new(Float32Array::from(vec![0.0; rows])) as ArrayRef,
-
 		DataType::Float64 => Arc::new(Float64Array::from(vec![0.0; rows])) as ArrayRef,
-
 		DataType::Date32 => Arc::new(Date32Array::from(vec![0; rows])) as ArrayRef,
-
 		DataType::Utf8 => Arc::new(StringArray::from(vec![Some(""); rows])) as ArrayRef,
-
 		DataType::Decimal128(precision, scale) => Arc::new(
 			Decimal128Array::from(vec![Some(0); rows])
 				.with_precision_and_scale(*precision, *scale)
@@ -238,7 +228,6 @@ pub(super) fn default_array_for_unused_column(
 					message: error.to_string(),
 				})?,
 		) as ArrayRef,
-
 		_ => arrow::array::new_null_array(data_type, rows),
 	})
 }
@@ -263,7 +252,6 @@ pub(super) fn duration_micros(started: Instant) -> u64 {
 
 pub(super) struct JoinTiming {
 	telemetry: Option<Arc<Mutex<TaskTelemetry>>>,
-
 	scan_meter: crate::scan_metering::ScanMeter,
 }
 
@@ -271,7 +259,6 @@ impl JoinTiming {
 	pub(super) fn from_context(context: &ExecutionContext) -> Self {
 		Self {
 			telemetry: context.task_telemetry.clone(),
-
 			scan_meter: context.scan_meter.clone(),
 		}
 	}
@@ -281,14 +268,12 @@ impl JoinTiming {
 	pub(super) fn disabled(telemetry: Option<Arc<Mutex<TaskTelemetry>>>) -> Self {
 		Self {
 			telemetry,
-
 			scan_meter: crate::scan_metering::ScanMeter::disabled(),
 		}
 	}
 
 	pub(super) fn open_operator_transition(
 		&self,
-
 		kind: crate::phase_ledger::OperatorKind,
 	) -> crate::phase_ledger::OperatorTransition {
 		crate::phase_ledger::OperatorTransition::open(self.scan_meter.phases(), kind)
@@ -305,7 +290,6 @@ impl std::ops::Deref for JoinTiming {
 
 pub(super) fn record_task_telemetry(
 	telemetry: &Option<Arc<Mutex<TaskTelemetry>>>,
-
 	update: impl FnOnce(&mut TaskTelemetry),
 ) {
 	let Some(telemetry) = telemetry else {
@@ -495,7 +479,6 @@ fn index_build_slot(kind: JoinKind) -> fn(&mut TaskTelemetryPhases) -> &mut u64 
 		| JoinKind::LeftAnti
 		| JoinKind::RightSemi
 		| JoinKind::RightAnti => |phases| &mut phases.join_output_nonnull_index_build_micros,
-
 		JoinKind::LeftOuter | JoinKind::RightOuter | JoinKind::FullOuter => {
 			|phases| &mut phases.join_output_nullable_index_build_micros
 		}
@@ -649,9 +632,7 @@ fn step(
 
 pub(super) fn record_join_runtime_observation(
 	telemetry: &Option<Arc<Mutex<TaskTelemetry>>>,
-
 	mode: &JoinRuntimeObservationMode,
-
 	observation: JoinRuntimeObservation,
 ) {
 	if !mode.measures(observation.replay_id) {
@@ -665,19 +646,14 @@ pub(super) fn record_join_runtime_observation(
 
 pub(super) fn record_join_spill_observation(
 	telemetry: &Option<Arc<Mutex<TaskTelemetry>>>,
-
 	replay_id: JoinReplayId,
-
 	path: JoinSpillPath,
-
 	spill_bytes: u64,
 ) {
 	record_task_telemetry(telemetry, |task| {
 		task.join_spill_observations.push(JoinSpillObservation {
 			replay_id,
-
 			path,
-
 			spill_bytes,
 		});
 	});
@@ -702,7 +678,6 @@ pub(super) fn record_batch_row_count(batches: &[RecordBatch]) -> u64 {
 
 pub(super) async fn execute_hash_join(
 	left_schema: arrow::datatypes::SchemaRef,
-
 	right_schema: arrow::datatypes::SchemaRef,
 
 	left_batches: &[RecordBatch],
@@ -735,7 +710,7 @@ pub(super) async fn execute_hash_join(
 
 	spill_dir: PathBuf,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<RecordBatch>, ExecutionError> {
+) -> Result<crate::exec::Batches, ExecutionError> {
 	local::check(cancel)?;
 	if left_keys.len() != right_keys.len() {
 		return Err(ExecutionError::InvalidExpression {
@@ -822,6 +797,9 @@ pub(super) async fn execute_hash_join(
 		time_join_input_materialization(&telemetry, JoinInputSide::Left, left_batches, || {
 			concat_or_empty(left_schema, left_batches)
 		})?;
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let _left = memory.batch(&left_batch, "join left concat")?;
 
 	// ADR 580: probe the right batches directly where the evidence supports it —
 	// Inner, more than one batch, in-memory build. The route declines by returning
@@ -851,6 +829,7 @@ pub(super) async fn execute_hash_join(
 		time_join_input_materialization(&telemetry, JoinInputSide::Right, right_batches, || {
 			concat_or_empty(right_schema, right_batches)
 		})?;
+	let _right = memory.batch(&right_batch, "join right concat")?;
 
 	record_route(&telemetry, false, 0, 0);
 
@@ -893,7 +872,7 @@ pub(super) async fn execute_hash_join(
 	});
 
 	if estimated_build_hash_bytes(&left_key_arrays, left_batch.num_rows())
-		> task_budget.memory.get()
+		> memory.remaining(task_budget.memory.get())
 	{
 		let result = execute_spilled_hash_join(
 			kind,
@@ -942,7 +921,7 @@ pub(super) async fn execute_hash_join(
 
 	let mut build_scope = telemetry.open_operator_transition(PhaseOperatorKind::Build);
 
-	let build_rows = match build_in_memory_join_rows(
+	let build_rows = match try_build_in_memory_join_rows(
 		join_key_plan,
 		&left_key_arrays,
 		left_batch.num_rows(),
@@ -1057,18 +1036,23 @@ pub(super) async fn execute_hash_join(
 	// and the cost it explains describe one event.
 	record_join_selection_locality(&telemetry, kind, &selection);
 
-	let output = vec![time_join_output_materialization(&telemetry, || {
-		materialize_join_selection_with_cancel(
-			kind,
-			&left_batch,
-			&right_batch,
-			&selection,
-			output_schema,
-			task_budget.memory.get(),
-			SideTakeTiming::Charged(&telemetry),
-			cancel,
-		)
-	})?];
+	let mut gathered = Vec::new();
+	let output = memory.single(
+		time_join_output_materialization(&telemetry, || {
+			materialize_join_selection_with_cancel(
+				kind,
+				&left_batch,
+				&right_batch,
+				&selection,
+				output_schema,
+				task_budget.memory.get(),
+				SideTakeTiming::Charged(&telemetry),
+				cancel,
+				&mut gathered,
+			)
+		})?,
+		"join output",
+	)?;
 
 	record_join_runtime_observation(
 		&telemetry,
@@ -1268,11 +1252,15 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 		time_join_input_materialization(&telemetry, JoinInputSide::Left, left_batches, || {
 			concat_or_empty(left_schema, left_batches)
 		})?;
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let _left = memory.batch(&left_batch, "join left concat")?;
 
 	let right_batch =
 		time_join_input_materialization(&telemetry, JoinInputSide::Right, right_batches, || {
 			concat_or_empty(right_schema, right_batches)
 		})?;
+	let _right = memory.batch(&right_batch, "join right concat")?;
 
 	let left_key_arrays = key_arrays(&left_batch, left_keys)?;
 
@@ -1291,7 +1279,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 	});
 
 	if estimated_build_hash_bytes(&left_key_arrays, left_batch.num_rows())
-		> task_budget.memory.get()
+		> memory.remaining(task_budget.memory.get())
 	{
 		let spill_before = task_spill_bytes(&telemetry);
 
@@ -1353,7 +1341,7 @@ pub(super) async fn execute_hash_join_into_global_aggregate(
 
 	let mut build_scope = telemetry.open_operator_transition(PhaseOperatorKind::Build);
 
-	let build_rows = match build_in_memory_join_rows(
+	let build_rows = match try_build_in_memory_join_rows(
 		join_key_plan,
 		&left_key_arrays,
 		left_batch.num_rows(),
@@ -1544,7 +1532,7 @@ pub(super) fn execute_cross_join_match_all(
 
 	join_runtime_observation_mode: &JoinRuntimeObservationMode,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<RecordBatch>, ExecutionError> {
+) -> Result<crate::exec::Batches, ExecutionError> {
 	local::check(cancel)?;
 	let left_rows = left_batch.num_rows();
 
@@ -1556,10 +1544,12 @@ pub(super) fn execute_cross_join_match_all(
 		task.counters.probe_rows = task.counters.probe_rows.saturating_add(right_rows as u64);
 	});
 
-	let mut output = Vec::new();
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut output = crate::exec::Batches::default();
 
 	if left_rows > 0 && right_rows > 0 {
-		let mut selection: Vec<JoinOutputRow> = Vec::new();
+		let mut selection = crate::exec::join::Selection::new(cancel, "join selection");
 
 		for left in 0..left_rows {
 			local::check_row(cancel, left)?;
@@ -1571,21 +1561,27 @@ pub(super) fn execute_cross_join_match_all(
 
 				let right = join_probe_row_index(right)?;
 
-				selection.push(JoinOutputRow::Paired { left, right });
+				selection.push(JoinOutputRow::Paired { left, right })?;
 
 				if selection.len() >= CROSS_JOIN_OUTPUT_CHUNK_ROWS {
-					output.push(time_join_output_materialization(telemetry, || {
-						materialize_join_selection_with_cancel(
-							JoinKind::Cross,
-							left_batch,
-							right_batch,
-							&selection,
-							output_schema,
-							memory_cap,
-							SideTakeTiming::Charged(telemetry),
-							cancel,
-						)
-					})?);
+					let mut gathered = Vec::new();
+					output.push(
+						time_join_output_materialization(telemetry, || {
+							materialize_join_selection_with_cancel(
+								JoinKind::Cross,
+								left_batch,
+								right_batch,
+								&selection,
+								output_schema,
+								memory_cap,
+								SideTakeTiming::Charged(telemetry),
+								cancel,
+								&mut gathered,
+							)
+						})?,
+						memory,
+						"join output",
+					)?;
 
 					selection.clear();
 				}
@@ -1593,23 +1589,33 @@ pub(super) fn execute_cross_join_match_all(
 		}
 
 		if !selection.is_empty() {
-			output.push(time_join_output_materialization(telemetry, || {
-				materialize_join_selection_with_cancel(
-					JoinKind::Cross,
-					left_batch,
-					right_batch,
-					&selection,
-					output_schema,
-					memory_cap,
-					SideTakeTiming::Charged(telemetry),
-					cancel,
-				)
-			})?);
+			let mut gathered = Vec::new();
+			output.push(
+				time_join_output_materialization(telemetry, || {
+					materialize_join_selection_with_cancel(
+						JoinKind::Cross,
+						left_batch,
+						right_batch,
+						&selection,
+						output_schema,
+						memory_cap,
+						SideTakeTiming::Charged(telemetry),
+						cancel,
+						&mut gathered,
+					)
+				})?,
+				memory,
+				"join output",
+			)?;
 		}
 	}
 
 	if output.is_empty() {
-		output.push(RecordBatch::new_empty(output_schema.clone()));
+		output.push(
+			RecordBatch::new_empty(output_schema.clone()),
+			memory,
+			"join output",
+		)?;
 	}
 
 	let output_rows = record_batch_row_count(&output);
@@ -1676,6 +1682,7 @@ pub(super) fn materialize_join_selection(
 		memory_cap,
 		side_timing,
 		None,
+		&mut Vec::new(),
 	)
 }
 
@@ -1694,6 +1701,7 @@ pub(super) fn materialize_join_selection_with_cancel(
 
 	side_timing: SideTakeTiming<'_>,
 	cancel: Option<&local::LocalCancel>,
+	leases: &mut crate::exec::local::memory::ColumnLeases,
 ) -> Result<RecordBatch, ExecutionError> {
 	local::check(cancel)?;
 	if selection.is_empty() {
@@ -1705,7 +1713,7 @@ pub(super) fn materialize_join_selection_with_cancel(
 
 	let materialization_cap = join_output_materialization_memory_cap(memory_cap);
 
-	if estimated_output_bytes > materialization_cap {
+	if cancel.is_none() && estimated_output_bytes > materialization_cap {
 		return Err(budget_exhausted(
 			BudgetDimension::Memory,
 			"join output materialization",
@@ -1713,6 +1721,9 @@ pub(super) fn materialize_join_selection_with_cancel(
 			materialization_cap,
 		));
 	}
+
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
 
 	let output_columns = match kind {
 		JoinKind::Inner
@@ -1723,28 +1734,36 @@ pub(super) fn materialize_join_selection_with_cancel(
 			let (left_indices, right_indices, avoided, materialized) = side_timing
 				.time_index_build(kind, || {
 					let deferrable = index_deferral_available();
-					let mut left_indices =
-						LazyIndexBuilder::new(selection.len(), left_batch.num_rows(), deferrable);
-					let mut right_indices =
-						LazyIndexBuilder::new(selection.len(), right_batch.num_rows(), deferrable);
+					let mut left_indices = LazyIndexBuilder::retained(
+						selection.len(),
+						left_batch.num_rows(),
+						deferrable,
+						memory,
+					)?;
+					let mut right_indices = LazyIndexBuilder::retained(
+						selection.len(),
+						right_batch.num_rows(),
+						deferrable,
+						memory,
+					)?;
 
 					for (checked_rows, row) in selection.iter().enumerate() {
 						local::check_row(cancel, checked_rows)?;
 
 						match *row {
 							JoinOutputRow::Paired { left, right } => {
-								left_indices.push(Some(left));
-								right_indices.push(Some(right));
+								left_indices.try_push(Some(left))?;
+								right_indices.try_push(Some(right))?;
 							}
 
 							JoinOutputRow::LeftFillNull { left } => {
-								left_indices.push(Some(left));
-								right_indices.push(None);
+								left_indices.try_push(Some(left))?;
+								right_indices.try_push(None)?;
 							}
 
 							JoinOutputRow::RightFillNull { right } => {
-								left_indices.push(None);
-								right_indices.push(Some(right));
+								left_indices.try_push(None)?;
+								right_indices.try_push(Some(right))?;
 							}
 
 							JoinOutputRow::LeftPreserved { .. }
@@ -1757,8 +1776,10 @@ pub(super) fn materialize_join_selection_with_cancel(
 					// Inside the bracket on purpose: the `UInt32Array` and its null
 					// buffer are built here when they are built at all, and not
 					// building them is what this cut measures.
-					let (left_indices, left_avoided, left_materialized) = left_indices.finish();
-					let (right_indices, right_avoided, right_materialized) = right_indices.finish();
+					let (left_indices, left_avoided, left_materialized) =
+						left_indices.try_finish()?;
+					let (right_indices, right_avoided, right_materialized) =
+						right_indices.try_finish()?;
 					Ok((
 						left_indices,
 						right_indices,
@@ -1771,10 +1792,26 @@ pub(super) fn materialize_join_selection_with_cancel(
 			let rows = selection.len();
 			let mut columns =
 				Vec::with_capacity(left_batch.num_columns() + right_batch.num_columns());
-			let left_sliced = side_timing
-				.time_left(|| gather_side(left_batch, &left_indices, rows, &mut columns))?;
-			let right_sliced = side_timing
-				.time_right(|| gather_side(right_batch, &right_indices, rows, &mut columns))?;
+			let left_sliced = side_timing.time_left(|| {
+				gather_side(
+					left_batch,
+					&left_indices,
+					rows,
+					&mut columns,
+					memory,
+					leases,
+				)
+			})?;
+			let right_sliced = side_timing.time_right(|| {
+				gather_side(
+					right_batch,
+					&right_indices,
+					rows,
+					&mut columns,
+					memory,
+					leases,
+				)
+			})?;
 			side_timing.record_slice_rows(left_sliced, right_sliced);
 
 			columns
@@ -1783,30 +1820,41 @@ pub(super) fn materialize_join_selection_with_cancel(
 		JoinKind::LeftSemi | JoinKind::LeftAnti => {
 			let (left_indices, avoided, materialized) =
 				side_timing.time_index_build(kind, || {
-					let mut left_indices = LazyIndexBuilder::new(
+					let mut left_indices = LazyIndexBuilder::retained(
 						selection.len(),
 						left_batch.num_rows(),
 						index_deferral_available(),
-					);
+						memory,
+					)?;
 
 					for (checked_rows, row) in selection.iter().enumerate() {
 						local::check_row(cancel, checked_rows)?;
 
 						match *row {
-							JoinOutputRow::LeftPreserved { left } => left_indices.push(Some(left)),
+							JoinOutputRow::LeftPreserved { left } => {
+								left_indices.try_push(Some(left))?
+							}
 
 							_ => return Err(invalid_join_selection(kind, row)),
 						}
 					}
 
-					Ok(left_indices.finish())
+					left_indices.try_finish()
 				})?;
 			side_timing.record_index_rows(avoided, materialized);
 
 			let rows = selection.len();
 			let mut columns = Vec::with_capacity(left_batch.num_columns());
-			let sliced = side_timing
-				.time_left(|| gather_side(left_batch, &left_indices, rows, &mut columns))?;
+			let sliced = side_timing.time_left(|| {
+				gather_side(
+					left_batch,
+					&left_indices,
+					rows,
+					&mut columns,
+					memory,
+					leases,
+				)
+			})?;
 			side_timing.record_slice_rows(sliced, 0);
 			columns
 		}
@@ -1814,32 +1862,41 @@ pub(super) fn materialize_join_selection_with_cancel(
 		JoinKind::RightSemi | JoinKind::RightAnti => {
 			let (right_indices, avoided, materialized) =
 				side_timing.time_index_build(kind, || {
-					let mut right_indices = LazyIndexBuilder::new(
+					let mut right_indices = LazyIndexBuilder::retained(
 						selection.len(),
 						right_batch.num_rows(),
 						index_deferral_available(),
-					);
+						memory,
+					)?;
 
 					for (checked_rows, row) in selection.iter().enumerate() {
 						local::check_row(cancel, checked_rows)?;
 
 						match *row {
 							JoinOutputRow::RightPreserved { right } => {
-								right_indices.push(Some(right))
+								right_indices.try_push(Some(right))?
 							}
 
 							_ => return Err(invalid_join_selection(kind, row)),
 						}
 					}
 
-					Ok(right_indices.finish())
+					right_indices.try_finish()
 				})?;
 			side_timing.record_index_rows(avoided, materialized);
 
 			let rows = selection.len();
 			let mut columns = Vec::with_capacity(right_batch.num_columns());
-			let sliced = side_timing
-				.time_right(|| gather_side(right_batch, &right_indices, rows, &mut columns))?;
+			let sliced = side_timing.time_right(|| {
+				gather_side(
+					right_batch,
+					&right_indices,
+					rows,
+					&mut columns,
+					memory,
+					leases,
+				)
+			})?;
 			side_timing.record_slice_rows(0, sliced);
 			columns
 		}
@@ -1848,96 +1905,7 @@ pub(super) fn materialize_join_selection_with_cancel(
 	Ok(RecordBatch::try_new(output_schema.clone(), output_columns)?)
 }
 
-pub(super) fn materialize_reoriented_inner_selection(
-	probe_batch: &RecordBatch,
-
-	build_batch: &RecordBatch,
-
-	selection: &[JoinOutputRow],
-
-	output_schema: &arrow::datatypes::SchemaRef,
-
-	memory_cap: u64,
-
-	probe_columns_first: bool,
-	cancel: Option<&local::LocalCancel>,
-) -> Result<RecordBatch, ExecutionError> {
-	local::check(cancel)?;
-	if selection.is_empty() {
-		return Ok(RecordBatch::new_empty(output_schema.clone()));
-	}
-
-	let estimated_output_bytes = estimate_join_materialization_bytes(
-		JoinKind::Inner,
-		probe_batch,
-		build_batch,
-		selection.len(),
-	);
-
-	let materialization_cap = join_output_materialization_memory_cap(memory_cap);
-
-	if estimated_output_bytes > materialization_cap {
-		return Err(budget_exhausted(
-			BudgetDimension::Memory,
-			"reoriented join output materialization",
-			estimated_output_bytes,
-			materialization_cap,
-		));
-	}
-
-	let mut probe_indices = Vec::with_capacity(selection.len());
-
-	let mut build_indices = Vec::with_capacity(selection.len());
-
-	for (checked_rows, row) in selection.iter().enumerate() {
-		local::check_row(cancel, checked_rows)?;
-
-		match *row {
-			JoinOutputRow::Paired { left, right } => {
-				build_indices.push(Some(left));
-
-				probe_indices.push(Some(right));
-			}
-
-			_ => return Err(invalid_join_selection(JoinKind::Inner, row)),
-		}
-	}
-
-	let probe_indices = UInt32Array::from(probe_indices);
-
-	let build_indices = UInt32Array::from(build_indices);
-
-	let mut columns = Vec::with_capacity(probe_batch.num_columns() + build_batch.num_columns());
-
-	if probe_columns_first {
-		for column in probe_batch.columns() {
-			local::check(cancel)?;
-
-			columns.push(arrow::compute::take(column, &probe_indices, None)?);
-		}
-
-		for column in build_batch.columns() {
-			local::check(cancel)?;
-
-			columns.push(arrow::compute::take(column, &build_indices, None)?);
-		}
-	} else {
-		for column in build_batch.columns() {
-			local::check(cancel)?;
-
-			columns.push(arrow::compute::take(column, &build_indices, None)?);
-		}
-
-		for column in probe_batch.columns() {
-			local::check(cancel)?;
-
-			columns.push(arrow::compute::take(column, &probe_indices, None)?);
-		}
-	}
-
-	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
-}
-
+pub(super) use self::output_materialization::materialize_reoriented_inner_selection;
 pub(super) fn materialize_preserved_selection(
 	preserved_batch: &RecordBatch,
 
@@ -1947,6 +1915,7 @@ pub(super) fn materialize_preserved_selection(
 
 	memory_cap: u64,
 	cancel: Option<&local::LocalCancel>,
+	held: &mut crate::exec::local::memory::ColumnLeases,
 ) -> Result<RecordBatch, ExecutionError> {
 	local::check(cancel)?;
 	if selection.is_empty() {
@@ -1959,7 +1928,7 @@ pub(super) fn materialize_preserved_selection(
 
 	let materialization_cap = join_output_materialization_memory_cap(memory_cap);
 
-	if estimated_output_bytes > materialization_cap {
+	if cancel.is_none() && estimated_output_bytes > materialization_cap {
 		return Err(budget_exhausted(
 			BudgetDimension::Memory,
 			"semi/anti preserved output materialization",
@@ -1968,6 +1937,10 @@ pub(super) fn materialize_preserved_selection(
 		));
 	}
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+
+	let _indices = memory.reserve::<Option<u32>>(selection.len(), "join gather indices")?;
 	let indices = UInt32Array::from(selection.iter().copied().map(Some).collect::<Vec<_>>());
 
 	let mut columns = Vec::with_capacity(preserved_batch.num_columns());
@@ -1975,7 +1948,9 @@ pub(super) fn materialize_preserved_selection(
 	for column in preserved_batch.columns() {
 		local::check(cancel)?;
 
-		columns.push(arrow::compute::take(column, &indices, None)?);
+		let column = arrow::compute::take(column, &indices, None)?;
+		memory.keep(held, &column, "join gather")?;
+		columns.push(column);
 	}
 
 	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
@@ -2329,7 +2304,7 @@ pub(super) fn probe_in_memory_join_rows(
 	right_batch: &RecordBatch,
 
 	null_safe_keys: bool,
-) -> Result<Vec<JoinOutputRow>, ExecutionError> {
+) -> Result<crate::exec::join::Selection, ExecutionError> {
 	probe_in_memory_join_rows_with_cancel(
 		kind,
 		join_key_plan,
@@ -2366,7 +2341,7 @@ pub(super) fn probe_in_memory_join_rows_with_cancel(
 
 	null_safe_keys: bool,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<JoinOutputRow>, ExecutionError> {
+) -> Result<crate::exec::join::Selection, ExecutionError> {
 	local::check(cancel)?;
 	probe_in_memory_join_rows_profiled(
 		kind,
@@ -2473,9 +2448,9 @@ pub(super) fn probe_in_memory_join_rows_profiled(
 
 	profile: Option<&mut InMemoryProbeProfile>,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<JoinOutputRow>, ExecutionError> {
+) -> Result<crate::exec::join::Selection, ExecutionError> {
 	local::check(cancel)?;
-	let mut selection = Vec::new();
+	let mut selection = crate::exec::join::Selection::new(cancel, "join selection");
 
 	probe_in_memory_join_rows_profiled_into(
 		kind,
@@ -2531,10 +2506,11 @@ pub(super) fn probe_in_memory_join_rows_profiled_into(
 
 	mut profile: Option<&mut InMemoryProbeProfile>,
 
-	selection: &mut Vec<JoinOutputRow>,
+	selection: &mut crate::exec::join::Selection,
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<(), ExecutionError> {
 	local::check(cancel)?;
+	let _bitmap = bitmap_charge(kind, left_rows, cancel)?;
 	let mut matched_build_rows = build_match_bitmap(kind, left_rows);
 
 	let mut residual = JoinMatchResidual::new(match_filter, left_batch, right_batch);
@@ -2637,7 +2613,7 @@ pub(super) fn append_join_matches_for_kind(
 
 	mut matched_build_rows: Option<&mut [u64]>,
 
-	selection: &mut Vec<JoinOutputRow>,
+	selection: &mut crate::exec::join::Selection,
 
 	residual: &mut JoinMatchResidual<'_>,
 	cancel: Option<&local::LocalCancel>,
@@ -2649,7 +2625,7 @@ pub(super) fn append_join_matches_for_kind(
 	for (checked_rows, left_index) in matches.enumerate() {
 		local::check_row(cancel, checked_rows)?;
 
-		if !residual.matches(left_index, right_index)? {
+		if !residual.matches(left_index, right_index, cancel)? {
 			continue;
 		}
 
@@ -2668,7 +2644,7 @@ pub(super) fn append_join_matches_for_kind(
 				left: left_index,
 
 				right: right_index,
-			}),
+			})?,
 
 			JoinKind::LeftSemi | JoinKind::LeftAnti | JoinKind::RightSemi | JoinKind::RightAnti => {
 			}
@@ -2676,7 +2652,7 @@ pub(super) fn append_join_matches_for_kind(
 	}
 
 	if matched && kind == JoinKind::RightSemi {
-		selection.push(JoinOutputRow::RightPreserved { right: right_index });
+		selection.push(JoinOutputRow::RightPreserved { right: right_index })?;
 	}
 
 	Ok(matched)
@@ -2729,6 +2705,7 @@ impl<'a> JoinMatchResidual<'a> {
 		left_row: u32,
 
 		right_row: u32,
+		cancel: Option<&local::LocalCancel>,
 	) -> Result<bool, ExecutionError> {
 		let Some(program) = self.program else {
 			return Ok(true);
@@ -2745,8 +2722,12 @@ impl<'a> JoinMatchResidual<'a> {
 				.clone(),
 		)?;
 
+		let owner = local::ledger(cancel);
+		let memory = local::memory::Memory(owner.as_ref());
+		let _pair = memory.batch(&batch, "join predicate pair")?;
+		let mut leases = Vec::new();
 		let mut roots =
-			Executor::evaluate_bound_program_without_storage(program, &batch)?.into_iter();
+			Executor::evaluate_program(program, &batch, (cancel, memory, &mut leases))?.into_iter();
 
 		let Some(root) = roots.next() else {
 			return Err(ExecutionError::InvalidExpression {
@@ -2804,17 +2785,17 @@ pub(super) fn append_unmatched_probe_row(
 
 	probe_row: usize,
 
-	selection: &mut Vec<JoinOutputRow>,
+	selection: &mut crate::exec::join::Selection,
 ) -> Result<(), ExecutionError> {
 	let right_index = join_probe_row_index(probe_row)?;
 
 	match kind {
 		JoinKind::RightOuter | JoinKind::FullOuter => {
-			selection.push(JoinOutputRow::RightFillNull { right: right_index });
+			selection.push(JoinOutputRow::RightFillNull { right: right_index })?;
 		}
 
 		JoinKind::RightAnti => {
-			selection.push(JoinOutputRow::RightPreserved { right: right_index });
+			selection.push(JoinOutputRow::RightPreserved { right: right_index })?;
 		}
 
 		JoinKind::Inner
@@ -2835,7 +2816,7 @@ pub(super) fn append_build_side_after_probe_rows(
 
 	matched_build_rows: Option<&[u64]>,
 
-	selection: &mut Vec<JoinOutputRow>,
+	selection: &mut crate::exec::join::Selection,
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<(), ExecutionError> {
 	local::check(cancel)?;
@@ -2852,19 +2833,19 @@ pub(super) fn append_build_side_after_probe_rows(
 			JoinKind::LeftOuter | JoinKind::FullOuter if !matched => {
 				selection.push(JoinOutputRow::LeftFillNull {
 					left: join_build_row_index(row)?,
-				});
+				})?;
 			}
 
 			JoinKind::LeftSemi if matched => {
 				selection.push(JoinOutputRow::LeftPreserved {
 					left: join_build_row_index(row)?,
-				});
+				})?;
 			}
 
 			JoinKind::LeftAnti if !matched => {
 				selection.push(JoinOutputRow::LeftPreserved {
 					left: join_build_row_index(row)?,
-				});
+				})?;
 			}
 
 			_ => {}
@@ -2874,6 +2855,21 @@ pub(super) fn append_build_side_after_probe_rows(
 	Ok(())
 }
 
+fn bitmap_charge(
+	kind: JoinKind,
+	rows: usize,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<local::memory::Charge, ExecutionError> {
+	let n = if matches!(
+		kind,
+		JoinKind::LeftOuter | JoinKind::FullOuter | JoinKind::LeftSemi | JoinKind::LeftAnti
+	) {
+		rows.div_ceil(64)
+	} else {
+		0
+	};
+	local::memory::Memory(local::ledger(cancel).as_ref()).reserve::<u64>(n, "join matched bitmap")
+}
 pub(super) fn build_match_bitmap(kind: JoinKind, rows: usize) -> Option<Vec<u64>> {
 	match kind {
 		JoinKind::LeftOuter | JoinKind::FullOuter | JoinKind::LeftSemi | JoinKind::LeftAnti => {

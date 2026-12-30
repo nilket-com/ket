@@ -1,4 +1,5 @@
 use crate::exec::local;
+
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -8,7 +9,7 @@ use arrow::array::{Array, ArrayRef, Int32Array, Int64Array};
 use crate::error::ExecutionError;
 
 use super::{
-	InMemoryProbeProfile, JoinKey, JoinKeyPlan, JoinKind, JoinMatchResidual, JoinOutputRow,
+	InMemoryProbeProfile, JoinKey, JoinKeyPlan, JoinKind, JoinMatchResidual,
 	append_join_matches_for_kind, append_unmatched_probe_row, join_key_bytes,
 	join_key_bytes_null_safe,
 };
@@ -56,7 +57,7 @@ pub(super) fn probe_primitive_key_rows<'table, K: Copy>(
 	lookup_scalar: impl Fn(K) -> Option<&'table BuildRowList>,
 	lookup_window: impl Fn(&[Option<K>], &mut Vec<Option<&'table BuildRowList>>),
 	matched_build_rows: &mut Option<Vec<u64>>,
-	selection: &mut Vec<JoinOutputRow>,
+	selection: &mut crate::exec::join::Selection,
 	residual: &mut JoinMatchResidual,
 	mut profile: Option<&mut InMemoryProbeProfile>,
 	cancel: Option<&local::LocalCancel>,
@@ -260,6 +261,7 @@ pub(in crate::exec) fn new_int32_join_build_rows(capacity: usize) -> JoinBuildRo
 }
 
 pub(in crate::exec) struct JoinBuildRows {
+	charge: local::memory::Charge,
 	inner: JoinBuildRowsInner,
 	inline_eligible: bool,
 }
@@ -432,6 +434,28 @@ pub(in crate::exec) fn build_primitive_key_rows<K: Copy>(
 	Ok(Some(()))
 }
 
+pub(super) fn try_build_in_memory_join_rows(
+	join_key_plan: JoinKeyPlan,
+	left_key_arrays: &[ArrayRef],
+	rows: usize,
+	memory_cap: u64,
+	null_safe_keys: bool,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<Option<JoinBuildRows>, ExecutionError> {
+	let result = build_in_memory_join_rows(
+		join_key_plan,
+		left_key_arrays,
+		rows,
+		memory_cap,
+		null_safe_keys,
+		cancel,
+	);
+	if local::ledger(cancel).is_some() {
+		return local::memory::optional(result).map(Option::flatten);
+	}
+	result
+}
+
 pub(in crate::exec) fn build_in_memory_join_rows(
 	join_key_plan: JoinKeyPlan,
 	left_key_arrays: &[ArrayRef],
@@ -515,13 +539,91 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_storage_with_cancel(
 	let inline_eligible = matches!(join_key_plan, JoinKeyPlan::Generic)
 		&& generic_inline_eligible(left_key_arrays, null_safe_keys);
 	let inline = inline_eligible && storage == GenericBuildKeyStorage::Inline;
-	let mut build_rows = match (join_key_plan, null_safe_keys) {
-		(JoinKeyPlan::Int32, false) => new_int32_join_build_rows(rows),
-		(JoinKeyPlan::Int64, false) => new_int64_join_build_rows(rows),
-		_ if inline => JoinBuildRows::new_inline_generic(rows),
-		_ => new_join_build_rows(rows),
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut charge = if owner.is_some() {
+		let fixed = match (join_key_plan, null_safe_keys) {
+			(JoinKeyPlan::Int32, false) => primitive_build_bytes::<i32>(rows),
+			(JoinKeyPlan::Int64, false) => primitive_build_bytes::<i64>(rows),
+			_ if inline => rows.saturating_mul(size_of::<(InlineJoinKey, BuildRowList)>() + 16),
+			_ => rows.saturating_mul(size_of::<(JoinKey, BuildRowList)>() + 16),
+		};
+		memory.reserve::<u8>(fixed, "join build table")?
+	} else {
+		local::memory::Charge::default()
+	};
+	let mut build_rows = if charge.active() {
+		let allocation = |e: std::collections::TryReserveError| ExecutionError::Kernel {
+			message: e.to_string(),
+		};
+		let inner = match (join_key_plan, null_safe_keys) {
+			(JoinKeyPlan::Int32, false) => {
+				JoinBuildRowsInner::Int32(PrimitiveBuildTable::try_with_capacity(rows)?)
+			}
+			(JoinKeyPlan::Int64, false) => {
+				JoinBuildRowsInner::Int64(PrimitiveBuildTable::try_with_capacity(rows)?)
+			}
+			_ if inline => {
+				let mut map = HashMap::with_hasher(RandomState::new());
+				map.try_reserve(rows).map_err(allocation)?;
+				JoinBuildRowsInner::InlineGeneric(map)
+			}
+			_ => {
+				let mut map = HashMap::with_hasher(RandomState::new());
+				map.try_reserve(rows).map_err(allocation)?;
+				JoinBuildRowsInner::Hash(map)
+			}
+		};
+		JoinBuildRows {
+			inner,
+			charge: Default::default(),
+			inline_eligible,
+		}
+	} else {
+		match (join_key_plan, null_safe_keys) {
+			(JoinKeyPlan::Int32, false) => new_int32_join_build_rows(rows),
+			(JoinKeyPlan::Int64, false) => new_int64_join_build_rows(rows),
+			_ if inline => JoinBuildRows::new_inline_generic(rows),
+			_ => new_join_build_rows(rows),
+		}
 	};
 	build_rows.inline_eligible = inline_eligible;
+	if charge.active() {
+		charge.set(build_rows.accounted_bytes(), "join build table")?;
+		build_rows.charge = charge;
+		let window = if inline || null_safe_keys || join_key_plan == JoinKeyPlan::Generic {
+			1
+		} else {
+			insert_mode.window()
+		};
+		for first in (0..rows).step_by(window) {
+			let mut staged: [Option<JoinKey>; PROBE_BATCH_WINDOW] = std::array::from_fn(|_| None);
+			let count = window.min(rows - first);
+			for (offset, slot) in staged[..count].iter_mut().enumerate() {
+				let row = first + offset;
+				local::check_row(cancel, row)?;
+				*slot = join_key_at(join_key_plan, left_key_arrays, row, null_safe_keys)?;
+				if window > 1 {
+					match (&build_rows.inner, slot) {
+						(JoinBuildRowsInner::Int32(t), Some(JoinKey::Int32(k))) => {
+							prefetch_read(&t.buckets[t.bucket_for_key(*k)])
+						}
+						(JoinBuildRowsInner::Int64(t), Some(JoinKey::Int64(k))) => {
+							prefetch_read(&t.buckets[t.bucket_for_key(*k)])
+						}
+						_ => {}
+					}
+				}
+			}
+			for (offset, key) in staged[..count].iter_mut().enumerate() {
+				if let Some(key) = key.take() {
+					build_rows
+						.insert_retained(key, super::join_build_row_index(first + offset)?)?;
+				}
+			}
+		}
+		return Ok(Some(build_rows));
+	}
 	let mut inserted_rows = 0usize;
 
 	match join_key_plan {
@@ -632,9 +734,77 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_storage_with_cancel(
 	Ok(Some(build_rows))
 }
 
+fn primitive_build_bytes<K>(rows: usize) -> usize {
+	let buckets = rows
+		.checked_mul(2)
+		.and_then(usize::checked_next_power_of_two)
+		.unwrap_or(usize::MAX);
+	rows.saturating_mul(size_of::<PrimitiveBuildEntry<K>>())
+		.saturating_add(buckets.saturating_mul(size_of::<usize>()))
+}
+
 impl JoinBuildRows {
+	// The outer table is sized for every input row. A hit can grow only its
+	// duplicate list. A miss can acquire only an owned generic key.
+	fn insert_retained(&mut self, key: JoinKey, row: u32) -> Result<(), ExecutionError> {
+		let growth = match self.get(&key) {
+			Some(list) => match &list.overflow {
+				BuildRowOverflow::Inline { len, .. }
+					if usize::from(*len) == BUILD_ROW_INLINE_OVERFLOW_CAP =>
+				{
+					Some((0, 2 * BUILD_ROW_INLINE_OVERFLOW_CAP))
+				}
+				BuildRowOverflow::Heap(rows) if rows.len() == rows.capacity() => {
+					Some((rows.capacity(), rows.capacity().saturating_mul(2)))
+				}
+				_ => None,
+			},
+			None => {
+				if let (JoinBuildRowsInner::Hash(_), JoinKey::Generic(bytes)) = (&self.inner, &key)
+				{
+					self.charge.add(bytes.capacity(), "join key")?;
+				}
+				None
+			}
+		};
+		if let Some((old, new)) = growth {
+			let mut pending = self
+				.charge
+				.memory()
+				.reserve::<u32>(new, "join duplicates")?;
+			let mut heap = Vec::new();
+			heap.try_reserve_exact(new)
+				.map_err(|error| ExecutionError::Kernel {
+					message: error.to_string(),
+				})?;
+			pending.resize(
+				heap.capacity().saturating_mul(size_of::<u32>()),
+				"join duplicates",
+			)?;
+			let list = match (&mut self.inner, &key) {
+				(JoinBuildRowsInner::Int32(t), JoinKey::Int32(k)) => t.list_mut(*k),
+				(JoinBuildRowsInner::Int64(t), JoinKey::Int64(k)) => t.list_mut(*k),
+				(JoinBuildRowsInner::Hash(t), key) => t.get_mut(key),
+				(JoinBuildRowsInner::InlineGeneric(t), JoinKey::Generic(key)) => {
+					InlineJoinKey::from_slice(key).and_then(|k| t.get_mut(&k))
+				}
+				_ => None,
+			}
+			.expect("existing duplicate list");
+			heap.extend(list.rows().skip(1));
+			heap.push(row);
+			list.overflow = BuildRowOverflow::Heap(heap);
+			self.charge.merge(pending);
+			self.charge.release(old * size_of::<u32>());
+		} else {
+			self.insert(key, row);
+		}
+		Ok(())
+	}
+
 	fn new_hash(capacity: usize) -> Self {
 		Self {
+			charge: local::memory::Charge::default(),
 			inner: JoinBuildRowsInner::Hash(HashMap::with_capacity_and_hasher(
 				capacity,
 				RandomState::new(),
@@ -645,6 +815,7 @@ impl JoinBuildRows {
 
 	fn new_inline_generic(capacity: usize) -> Self {
 		Self {
+			charge: local::memory::Charge::default(),
 			inner: JoinBuildRowsInner::InlineGeneric(HashMap::with_capacity_and_hasher(
 				capacity,
 				RandomState::new(),
@@ -655,6 +826,7 @@ impl JoinBuildRows {
 
 	fn new_int32(capacity: usize) -> Self {
 		Self {
+			charge: local::memory::Charge::default(),
 			inner: JoinBuildRowsInner::Int32(PrimitiveBuildTable::with_capacity(capacity)),
 			inline_eligible: false,
 		}
@@ -662,6 +834,7 @@ impl JoinBuildRows {
 
 	fn new_int64(capacity: usize) -> Self {
 		Self {
+			charge: local::memory::Charge::default(),
 			inner: JoinBuildRowsInner::Int64(PrimitiveBuildTable::with_capacity(capacity)),
 			inline_eligible: false,
 		}
@@ -945,6 +1118,28 @@ impl<K> PrimitiveBuildTable<K>
 where
 	K: Copy + Eq + std::hash::Hash,
 {
+	fn try_with_capacity(capacity: usize) -> Result<Self, ExecutionError> {
+		let count = capacity
+			.checked_mul(2)
+			.and_then(usize::checked_next_power_of_two)
+			.ok_or_else(|| ExecutionError::Kernel {
+				message: "join bucket count overflow".into(),
+			})?;
+		let allocation = |e: std::collections::TryReserveError| ExecutionError::Kernel {
+			message: e.to_string(),
+		};
+		let mut buckets = Vec::new();
+		buckets.try_reserve_exact(count).map_err(allocation)?;
+		buckets.resize(count, EMPTY_PRIMITIVE_BUCKET);
+		let mut entries = Vec::new();
+		entries.try_reserve_exact(capacity).map_err(allocation)?;
+		Ok(Self {
+			entries,
+			buckets,
+			hasher: RandomState::new(),
+		})
+	}
+
 	fn with_capacity(capacity: usize) -> Self {
 		let bucket_count = capacity.saturating_mul(2).next_power_of_two().max(1);
 		Self {
@@ -954,6 +1149,12 @@ where
 		}
 	}
 
+	fn list_mut(&mut self, key: K) -> Option<&mut BuildRowList> {
+		let bucket = self.find_bucket(key);
+		self.entries
+			.get_mut(self.buckets[bucket])
+			.map(|e| &mut e.rows)
+	}
 	fn insert(&mut self, key: K, row: u32) {
 		let bucket = self.find_bucket(key);
 		let entry_index = self.buckets[bucket];
@@ -1291,6 +1492,63 @@ mod tests {
 	};
 	use crate::ir::JoinKind;
 
+	#[test]
+	fn adr0774_build_overflow_matches_accounted_bytes() {
+		use super::*;
+		use crate::distributed::budget::BudgetDimension;
+		let rows = 14;
+		let values = vec![Arc::new(Int64Array::from(vec![5i64; rows])) as ArrayRef];
+		for (plan, storage) in [
+			(JoinKeyPlan::Int64, GenericBuildKeyStorage::Owned),
+			(JoinKeyPlan::Generic, GenericBuildKeyStorage::Owned),
+			(JoinKeyPlan::Generic, GenericBuildKeyStorage::Inline),
+		] {
+			for mode in [BuildInsertMode::Scalar, BuildInsertMode::Windowed] {
+				let run = |cancel: Option<local::LocalCancel>| {
+					build_in_memory_join_rows_with_storage_with_cancel(
+						plan,
+						&values,
+						rows,
+						u64::MAX,
+						false,
+						mode,
+						storage,
+						cancel.as_ref(),
+					)
+				};
+				let control = run(None).unwrap().unwrap();
+				let current = control.accounted_bytes();
+				// Row 14 replaces the twelve-element overflow with 24 slots.
+				let peak = current + 12 * size_of::<u32>() as u64;
+				for limit in [peak - 1, peak] {
+					let owner = local::memory::QueryMemory::new(limit);
+					let token = local::LocalCancel::with_memory(&owner);
+					match run(Some(token)) {
+						Ok(Some(table)) => {
+							assert_eq!(limit, peak);
+							assert_eq!(table.accounted_bytes(), current);
+							assert_eq!(owner.snapshot(), (current, peak, 0));
+							assert_eq!(
+								table.values().next().unwrap().rows().collect::<Vec<_>>(),
+								(0..14).collect::<Vec<u32>>()
+							);
+						}
+						Err(ExecutionError::BudgetExhausted {
+							producer: "join duplicates",
+							requested,
+							available,
+							dimension: BudgetDimension::Memory,
+							..
+						}) => {
+							assert_eq!((requested.get(), available.get()), (peak, peak - 1));
+						}
+						_ => panic!("unexpected build outcome"),
+					}
+					assert_eq!(owner.snapshot().0, 0);
+				}
+			}
+		}
+	}
 	#[test]
 	fn adr497_batched_probe_ablation_defaults_on() {
 		use super::batched_probe_prefetch_enabled_from_env;
@@ -2255,6 +2513,7 @@ mod tests {
 			false,
 		)
 		.expect("probe rows")
+		.into_vec()
 	}
 
 	fn probe_int64(
@@ -2277,6 +2536,7 @@ mod tests {
 			false,
 		)
 		.expect("probe rows")
+		.into_vec()
 	}
 }
 
@@ -2322,7 +2582,7 @@ mod adr0773 {
 		let token = local::LocalCancel::new();
 		let batch = RecordBatch::new_empty(std::sync::Arc::new(arrow::datatypes::Schema::empty()));
 		let mut residual = JoinMatchResidual::new(None, &batch, &batch);
-		let mut selection = Vec::new();
+		let mut selection = crate::exec::join::Selection::new(Some(&token), "join selection");
 		let rows = (0..4096).map(|n| {
 			if n == 2 {
 				token.cancel();

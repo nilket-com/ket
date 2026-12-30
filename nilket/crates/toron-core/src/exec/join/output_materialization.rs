@@ -10,6 +10,109 @@
 //! whose size bound had been raised twice to hold it.
 
 use super::*;
+pub(in crate::exec) fn materialize_reoriented_inner_selection(
+	probe_batch: &RecordBatch,
+
+	build_batch: &RecordBatch,
+
+	selection: &[JoinOutputRow],
+
+	output_schema: &arrow::datatypes::SchemaRef,
+
+	memory_cap: u64,
+
+	probe_columns_first: bool,
+	cancel: Option<&local::LocalCancel>,
+	held: &mut crate::exec::local::memory::ColumnLeases,
+) -> Result<RecordBatch, ExecutionError> {
+	local::check(cancel)?;
+	if selection.is_empty() {
+		return Ok(RecordBatch::new_empty(output_schema.clone()));
+	}
+
+	let estimated_output_bytes = estimate_join_materialization_bytes(
+		JoinKind::Inner,
+		probe_batch,
+		build_batch,
+		selection.len(),
+	);
+
+	let materialization_cap = join_output_materialization_memory_cap(memory_cap);
+
+	if cancel.is_none() && estimated_output_bytes > materialization_cap {
+		return Err(budget_exhausted(
+			BudgetDimension::Memory,
+			"reoriented join output materialization",
+			estimated_output_bytes,
+			materialization_cap,
+		));
+	}
+
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+
+	let _indices =
+		memory.reserve::<(Option<u32>, Option<u32>)>(selection.len(), "join gather indices")?;
+	let mut probe_indices = Vec::with_capacity(selection.len());
+
+	let mut build_indices = Vec::with_capacity(selection.len());
+
+	for (checked_rows, row) in selection.iter().enumerate() {
+		local::check_row(cancel, checked_rows)?;
+
+		match *row {
+			JoinOutputRow::Paired { left, right } => {
+				build_indices.push(Some(left));
+
+				probe_indices.push(Some(right));
+			}
+
+			_ => return Err(invalid_join_selection(JoinKind::Inner, row)),
+		}
+	}
+
+	let probe_indices = UInt32Array::from(probe_indices);
+
+	let build_indices = UInt32Array::from(build_indices);
+
+	let mut columns = Vec::with_capacity(probe_batch.num_columns() + build_batch.num_columns());
+
+	if probe_columns_first {
+		for column in probe_batch.columns() {
+			local::check(cancel)?;
+
+			let column = arrow::compute::take(column, &probe_indices, None)?;
+			memory.keep(held, &column, "join gather")?;
+			columns.push(column);
+		}
+
+		for column in build_batch.columns() {
+			local::check(cancel)?;
+
+			let column = arrow::compute::take(column, &build_indices, None)?;
+			memory.keep(held, &column, "join gather")?;
+			columns.push(column);
+		}
+	} else {
+		for column in build_batch.columns() {
+			local::check(cancel)?;
+
+			let column = arrow::compute::take(column, &build_indices, None)?;
+			memory.keep(held, &column, "join gather")?;
+			columns.push(column);
+		}
+
+		for column in probe_batch.columns() {
+			local::check(cancel)?;
+
+			let column = arrow::compute::take(column, &probe_indices, None)?;
+			memory.keep(held, &column, "join gather")?;
+			columns.push(column);
+		}
+	}
+
+	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
+}
 
 /// Tracks whether one side's indices form an EXACT contiguous ascending run over
 /// the whole selection — the only shape a zero-copy slice can serve in place of
@@ -117,6 +220,7 @@ impl ContiguousRun {
 /// exactly when the deferral held to the end — the indices would have been
 /// `0..rows` and nothing needed them.
 pub(super) struct SideIndices {
+	_lease: Option<Arc<local::memory::Lease>>,
 	array: Option<UInt32Array>,
 	slice_offset: Option<usize>,
 }
@@ -141,6 +245,7 @@ pub(super) struct SideIndices {
 /// [`ContiguousRun::slice_offset`] requires. Any other shape builds eagerly, so
 /// the lazy path adds no branch to selections it can never serve.
 pub(super) struct LazyIndexBuilder {
+	charge: local::memory::Charge,
 	run: ContiguousRun,
 	/// `None` while the allocation is still deferred.
 	indices: Option<Vec<Option<u32>>>,
@@ -151,23 +256,46 @@ pub(super) struct LazyIndexBuilder {
 }
 
 impl LazyIndexBuilder {
+	#[cfg(test)]
 	pub(super) fn new(rows: usize, source_rows: usize, deferrable: bool) -> Self {
+		Self::retained(
+			rows,
+			source_rows,
+			deferrable,
+			local::memory::Memory::default(),
+		)
+		.unwrap()
+	}
+	pub(super) fn retained(
+		rows: usize,
+		source_rows: usize,
+		deferrable: bool,
+		memory: local::memory::Memory<'_>,
+	) -> Result<Self, ExecutionError> {
 		let deferred = deferrable && rows == source_rows && rows > 0;
-		Self {
+		let mut builder = Self {
+			charge: memory.reserve::<u8>(0, "join indices")?,
 			run: ContiguousRun::new(),
-			indices: (!deferred).then(|| Vec::with_capacity(rows)),
+			indices: None,
 			accepted: 0,
 			rows,
 			source_rows,
+		};
+		if !deferred {
+			builder.materialize()?;
 		}
+		Ok(builder)
 	}
-
+	#[cfg(test)]
 	pub(super) fn push(&mut self, index: Option<u32>) {
+		self.try_push(index).unwrap();
+	}
+	pub(super) fn try_push(&mut self, index: Option<u32>) -> Result<(), ExecutionError> {
 		self.run.observe(index);
 		if let Some(indices) = self.indices.as_mut() {
 			indices.push(index);
 			self.accepted += 1;
-			return;
+			return Ok(());
 		}
 		// Still deferred only while a whole-source run remains reachable: the run
 		// has to be intact AND anchored at zero, since `slice_offset` accepts no
@@ -176,12 +304,13 @@ impl LazyIndexBuilder {
 		// materializes here too.
 		if self.run.intact && self.run.start == Some(0) {
 			self.accepted += 1;
-			return;
+			return Ok(());
 		}
-		self.materialize();
+		self.materialize()?;
 		let indices = self.indices.as_mut().expect("materialized above");
 		indices.push(index);
 		self.accepted += 1;
+		Ok(())
 	}
 
 	/// Allocate and backfill the rows accepted while deferred.
@@ -192,10 +321,24 @@ impl LazyIndexBuilder {
 	/// the wrong rows with the right count, which is why
 	/// `a_broken_run_backfills_exactly_what_the_eager_builder_would` compares the
 	/// result against eager construction rather than against a row count.
-	fn materialize(&mut self) {
-		let mut indices = Vec::with_capacity(self.rows);
+	fn materialize(&mut self) -> Result<(), ExecutionError> {
+		self.charge.resize(
+			self.rows.saturating_mul(size_of::<Option<u32>>()),
+			"join indices",
+		)?;
+		let mut indices = Vec::new();
+		indices
+			.try_reserve_exact(self.rows)
+			.map_err(|e| ExecutionError::Kernel {
+				message: e.to_string(),
+			})?;
+		self.charge.resize(
+			indices.capacity().saturating_mul(size_of::<Option<u32>>()),
+			"join indices",
+		)?;
 		indices.extend((0..self.accepted).map(|row| Some(row as u32)));
 		self.indices = Some(indices);
+		Ok(())
 	}
 
 	/// Finish the side, reporting the indices, the rows the deferral avoided
@@ -205,7 +348,11 @@ impl LazyIndexBuilder {
 	/// an index-build time that falls with nothing avoided means something else
 	/// moved. Exactly one of them is non-zero — a side is deferred or it is not,
 	/// and this cut never materializes part of one.
-	pub(super) fn finish(mut self) -> (SideIndices, u64, u64) {
+	#[cfg(test)]
+	pub(super) fn finish(self) -> (SideIndices, u64, u64) {
+		self.try_finish().unwrap()
+	}
+	pub(super) fn try_finish(mut self) -> Result<(SideIndices, u64, u64), ExecutionError> {
 		// One decision, made by the run's own arithmetic. The loop's bookkeeping
 		// says only whether an allocation is still avoidable; whether a slice is
 		// legal stays with `slice_offset`, including the whole-source restriction
@@ -213,26 +360,30 @@ impl LazyIndexBuilder {
 		let slice_offset = self.run.slice_offset(self.rows, self.source_rows);
 		if self.indices.is_none() {
 			if slice_offset.is_some() {
-				return (
+				return Ok((
 					SideIndices {
+						_lease: None,
 						array: None,
 						slice_offset,
 					},
 					self.rows as u64,
 					0,
-				);
+				));
 			}
-			self.materialize();
+			self.materialize()?;
 		}
 		let indices = self.indices.expect("materialized above");
-		(
+		let array = UInt32Array::from(indices);
+		let lease = self.charge.memory().array(&array, "join index array")?;
+		Ok((
 			SideIndices {
-				array: Some(UInt32Array::from(indices)),
+				_lease: lease,
+				array: Some(array),
 				slice_offset,
 			},
 			0,
 			self.rows as u64,
-		)
+		))
 	}
 }
 
@@ -251,6 +402,8 @@ pub(super) fn gather_side(
 	indices: &SideIndices,
 	rows: usize,
 	columns: &mut Vec<arrow::array::ArrayRef>,
+	memory: local::memory::Memory<'_>,
+	leases: &mut Vec<Option<Arc<local::memory::Lease>>>,
 ) -> Result<u64, ExecutionError> {
 	if let Some(offset) = indices.slice_offset {
 		// The equivalence check needs the array the slice replaced, so enabling it
@@ -273,7 +426,9 @@ pub(super) fn gather_side(
 		.as_ref()
 		.expect("a side that cannot slice always materializes its indices");
 	for column in batch.columns() {
-		columns.push(arrow::compute::take(column, array, None)?);
+		let taken = arrow::compute::take(column, array, None)?;
+		memory.keep(leases, &taken, "join gather")?;
+		columns.push(taken);
 	}
 	Ok(0)
 }
@@ -418,7 +573,15 @@ mod slice_fast_path_tests {
 			"an eager builder materializes every row"
 		);
 		let mut columns = Vec::new();
-		gather_side(source, &side, indices.len(), &mut columns).expect("gather")
+		gather_side(
+			source,
+			&side,
+			indices.len(),
+			&mut columns,
+			local::memory::Memory::default(),
+			&mut Vec::new(),
+		)
+		.expect("gather")
 	}
 
 	/// The fast path must produce the SAME batch `take` would.
@@ -915,5 +1078,35 @@ mod index_deferral_tests {
 			"slice coverage is unchanged by the deferral: the same side slices, \
 			 the same rows"
 		);
+	}
+}
+
+#[test]
+fn adr0774_deferred_indices_charge_before_backfill() {
+	let bytes = (4 * size_of::<Option<u32>>()) as u64;
+	for limit in [bytes - 1, bytes] {
+		let owner = local::memory::QueryMemory::new(limit);
+		let memory = local::memory::Memory(Some(&owner));
+		let mut builder = LazyIndexBuilder::retained(4, 4, true, memory).unwrap();
+		for i in 0..3 {
+			builder.try_push(Some(i)).unwrap();
+		}
+		assert_eq!(owner.snapshot(), (0, 0, 0));
+		let result = builder.try_push(None);
+		if limit == bytes {
+			result.unwrap();
+			assert_eq!(
+				builder.indices.as_deref(),
+				Some(&[Some(0), Some(1), Some(2), None][..])
+			);
+			assert_eq!(owner.snapshot(), (bytes, bytes, 0));
+		} else {
+			assert!(
+				matches!(result,Err(ExecutionError::BudgetExhausted{producer:"join indices",dimension:crate::distributed::budget::BudgetDimension::Memory,requested,available,..}) if requested.get()==bytes&&available.get()==limit)
+			);
+			assert!(builder.indices.is_none());
+		}
+		drop(builder);
+		assert_eq!(owner.snapshot().0, 0);
 	}
 }

@@ -6,6 +6,7 @@ use std::ops::Deref;
 
 type Key = (usize, usize);
 type Pins = HashMap<Key, Buffer>;
+pub(in crate::exec) type ColumnLeases = Vec<Option<Arc<Lease>>>;
 type Site = &'static str;
 type Result<T> = std::result::Result<T, ExecutionError>;
 
@@ -24,8 +25,36 @@ pub(in crate::exec) struct QueryMemory {
 	state: Mutex<State>,
 }
 
+// Declining an optional route is safe only before the first externally
+// visible fold or emission. Propagate cancellation and substantive errors.
+pub(in crate::exec) fn optional<T>(result: Result<T>) -> Result<Option<T>> {
+	match result {
+		Err(ExecutionError::BudgetExhausted {
+			dimension: BudgetDimension::Memory,
+			..
+		}) => Ok(None),
+		other => other.map(Some),
+	}
+}
+
+impl Memory<'_> {
+	pub(in crate::exec) fn try_local<T>(self, result: Result<T>) -> Result<Option<T>> {
+		if self.0.is_some() {
+			optional(result)
+		} else {
+			result.map(Some)
+		}
+	}
+
+	pub(in crate::exec) fn remaining(self, server_cap: u64) -> u64 {
+		self.0.map_or(server_cap, |owner| {
+			owner.limit - owner.state.lock().unwrap().used
+		})
+	}
+}
+
 impl QueryMemory {
-	pub(super) fn new(limit: u64) -> Arc<Self> {
+	pub(in crate::exec) fn new(limit: u64) -> Arc<Self> {
 		Arc::new(Self {
 			limit,
 			state: Mutex::default(),
@@ -116,6 +145,15 @@ impl QueryMemory {
 		arrays: impl IntoIterator<Item = &'a dyn Array>,
 		site: Site,
 	) -> Result<Option<Arc<Lease>>> {
+		self.hold_transferring(arrays, site, &mut Charge::default())
+	}
+
+	fn hold_transferring<'a>(
+		self: &Arc<Self>,
+		arrays: impl IntoIterator<Item = &'a dyn Array>,
+		site: Site,
+		credit: &mut Charge,
+	) -> Result<Option<Arc<Lease>>> {
 		let mut pins = Pins::new();
 		for array in arrays {
 			self.walk(&mut pins, array, site)?;
@@ -146,7 +184,11 @@ impl QueryMemory {
 		if keys.is_empty() {
 			return Ok(None);
 		}
-		self.admit(&mut state, bytes, site)?;
+		// Transfer owned vector backing into Arrow without briefly releasing
+		// the budget to a worker or charging the same allocation twice.
+		let moved = credit.bytes.min(bytes);
+		self.admit(&mut state, bytes - moved, site)?;
+		credit.bytes -= moved;
 		for &key in &keys {
 			match state.live.entry(key) {
 				Entry::Occupied(mut e) => e.get_mut().0 += 1,
@@ -193,6 +235,80 @@ pub(in crate::exec) struct Charge {
 }
 
 impl Charge {
+	pub(in crate::exec) fn tree_value<'a, K: Ord, V>(
+		&mut self,
+		map: &'a mut std::collections::BTreeMap<K, V>,
+		key: K,
+		init: impl FnOnce() -> V,
+		site: Site,
+	) -> Result<&'a mut V> {
+		match map.entry(key) {
+			std::collections::btree_map::Entry::Occupied(slot) => Ok(slot.into_mut()),
+			std::collections::btree_map::Entry::Vacant(slot) => {
+				self.add(size_of::<(K, V)>(), site)?;
+				Ok(slot.insert(init()))
+			}
+		}
+	}
+	pub(in crate::exec) fn into_batch(mut self, batch: RecordBatch, site: Site) -> Result<Batches> {
+		let Some(owner) = self.owner.clone() else {
+			return Memory(None).single(batch, site);
+		};
+		let lease =
+			owner.hold_transferring(batch.columns().iter().map(|a| a.as_ref()), site, &mut self)?;
+		Ok(Batches {
+			batches: vec![batch],
+			leases: vec![lease],
+		})
+	}
+	pub(in crate::exec) fn release(&mut self, bytes: usize) {
+		if bytes != 0
+			&& let Some(owner) = &self.owner
+		{
+			self.bytes -= bytes as u64;
+			owner.state.lock().unwrap().used -= bytes as u64;
+		}
+	}
+
+	pub(in crate::exec) fn memory(&self) -> Memory<'_> {
+		Memory(self.owner.as_ref())
+	}
+	pub(in crate::exec) fn active(&self) -> bool {
+		self.owner.is_some()
+	}
+	pub(in crate::exec) fn add(&mut self, bytes: usize, site: Site) -> Result<()> {
+		let Some(owner) = &self.owner else {
+			return Ok(());
+		};
+		let total = usize::try_from(self.bytes)
+			.ok()
+			.and_then(|n| n.checked_add(bytes))
+			.ok_or_else(|| owner.exhausted(site, u64::MAX))?;
+		self.resize(total, site)
+	}
+	// Both reservations have already been admitted by the same ledger.
+	pub(in crate::exec) fn merge(&mut self, mut other: Self) {
+		if let (Some(a), Some(b)) = (&self.owner, &other.owner) {
+			debug_assert!(Arc::ptr_eq(a, b));
+		}
+		if self.owner.is_none() {
+			self.owner = other.owner.take();
+		}
+		self.bytes += std::mem::take(&mut other.bytes);
+	}
+
+	// Move an already charged payload into a container on this ledger.
+	pub(in crate::exec) fn take_from(&mut self, source: &mut Self, bytes: usize) {
+		if let (Some(a), Some(b)) = (&self.owner, &source.owner) {
+			debug_assert!(Arc::ptr_eq(a, b));
+			source.bytes -= bytes as u64;
+			self.bytes += bytes as u64;
+		}
+	}
+	pub(in crate::exec) fn set(&mut self, bytes: u64, site: Site) -> Result<()> {
+		self.resize(usize::try_from(bytes).unwrap_or(usize::MAX), site)
+	}
+
 	pub(in crate::exec) fn resize(&mut self, bytes: usize, site: Site) -> Result<()> {
 		let Some(owner) = &self.owner else {
 			return Ok(());
@@ -228,6 +344,52 @@ impl ExecutionContext {
 }
 
 impl Memory<'_> {
+	pub(in crate::exec) fn hash_capacity<K, V, S: std::hash::BuildHasher + Clone>(
+		self,
+		map: &mut HashMap<K, V, S>,
+		charge: &mut Charge,
+		site: Site,
+	) -> Result<()>
+	where
+		K: Eq + std::hash::Hash,
+	{
+		let Some(owner) = self.0 else { return Ok(()) };
+		if map.len() < map.capacity() {
+			return Ok(());
+		}
+		let n = map
+			.len()
+			.checked_add(1)
+			.ok_or_else(|| owner.exhausted(site, u64::MAX))?;
+		let width = size_of::<(K, V)>() + 16;
+		let mut next = self.reserve::<u8>(n.saturating_mul(width), site)?;
+		let mut replacement = HashMap::with_hasher(map.hasher().clone());
+		replacement
+			.try_reserve(n)
+			.map_err(|_| owner.exhausted(site, u64::MAX))?;
+		next.resize(replacement.capacity().saturating_mul(width), site)?;
+		replacement.extend(map.drain());
+		*map = replacement;
+		*charge = next;
+		Ok(())
+	}
+	pub(in crate::exec) fn grow_shared<T>(
+		self,
+		vec: &mut Vec<T>,
+		charge: &mut Charge,
+		site: Site,
+	) -> Result<()> {
+		if self.0.is_none() || vec.len() < vec.capacity() {
+			return Ok(());
+		}
+		let old = vec.capacity().saturating_mul(size_of::<T>());
+		let mut pending = Charge::default();
+		self.grow(vec, &mut pending, 1, site)?;
+		charge.merge(pending);
+		charge.release(old);
+		Ok(())
+	}
+
 	// A replacement is fully paid for while the old allocation is still live.
 	pub(in crate::exec) fn grow<T>(
 		self,
@@ -250,7 +412,13 @@ impl Memory<'_> {
 		replacement
 			.try_reserve_exact(capacity)
 			.map_err(|_| owner.exhausted(site, u64::MAX))?;
-		next.resize(replacement.capacity().saturating_mul(size_of::<T>()), site)?;
+		next.resize(
+			replacement
+				.capacity()
+				.checked_mul(size_of::<T>())
+				.ok_or_else(|| owner.exhausted(site, u64::MAX))?,
+			site,
+		)?;
 		replacement.append(vec);
 		*vec = replacement;
 		*charge = next;
@@ -331,6 +499,12 @@ pub(in crate::exec) struct Batches {
 	leases: Vec<Option<Arc<Lease>>>,
 }
 
+#[cfg(test)]
+impl PartialEq for Batches {
+	fn eq(&self, other: &Self) -> bool {
+		self.batches == other.batches
+	}
+}
 impl Deref for Batches {
 	type Target = [RecordBatch];
 	fn deref(&self) -> &Self::Target {
@@ -339,6 +513,9 @@ impl Deref for Batches {
 }
 
 impl Batches {
+	pub(in crate::exec) fn capacity(&self) -> usize {
+		self.batches.capacity()
+	}
 	pub(in crate::exec) fn take(
 		self,
 		mut limit: usize,
@@ -412,6 +589,84 @@ impl From<Vec<RecordBatch>> for Batches {
 	}
 }
 
+#[derive(Debug)]
+pub(in crate::exec) struct RetainedVec<T> {
+	data: Vec<T>,
+	charge: Charge,
+	site: Site,
+}
+impl<T> RetainedVec<T> {
+	pub(in crate::exec) fn with_capacity(
+		n: usize,
+		cancel: Option<&LocalCancel>,
+		site: Site,
+	) -> Result<Self> {
+		let mut result = Self::new(cancel, site);
+		result
+			.charge
+			.resize(n.saturating_mul(size_of::<T>()), site)?;
+		result
+			.data
+			.try_reserve_exact(n)
+			.map_err(|err| ExecutionError::Kernel {
+				message: err.to_string(),
+			})?;
+		result
+			.charge
+			.resize(result.data.capacity().saturating_mul(size_of::<T>()), site)?;
+		Ok(result)
+	}
+	pub(in crate::exec) fn new(cancel: Option<&LocalCancel>, site: Site) -> Self {
+		Self {
+			data: Vec::new(),
+			charge: Charge {
+				owner: super::ledger(cancel),
+				bytes: 0,
+			},
+			site,
+		}
+	}
+	pub(in crate::exec) fn push(&mut self, item: T) -> Result<()> {
+		if self.data.len() == self.data.capacity() && self.charge.active() {
+			let owner = self.charge.owner.clone();
+			Memory(owner.as_ref()).grow(&mut self.data, &mut self.charge, 1, self.site)?;
+		}
+		self.data.push(item);
+		Ok(())
+	}
+	pub(in crate::exec) fn clear(&mut self) {
+		self.data.clear();
+	}
+	#[cfg(test)]
+	pub(in crate::exec) fn into_vec(self) -> Vec<T> {
+		self.data
+	}
+}
+#[cfg(test)]
+impl<T: PartialEq> PartialEq for RetainedVec<T> {
+	fn eq(&self, other: &Self) -> bool {
+		self.data == other.data
+	}
+}
+impl<T> Deref for RetainedVec<T> {
+	type Target = [T];
+	fn deref(&self) -> &Self::Target {
+		&self.data
+	}
+}
+impl<T> std::ops::DerefMut for RetainedVec<T> {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.data
+	}
+}
+impl<'a, T> IntoIterator for &'a RetainedVec<T> {
+	type Item = &'a T;
+	type IntoIter = std::slice::Iter<'a, T>;
+	fn into_iter(self) -> Self::IntoIter {
+		self.iter()
+	}
+}
+
 #[cfg(test)]
 impl QueryMemory {
 	pub(in crate::exec) fn snapshot(&self) -> (u64, u64, usize) {
@@ -436,6 +691,22 @@ mod adr0774 {
    if producer==site && requested.get()==total && available.get()==limit),
 			"{error:?}"
 		);
+	}
+
+	#[test]
+	fn key_transfer_and_merge_keep_the_owner() {
+		let owner = QueryMemory::new(256);
+		let memory = Memory(Some(&owner));
+		let mut source = memory.reserve::<u8>(256, "keys").unwrap();
+		let mut target = memory.reserve::<u8>(0, "index").unwrap();
+		target.take_from(&mut source, 200);
+		assert_eq!(owner.snapshot(), (256, 256, 0));
+		let mut empty = Charge::default();
+		empty.merge(target);
+		drop(source);
+		assert_eq!(owner.snapshot(), (200, 256, 0));
+		drop(empty);
+		assert_eq!(owner.snapshot(), (0, 256, 0));
 	}
 
 	#[test]

@@ -95,9 +95,19 @@ struct Stop {
 
 /// Clones share a sticky stop signal. Use a fresh handle for each collect.
 #[derive(Clone, Default, Debug)]
-pub struct LocalCancel(Arc<Stop>);
+// Only the execution-local clone carries this non-owning link. The caller's
+// stop signal can be shared by independent collects without sharing a budget.
+pub struct LocalCancel(Arc<Stop>, std::sync::Weak<memory::QueryMemory>);
+
+pub(in crate::exec) fn ledger(cancel: Option<&LocalCancel>) -> Option<Arc<memory::QueryMemory>> {
+	cancel.and_then(|token| token.1.upgrade())
+}
 
 impl LocalCancel {
+	#[cfg(test)]
+	pub(in crate::exec) fn with_memory(owner: &Arc<memory::QueryMemory>) -> Self {
+		Self(Arc::default(), Arc::downgrade(owner))
+	}
 	pub fn new() -> Self {
 		Self::default()
 	}
@@ -255,9 +265,10 @@ impl LocalExecution {
 			spill_root,
 			JoinRuntimeObservationMode::Disabled,
 		);
+		let memory = memory::QueryMemory::new(memory.get());
 		context.local = Some(Arc::new(LocalState {
-			memory: memory::QueryMemory::new(memory.get()),
-			cancel,
+			cancel: LocalCancel(cancel.0, Arc::downgrade(&memory)),
+			memory,
 			#[cfg(test)]
 			test_host: None,
 			#[cfg(test)]
@@ -435,14 +446,38 @@ pub(super) async fn partition_permit(
 
 #[cfg(test)]
 impl LocalExecution {
-	pub(super) fn fixture(root: PathBuf, spill: u64, cancel: LocalCancel) -> Self {
+	pub(in crate::exec) fn test_limit(limit: u64) -> Self {
 		Self::new(
 			SessionId(1),
 			QueryId::from_u128(1),
 			TenantId(1),
 			HlcBound(1),
 			LocalLimits {
-				memory: ByteCount(128 * 1024 * 1024),
+				memory: ByteCount(limit),
+				spill_bytes: ByteCount(0),
+				spill_root: std::env::temp_dir(),
+				partition_parallelism: 2,
+			},
+			LocalCancel::new(),
+		)
+		.unwrap()
+	}
+	pub(super) fn fixture(root: PathBuf, spill: u64, cancel: LocalCancel) -> Self {
+		Self::fixture_limits(root, 128 << 20, spill, cancel)
+	}
+	pub(super) fn fixture_limits(
+		root: PathBuf,
+		memory: u64,
+		spill: u64,
+		cancel: LocalCancel,
+	) -> Self {
+		Self::new(
+			SessionId(1),
+			QueryId::from_u128(1),
+			TenantId(1),
+			HlcBound(1),
+			LocalLimits {
+				memory: ByteCount(memory),
 				spill_bytes: ByteCount(spill),
 				spill_root: root,
 				partition_parallelism: 2,

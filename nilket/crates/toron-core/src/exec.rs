@@ -885,7 +885,7 @@ impl Executor {
 						.try_streaming_join0_filter(input, predicate, *disposition, morsel)
 						.await?
 					{
-						return memory.wrap(output, "streaming output");
+						return Ok(output);
 					}
 					let input_batches = self.execute_bound_node(input, morsel).await?;
 					if *disposition == FilterDisposition::FullyPushed {
@@ -903,26 +903,7 @@ impl Executor {
 								"filter",
 							);
 						}
-						let mut output = Batches::default();
-						for (batch, _input) in input_batches.consume() {
-							self.context.check()?;
-							let mask = self.evaluate_bound_single_root(
-								predicate,
-								&batch,
-								"filter predicate",
-							)?;
-							let _mask = memory.array(mask.as_ref(), "filter mask")?;
-							let boolean =
-								mask.as_any()
-									.downcast_ref::<BooleanArray>()
-									.ok_or_else(|| ExecutionError::InvalidExpression {
-										message: "filter predicate must return boolean".into(),
-									})?;
-							self.context.check()?;
-							output.push(filter_record_batch(&batch, boolean)?, memory, "filter")?;
-							self.context.check()?;
-						}
-						Ok(output)
+						self.filter_retained(predicate, input_batches)
 					})
 				}
 				ExecutionPlan::Project {
@@ -1019,13 +1000,10 @@ impl Executor {
 							.try_streaming_global_aggregate(input, aggr_expr, output_schema, morsel)
 							.await?
 						{
-							return memory.wrap(output, "streaming output");
+							return Ok(output);
 						}
 						let input_batches = self.execute_bound_node(input, morsel).await?;
-						memory.wrap(
-							self.bound_global_aggregate(&input_batches, aggr_expr, output_schema)?,
-							"global aggregate",
-						)
+						self.bound_global_aggregate(&input_batches, aggr_expr, output_schema)
 					} else {
 						if let Some(output) = self
 							.try_streaming_grouped_aggregate(
@@ -1037,31 +1015,25 @@ impl Executor {
 							)
 							.await?
 						{
-							return memory.wrap(output, "streaming output");
+							return Ok(output);
 						}
 						let input_batches = self.execute_bound_node(input, morsel).await?;
-						memory.wrap(
-							self.attributed_bound_grouped_aggregate(
-								&input_batches,
-								group_expr,
-								aggr_expr,
-								output_schema,
-							)?,
-							"grouped aggregate",
+						self.attributed_bound_grouped_aggregate(
+							&input_batches,
+							group_expr,
+							aggr_expr,
+							output_schema,
 						)
 					}
 				}
 				ExecutionPlan::KernelDensity { input, spec } => {
 					let input_batches = self.execute_bound_node(input, morsel).await?;
-					memory.wrap(
-						self.execute_kernel_density(
-							&input_batches,
-							&spec.group_expr,
-							&spec.value_expr,
-							spec.points,
-							&spec.output_schema,
-						)?,
-						"density",
+					self.execute_kernel_density(
+						&input_batches,
+						&spec.group_expr,
+						&spec.value_expr,
+						spec.points,
+						&spec.output_schema,
 					)
 				}
 				ExecutionPlan::Exchange {
@@ -1144,30 +1116,27 @@ impl Executor {
 				} => {
 					let left_batches = self.execute_bound_node(left, morsel).await?;
 					let right_batches = self.execute_bound_node(right, morsel).await?;
-					memory.wrap(
-						execute_hash_join(
-							left.schema(),
-							right.schema(),
-							&left_batches,
-							&right_batches,
-							*kind,
-							left_keys,
-							right_keys,
-							match_filter.as_ref(),
-							*null_safe_keys,
-							*replay_id,
-							*strategy,
-							output_schema,
-							self.context.task_budget,
-							JoinTiming::from_context(&self.context),
-							self.context.join_runtime_observation_mode.clone(),
-							self.context.join_spill_file_ops.clone(),
-							self.context.join_spill_dir.clone(),
-							self.context.cancel(),
-						)
-						.await?,
-						"join output",
+					execute_hash_join(
+						left.schema(),
+						right.schema(),
+						&left_batches,
+						&right_batches,
+						*kind,
+						left_keys,
+						right_keys,
+						match_filter.as_ref(),
+						*null_safe_keys,
+						*replay_id,
+						*strategy,
+						output_schema,
+						self.context.task_budget,
+						JoinTiming::from_context(&self.context),
+						self.context.join_runtime_observation_mode.clone(),
+						self.context.join_spill_file_ops.clone(),
+						self.context.join_spill_dir.clone(),
+						self.context.cancel(),
 					)
+					.await
 				}
 				ExecutionPlan::CreateTable { .. } => Err(ExecutionError::NotImplemented {
 					feature: "CREATE TABLE execution is coordinator-only",
@@ -1702,11 +1671,15 @@ fn execute_repeat(
 			})
 			.collect::<Result<Vec<_>, ExecutionError>>()?;
 		output.push(
-			RecordBatch::try_new_with_options(
-				output_schema.clone(),
-				columns,
-				&RecordBatchOptions::new().with_row_count(Some(output_rows)),
-			)?,
+			if memory.0.is_some() {
+				RecordBatch::try_new_with_options(
+					output_schema.clone(),
+					columns,
+					&RecordBatchOptions::new().with_row_count(Some(output_rows)),
+				)?
+			} else {
+				RecordBatch::try_new(output_schema.clone(), columns)?
+			},
 			memory,
 			"repeat output",
 		)?;
@@ -2098,19 +2071,20 @@ fn execute_window(
 			WindowFunction::Aggregate(function) => {
 				// Evaluate the argument over the sorted partition layout (ranking has no arg, and
 				// COUNT(*) carries none).
+				let mut argument_leases = Vec::new();
 				let sorted_arg = match &call.arg {
 					Some(program) => {
 						let evaluated = Executor::evaluate_program(
 							program,
 							&batch,
-							(cancel, memory, &mut Vec::new()),
+							(cancel, memory, &mut argument_leases),
 						)?;
 						let arg = evaluated.into_iter().next().ok_or_else(|| {
 							ExecutionError::InvalidExpression {
 								message: "window aggregate argument produced no column".to_string(),
 							}
 						})?;
-						let _arg = memory.array(arg.as_ref(), "window argument")?;
+
 						Some(take(&arg, &indices, None)?)
 					}
 					None => None,
@@ -2144,14 +2118,18 @@ fn execute_window(
 						.ok_or_else(|| ExecutionError::InvalidExpression {
 							message: "value window function requires a value argument".to_string(),
 						})?;
-				let evaluated =
-					Executor::evaluate_program(program, &batch, (cancel, memory, &mut Vec::new()))?;
+				let mut argument_leases = Vec::new();
+				let evaluated = Executor::evaluate_program(
+					program,
+					&batch,
+					(cancel, memory, &mut argument_leases),
+				)?;
 				let column_value = evaluated.into_iter().next().ok_or_else(|| {
 					ExecutionError::InvalidExpression {
 						message: "value window argument produced no column".to_string(),
 					}
 				})?;
-				let _value = memory.array(column_value.as_ref(), "window value")?;
+
 				let sorted_value = take(&column_value, &indices, None)?;
 				let _sorted = memory.array(sorted_value.as_ref(), "window sorted value")?;
 				let output_type = output_schema.field(input_columns + call_idx).data_type();
@@ -5714,6 +5692,7 @@ mod tests {
 			JoinOutputRow::Paired { left: 1, right: 1 },
 		];
 
+		let mut gathered = Vec::new();
 		let batch = materialize_reoriented_inner_selection(
 			&probe_batch,
 			&build_batch,
@@ -5722,6 +5701,7 @@ mod tests {
 			1024 * 1024,
 			false,
 			None,
+			&mut gathered,
 		)
 		.expect("reoriented materialization");
 
@@ -7459,7 +7439,9 @@ mod tests {
 		let joined = executor.execute_bound(join, None).await?;
 		let filtered =
 			executor.filter_batches_with_bound_predicate(filter, joined, "filter predicate")?;
-		executor.bound_global_aggregate(&filtered, aggr_expr, output_schema)
+		executor
+			.bound_global_aggregate(&filtered, aggr_expr, output_schema)
+			.map(Batches::handoff)
 	}
 
 	async fn materialized_join_filter_exchange(

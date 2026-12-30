@@ -1,6 +1,7 @@
 use super::{AggState, GroupValue, MAX_QUANTILE_STATES_PER_EXECUTION, reserve_quantile_states};
 use crate::distributed::budget::BudgetDimension;
 use crate::error::ExecutionError;
+use crate::exec::{Memory, local::memory::Charge};
 use ahash::RandomState;
 use arrow::datatypes::{DataType, TimeUnit};
 use serde::Serialize;
@@ -281,6 +282,7 @@ pub(in crate::exec) struct BoundGroupedAggregateGroups {
 }
 
 struct BoundGroupedAggregateGroupState {
+	charge: Charge,
 	buckets: Vec<u32>,
 	keys: GroupKeyStorage,
 	states: Vec<Vec<AggState>>,
@@ -518,10 +520,20 @@ impl BoundGroupedAggregateGroups {
 		}
 		let requested = capacity_bytes::<u32>(rows).saturating_sub(capacity_bytes::<u32>(before));
 		state.guard(state.current_resident_bytes().saturating_add(requested))?;
-		state
-			.group_ids
-			.try_reserve_exact(rows)
-			.map_err(|error| table_error(format!("group-id buffer reservation failed: {error}")))?;
+		if state.charge.active() {
+			let mut pending = state.charge.memory().reserve::<u32>(rows, "group ids")?;
+			let mut replacement = Vec::new();
+			replacement.try_reserve_exact(rows).map_err(|error| {
+				table_error(format!("group-id buffer reservation failed: {error}"))
+			})?;
+			pending.set(capacity_bytes::<u32>(replacement.capacity()), "group ids")?;
+			state.group_ids = replacement;
+			state.charge.merge(pending);
+		} else {
+			state.group_ids.try_reserve_exact(rows).map_err(|error| {
+				table_error(format!("group-id buffer reservation failed: {error}"))
+			})?;
+		}
 		let after = state.group_ids.capacity();
 		let grown = capacity_bytes::<u32>(after).saturating_sub(capacity_bytes::<u32>(before));
 		state.current_resident_bytes = state.current_resident_bytes.saturating_add(grown);
@@ -529,6 +541,9 @@ impl BoundGroupedAggregateGroups {
 		state.group_ids_peak_capacity_bytes = state
 			.group_ids_peak_capacity_bytes
 			.max(capacity_bytes::<u32>(after));
+		state
+			.charge
+			.set(state.current_resident_bytes, GROUPED_FOLD_PRODUCER)?;
 		state.guard(state.current_resident_bytes())
 	}
 
@@ -626,6 +641,7 @@ impl BoundGroupedAggregateGroups {
 	) -> Self {
 		let profile = GenericGroupedFoldProfile::from_lookup(lookup).map(Box::new);
 		let state = BoundGroupedAggregateGroupState {
+			charge: Charge::default(),
 			buckets: Vec::new(),
 			keys: GroupKeyStorage::generic(),
 			states: Vec::new(),
@@ -687,6 +703,15 @@ impl BoundGroupedAggregateGroups {
 		self.state.profile.is_some()
 	}
 
+	pub(in crate::exec) fn attach(&mut self, memory: Memory<'_>) -> Result<(), ExecutionError> {
+		if memory.0.is_some() && !self.state.charge.active() {
+			self.state.charge = memory.reserve::<u8>(
+				self.current_resident_bytes() as usize,
+				GROUPED_FOLD_PRODUCER,
+			)?;
+		}
+		Ok(())
+	}
 	pub(in crate::exec) fn set_growth_budget_bytes(&mut self, budget: Option<u64>) {
 		self.state.growth_budget_bytes = budget;
 	}
@@ -804,6 +829,12 @@ impl BoundGroupedAggregateGroups {
 				.saturating_add(requested_state_bytes)
 				.saturating_add(self.state.quantile_declared_bytes_per_group),
 		)?;
+		let mut pending = self.state.charge.memory().reserve::<u8>(
+			key_bytes
+				.saturating_add(requested_state_bytes)
+				.saturating_add(self.state.quantile_declared_bytes_per_group) as usize,
+			GROUPED_FOLD_PRODUCER,
+		)?;
 		let reservation = match (
 			self.state.quantile_execution_admission.clone(),
 			self.state.quantile_populations_per_group,
@@ -823,6 +854,12 @@ impl BoundGroupedAggregateGroups {
 				.saturating_add(key_bytes)
 				.saturating_add(actual_state_bytes)
 				.saturating_add(self.state.quantile_declared_bytes_per_group),
+		)?;
+		pending.set(
+			key_bytes
+				.saturating_add(actual_state_bytes)
+				.saturating_add(self.state.quantile_declared_bytes_per_group),
+			GROUPED_FOLD_PRODUCER,
 		)?;
 		let entry = u32::try_from(self.state.keys.len()).map_err(|_| {
 			table_error("generic grouped-fold hash table exceeds the u32 entry domain")
@@ -846,6 +883,7 @@ impl BoundGroupedAggregateGroups {
 			.saturating_add(key_bytes)
 			.saturating_add(actual_state_bytes)
 			.saturating_add(self.state.quantile_declared_bytes_per_group);
+		self.state.charge.merge(pending);
 		self.state.quantile_states_admitted = requested_quantile_states;
 		if let Some(reservation) = reservation {
 			reservation.commit();
@@ -1327,6 +1365,10 @@ impl BoundGroupedAggregateGroupState {
 			profile.record_growth_attempt(projected_peak);
 		}
 		self.guard(projected_peak)?;
+		let mut pending = self
+			.charge
+			.memory()
+			.reserve::<u8>(requested_new_buffers as usize, GROUPED_FOLD_PRODUCER)?;
 
 		let mut keys = self.keys.empty_with_capacity(target)?;
 		let mut states = Vec::new();
@@ -1347,6 +1389,7 @@ impl BoundGroupedAggregateGroupState {
 		self.maximum_projected_growth_peak_bytes =
 			self.maximum_projected_growth_peak_bytes.max(actual_peak);
 		self.guard(actual_peak)?;
+		pending.set(actual_new_buffers, GROUPED_FOLD_PRODUCER)?;
 
 		buckets.resize(bucket_count, EMPTY_BUCKET);
 		for entry in 0..self.keys.len() {
@@ -1374,6 +1417,9 @@ impl BoundGroupedAggregateGroupState {
 			.current_resident_bytes
 			.saturating_sub(old_outer_buffers)
 			.saturating_add(actual_new_buffers);
+		self.charge.merge(pending);
+		self.charge
+			.set(self.current_resident_bytes, GROUPED_FOLD_PRODUCER)?;
 		self.peak_resident_bytes = self.peak_resident_bytes.max(actual_peak);
 		self.observe_peak();
 		if let Some(profile) = self.profile.as_mut() {
@@ -1387,6 +1433,9 @@ impl BoundGroupedAggregateGroupState {
 	}
 
 	fn guard(&self, requested: u64) -> Result<(), ExecutionError> {
+		if self.charge.active() {
+			return Ok(());
+		}
 		let Some(available) = self.growth_budget_bytes else {
 			return Ok(());
 		};
@@ -2301,6 +2350,38 @@ mod tests {
 				if message.contains("generic grouped-fold profile: create profile directory")
 		));
 		std::fs::remove_file(sink).expect("remove invalid profile sink");
+	}
+
+	#[test]
+	fn adr0774_rehash_overlap_and_independent_tables() {
+		use crate::exec::local::memory::QueryMemory;
+		let mut groups = BoundGroupedAggregateGroups::with_test_profile_lookup(2, |_| None);
+		for k in [1, 2] {
+			groups
+				.entry_or_init(&[GroupValue::Int64(k)], 1, || Ok(count_state(k)))
+				.unwrap();
+		}
+		let initial = groups.recomputed_resident_bytes_for_test();
+		let overlap = capacity_bytes::<Vec<GroupValue>>(4)
+			+ capacity_bytes::<Vec<AggState>>(4)
+			+ capacity_bytes::<u32>(8);
+		let owner = QueryMemory::new(initial + overlap - 1);
+		let memory = Memory(Some(&owner));
+		groups.attach(memory).unwrap();
+		let err = groups
+			.entry_or_init(&[GroupValue::Int64(3)], 1, || Ok(count_state(3)))
+			.unwrap_err();
+		assert!(
+			matches!(err,ExecutionError::BudgetExhausted{dimension:BudgetDimension::Memory,requested,available,..}if requested.get()==initial+overlap && available.get()+1==requested.get())
+		);
+		assert_eq!(groups.len(), 2);
+		assert_eq!(owner.snapshot().0, initial);
+		let mut second = BoundGroupedAggregateGroups::new();
+		assert!(second.attach(memory).is_err());
+		drop(groups);
+		second.attach(memory).unwrap();
+		drop(second);
+		assert_eq!(owner.snapshot().0, 0);
 	}
 
 	#[test]

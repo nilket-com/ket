@@ -50,6 +50,34 @@ const F64_I64_LOWER: f64 = i64::MIN as f64;
 const F64_I64_UPPER: f64 = 9223372036854775808.0;
 
 impl Executor {
+	pub(super) fn filter_retained(
+		&self,
+		predicate: &BoundExprProgram,
+		input_batches: Batches,
+	) -> Result<Batches, ExecutionError> {
+		let memory = self.context.memory();
+		let mut output = Batches::default();
+		for (batch, _input) in input_batches.consume() {
+			self.context.check()?;
+			let mut retained = Vec::new();
+			let mask = self.evaluate_bound_single_root(
+				predicate,
+				&batch,
+				"filter predicate",
+				&mut retained,
+			)?;
+			let boolean = mask
+				.as_any()
+				.downcast_ref::<BooleanArray>()
+				.ok_or_else(|| ExecutionError::InvalidExpression {
+					message: "filter predicate must return boolean".into(),
+				})?;
+			self.context.check()?;
+			output.push(filter_record_batch(&batch, boolean)?, memory, "filter")?;
+			self.context.check()?;
+		}
+		Ok(output)
+	}
 	pub(crate) fn filter_batches_with_bound_predicate(
 		&self,
 		predicate: &BoundExprProgram,
@@ -60,7 +88,9 @@ impl Executor {
 		for batch in batches {
 			self.context.check()?;
 
-			let mask = self.evaluate_bound_single_root(predicate, &batch, context)?;
+			let mut retained = Vec::new();
+			let mask =
+				self.evaluate_bound_single_root(predicate, &batch, context, &mut retained)?;
 			let mask_bool = mask
 				.as_any()
 				.downcast_ref::<BooleanArray>()
@@ -80,7 +110,8 @@ impl Executor {
 		batch: RecordBatch,
 		context: &'static str,
 	) -> Result<RecordBatch, ExecutionError> {
-		let mask = self.evaluate_bound_single_root(predicate, &batch, context)?;
+		let mut retained = Vec::new();
+		let mask = self.evaluate_bound_single_root(predicate, &batch, context, &mut retained)?;
 		let mask_bool = mask
 			.as_any()
 			.downcast_ref::<BooleanArray>()
@@ -577,8 +608,14 @@ impl Executor {
 		program: &BoundExprProgram,
 		batch: &RecordBatch,
 		context: &'static str,
+		retained: &mut ColumnLeases,
 	) -> Result<ArrayRef, ExecutionError> {
-		let mut roots = self.evaluate_bound_program(program, batch)?.into_iter();
+		let mut roots = Self::evaluate_program(
+			program,
+			batch,
+			(self.context.cancel(), self.context.memory(), retained),
+		)?
+		.into_iter();
 		let Some(root) = roots.next() else {
 			return Err(ExecutionError::InvalidExpression {
 				message: format!("{context} must have exactly one root"),

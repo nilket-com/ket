@@ -318,6 +318,7 @@ struct PrimitiveInt64CountSpec {
 }
 
 struct PrimitiveInt64Groups {
+	charge: local::memory::Charge,
 	buckets: Vec<u32>,
 	keys: Vec<i64>,
 	totals: Vec<i128>,
@@ -332,6 +333,7 @@ struct PrimitiveInt64Groups {
 impl PrimitiveInt64Groups {
 	fn new() -> Self {
 		Self {
+			charge: local::memory::Charge::default(),
 			buckets: Vec::new(),
 			keys: Vec::new(),
 			totals: Vec::new(),
@@ -400,6 +402,10 @@ impl PrimitiveInt64Groups {
 			})?;
 
 		let old_bytes = self.accounted_bytes();
+		let mut next = self.charge.memory().reserve::<u8>(
+			target.saturating_mul(size_of::<i64>() + size_of::<i128>() + 2 * size_of::<u32>()),
+			PRIMITIVE_INT64_PRODUCER,
+		)?;
 		let requested_key_bytes = primitive_capacity_bytes::<i64>(target);
 		self.guard_peak(old_bytes.saturating_add(requested_key_bytes), cap)?;
 		let mut keys = Vec::new();
@@ -453,6 +459,7 @@ impl PrimitiveInt64Groups {
 			.saturating_add(total_bytes)
 			.saturating_add(bucket_bytes);
 		self.guard_peak(peak, cap)?;
+		next.set(peak - old_bytes, PRIMITIVE_INT64_PRODUCER)?;
 		buckets.resize(bucket_count, EMPTY_PRIMITIVE_INT64_BUCKET);
 		for (entry, key) in keys.iter().copied().enumerate() {
 			let bucket = Self::find_bucket_in(&self.hasher, &buckets, &keys, key)?;
@@ -466,6 +473,7 @@ impl PrimitiveInt64Groups {
 		self.totals = totals;
 		self.buckets = buckets;
 		self.entry_limit = target;
+		self.charge = next;
 		#[cfg(test)]
 		{
 			self.growth_count = self.growth_count.saturating_add(1);
@@ -512,6 +520,9 @@ impl PrimitiveInt64Groups {
 	}
 
 	fn guard_peak(&self, requested: u64, cap: u64) -> Result<(), ExecutionError> {
+		if self.charge.active() {
+			return Ok(());
+		}
 		if requested > cap {
 			return Err(super::join::budget_exhausted(
 				BudgetDimension::Memory,
@@ -529,11 +540,7 @@ impl PrimitiveInt64Groups {
 			.saturating_add(primitive_capacity_bytes::<i128>(self.totals.capacity()))
 	}
 
-	fn finish(
-		self,
-		output_schema: &SchemaRef,
-		memory_cap: u64,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	fn finish(self, output_schema: &SchemaRef, memory_cap: u64) -> Result<Batches, ExecutionError> {
 		let retained_cap = super::join::join_spill_retained_footprint_memory_cap(memory_cap);
 		self.finish_with_retained_cap(output_schema, memory_cap, retained_cap)
 	}
@@ -543,7 +550,7 @@ impl PrimitiveInt64Groups {
 		output_schema: &SchemaRef,
 		memory_cap: u64,
 		retained_cap: u64,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
 		let output_cap = super::join::join_output_materialization_memory_cap(memory_cap);
 		let output_bytes = primitive_capacity_bytes::<i64>(self.keys.len()).saturating_add(
 			match output_schema.field(1).data_type() {
@@ -552,7 +559,7 @@ impl PrimitiveInt64Groups {
 				_ => u64::MAX,
 			},
 		);
-		if output_bytes > output_cap {
+		if !self.charge.active() && output_bytes > output_cap {
 			return Err(super::join::budget_exhausted(
 				BudgetDimension::Memory,
 				"primitive Int64 grouped aggregate output",
@@ -567,15 +574,22 @@ impl PrimitiveInt64Groups {
 			self.guard_peak(conversion_peak, retained_cap)?;
 		}
 		let PrimitiveInt64Groups {
+			mut charge,
 			buckets,
 			keys,
 			totals,
 			..
 		} = self;
+		let released = buckets.capacity() * size_of::<u32>();
 		drop(buckets);
+		charge.release(released);
 		let group_column = Arc::new(Int64Array::from(keys)) as ArrayRef;
 		let sum_column = match output_schema.field(1).data_type() {
 			DataType::Int64 => {
+				let conversion = charge
+					.memory()
+					.reserve::<i64>(totals.len(), "primitive sum conversion")?;
+				let old = totals.capacity() * size_of::<i128>();
 				let values = totals
 					.into_iter()
 					.map(|value| {
@@ -584,6 +598,8 @@ impl PrimitiveInt64Groups {
 						})
 					})
 					.collect::<Result<Vec<_>, _>>()?;
+				charge.release(old);
+				charge.merge(conversion);
 				Arc::new(Int64Array::from(values)) as ArrayRef
 			}
 			DataType::Decimal128(precision, scale) => Arc::new(
@@ -601,10 +617,10 @@ impl PrimitiveInt64Groups {
 				});
 			}
 		};
-		Ok(vec![RecordBatch::try_new(
-			output_schema.clone(),
-			vec![group_column, sum_column],
-		)?])
+		charge.into_batch(
+			RecordBatch::try_new(output_schema.clone(), vec![group_column, sum_column])?,
+			"primitive grouped output",
+		)
 	}
 }
 
@@ -649,7 +665,7 @@ impl Executor {
 		aggr_expr: &[BoundAggregateCall],
 		output_schema: &arrow::datatypes::SchemaRef,
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	) -> Result<Option<Batches>, ExecutionError> {
 		let handler_span =
 			crate::exec::node_attribution::open_handler_span(&self.context.task_telemetry);
 		if let Some(output) = self
@@ -763,7 +779,7 @@ impl Executor {
 		aggr_expr: &[BoundAggregateCall],
 		output_schema: &arrow::datatypes::SchemaRef,
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	) -> Result<Option<Batches>, ExecutionError> {
 		let handler_span =
 			crate::exec::node_attribution::open_handler_span(&self.context.task_telemetry);
 		if let Some(output) = self
@@ -823,7 +839,7 @@ impl Executor {
 		aggr_expr: &[BoundAggregateCall],
 		output_schema: &arrow::datatypes::SchemaRef,
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	) -> Result<Option<Batches>, ExecutionError> {
 		let Some(streaming_input) = decompose_scan_global_aggregate_input(input) else {
 			return Ok(None);
 		};
@@ -871,7 +887,7 @@ impl Executor {
 		aggr_expr: &[BoundAggregateCall],
 		output_schema: &arrow::datatypes::SchemaRef,
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	) -> Result<Option<Batches>, ExecutionError> {
 		let Some(streaming_input) =
 			decompose_scan_grouped_aggregate_input(input, group_expr, aggr_expr)?
 		else {
@@ -1164,7 +1180,7 @@ impl Executor {
 		spec: PrimitiveInt64SumSpec,
 		output_schema: &SchemaRef,
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
 		let telemetry = &self.context.task_telemetry;
 		let vocabulary = declare_primitive_scan_grouped_vocabulary("scan_grouped_primitive_sum");
 		let scan_open_stage = open_primitive_stage(vocabulary.as_ref(), "scan_open", telemetry);
@@ -1191,6 +1207,10 @@ impl Executor {
 		let started = Instant::now();
 		let mut rows = 0usize;
 		let mut groups = PrimitiveInt64Groups::new();
+		groups.charge = self
+			.context
+			.memory()
+			.reserve::<u8>(0, PRIMITIVE_INT64_PRODUCER)?;
 		while row_limit.map(|limit| rows < limit).unwrap_or(true) {
 			self.context.check()?;
 
@@ -1298,7 +1318,7 @@ impl Executor {
 		spec: PrimitiveInt64CountSpec,
 		output_schema: &SchemaRef,
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
 		let telemetry = &self.context.task_telemetry;
 		let vocabulary = declare_primitive_scan_grouped_vocabulary("scan_grouped_primitive_count");
 		let scan_open_stage = open_primitive_stage(vocabulary.as_ref(), "scan_open", telemetry);
@@ -1323,6 +1343,10 @@ impl Executor {
 		let started = Instant::now();
 		let mut rows = 0usize;
 		let mut groups = PrimitiveInt64Groups::new();
+		groups.charge = self
+			.context
+			.memory()
+			.reserve::<u8>(0, PRIMITIVE_INT64_PRODUCER)?;
 		while row_limit.map(|limit| rows < limit).unwrap_or(true) {
 			self.context.check()?;
 
@@ -1394,7 +1418,16 @@ impl Executor {
 			batch = self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?;
 		}
 		if let Some((exprs, schema)) = streaming_input.project {
-			let cols = self.evaluate_bound_program(exprs, &batch)?;
+			let mut projected_leases = Vec::new();
+			let cols = Self::evaluate_program(
+				exprs,
+				&batch,
+				(
+					self.context.cancel(),
+					self.context.memory(),
+					&mut projected_leases,
+				),
+			)?;
 			batch = RecordBatch::try_new(schema.clone(), cols)?;
 		}
 		if let Some(predicate) = streaming_input.project_filter_predicate {
@@ -1463,7 +1496,7 @@ impl Executor {
 		input_batches: &[RecordBatch],
 		aggr_expr: &[BoundAggregateCall],
 		output_schema: &arrow::datatypes::SchemaRef,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
 		let mut state = init_global_aggregate_state_for_executor(&self.context, aggr_expr)?;
 		for batch in input_batches {
 			self.context.check()?;
@@ -1480,6 +1513,7 @@ impl Executor {
 		batch: &RecordBatch,
 	) -> Result<(), ExecutionError> {
 		for (state, call) in state.iter_mut().zip(aggr_expr.iter()) {
+			let mut retained = Vec::new();
 			self.context.check()?;
 
 			match call.function {
@@ -1500,7 +1534,12 @@ impl Executor {
 						})?;
 				}
 				AggregateFunction::Count => {
-					let arr = self.evaluate_bound_single_root(&call.args, batch, "COUNT arg")?;
+					let arr = self.evaluate_bound_single_root(
+						&call.args,
+						batch,
+						"COUNT arg",
+						&mut retained,
+					)?;
 					let AggState::Count(total) = state else {
 						return Err(ExecutionError::InvalidExpression {
 							message: "COUNT reached non-COUNT accumulator".to_string(),
@@ -1518,9 +1557,18 @@ impl Executor {
 					}
 				}
 				AggregateFunction::ScalarSubqueryValue => {
-					let arr =
-						self.evaluate_bound_single_root(&call.args, batch, "scalar subquery")?;
-					let AggState::ScalarSubqueryValue { rows, value } = state else {
+					let arr = self.evaluate_bound_single_root(
+						&call.args,
+						batch,
+						"scalar subquery",
+						&mut retained,
+					)?;
+					let AggState::ScalarSubqueryValue {
+						rows,
+						value,
+						payload,
+					} = state
+					else {
 						return Err(ExecutionError::InvalidExpression {
 							message: "scalar subquery reached the wrong accumulator".to_string(),
 						});
@@ -1534,16 +1582,23 @@ impl Executor {
 								message: "scalar subquery produced more than one row".to_string(),
 							});
 						}
-						*value = Some(super::scalar_value_from_array(
+						let scalar = super::scalar_value_from_array(
 							&arr,
 							row,
 							arr.data_type(),
 							"scalar subquery value",
-						)?);
+						)?;
+						*payload = scalar_subquery_payload(&scalar, self.context.memory())?;
+						*value = Some(scalar);
 					}
 				}
 				AggregateFunction::Sum => {
-					let arr = self.evaluate_bound_single_root(&call.args, batch, "SUM arg")?;
+					let arr = self.evaluate_bound_single_root(
+						&call.args,
+						batch,
+						"SUM arg",
+						&mut retained,
+					)?;
 					// ADR 475: resolve the array type once, not once per row.
 					let reader = numeric_array_reader(&arr)?;
 					for row in 0..batch.num_rows() {
@@ -1555,7 +1610,12 @@ impl Executor {
 					}
 				}
 				AggregateFunction::Avg => {
-					let arr = self.evaluate_bound_single_root(&call.args, batch, "AVG arg")?;
+					let arr = self.evaluate_bound_single_root(
+						&call.args,
+						batch,
+						"AVG arg",
+						&mut retained,
+					)?;
 					let reader = numeric_array_reader(&arr)?;
 					for row in 0..batch.num_rows() {
 						local::check_row(self.context.cancel(), row)?;
@@ -1569,8 +1629,12 @@ impl Executor {
 				| AggregateFunction::VarSamp
 				| AggregateFunction::StddevPop
 				| AggregateFunction::StddevSamp => {
-					let arr =
-						self.evaluate_bound_single_root(&call.args, batch, "spread aggregate arg")?;
+					let arr = self.evaluate_bound_single_root(
+						&call.args,
+						batch,
+						"spread aggregate arg",
+						&mut retained,
+					)?;
 					let reader = numeric_array_reader(&arr)?;
 					let AggState::Spread { count, mean, m2 } = state else {
 						return Err(ExecutionError::InvalidExpression {
@@ -1591,7 +1655,12 @@ impl Executor {
 					}
 				}
 				AggregateFunction::Min => {
-					let arr = self.evaluate_bound_single_root(&call.args, batch, "MIN arg")?;
+					let arr = self.evaluate_bound_single_root(
+						&call.args,
+						batch,
+						"MIN arg",
+						&mut retained,
+					)?;
 					for row in 0..batch.num_rows() {
 						local::check_row(self.context.cancel(), row)?;
 
@@ -1599,7 +1668,12 @@ impl Executor {
 					}
 				}
 				AggregateFunction::Max => {
-					let arr = self.evaluate_bound_single_root(&call.args, batch, "MAX arg")?;
+					let arr = self.evaluate_bound_single_root(
+						&call.args,
+						batch,
+						"MAX arg",
+						&mut retained,
+					)?;
 					for row in 0..batch.num_rows() {
 						local::check_row(self.context.cancel(), row)?;
 
@@ -1607,8 +1681,12 @@ impl Executor {
 					}
 				}
 				AggregateFunction::ApproxQuantile(_) => {
-					let arr =
-						self.evaluate_bound_single_root(&call.args, batch, "APPROX_QUANTILE arg")?;
+					let arr = self.evaluate_bound_single_root(
+						&call.args,
+						batch,
+						"APPROX_QUANTILE arg",
+						&mut retained,
+					)?;
 					for row in 0..batch.num_rows() {
 						local::check_row(self.context.cancel(), row)?;
 
@@ -1618,7 +1696,11 @@ impl Executor {
 				AggregateFunction::StringAgg(_) => {
 					// The program's roots are [value, key…]; one evaluation
 					// feeds both channels.
-					let roots = self.evaluate_bound_program(&call.args, batch)?;
+					let roots = Self::evaluate_program(
+						&call.args,
+						batch,
+						(self.context.cancel(), self.context.memory(), &mut retained),
+					)?;
 					let AggState::StringAgg(state) = state else {
 						return Err(ExecutionError::InvalidExpression {
 							message: "STRING_AGG reached a non-string-agg accumulator".to_string(),
@@ -1633,7 +1715,13 @@ impl Executor {
 					for row in 0..batch.num_rows() {
 						local::check_row(self.context.cancel(), row)?;
 
-						string_agg_accumulate_row(state, value_array, key_arrays, row)?;
+						string_agg_accumulate_row(
+							state,
+							value_array,
+							key_arrays,
+							row,
+							self.context.memory(),
+						)?;
 					}
 				}
 				AggregateFunction::LinearRegress => {
@@ -1671,7 +1759,9 @@ impl Executor {
 
 		let expression_timer =
 			profile.begin_leaf(super::join::GlobalFoldProfileLeaf::DecimalExpr)?;
-		let evaluated = self.evaluate_bound_single_root(&call.args, batch, "SUM arg");
+		let mut retained = Vec::new();
+		let evaluated =
+			self.evaluate_bound_single_root(&call.args, batch, "SUM arg", &mut retained);
 		expression_timer.finish()?;
 		let arr = evaluated?;
 		profile.record_sum_argument_rows(batch.num_rows())?;
@@ -2027,22 +2117,38 @@ fn streaming_filter_predicate(
 	}
 }
 
+pub(in crate::exec) struct GlobalStates {
+	values: Vec<AggState>,
+	charge: local::memory::Charge,
+	_quantiles: local::memory::Charge,
+}
+impl std::ops::Deref for GlobalStates {
+	type Target = [AggState];
+	fn deref(&self) -> &Self::Target {
+		&self.values
+	}
+}
+impl std::ops::DerefMut for GlobalStates {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.values
+	}
+}
 pub(in crate::exec) fn init_global_aggregate_state(
 	context: &ExecutionContext,
 	aggr_expr: &[BoundAggregateCall],
-) -> Result<Vec<AggState>, ExecutionError> {
+) -> Result<GlobalStates, ExecutionError> {
 	init_global_aggregate_state_for_executor(context, aggr_expr)
 }
 
 fn init_global_aggregate_state_for_executor(
 	context: &ExecutionContext,
 	aggr_expr: &[BoundAggregateCall],
-) -> Result<Vec<AggState>, ExecutionError> {
+) -> Result<GlobalStates, ExecutionError> {
 	let (populations, declared_bytes) = quantile_populations_and_declared_bytes(aggr_expr)?;
 	if populations > context.quantile_state_allowance {
 		return Err(quantile_state_cap_error(populations));
 	}
-	if declared_bytes > context.task_budget.memory.get() {
+	if context.local.is_none() && declared_bytes > context.task_budget.memory.get() {
 		return Err(ExecutionError::BudgetExhausted {
 			dimension: BudgetDimension::Memory,
 			producer: "APPROX_QUANTILE declared accumulator footprint",
@@ -2051,21 +2157,38 @@ fn init_global_aggregate_state_for_executor(
 			detail: crate::error::BudgetExhaustedDetail::None,
 		});
 	}
+	let mut charge = context
+		.memory()
+		.reserve::<AggState>(aggr_expr.len(), "global states")?;
+	let quantiles = context.memory().reserve::<u8>(
+		declared_bytes as usize,
+		"APPROX_QUANTILE declared accumulator footprint",
+	)?;
 	let reservation = reserve_quantile_states(
 		context.quantile_states_admitted.clone(),
 		context.quantile_state_allowance,
 		populations,
 	)?;
 	let states = init_bound_states_with_seed(aggr_expr, context.quantile_execution_seed, &[])?;
+	charge.resize(
+		states.capacity().saturating_mul(size_of::<AggState>()),
+		"global states",
+	)?;
 	reservation.commit();
-	Ok(states)
+	Ok(GlobalStates {
+		values: states,
+		charge,
+		_quantiles: quantiles,
+	})
 }
 
 pub(in crate::exec) fn finalize_global_aggregate_state(
-	state: &[AggState],
+	state: &GlobalStates,
 	aggr_expr: &[BoundAggregateCall],
 	output_schema: &arrow::datatypes::SchemaRef,
-) -> Result<Vec<RecordBatch>, ExecutionError> {
+) -> Result<Batches, ExecutionError> {
+	let mut leases = Vec::new();
+	let memory = state.charge.memory();
 	let mut results_cols = Vec::new();
 	for (state, call) in state.iter().zip(aggr_expr.iter()) {
 		match call.function {
@@ -2096,7 +2219,7 @@ pub(in crate::exec) fn finalize_global_aggregate_state(
 				)?);
 			}
 			AggregateFunction::ScalarSubqueryValue => {
-				let AggState::ScalarSubqueryValue { rows, value } = state else {
+				let AggState::ScalarSubqueryValue { rows, value, .. } = state else {
 					return Err(ExecutionError::InvalidExpression {
 						message: "scalar subquery reached the wrong accumulator".to_string(),
 					});
@@ -2157,12 +2280,17 @@ pub(in crate::exec) fn finalize_global_aggregate_state(
 				});
 			}
 		}
+		memory.keep(
+			&mut leases,
+			results_cols.last().expect("global column"),
+			"global output",
+		)?;
 	}
 
-	Ok(vec![RecordBatch::try_new(
-		output_schema.clone(),
-		results_cols,
-	)?])
+	memory.single(
+		RecordBatch::try_new(output_schema.clone(), results_cols)?,
+		"global output",
+	)
 }
 
 impl Executor {
@@ -2504,7 +2632,7 @@ impl Executor {
 		group_expr: &BoundExprProgram,
 		aggr_expr: &[BoundAggregateCall],
 		output_schema: &arrow::datatypes::SchemaRef,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
 		let telemetry = &self.context.task_telemetry;
 		let handler_span = node_attribution::open_handler_span(telemetry);
 		let vocabulary = node_attribution::declare_stage_vocabulary(
@@ -2534,7 +2662,7 @@ impl Executor {
 		group_expr: &BoundExprProgram,
 		aggr_expr: &[BoundAggregateCall],
 		output_schema: &arrow::datatypes::SchemaRef,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
 		self.staged_bound_grouped_aggregate(
 			input_batches,
 			group_expr,
@@ -2552,7 +2680,7 @@ impl Executor {
 		aggr_expr: &[BoundAggregateCall],
 		output_schema: &arrow::datatypes::SchemaRef,
 		vocabulary: Option<&node_attribution::VocabularyHandle>,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
 		let telemetry = &self.context.task_telemetry;
 		let mut groups = BoundGroupedAggregateGroups::new();
 		let mut group_types = Vec::new();
@@ -2637,6 +2765,7 @@ impl Executor {
 		shape: GroupedFoldShape,
 		eligibility: TwoPhaseEligibility,
 	) -> Result<(), ExecutionError> {
+		groups.attach(self.context.memory())?;
 		let (quantile_populations, quantile_bytes) =
 			quantile_populations_and_declared_bytes(aggr_expr)?;
 		groups.configure_quantile_admission(
@@ -2661,7 +2790,12 @@ impl Executor {
 			node_attribution::open_substage(h, "fold", "group_expr_eval", &telemetry)
 		});
 		let group_expression_started = groups.profile_enabled().then(Instant::now);
-		let group_arrays = self.evaluate_bound_program(group_expr, batch)?;
+		let mut retained = Vec::new();
+		let group_arrays = Self::evaluate_program(
+			group_expr,
+			batch,
+			(self.context.cancel(), self.context.memory(), &mut retained),
+		)?;
 		if let Some(stage) = group_expr_stage {
 			node_attribution::close_stage(stage, &telemetry);
 		}
@@ -2705,9 +2839,14 @@ impl Executor {
 					&call.args,
 					batch,
 					"aggregate arg",
+					&mut retained,
 				)?)),
 				AggregateFunction::StringAgg(_) => {
-					let mut roots = self.evaluate_bound_program(&call.args, batch)?;
+					let mut roots = Self::evaluate_program(
+						&call.args,
+						batch,
+						(self.context.cancel(), self.context.memory(), &mut retained),
+					)?;
 					if roots.is_empty() {
 						return Err(ExecutionError::InvalidExpression {
 							message: "STRING_AGG requires a value argument".to_string(),
@@ -2929,9 +3068,19 @@ impl Executor {
 						Some(array) => match state {
 							AggState::StringAgg(string_state) => {
 								let keys = string_agg_keys[agg_idx].as_deref().unwrap_or(&[]);
-								string_agg_accumulate_row(string_state, array, keys, row)?;
+								string_agg_accumulate_row(
+									string_state,
+									array,
+									keys,
+									row,
+									self.context.memory(),
+								)?;
 							}
-							AggState::ScalarSubqueryValue { rows, value } => {
+							AggState::ScalarSubqueryValue {
+								rows,
+								value,
+								payload,
+							} => {
 								*rows += 1;
 								if *rows > 1 {
 									return Err(ExecutionError::Kernel {
@@ -2939,12 +3088,14 @@ impl Executor {
 											.to_string(),
 									});
 								}
-								*value = Some(super::scalar_value_from_array(
+								let scalar = super::scalar_value_from_array(
 									array,
 									row,
 									array.data_type(),
 									"scalar subquery value",
-								)?);
+								)?;
+								*payload = scalar_subquery_payload(&scalar, self.context.memory())?;
+								*value = Some(scalar);
 							}
 							AggState::Count(total) => {
 								if !array.is_null(row) {
@@ -3023,19 +3174,30 @@ impl Executor {
 		group_types: &[DataType],
 		aggr_expr: &[BoundAggregateCall],
 		output_schema: &arrow::datatypes::SchemaRef,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
+		let memory = self.context.memory();
+		groups.attach(memory)?;
+		let mut leases = Vec::new();
 		let finalize_started = groups.profile_enabled().then(Instant::now);
 		let output = {
+			let mut sorted =
+				memory.reserve::<BoundGroupedAggregateEntry<'_>>(groups.len(), "group sort")?;
 			let entries = groups.finalize_sorted()?;
-			let keys = entries
-				.iter()
-				.map(|entry| entry.key.to_vec())
-				.collect::<Vec<_>>();
+			sorted.resize(
+				entries
+					.capacity()
+					.saturating_mul(size_of::<BoundGroupedAggregateEntry<'_>>()),
+				"group sort",
+			)?;
+			let _keys = memory.reserve::<&[GroupValue]>(entries.len(), "sorted keys")?;
+			let keys = entries.iter().map(|entry| entry.key).collect::<Vec<_>>();
 			let mut columns = Vec::new();
 			for (idx, data_type) in group_types.iter().enumerate() {
 				self.context.check()?;
 
-				columns.push(group_column(&keys, idx, data_type)?);
+				let col = group_column(&keys, idx, data_type)?;
+				memory.keep(&mut leases, &col, "group column")?;
+				columns.push(col);
 			}
 
 			for (agg_idx, call) in aggr_expr.iter().enumerate() {
@@ -3109,11 +3271,17 @@ impl Executor {
 					}
 					AggregateFunction::StringAgg(ref payload) => {
 						let output_type = output_schema.field(columns.len()).data_type().clone();
+						let mut text =
+							memory.reserve::<Option<String>>(entries.len(), "group strings")?;
 						let values = entries
 							.iter()
 							.map(|entry| match &entry.states[agg_idx] {
 								AggState::StringAgg(state) => {
-									Ok(string_agg_finalize(state, payload.as_ref()))
+									let value = string_agg_finalize(state, payload.as_ref());
+									if let Some(value) = &value {
+										text.add(value.capacity(), "group strings")?;
+									}
+									Ok(value)
 								}
 								_ => Err(ExecutionError::InvalidExpression {
 									message: "STRING_AGG reached a non-string-agg accumulator"
@@ -3125,28 +3293,46 @@ impl Executor {
 					}
 					AggregateFunction::ScalarSubqueryValue => {
 						let output_type = output_schema.field(columns.len()).data_type().clone();
+						let _slots =
+							memory.reserve::<ArrayRef>(entries.len(), "scalar group columns")?;
+						let mut held = Vec::new();
 						let arrays = entries
 							.iter()
-							.map(|entry| match &entry.states[agg_idx] {
-								AggState::ScalarSubqueryValue {
-									rows,
-									value: Some(value),
-								} if *rows == 1 => super::expr::literal_array(value, 1),
-								AggState::ScalarSubqueryValue { .. } => {
-									Ok(arrow::array::new_null_array(&output_type, 1))
-								}
-								_ => Err(ExecutionError::InvalidExpression {
-									message: "scalar subquery reached the wrong accumulator"
-										.to_string(),
-								}),
+							.map(|entry| {
+								let column = match &entry.states[agg_idx] {
+									AggState::ScalarSubqueryValue {
+										rows,
+										value: Some(value),
+										..
+									} if *rows == 1 => super::expr::literal_array(value, 1),
+									AggState::ScalarSubqueryValue { .. } => {
+										Ok(arrow::array::new_null_array(&output_type, 1))
+									}
+									_ => Err(ExecutionError::InvalidExpression {
+										message: "scalar subquery reached the wrong accumulator"
+											.to_string(),
+									}),
+								}?;
+								memory.keep(&mut held, &column, "scalar group column")?;
+								Ok(column)
 							})
 							.collect::<Result<Vec<_>, ExecutionError>>()?;
 						if arrays.is_empty() {
 							columns.push(arrow::array::new_empty_array(&output_type));
 						} else {
+							let _refs = memory.reserve::<&dyn arrow::array::Array>(
+								arrays.len(),
+								"scalar group refs",
+							)?;
 							let refs: Vec<&dyn arrow::array::Array> =
 								arrays.iter().map(|array| array.as_ref()).collect();
 							columns.push(arrow::compute::concat(&refs)?);
+							memory.keep(
+								&mut leases,
+								columns.last().unwrap(),
+								"aggregate output",
+							)?;
+							continue;
 						}
 					}
 					AggregateFunction::LinearRegress => {
@@ -3155,6 +3341,11 @@ impl Executor {
 						});
 					}
 				}
+				memory.keep(
+					&mut leases,
+					columns.last().expect("aggregate column"),
+					"aggregate output",
+				)?;
 			}
 
 			RecordBatch::try_new(output_schema.clone(), columns)?
@@ -3162,7 +3353,7 @@ impl Executor {
 		if let Some(started) = finalize_started {
 			groups.record_finalize_and_persist(started.elapsed())?;
 		}
-		Ok(vec![output])
+		memory.single(output, "grouped output")
 	}
 }
 
@@ -3274,7 +3465,22 @@ pub(in crate::exec) fn spread_finalize(
 	}
 }
 
-#[derive(Debug, Clone)]
+fn scalar_subquery_payload(
+	value: &ScalarValue,
+	memory: local::memory::Memory<'_>,
+) -> Result<Option<Arc<local::memory::Charge>>, ExecutionError> {
+	if let ScalarValue::Utf8(Some(text)) = value
+		&& memory.0.is_some()
+	{
+		return Ok(Some(Arc::new(
+			memory.reserve::<u8>(text.capacity(), "scalar subquery text")?,
+		)));
+	}
+	Ok(None)
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub(in crate::exec) enum AggState {
 	Count(i64),
 	/// ADR 560: Welford's running moments, shared by all four spread spellings.
@@ -3293,6 +3499,7 @@ pub(in crate::exec) enum AggState {
 	ScalarSubqueryValue {
 		rows: u64,
 		value: Option<ScalarValue>,
+		payload: Option<Arc<local::memory::Charge>>,
 	},
 	SumInt {
 		total: i128,
@@ -3573,6 +3780,7 @@ fn init_bound_state_for_call(call: &BoundAggregateCall) -> Result<AggState, Exec
 			Ok(AggState::ScalarSubqueryValue {
 				rows: 0,
 				value: None,
+				payload: None,
 			})
 		}
 		aggregate_kernel::AggregateStateFamily::Sum => Ok(call
@@ -4935,14 +5143,14 @@ pub(in crate::exec) fn numeric_value(
 }
 
 pub(in crate::exec) fn group_column(
-	keys: &[Vec<GroupValue>],
+	keys: &[impl AsRef<[GroupValue]>],
 	idx: usize,
 	data_type: &arrow::datatypes::DataType,
 ) -> Result<ArrayRef, ExecutionError> {
 	match data_type {
 		arrow::datatypes::DataType::Boolean => Ok(Arc::new(BooleanArray::from(
 			keys.iter()
-				.map(|key| match &key[idx] {
+				.map(|key| match &key.as_ref()[idx] {
 					GroupValue::Null => Ok(None),
 					GroupValue::Boolean(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
@@ -4951,7 +5159,7 @@ pub(in crate::exec) fn group_column(
 		))),
 		arrow::datatypes::DataType::Int32 => Ok(Arc::new(Int32Array::from(
 			keys.iter()
-				.map(|key| match &key[idx] {
+				.map(|key| match &key.as_ref()[idx] {
 					GroupValue::Null => Ok(None),
 					GroupValue::Int32(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
@@ -4960,7 +5168,7 @@ pub(in crate::exec) fn group_column(
 		))),
 		arrow::datatypes::DataType::Int64 => Ok(Arc::new(Int64Array::from(
 			keys.iter()
-				.map(|key| match &key[idx] {
+				.map(|key| match &key.as_ref()[idx] {
 					GroupValue::Null => Ok(None),
 					GroupValue::Int64(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
@@ -4969,7 +5177,7 @@ pub(in crate::exec) fn group_column(
 		))),
 		arrow::datatypes::DataType::Float32 => Ok(Arc::new(Float32Array::from(
 			keys.iter()
-				.map(|key| match &key[idx] {
+				.map(|key| match &key.as_ref()[idx] {
 					GroupValue::Null => Ok(None),
 					GroupValue::Float32(value) => Ok(Some(f32::from_bits(*value))),
 					other => Err(group_type_error(data_type, other)),
@@ -4978,7 +5186,7 @@ pub(in crate::exec) fn group_column(
 		))),
 		arrow::datatypes::DataType::Float64 => Ok(Arc::new(Float64Array::from(
 			keys.iter()
-				.map(|key| match &key[idx] {
+				.map(|key| match &key.as_ref()[idx] {
 					GroupValue::Null => Ok(None),
 					GroupValue::Float64(value) => Ok(Some(f64::from_bits(*value))),
 					other => Err(group_type_error(data_type, other)),
@@ -4987,7 +5195,7 @@ pub(in crate::exec) fn group_column(
 		))),
 		arrow::datatypes::DataType::Date32 => Ok(Arc::new(Date32Array::from(
 			keys.iter()
-				.map(|key| match &key[idx] {
+				.map(|key| match &key.as_ref()[idx] {
 					GroupValue::Null => Ok(None),
 					GroupValue::Date32(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
@@ -5000,7 +5208,7 @@ pub(in crate::exec) fn group_column(
 			Ok(Arc::new(
 				TimestampMillisecondArray::from(
 					keys.iter()
-						.map(|key| match &key[idx] {
+						.map(|key| match &key.as_ref()[idx] {
 							GroupValue::Null => Ok(None),
 							GroupValue::Timestamp(TimeUnit::Millisecond, value) => Ok(Some(*value)),
 							other => Err(group_type_error(data_type, other)),
@@ -5016,7 +5224,7 @@ pub(in crate::exec) fn group_column(
 			Ok(Arc::new(
 				TimestampMicrosecondArray::from(
 					keys.iter()
-						.map(|key| match &key[idx] {
+						.map(|key| match &key.as_ref()[idx] {
 							GroupValue::Null => Ok(None),
 							GroupValue::Timestamp(TimeUnit::Microsecond, value) => Ok(Some(*value)),
 							other => Err(group_type_error(data_type, other)),
@@ -5032,7 +5240,7 @@ pub(in crate::exec) fn group_column(
 			Ok(Arc::new(
 				TimestampNanosecondArray::from(
 					keys.iter()
-						.map(|key| match &key[idx] {
+						.map(|key| match &key.as_ref()[idx] {
 							GroupValue::Null => Ok(None),
 							GroupValue::Timestamp(TimeUnit::Nanosecond, value) => Ok(Some(*value)),
 							other => Err(group_type_error(data_type, other)),
@@ -5044,7 +5252,7 @@ pub(in crate::exec) fn group_column(
 		}
 		arrow::datatypes::DataType::Utf8 => Ok(Arc::new(StringArray::from(
 			keys.iter()
-				.map(|key| match &key[idx] {
+				.map(|key| match &key.as_ref()[idx] {
 					GroupValue::Null => Ok(None),
 					GroupValue::Utf8(value) => Ok(Some(value.as_str())),
 					other => Err(group_type_error(data_type, other)),
@@ -5055,7 +5263,7 @@ pub(in crate::exec) fn group_column(
 		arrow::datatypes::DataType::Decimal128(precision, scale) => {
 			let values = keys
 				.iter()
-				.map(|key| match &key[idx] {
+				.map(|key| match &key.as_ref()[idx] {
 					GroupValue::Null => Ok(None),
 					GroupValue::Decimal128(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
@@ -5296,7 +5504,7 @@ mod tests {
 			],
 		)
 		.expect("expected grouped output");
-		assert_eq!(output, vec![expected]);
+		assert_eq!(&*output, &[expected]);
 	}
 
 	#[test]
@@ -5494,6 +5702,125 @@ mod tests {
 			"refusal must precede state construction"
 		);
 		assert_eq!(admission.load(std::sync::atomic::Ordering::Acquire), 1);
+	}
+
+	#[test]
+	fn adr0774_shared_quantile_declared_once() {
+		let calls = [0.25, 0.75].map(|q| BoundAggregateCall {
+			function: AggregateFunction::ApproxQuantile(q),
+			args: column_program("v", ColumnOrdinal(0), DataType::Int64, false),
+		});
+		let bytes = (2 * size_of::<AggState>() + 5601 * 8 + 512) as u64;
+		for limit in [bytes - 1, bytes] {
+			let mut execution = local::LocalExecution::test_limit(limit);
+			let ctx = execution.test_context();
+			let owner = ctx.memory().0.unwrap();
+			match init_global_aggregate_state(ctx, &calls) {
+				Ok(states) => {
+					assert_eq!(limit, bytes);
+					assert_eq!(owner.snapshot(), (bytes, bytes, 0));
+					assert_eq!(
+						ctx.quantile_states_admitted
+							.load(std::sync::atomic::Ordering::SeqCst),
+						1
+					);
+					drop(states);
+				}
+				Err(ExecutionError::BudgetExhausted {
+					dimension: BudgetDimension::Memory,
+					producer: "APPROX_QUANTILE declared accumulator footprint",
+					requested,
+					available,
+					..
+				}) => {
+					assert_eq!((requested.get(), available.get()), (bytes, bytes - 1));
+					assert_eq!(
+						ctx.quantile_states_admitted
+							.load(std::sync::atomic::Ordering::SeqCst),
+						0
+					);
+				}
+				Err(e) => panic!("{e}"),
+			}
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn adr0774_ordered_strings_keep_payload_in_spare_slots() {
+		let array = Arc::new(StringArray::from(vec!["cat", "dog"])) as ArrayRef;
+		let fixed = size_of::<StringAggState>() + 4 * size_of::<(Vec<SortKeyValue>, String)>();
+		let row = size_of::<SortKeyValue>() + 6;
+		let bytes = (fixed + 2 * row) as u64;
+		for limit in [bytes - 1, bytes] {
+			let owner = local::memory::QueryMemory::new(limit);
+			let memory = Memory(Some(&owner));
+			let mut state = StringAggState::default();
+			let mut insert = |i| {
+				string_agg_accumulate_row(
+					&mut state,
+					&array,
+					std::slice::from_ref(&array),
+					i,
+					memory,
+				)
+			};
+			insert(0).unwrap();
+			assert_eq!(owner.snapshot().0, (fixed + row) as u64);
+			let result = insert(1);
+			if limit == bytes {
+				result.unwrap();
+				assert_eq!(owner.snapshot().0, bytes);
+			} else {
+				assert!(
+					matches!(result,Err(ExecutionError::BudgetExhausted{producer:"string aggregate payload",dimension:BudgetDimension::Memory,requested,available,..}) if requested.get()==bytes&&available.get()==limit)
+				);
+			}
+			drop(state);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn adr0774_primitive_groups_growth_and_output_transfer() {
+		let initial = 1024 * (size_of::<i64>() + size_of::<i128>() + 2 * size_of::<u32>()) as u64;
+		let peak = initial * 3;
+		for limit in [peak - 1, peak] {
+			let owner = local::memory::QueryMemory::new(limit);
+			let memory = local::memory::Memory(Some(&owner));
+			let mut groups = PrimitiveInt64Groups::new();
+			groups.charge = memory.reserve::<u8>(0, "primitive").unwrap();
+			for k in 0..1024 {
+				groups.insert(k, 1, limit).unwrap();
+			}
+			assert_eq!(owner.snapshot().0, initial);
+			let result = groups.insert(1024, 1, limit);
+			if limit == peak {
+				result.unwrap();
+				assert_eq!(owner.snapshot(), (initial * 2, peak, 0));
+				let schema = Arc::new(Schema::new(vec![
+					Field::new("k", DataType::Int64, false),
+					Field::new("sum", DataType::Int64, false),
+				]));
+				let out = groups.finish(&schema, limit).unwrap();
+				assert_eq!(out[0].num_rows(), 1025);
+				let bytes = out[0]
+					.columns()
+					.iter()
+					.map(|a| a.to_data().buffers()[0].capacity() as u64)
+					.sum::<u64>();
+				assert_eq!(owner.snapshot(), (bytes, peak, 2));
+			} else {
+				assert!(
+					matches!(result,Err(ExecutionError::BudgetExhausted{producer:PRIMITIVE_INT64_PRODUCER,requested,available,dimension:BudgetDimension::Memory,..}) if requested.get()==peak&&available.get()==limit)
+				);
+				assert_eq!(groups.keys.len(), 1024);
+				drop(groups);
+			}
+			let (used, high, refs) = owner.snapshot();
+			assert_eq!((used, refs), (0, 0));
+			assert!(high <= limit);
+		}
 	}
 
 	#[test]
@@ -6170,11 +6497,23 @@ impl SortKeyValue {
 /// ADR 562: the buffered accumulator behind `AggregateStateFamily::StringAgg`.
 /// Every (keys, value) pair is held until finalization — the unbounded buffer
 /// the ADR names, gated on state accounting before adversarial use.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(in crate::exec) struct StringAggState {
+	outer: local::memory::Charge,
+	payload: local::memory::Charge,
 	rows: Vec<(Vec<SortKeyValue>, String)>,
 }
 
+#[cfg(test)]
+impl Clone for StringAggState {
+	fn clone(&self) -> Self {
+		assert!(!self.outer.active() && !self.payload.active());
+		Self {
+			rows: self.rows.clone(),
+			..Default::default()
+		}
+	}
+}
 fn string_agg_key_value(array: &ArrayRef, row: usize) -> Result<SortKeyValue, ExecutionError> {
 	if array.is_null(row) {
 		return Ok(SortKeyValue::Null);
@@ -6244,6 +6583,7 @@ pub(in crate::exec) fn string_agg_accumulate_row(
 	value_array: &ArrayRef,
 	key_arrays: &[ArrayRef],
 	row: usize,
+	memory: Memory<'_>,
 ) -> Result<(), ExecutionError> {
 	let Some(value) = string_agg_value(value_array, row)? else {
 		return Ok(());
@@ -6251,6 +6591,27 @@ pub(in crate::exec) fn string_agg_accumulate_row(
 	let mut keys = Vec::with_capacity(key_arrays.len());
 	for array in key_arrays {
 		keys.push(string_agg_key_value(array, row)?);
+	}
+	if memory.0.is_some() {
+		if !state.payload.active() {
+			state.payload = memory.reserve::<StringAggState>(1, "string aggregate")?;
+		}
+		let bytes = keys.iter().fold(
+			value
+				.capacity()
+				.saturating_add(keys.capacity().saturating_mul(size_of::<SortKeyValue>())),
+			|total, key| match key {
+				SortKeyValue::Text(s) => total.saturating_add(s.capacity()),
+				_ => total,
+			},
+		);
+		memory.grow(
+			&mut state.rows,
+			&mut state.outer,
+			1,
+			"string aggregate rows",
+		)?;
+		state.payload.add(bytes, "string aggregate payload")?;
 	}
 	state.rows.push((keys, value));
 	Ok(())
@@ -6344,8 +6705,14 @@ mod adr562_string_agg_tests {
 		let keys = Arc::new(Int64Array::from(vec![Some(2_i64), Some(1), Some(0)])) as ArrayRef;
 		let mut state = StringAggState::default();
 		for row in 0..3 {
-			string_agg_accumulate_row(&mut state, &values, std::slice::from_ref(&keys), row)
-				.expect("accumulate LargeUtf8 row");
+			string_agg_accumulate_row(
+				&mut state,
+				&values,
+				std::slice::from_ref(&keys),
+				row,
+				Memory::default(),
+			)
+			.expect("accumulate LargeUtf8 row");
 		}
 		let call = crate::ir::StringAggCall {
 			separator: "-".into(),
@@ -6401,6 +6768,91 @@ mod adr610_fold_shape_tests {
 				Some((name, ordinal, data_type)) => program(&[(name, ordinal, data_type, true)]),
 				None => BoundExprProgram::empty(),
 			},
+		}
+	}
+
+	#[test]
+	fn adr0774_text_aggregate_state_and_finalization_boundaries() {
+		let text = "t".repeat(8192);
+		let schema = Arc::new(Schema::new(vec![
+			Field::new("key", DataType::Int64, false),
+			Field::new("value", DataType::Utf8, true),
+		]));
+		let input = RecordBatch::try_new(
+			schema.clone(),
+			vec![
+				Arc::new(Int64Array::from(vec![1, 2])),
+				Arc::new(StringArray::from(vec![text.as_str(); 2])),
+			],
+		)
+		.unwrap();
+		let group = program(&[("key", 0, DataType::Int64, false)]);
+		for (global, func) in [
+			(true, AggregateFunction::ScalarSubqueryValue),
+			(false, AggregateFunction::ScalarSubqueryValue),
+			(
+				false,
+				AggregateFunction::StringAgg(Box::new(crate::ir::StringAggCall {
+					separator: ",".into(),
+					descending: vec![],
+				})),
+			),
+		] {
+			let calls = [call(func, Some(("value", 1, DataType::Utf8)))];
+			let run = |limit| {
+				let mut execution = local::LocalExecution::fixture_limits(
+					std::env::temp_dir(),
+					limit,
+					0,
+					local::LocalCancel::new(),
+				);
+				let mut e = executor();
+				e.context = execution.test_context().clone();
+				let owner = e.context.memory().0.unwrap();
+				let result = (|| {
+					if global {
+						let mut states = init_global_aggregate_state(&e.context, &calls)?;
+						let fixed = owner.snapshot().0;
+						e.fold_global_aggregate_state(&mut states, &calls, &input.slice(0, 1))?;
+						assert_eq!(owner.snapshot().0, fixed + text.len() as u64);
+						finalize_global_aggregate_state(
+							&states,
+							&calls,
+							&Arc::new(schema.project(&[1]).unwrap()),
+						)
+					} else {
+						e.bound_grouped_aggregate(
+							std::slice::from_ref(&input),
+							&group,
+							&calls,
+							&schema,
+						)
+					}
+				})();
+				let result = result.map(|batches| {
+					let array = batches[0]
+						.column(usize::from(!global))
+						.as_any()
+						.downcast_ref::<StringArray>()
+						.unwrap();
+					assert_eq!(array.len(), if global { 1 } else { 2 });
+					for v in array.iter() {
+						assert_eq!(v, Some(text.as_str()));
+					}
+				});
+				let (used, peak, _) = owner.snapshot();
+				assert_eq!(used, 0);
+				(result, peak)
+			};
+			let (ok, peak) = run(1 << 20);
+			ok.unwrap();
+			assert!(peak >= if global { 2 } else { 4 } * text.len() as u64);
+			run(peak).0.unwrap();
+			let failure = run(peak - 1).0.unwrap_err();
+			assert!(
+				matches!(&failure,ExecutionError::BudgetExhausted{dimension:BudgetDimension::Memory,requested,available,..} if requested.get()==peak && available.get()==peak-1),
+				"{failure:?}"
+			);
 		}
 	}
 

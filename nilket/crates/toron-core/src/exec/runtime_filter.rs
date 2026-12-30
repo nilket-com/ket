@@ -44,6 +44,76 @@ pub(crate) fn build_runtime_filter_fragment_for_ordinal(
 	build_cancellable_fragment(batches, ordinal, key_type, None)
 }
 
+// A failed advisory filter is discarded before any request is opened.
+pub(super) fn descriptor_charge(
+	filter: &RuntimeFilterDescriptor,
+	memory: local::memory::Memory<'_>,
+) -> Result<local::memory::Charge, ExecutionError> {
+	let payload = match &filter.kind {
+		RuntimeFilterKind::Bloom(b) => b.payload.capacity(),
+		RuntimeFilterKind::ExactSet(e) => e.encoded_keys.capacity(),
+	};
+	memory.reserve::<u8>(
+		payload
+			.saturating_add(
+				filter
+					.key_types
+					.capacity()
+					.saturating_mul(size_of::<RuntimeFilterKeyType>()),
+			)
+			.saturating_add(
+				filter
+					.probe_key_columns
+					.capacity()
+					.saturating_mul(size_of::<u32>()),
+			),
+		"runtime filter",
+	)
+}
+
+#[derive(Default)]
+struct FilterStorage {
+	slots: local::memory::Charge,
+	keys: local::memory::Charge,
+}
+impl FilterStorage {
+	fn insert(
+		&mut self,
+		set: &mut HashSet<Vec<u8>>,
+		key: Vec<u8>,
+		memory: local::memory::Memory<'_>,
+	) -> Result<bool, ExecutionError> {
+		if memory.0.is_some() {
+			if set.contains(&key) {
+				return Ok(false);
+			}
+			if set.len() == set.capacity() {
+				let width = size_of::<Vec<u8>>() + 16;
+				let mut replacement = HashSet::new();
+				let count = set.len().saturating_add(1);
+				let mut next =
+					memory.reserve::<u8>(count.saturating_mul(width), "runtime filter slots")?;
+				replacement
+					.try_reserve(count)
+					.map_err(|e| ExecutionError::Kernel {
+						message: e.to_string(),
+					})?;
+				next.resize(
+					replacement.capacity().saturating_mul(width),
+					"runtime filter slots",
+				)?;
+				replacement.extend(set.drain());
+				*set = replacement;
+				self.slots = next;
+			}
+			if !self.keys.active() {
+				self.keys = memory.reserve::<u8>(0, "runtime filter keys")?;
+			}
+			self.keys.add(key.capacity(), "runtime filter keys")?;
+		}
+		Ok(set.insert(key))
+	}
+}
 pub(super) fn build_cancellable_fragment(
 	batches: &[RecordBatch],
 	ordinal: ColumnOrdinal,
@@ -51,6 +121,9 @@ pub(super) fn build_cancellable_fragment(
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
 	local::check(cancel)?;
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut storage = FilterStorage::default();
 	let non_null_count = non_null_key_count(batches, ordinal, cancel)?;
 	let exact_byte_budget =
 		u32::try_from(EXACT_FILTER_MAX_BYTES).expect("exact filter byte budget fits u32");
@@ -67,7 +140,7 @@ pub(super) fn build_cancellable_fragment(
 
 			if let Some(encoded) =
 				encode_runtime_filter_key(array.as_ref(), row).map_err(runtime_filter_error)?
-				&& exact_keys.insert(encoded.clone())
+				&& storage.insert(&mut exact_keys, encoded.clone(), memory)?
 			{
 				exact_payload_bytes = exact_payload_bytes
 					.saturating_add(exact_payload_len(&encoded).map_err(runtime_filter_error)?);
@@ -83,6 +156,7 @@ pub(super) fn build_cancellable_fragment(
 	}
 
 	if !exact_overflow {
+		let _encoded = memory.reserve::<u8>(exact_payload_bytes, "runtime filter output")?;
 		let exact_set = runtime_filter_exact_set_from_encoded_keys(
 			exact_keys.into_iter().collect(),
 			exact_byte_budget,
@@ -95,6 +169,7 @@ pub(super) fn build_cancellable_fragment(
 		}));
 	}
 
+	drop((exact_keys, storage));
 	build_bloom_runtime_filter_fragment(batches, ordinal, key_type, non_null_count, cancel)
 }
 
@@ -194,9 +269,13 @@ fn build_bloom_runtime_filter_fragment(
 	non_null_count: usize,
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut storage = FilterStorage::default();
 	local::check(cancel)?;
 	if non_null_count > cap_distinct_threshold() {
 		let sizing = bloom_sizing(non_null_count);
+		let _payload = memory.reserve::<u8>(sizing.byte_budget, "runtime filter bloom")?;
 		let mut payload = vec![0u8; sizing.byte_budget];
 		for batch in batches {
 			local::check(cancel)?;
@@ -238,12 +317,13 @@ fn build_bloom_runtime_filter_fragment(
 			if let Some(encoded) =
 				encode_runtime_filter_key(array.as_ref(), row).map_err(runtime_filter_error)?
 			{
-				keys.insert(encoded);
+				storage.insert(&mut keys, encoded, memory)?;
 			}
 		}
 	}
 
 	let sizing = bloom_sizing(keys.len());
+	let _payload = memory.reserve::<u8>(sizing.byte_budget, "runtime filter bloom")?;
 	let mut payload = vec![0u8; sizing.byte_budget];
 	for (checked_rows, encoded) in keys.iter().enumerate() {
 		local::check_row(cancel, checked_rows)?;

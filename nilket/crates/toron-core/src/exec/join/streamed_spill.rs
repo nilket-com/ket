@@ -37,7 +37,7 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_left_semi_join(
 
 	spill_dir: PathBuf,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+) -> Result<Option<crate::exec::Batches>, ExecutionError> {
 	local::check(cancel)?;
 	if kind != JoinKind::LeftSemi || match_filter.is_some() {
 		return Ok(None);
@@ -46,7 +46,9 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_left_semi_join(
 	let estimated_build_bytes =
 		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?;
 
-	if estimated_build_bytes <= task_budget.memory.get() {
+	if estimated_build_bytes
+		<= local::memory::Memory(local::ledger(cancel).as_ref()).remaining(task_budget.memory.get())
+	{
 		return Ok(None);
 	}
 
@@ -171,8 +173,10 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 
 	memory_cap: u64,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<(Vec<RecordBatch>, u64, u64), ExecutionError> {
+) -> Result<(crate::exec::Batches, u64, u64), ExecutionError> {
 	local::check(cancel)?;
+	let tree_owner = local::ledger(cancel);
+	let mut tree = local::memory::Memory(tree_owner.as_ref()).reserve::<u8>(0, "semi matches")?;
 	let mut matched: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
 
 	let mut probe_rows = 0u64;
@@ -202,43 +206,55 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 				for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 
-					matched
-						.entry(build.page_index)
-						.or_default()
-						.insert(build.row);
+					let rows = tree.tree_value(
+						&mut matched,
+						build.page_index,
+						BTreeSet::new,
+						"semi page",
+					)?;
+					if !tree.active() || !rows.contains(&build.row) {
+						tree.add(size_of::<u32>(), "semi matches")?;
+						rows.insert(build.row);
+					}
 				}
 			}
 		}
 	}
 
-	let mut output = Vec::new();
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut output = crate::exec::Batches::default();
 
-	let mut refs = Vec::new();
+	let mut refs = local::memory::RetainedVec::new(cancel, "semi output references");
 
 	let mut output_rows = 0u64;
 
 	for (page_index, rows) in matched {
+		tree.release(size_of::<(usize, BTreeSet<u32>)>());
 		local::check(cancel)?;
 
 		for (checked_rows, row) in rows.into_iter().enumerate() {
 			local::check_row(cancel, checked_rows)?;
 
-			refs.push(SpilledBatchRowRef { page_index, row });
+			tree.release(size_of::<u32>());
+			refs.push(SpilledBatchRowRef { page_index, row })?;
 
 			if refs.len() == CROSS_JOIN_OUTPUT_CHUNK_ROWS {
+				let mut gathered = Vec::new();
 				let batch = materialize_streamed_spilled_build_rows(
 					spilled,
 					&refs,
 					output_schema,
 					memory_cap,
 					cancel,
+					&mut gathered,
 				)
 				.await?;
 
 				output_rows = output_rows.saturating_add(batch.num_rows() as u64);
 
 				if batch.num_rows() > 0 {
-					output.push(batch);
+					output.push(batch, memory, "join output")?;
 				}
 
 				refs.clear();
@@ -247,24 +263,30 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 	}
 
 	if !refs.is_empty() {
+		let mut gathered = Vec::new();
 		let batch = materialize_streamed_spilled_build_rows(
 			spilled,
 			&refs,
 			output_schema,
 			memory_cap,
 			cancel,
+			&mut gathered,
 		)
 		.await?;
 
 		output_rows = output_rows.saturating_add(batch.num_rows() as u64);
 
 		if batch.num_rows() > 0 {
-			output.push(batch);
+			output.push(batch, memory, "join output")?;
 		}
 	}
 
 	if output.is_empty() {
-		output.push(RecordBatch::new_empty(output_schema.clone()));
+		output.push(
+			RecordBatch::new_empty(output_schema.clone()),
+			memory,
+			"join output",
+		)?;
 	}
 
 	Ok((output, probe_rows, output_rows))
@@ -307,7 +329,7 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 
 	spill_dir: PathBuf,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+) -> Result<Option<crate::exec::Batches>, ExecutionError> {
 	local::check(cancel)?;
 	if kind != JoinKind::LeftOuter || match_filter.is_some() {
 		return Ok(None);
@@ -316,7 +338,9 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 	let estimated_build_bytes =
 		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?;
 
-	if estimated_build_bytes <= task_budget.memory.get() {
+	if estimated_build_bytes
+		<= local::memory::Memory(local::ledger(cancel).as_ref()).remaining(task_budget.memory.get())
+	{
 		return Ok(None);
 	}
 
@@ -359,7 +383,9 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 		})
 		.collect::<Result<Vec<_>, _>>()?;
 
-	let mut output = Vec::new();
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut output = crate::exec::Batches::default();
 
 	let output_cap = join_output_materialization_memory_cap(task_budget.memory.get());
 
@@ -388,6 +414,8 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 
 				let partitioned =
 					select_join_partition_batch_with_buckets(batch, buckets, partition, cancel)?;
+				let _partition = local::memory::Memory(local::ledger(cancel).as_ref())
+					.batch(&partitioned, "spill partition")?;
 
 				spilled
 					.write_preserved_batch_chunks(
@@ -438,7 +466,7 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 
 			output_bytes = output_bytes.saturating_add(record_batch_memory_bytes(&batch));
 
-			if output_bytes > output_cap {
+			if cancel.is_none() && output_bytes > output_cap {
 				return Err(budget_exhausted(
 					BudgetDimension::Memory,
 					"partitioned left outer output accumulator",
@@ -449,7 +477,7 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 
 			total_output_rows = total_output_rows.saturating_add(batch.num_rows() as u64);
 
-			output.push(batch);
+			output.push(batch, memory, "join output")?;
 
 			Ok(())
 		};
@@ -495,11 +523,15 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 	}
 
 	if output.is_empty() {
-		output.push(RecordBatch::new_empty(output_schema.clone()));
+		output.push(
+			RecordBatch::new_empty(output_schema.clone()),
+			memory,
+			"join output",
+		)?;
 	}
 
 	if output.len() > 1 {
-		output = vec![concat_batches(output_schema, &output)?];
+		output = memory.single(concat_batches(output_schema, &output)?, "outer join concat")?;
 	}
 
 	record_join_runtime_observation(
@@ -558,6 +590,9 @@ pub(in crate::exec) fn select_join_partition_batch(
 
 	let mut scratch = Vec::new();
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut charge = Default::default();
 	let mut indices = Vec::new();
 
 	for row in 0..batch.num_rows() {
@@ -587,6 +622,7 @@ pub(in crate::exec) fn select_join_partition_batch(
 		};
 
 		if row_partition == Some(partition) {
+			memory.grow(&mut indices, &mut charge, 1, "partition indices")?;
 			indices.push(Some(join_probe_row_index(row)?));
 		}
 	}
@@ -597,11 +633,15 @@ pub(in crate::exec) fn select_join_partition_batch(
 
 	let indices = UInt32Array::from(indices);
 
-	let columns = batch
-		.columns()
-		.iter()
-		.map(|column| take(column, &indices, None))
-		.collect::<Result<Vec<_>, _>>()?;
+	let _indices = memory.array(&indices, "partition take")?;
+	drop(charge);
+	let mut leases = Vec::new();
+	let mut columns = Vec::with_capacity(batch.num_columns());
+	for source in batch.columns() {
+		let col = take(source, &indices, None)?;
+		memory.keep(&mut leases, &col, "partition output")?;
+		columns.push(col);
+	}
 
 	Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
@@ -617,13 +657,17 @@ pub(in crate::exec) fn precompute_join_partition_buckets(
 
 	retain_unkeyed_rows: bool,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<Option<u32>>, ExecutionError> {
+) -> Result<local::memory::RetainedVec<Option<u32>>, ExecutionError> {
 	local::check(cancel)?;
 	let key_arrays = key_arrays(batch, keys)?;
 
 	let mut scratch = Vec::new();
 
-	let mut buckets = Vec::with_capacity(batch.num_rows());
+	let mut buckets = local::memory::RetainedVec::with_capacity(
+		batch.num_rows(),
+		cancel,
+		"join partition buckets",
+	)?;
 
 	for row in 0..batch.num_rows() {
 		local::check_row(cancel, row)?;
@@ -646,7 +690,7 @@ pub(in crate::exec) fn precompute_join_partition_buckets(
 			None
 		};
 
-		buckets.push(bucket);
+		buckets.push(bucket)?;
 	}
 
 	Ok(buckets)
@@ -671,12 +715,16 @@ pub(in crate::exec) fn select_join_partition_batch_with_buckets(
 		});
 	}
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut charge = Default::default();
 	let mut indices = Vec::new();
 
 	for (row, row_partition) in buckets.iter().enumerate() {
 		local::check_row(cancel, row)?;
 
 		if *row_partition == Some(partition) {
+			memory.grow(&mut indices, &mut charge, 1, "partition indices")?;
 			indices.push(Some(join_probe_row_index(row)?));
 		}
 	}
@@ -687,11 +735,15 @@ pub(in crate::exec) fn select_join_partition_batch_with_buckets(
 
 	let indices = UInt32Array::from(indices);
 
-	let columns = batch
-		.columns()
-		.iter()
-		.map(|column| take(column, &indices, None))
-		.collect::<Result<Vec<_>, _>>()?;
+	let _indices = memory.array(&indices, "partition take")?;
+	drop(charge);
+	let mut leases = Vec::new();
+	let mut columns = Vec::with_capacity(batch.num_columns());
+	for source in batch.columns() {
+		let col = take(source, &indices, None)?;
+		memory.keep(&mut leases, &col, "partition output")?;
+		columns.push(col);
+	}
 
 	Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
@@ -703,7 +755,7 @@ pub(in crate::exec) async fn visit_partitioned_spilled_left_outer_join_chunks<F>
 
 	right_batches: &[RecordBatch],
 
-	right_partition_buckets: &[Vec<Option<u32>>],
+	right_partition_buckets: &[local::memory::RetainedVec<Option<u32>>],
 
 	right_keys: &[crate::ir::ColumnOrdinal],
 
@@ -726,6 +778,7 @@ where
 	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 {
 	local::check(cancel)?;
+	let _bitmap = spilled.bitmap_reservation()?;
 	let mut matched = spilled.empty_page_match_bitmap();
 
 	let mut probe_rows = 0u64;
@@ -747,6 +800,8 @@ where
 
 		let partitioned =
 			select_join_partition_batch_with_buckets(batch, buckets, partition, cancel)?;
+		let _partition = local::memory::Memory(local::ledger(cancel).as_ref())
+			.batch(&partitioned, "spill partition")?;
 
 		if partitioned.num_rows() == 0 {
 			continue;
@@ -768,7 +823,8 @@ where
 				.map(|array| array.slice(offset, len))
 				.collect::<Vec<_>>();
 
-			let mut matches = Vec::new();
+			let mut matches =
+				crate::exec::local::memory::RetainedVec::new(cancel, "spilled join matches");
 
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(cancel, row)?;
@@ -787,13 +843,14 @@ where
 						build,
 
 						probe: join_probe_row_index(row)?,
-					});
+					})?;
 				}
 			}
 
 			for chunk in matches.chunks(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
 				local::check(cancel)?;
 
+				let mut gathered = Vec::new();
 				let batch = materialize_streamed_spilled_left_outer_matches(
 					spilled,
 					&probe_chunk,
@@ -801,6 +858,7 @@ where
 					output_schema,
 					memory_cap,
 					cancel,
+					&mut gathered,
 				)
 				.await?;
 
@@ -811,7 +869,7 @@ where
 		}
 	}
 
-	let mut unmatched = Vec::new();
+	let mut unmatched = local::memory::RetainedVec::new(cancel, "spill unmatched");
 
 	for page_index in 0..spilled.page_count() {
 		local::check(cancel)?;
@@ -829,9 +887,10 @@ where
 				page_index,
 
 				row: join_build_row_index(row as usize)?,
-			});
+			})?;
 
 			if unmatched.len() == CROSS_JOIN_OUTPUT_CHUNK_ROWS {
+				let mut gathered = Vec::new();
 				let batch = materialize_streamed_spilled_left_outer_unmatched(
 					spilled,
 					&unmatched,
@@ -839,6 +898,7 @@ where
 					output_schema,
 					memory_cap,
 					cancel,
+					&mut gathered,
 				)
 				.await?;
 
@@ -852,6 +912,7 @@ where
 	}
 
 	if !unmatched.is_empty() {
+		let mut gathered = Vec::new();
 		let batch = materialize_streamed_spilled_left_outer_unmatched(
 			spilled,
 			&unmatched,
@@ -859,6 +920,7 @@ where
 			output_schema,
 			memory_cap,
 			cancel,
+			&mut gathered,
 		)
 		.await?;
 
@@ -907,7 +969,7 @@ pub(in crate::exec) async fn try_execute_streamed_spilled_inner_join(
 
 	spill_dir: PathBuf,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+) -> Result<Option<crate::exec::Batches>, ExecutionError> {
 	local::check(cancel)?;
 	// ADR0551-SITE: join/try_execute_streamed_spilled_inner_join/Build/1
 
@@ -1050,7 +1112,9 @@ pub(in crate::exec) async fn try_create_streamed_spilled_inner_build(
 	let estimated_build_bytes =
 		estimated_build_hash_bytes_for_batches(left_batches, left_keys, cancel)?;
 
-	if estimated_build_bytes <= task_budget.memory.get() {
+	if estimated_build_bytes
+		<= local::memory::Memory(local::ledger(cancel).as_ref()).remaining(task_budget.memory.get())
+	{
 		return Ok(None);
 	}
 
@@ -1094,9 +1158,11 @@ pub(in crate::exec) async fn probe_streamed_spilled_inner_join(
 
 	memory_cap: u64,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<(Vec<RecordBatch>, u64, u64), ExecutionError> {
+) -> Result<(crate::exec::Batches, u64, u64), ExecutionError> {
 	local::check(cancel)?;
-	let mut output = Vec::new();
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut output = crate::exec::Batches::default();
 
 	let (probe_rows, output_rows) = streaming::visit_streamed_spilled_inner_join_chunks(
 		spilled,
@@ -1108,7 +1174,7 @@ pub(in crate::exec) async fn probe_streamed_spilled_inner_join(
 		memory_cap,
 		|batch| {
 			if batch.num_rows() > 0 {
-				output.push(batch);
+				output.push(batch, memory, "join output")?;
 			}
 
 			Ok(())
@@ -1118,7 +1184,11 @@ pub(in crate::exec) async fn probe_streamed_spilled_inner_join(
 	.await?;
 
 	if output.is_empty() {
-		output.push(RecordBatch::new_empty(output_schema.clone()));
+		output.push(
+			RecordBatch::new_empty(output_schema.clone()),
+			memory,
+			"join output",
+		)?;
 	}
 
 	Ok((output, probe_rows, output_rows))
@@ -1238,22 +1308,33 @@ pub(in crate::exec) async fn materialize_streamed_spilled_build_rows(
 
 	memory_cap: u64,
 	cancel: Option<&local::LocalCancel>,
+	held: &mut crate::exec::local::memory::ColumnLeases,
 ) -> Result<RecordBatch, ExecutionError> {
 	local::check(cancel)?;
 	if refs.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+
 	let materialization_cap = join_output_materialization_memory_cap(memory_cap);
 
+	let mut source_bytes = memory.reserve::<u8>(0, "spill page sources")?;
 	let mut page_sources = BTreeMap::new();
 
 	for (checked_rows, row) in refs.into_iter().enumerate() {
 		local::check_row(cancel, checked_rows)?;
 
-		page_sources.entry(row.page_index).or_insert(usize::MAX);
+		source_bytes.tree_value(
+			&mut page_sources,
+			row.page_index,
+			|| usize::MAX,
+			"spill page sources",
+		)?;
 	}
 
+	let _indices = memory.reserve::<usize>(page_sources.len(), "spill page keys")?;
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
@@ -1262,19 +1343,23 @@ pub(in crate::exec) async fn materialize_streamed_spilled_build_rows(
 		page_sources.insert(page_index, source_index);
 	}
 
-	let mut build_pages = Vec::with_capacity(page_sources.len());
+	let mut build_pages = crate::exec::Batches::default();
 
 	for page_index in page_indices {
 		local::check(cancel)?;
 
-		build_pages.push(spilled.read_batch_page(page_index).await?);
+		build_pages.push(
+			spilled.read_batch_page(page_index).await?,
+			memory,
+			"spill gather pages",
+		)?;
 	}
 
 	let estimated_output_bytes = join_interleave_index_bytes(refs.len()).saturating_add(
 		estimate_spilled_inner_build_selection_bytes(&build_pages, refs.len()),
 	);
 
-	if estimated_output_bytes > materialization_cap {
+	if cancel.is_none() && estimated_output_bytes > materialization_cap {
 		return Err(budget_exhausted(
 			BudgetDimension::Memory,
 			"streamed preserved join output materialization",
@@ -1283,6 +1368,7 @@ pub(in crate::exec) async fn materialize_streamed_spilled_build_rows(
 		));
 	}
 
+	let _build_indices = memory.reserve::<(usize, usize)>(refs.len(), "spill gather indices")?;
 	let mut build_indices = Vec::with_capacity(refs.len());
 
 	for (checked_rows, row) in refs.into_iter().enumerate() {
@@ -1320,7 +1406,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_build_rows(
 			.map(|batch| batch.column(column_index).as_ref())
 			.collect::<Vec<_>>();
 
-		columns.push(interleave(&source_columns, &build_indices)?);
+		let column = interleave(&source_columns, &build_indices)?;
+		memory.keep(held, &column, "spill gather column")?;
+		columns.push(column);
 	}
 
 	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
@@ -1337,22 +1425,33 @@ pub(in crate::exec) async fn materialize_projected_streamed_spilled_build_rows(
 
 	memory_cap: u64,
 	cancel: Option<&local::LocalCancel>,
+	held: &mut crate::exec::local::memory::ColumnLeases,
 ) -> Result<RecordBatch, ExecutionError> {
 	local::check(cancel)?;
 	if refs.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+
 	let materialization_cap = join_output_materialization_memory_cap(memory_cap);
 
+	let mut source_bytes = memory.reserve::<u8>(0, "spill page sources")?;
 	let mut page_sources = BTreeMap::new();
 
 	for (checked_rows, row) in refs.into_iter().enumerate() {
 		local::check_row(cancel, checked_rows)?;
 
-		page_sources.entry(row.page_index).or_insert(usize::MAX);
+		source_bytes.tree_value(
+			&mut page_sources,
+			row.page_index,
+			|| usize::MAX,
+			"spill page sources",
+		)?;
 	}
 
+	let _indices = memory.reserve::<usize>(page_sources.len(), "spill page keys")?;
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
@@ -1361,19 +1460,23 @@ pub(in crate::exec) async fn materialize_projected_streamed_spilled_build_rows(
 		page_sources.insert(page_index, source_index);
 	}
 
-	let mut build_pages = Vec::with_capacity(page_sources.len());
+	let mut build_pages = crate::exec::Batches::default();
 
 	for page_index in page_indices {
 		local::check(cancel)?;
 
-		build_pages.push(spilled.read_batch_page(page_index).await?);
+		build_pages.push(
+			spilled.read_batch_page(page_index).await?,
+			memory,
+			"spill gather pages",
+		)?;
 	}
 
 	let estimated_output_bytes = join_interleave_index_bytes(refs.len()).saturating_add(
 		estimate_spilled_inner_build_selection_bytes(&build_pages, refs.len()),
 	);
 
-	if estimated_output_bytes > materialization_cap {
+	if cancel.is_none() && estimated_output_bytes > materialization_cap {
 		return Err(budget_exhausted(
 			BudgetDimension::Memory,
 			"projected streamed preserved join output materialization",
@@ -1382,6 +1485,7 @@ pub(in crate::exec) async fn materialize_projected_streamed_spilled_build_rows(
 		));
 	}
 
+	let _build_indices = memory.reserve::<(usize, usize)>(refs.len(), "spill gather indices")?;
 	let mut build_indices = Vec::with_capacity(refs.len());
 
 	for (checked_rows, row) in refs.into_iter().enumerate() {
@@ -1417,7 +1521,9 @@ pub(in crate::exec) async fn materialize_projected_streamed_spilled_build_rows(
 				.map(|batch| batch.column(retained_position).as_ref())
 				.collect::<Vec<_>>();
 
-			columns.push(interleave(&source_columns, &build_indices)?);
+			let column = interleave(&source_columns, &build_indices)?;
+			memory.keep(held, &column, "spill gather column")?;
+			columns.push(column);
 		} else {
 			columns.push(default_array_for_unused_column(
 				field.data_type(),
@@ -1440,24 +1546,33 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 
 	memory_cap: u64,
 	cancel: Option<&local::LocalCancel>,
+	held: &mut crate::exec::local::memory::ColumnLeases,
 ) -> Result<RecordBatch, ExecutionError> {
 	local::check(cancel)?;
 	if matches.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+
 	let materialization_cap = join_output_materialization_memory_cap(memory_cap);
 
+	let mut source_bytes = memory.reserve::<u8>(0, "spill page sources")?;
 	let mut page_sources = BTreeMap::new();
 
 	for (checked_rows, row) in matches.iter().enumerate() {
 		local::check_row(cancel, checked_rows)?;
 
-		page_sources
-			.entry(row.build.page_index)
-			.or_insert(usize::MAX);
+		source_bytes.tree_value(
+			&mut page_sources,
+			row.build.page_index,
+			|| usize::MAX,
+			"spill page sources",
+		)?;
 	}
 
+	let _indices = memory.reserve::<usize>(page_sources.len(), "spill page keys")?;
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
@@ -1466,12 +1581,16 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 		page_sources.insert(page_index, source_index);
 	}
 
-	let mut build_pages = Vec::with_capacity(page_sources.len());
+	let mut build_pages = crate::exec::Batches::default();
 
 	for page_index in page_indices {
 		local::check(cancel)?;
 
-		build_pages.push(spilled.read_batch_page(page_index).await?);
+		build_pages.push(
+			spilled.read_batch_page(page_index).await?,
+			memory,
+			"spill gather pages",
+		)?;
 	}
 
 	let estimated_output_bytes = join_take_index_bytes(matches.len())
@@ -1482,7 +1601,7 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 		))
 		.saturating_add(estimate_selected_batch_bytes(probe_batch, matches.len()));
 
-	if estimated_output_bytes > materialization_cap {
+	if cancel.is_none() && estimated_output_bytes > materialization_cap {
 		return Err(budget_exhausted(
 			BudgetDimension::Memory,
 			"partitioned left outer output materialization",
@@ -1491,8 +1610,10 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 		));
 	}
 
+	let _build_indices = memory.reserve::<(usize, usize)>(matches.len(), "spill gather indices")?;
 	let mut build_indices = Vec::with_capacity(matches.len());
 
+	let _probe_indices = memory.reserve::<Option<u32>>(matches.len(), "spill gather indices")?;
 	let mut probe_indices = Vec::with_capacity(matches.len());
 
 	for (checked_rows, row) in matches.iter().enumerate() {
@@ -1533,7 +1654,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 			.map(|batch| batch.column(column_index).as_ref())
 			.collect::<Vec<_>>();
 
-		columns.push(interleave(&source_columns, &build_indices)?);
+		let column = interleave(&source_columns, &build_indices)?;
+		memory.keep(held, &column, "spill gather column")?;
+		columns.push(column);
 	}
 
 	let probe_indices = UInt32Array::from(probe_indices);
@@ -1541,7 +1664,9 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_matches(
 	for column in probe_batch.columns() {
 		local::check(cancel)?;
 
-		columns.push(take(column, &probe_indices, None)?);
+		let column = take(column, &probe_indices, None)?;
+		memory.keep(held, &column, "spill gather column")?;
+		columns.push(column);
 	}
 
 	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
@@ -1558,22 +1683,33 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 
 	memory_cap: u64,
 	cancel: Option<&local::LocalCancel>,
+	held: &mut crate::exec::local::memory::ColumnLeases,
 ) -> Result<RecordBatch, ExecutionError> {
 	local::check(cancel)?;
 	if refs.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+
 	let materialization_cap = join_output_materialization_memory_cap(memory_cap);
 
+	let mut source_bytes = memory.reserve::<u8>(0, "spill page sources")?;
 	let mut page_sources = BTreeMap::new();
 
 	for (checked_rows, row) in refs.into_iter().enumerate() {
 		local::check_row(cancel, checked_rows)?;
 
-		page_sources.entry(row.page_index).or_insert(usize::MAX);
+		source_bytes.tree_value(
+			&mut page_sources,
+			row.page_index,
+			|| usize::MAX,
+			"spill page sources",
+		)?;
 	}
 
+	let _indices = memory.reserve::<usize>(page_sources.len(), "spill page keys")?;
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
@@ -1582,19 +1718,23 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 		page_sources.insert(page_index, source_index);
 	}
 
-	let mut build_pages = Vec::with_capacity(page_sources.len());
+	let mut build_pages = crate::exec::Batches::default();
 
 	for page_index in page_indices {
 		local::check(cancel)?;
 
-		build_pages.push(spilled.read_batch_page(page_index).await?);
+		build_pages.push(
+			spilled.read_batch_page(page_index).await?,
+			memory,
+			"spill gather pages",
+		)?;
 	}
 
 	let estimated_output_bytes = join_interleave_index_bytes(refs.len()).saturating_add(
 		estimate_spilled_inner_build_selection_bytes(&build_pages, refs.len()),
 	);
 
-	if estimated_output_bytes > materialization_cap {
+	if cancel.is_none() && estimated_output_bytes > materialization_cap {
 		return Err(budget_exhausted(
 			BudgetDimension::Memory,
 			"partitioned left outer unmatched materialization",
@@ -1603,6 +1743,7 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 		));
 	}
 
+	let _build_indices = memory.reserve::<(usize, usize)>(refs.len(), "spill gather indices")?;
 	let mut build_indices = Vec::with_capacity(refs.len());
 
 	for (checked_rows, row) in refs.into_iter().enumerate() {
@@ -1635,13 +1776,17 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 			.map(|batch| batch.column(column_index).as_ref())
 			.collect::<Vec<_>>();
 
-		columns.push(interleave(&source_columns, &build_indices)?);
+		let column = interleave(&source_columns, &build_indices)?;
+		memory.keep(held, &column, "spill gather column")?;
+		columns.push(column);
 	}
 
 	for field in right_schema.fields() {
 		local::check(cancel)?;
 
-		columns.push(arrow::array::new_null_array(field.data_type(), refs.len()));
+		let nulls = arrow::array::new_null_array(field.data_type(), refs.len());
+		memory.keep(held, &nulls, "spill null column")?;
+		columns.push(nulls);
 	}
 
 	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
@@ -1658,24 +1803,33 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 
 	memory_cap: u64,
 	cancel: Option<&local::LocalCancel>,
+	held: &mut crate::exec::local::memory::ColumnLeases,
 ) -> Result<RecordBatch, ExecutionError> {
 	local::check(cancel)?;
 	if matches.is_empty() {
 		return Ok(RecordBatch::new_empty(output_schema.clone()));
 	}
 
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+
 	let materialization_cap = join_output_materialization_memory_cap(memory_cap);
 
+	let mut source_bytes = memory.reserve::<u8>(0, "spill page sources")?;
 	let mut page_sources = BTreeMap::new();
 
 	for (checked_rows, row) in matches.iter().enumerate() {
 		local::check_row(cancel, checked_rows)?;
 
-		page_sources
-			.entry(row.build.page_index)
-			.or_insert(usize::MAX);
+		source_bytes.tree_value(
+			&mut page_sources,
+			row.build.page_index,
+			|| usize::MAX,
+			"spill page sources",
+		)?;
 	}
 
+	let _indices = memory.reserve::<usize>(page_sources.len(), "spill page keys")?;
 	let page_indices = page_sources.keys().copied().collect::<Vec<_>>();
 
 	for (source_index, page_index) in page_indices.iter().copied().enumerate() {
@@ -1684,16 +1838,23 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 		page_sources.insert(page_index, source_index);
 	}
 
-	let mut build_pages = Vec::with_capacity(page_sources.len());
+	let mut build_pages = crate::exec::Batches::default();
 
 	for page_index in page_indices {
 		local::check(cancel)?;
 
-		build_pages.push(page_map.get(&page_index).cloned().ok_or_else(|| {
-			ExecutionError::Kernel {
-				message: format!("streamed inner join missing preloaded spilled page {page_index}"),
-			}
-		})?);
+		build_pages.push(
+			page_map
+				.get(&page_index)
+				.cloned()
+				.ok_or_else(|| ExecutionError::Kernel {
+					message: format!(
+						"streamed inner join missing preloaded spilled page {page_index}"
+					),
+				})?,
+			memory,
+			"preloaded pages",
+		)?;
 	}
 
 	let estimated_output_bytes = join_take_index_bytes(matches.len())
@@ -1704,7 +1865,7 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 		))
 		.saturating_add(estimate_selected_batch_bytes(probe_batch, matches.len()));
 
-	if estimated_output_bytes > materialization_cap {
+	if cancel.is_none() && estimated_output_bytes > materialization_cap {
 		return Err(budget_exhausted(
 			BudgetDimension::Memory,
 			"streamed inner join output materialization",
@@ -1713,8 +1874,10 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 		));
 	}
 
+	let _build_indices = memory.reserve::<(usize, usize)>(matches.len(), "spill gather indices")?;
 	let mut build_indices = Vec::with_capacity(matches.len());
 
+	let _probe_indices = memory.reserve::<Option<u32>>(matches.len(), "spill gather indices")?;
 	let mut probe_indices = Vec::with_capacity(matches.len());
 
 	for (checked_rows, row) in matches.iter().enumerate() {
@@ -1755,7 +1918,9 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 			.map(|batch| batch.column(column_index).as_ref())
 			.collect::<Vec<_>>();
 
-		columns.push(interleave(&source_columns, &build_indices)?);
+		let column = interleave(&source_columns, &build_indices)?;
+		memory.keep(held, &column, "spill gather column")?;
+		columns.push(column);
 	}
 
 	let probe_indices = UInt32Array::from(probe_indices);
@@ -1763,7 +1928,9 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 	for column in probe_batch.columns() {
 		local::check(cancel)?;
 
-		columns.push(take(column, &probe_indices, None)?);
+		let column = take(column, &probe_indices, None)?;
+		memory.keep(held, &column, "spill gather column")?;
+		columns.push(column);
 	}
 
 	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
