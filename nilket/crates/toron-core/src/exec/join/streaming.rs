@@ -5223,7 +5223,7 @@ fn partition_streaming_join_batch_with_buckets(
 	let mut builders: Vec<Vec<u32>> = (0..partition_count).map(|_| Vec::new()).collect();
 
 	for (row, row_partition) in buckets.iter().enumerate() {
-		local::check(cancel)?;
+		local::check_row(cancel, row)?;
 
 		let Some(partition) = row_partition else {
 			continue;
@@ -5309,7 +5309,7 @@ fn partition_streaming_join_batch_active_group_with_buckets(
 		.collect();
 
 	for (row, row_partition) in buckets.iter().enumerate() {
-		local::check(cancel)?;
+		local::check_row(cancel, row)?;
 
 		let Some(partition) = row_partition else {
 			continue;

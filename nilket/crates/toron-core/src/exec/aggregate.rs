@@ -2270,8 +2270,6 @@ impl Executor {
 				} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
 					key_refs.clear();
 					for reader in group_readers.iter() {
-						self.context.check()?;
-
 						key_refs.push(reader.value_ref(row));
 					}
 					groups.entry_or_init_borrowed(&key_refs, aggr_expr.len(), |_| {
@@ -2280,8 +2278,6 @@ impl Executor {
 				} else {
 					key.clear();
 					for reader in group_readers.iter() {
-						self.context.check()?;
-
 						key.push(reader.value(row));
 					}
 					if count_lookup_keys {
@@ -2296,8 +2292,6 @@ impl Executor {
 					.zip(aggr_arrays.iter())
 					.zip(readers.iter())
 				{
-					self.context.check()?;
-
 					match input {
 						None => {
 							if let AggState::Count(total) = state {
@@ -2825,8 +2819,6 @@ impl Executor {
 				} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
 					key_refs.clear();
 					for reader in group_readers.iter() {
-						self.context.check()?;
-
 						key_refs.push(reader.value_ref(row));
 					}
 					groups.entry_index_or_init_borrowed(&key_refs, aggr_expr.len(), |owned| {
@@ -2836,8 +2828,6 @@ impl Executor {
 				} else {
 					key.clear();
 					for reader in group_readers.iter() {
-						self.context.check()?;
-
 						key.push(reader.value(row));
 					}
 					if count_lookup_keys {
@@ -2880,8 +2870,6 @@ impl Executor {
 				} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
 					key_refs.clear();
 					for reader in group_readers.iter() {
-						self.context.check()?;
-
 						key_refs.push(reader.value_ref(row));
 					}
 					groups.entry_or_init_borrowed(&key_refs, aggr_expr.len(), |owned| {
@@ -2891,8 +2879,6 @@ impl Executor {
 				} else {
 					key.clear();
 					for reader in group_readers.iter() {
-						self.context.check()?;
-
 						key.push(reader.value(row));
 					}
 					if count_lookup_keys {
@@ -2909,8 +2895,6 @@ impl Executor {
 					.zip(readers.iter())
 					.enumerate()
 				{
-					self.context.check()?;
-
 					match input {
 						None => {
 							if let AggState::Count(total) = state {

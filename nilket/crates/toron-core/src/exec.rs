@@ -1261,8 +1261,6 @@ fn batches_to_scalar_rows(
 		local::check(cancel)?;
 
 		for (col_index, field) in schema.fields().iter().enumerate() {
-			local::check(cancel)?;
-
 			let array = batch.column(col_index);
 			for row in 0..batch.num_rows() {
 				local::check_row(cancel, row)?;
@@ -1943,8 +1941,6 @@ fn execute_window(
 		})
 		.collect::<Vec<_>>();
 	for (key, values) in order_by.iter().zip(&order_arrays) {
-		local::check(cancel)?;
-
 		sort_columns.push(SortColumn {
 			values: values.clone(),
 			options: Some(SortOptions {
@@ -1957,8 +1953,6 @@ fn execute_window(
 	// deterministic. Peer detection below still uses only `order_by`, so RANK/DENSE_RANK ties are
 	// unaffected by the tiebreakers.
 	for column in batch.columns() {
-		local::check(cancel)?;
-
 		sort_columns.push(SortColumn {
 			values: column.clone(),
 			options: Some(SortOptions {

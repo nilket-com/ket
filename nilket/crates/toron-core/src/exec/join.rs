@@ -2642,7 +2642,6 @@ pub(super) fn append_join_matches_for_kind(
 	residual: &mut JoinMatchResidual<'_>,
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<bool, ExecutionError> {
-	local::check(cancel)?;
 	let right_index = join_probe_row_index(probe_row)?;
 
 	let mut matched = false;

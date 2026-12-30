@@ -785,24 +785,27 @@ impl SpilledJoinBuild {
 		&mut self,
 		join_key: &[u8],
 	) -> Result<JoinSpillRows, ExecutionError> {
-		let token = self.file_ops.local_cancel().cloned();
-		let cancel = token.as_ref();
-		local::check(cancel)?;
+		// Probe loops check the row interval. Only a page hit needs the token here.
 		match self.index.lookup(join_key)? {
 			JoinSpillLocatorLookup::None => Ok(JoinSpillRows::NoMatch),
 			JoinSpillLocatorLookup::Row(row) => Ok(JoinSpillRows::OneRow(row)),
 			JoinSpillLocatorLookup::Page(page_index) => {
 				let page = self.read_page(page_index).await?;
 				Ok(JoinSpillRows::Rows(decode_join_spill_page_for_key(
-					cancel, &page, join_key,
+					self.file_ops.local_cancel(),
+					&page,
+					join_key,
 				)?))
 			}
 			JoinSpillLocatorLookup::Pages(page_indices) => {
 				let mut rows = Vec::new();
 				for page_index in page_indices {
-					local::check(cancel)?;
 					let page = self.read_page(page_index).await?;
-					rows.extend(decode_join_spill_page_for_key(cancel, &page, join_key)?);
+					rows.extend(decode_join_spill_page_for_key(
+						self.file_ops.local_cancel(),
+						&page,
+						join_key,
+					)?);
 				}
 				Ok(JoinSpillRows::Rows(rows))
 			}
@@ -1191,7 +1194,6 @@ impl SpilledBatchIndex {
 		key: JoinKey,
 		row_ref: SpilledBatchRowRef,
 	) -> Result<(), ExecutionError> {
-		local::check(cancel)?;
 		match (self, key) {
 			(Self::Int32(index), JoinKey::Int32(key)) => index.insert(
 				cancel,
@@ -1539,7 +1541,6 @@ where
 		key: K,
 		row_ref: CompactSpilledBatchRowRef,
 	) -> Result<(), ExecutionError> {
-		local::check(cancel)?;
 		match self.build {
 			PrimitiveIndexBuild::Incremental => {}
 			PrimitiveIndexBuild::Collecting { .. } => return self.collect(key, row_ref),

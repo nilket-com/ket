@@ -96,11 +96,11 @@ impl Executor {
 		}
 
 		let (mut extent_min, mut extent_max) = (f64::INFINITY, f64::NEG_INFINITY);
-		for group in groups.values() {
-			self.context.check()?;
+		for (index, group) in groups.values().enumerate() {
+			local::check_row(self.context.cancel(), index)?;
 
-			for &value in &group.values {
-				self.context.check()?;
+			for (row, &value) in group.values.iter().enumerate() {
+				local::check_row(self.context.cancel(), row)?;
 
 				extent_min = extent_min.min(value);
 				extent_max = extent_max.max(value);
@@ -135,8 +135,8 @@ impl Executor {
 		let step = (extent_max - extent_min) / (points - 1) as f64;
 		let seed = self.context.quantile_execution_seed;
 		let mut rows = Vec::new();
-		for (key, group) in groups {
-			self.context.check()?;
+		for (index, (key, group)) in groups.into_iter().enumerate() {
+			local::check_row(self.context.cancel(), index)?;
 
 			if group.values.len() < 2 {
 				continue;
@@ -165,6 +165,7 @@ impl Executor {
 			};
 
 			for point in 0..points {
+				// Each evaluation can scan an entire group, unlike the extent pass above.
 				self.context.check()?;
 
 				let evaluation_value = extent_min + point as f64 * step;

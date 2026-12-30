@@ -674,7 +674,7 @@ pub(in crate::exec) fn select_join_partition_batch_with_buckets(
 	let mut indices = Vec::new();
 
 	for (row, row_partition) in buckets.iter().enumerate() {
-		local::check(cancel)?;
+		local::check_row(cancel, row)?;
 
 		if *row_partition == Some(partition) {
 			indices.push(Some(join_probe_row_index(row)?));

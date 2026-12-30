@@ -99,7 +99,6 @@ pub(super) fn probe_primitive_key_rows<'table, K: Copy>(
 
 		let match_started = profile.as_ref().map(|_| Instant::now());
 		for (offset, lookup) in window_lookups.iter().enumerate() {
-			local::check(cancel)?;
 			let row = row + offset;
 			let matched = if let Some(matches) = lookup {
 				append_join_matches_for_kind(
