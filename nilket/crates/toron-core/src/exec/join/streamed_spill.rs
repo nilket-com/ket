@@ -216,12 +216,13 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 			probe_rows = probe_rows.saturating_add(probe_chunk.num_rows() as u64);
 
 			let right_key_arrays = key_arrays(&probe_chunk, right_keys)?;
+			local::check(cancel)?;
+			let keys = streaming::SpillProbeKeys::new(key_plan, &right_key_arrays, null_safe_keys)?;
 
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(cancel, row)?;
 
-				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
-				else {
+				let Some(key) = keys.key_at(row)? else {
 					continue;
 				};
 
@@ -832,8 +833,6 @@ where
 
 		probe_rows = probe_rows.saturating_add(partitioned.num_rows() as u64);
 
-		let right_key_arrays = key_arrays(&partitioned, right_keys)?;
-
 		for offset in (0..partitioned.num_rows()).step_by(CROSS_JOIN_OUTPUT_CHUNK_ROWS) {
 			local::check(cancel)?;
 
@@ -841,10 +840,9 @@ where
 
 			let probe_chunk = partitioned.slice(offset, len);
 
-			let right_key_arrays = right_key_arrays
-				.iter()
-				.map(|array| array.slice(offset, len))
-				.collect::<Vec<_>>();
+			let right_key_arrays = key_arrays(&probe_chunk, right_keys)?;
+			local::check(cancel)?;
+			let keys = streaming::SpillProbeKeys::new(key_plan, &right_key_arrays, null_safe_keys)?;
 
 			let mut matches =
 				crate::exec::local::memory::RetainedVec::new(cancel, "spilled join matches");
@@ -852,8 +850,7 @@ where
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(cancel, row)?;
 
-				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
-				else {
+				let Some(key) = keys.key_at(row)? else {
 					continue;
 				};
 

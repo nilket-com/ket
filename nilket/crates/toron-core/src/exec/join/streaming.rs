@@ -6448,6 +6448,43 @@ fn reorder_spilled_inner_probe_before_build(
 	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
 }
 
+// Resolve the primitive array once per probe chunk. Generic keys still
+// use the shared encoder, including its null-safe representation.
+pub(super) enum SpillProbeKeys<'a> {
+	Int32(&'a Int32Array),
+	Int64(&'a Int64Array),
+	Generic(&'a [ArrayRef], bool),
+}
+
+impl<'a> SpillProbeKeys<'a> {
+	pub(super) fn new(
+		plan: JoinKeyPlan,
+		arrays: &'a [ArrayRef],
+		null_safe: bool,
+	) -> Result<Self, ExecutionError> {
+		Ok(match plan {
+			JoinKeyPlan::Int32 => Self::Int32(single_join_key_array(arrays, "Int32")?),
+			JoinKeyPlan::Int64 => Self::Int64(single_join_key_array(arrays, "Int64")?),
+			JoinKeyPlan::Generic => Self::Generic(arrays, null_safe),
+		})
+	}
+
+	#[inline]
+	pub(super) fn key_at(&self, row: usize) -> Result<Option<JoinKey>, ExecutionError> {
+		match self {
+			Self::Int32(values) => Ok(values
+				.is_valid(row)
+				.then(|| JoinKey::Int32(values.value(row)))),
+			Self::Int64(values) => Ok(values
+				.is_valid(row)
+				.then(|| JoinKey::Int64(values.value(row)))),
+			Self::Generic(arrays, null_safe) => {
+				join_key_at(JoinKeyPlan::Generic, arrays, row, *null_safe)
+			}
+		}
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 
 async fn visit_projected_streamed_spilled_inner_join_chunks<F>(
@@ -6499,6 +6536,10 @@ where
 				.transpose()?;
 
 			let right_key_arrays = key_arrays(&probe_chunk, right_keys)?;
+			// The offset loop visits only nonempty slices. Check cancellation
+			// before validating the first key, as in the row loop.
+			local::check(cancel)?;
+			let keys = SpillProbeKeys::new(key_plan, &right_key_arrays, null_safe_keys)?;
 
 			let mut matches =
 				crate::exec::local::memory::RetainedVec::new(cancel, "spilled join matches");
@@ -6506,8 +6547,7 @@ where
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(cancel, row)?;
 
-				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
-				else {
+				let Some(key) = keys.key_at(row)? else {
 					continue;
 				};
 
@@ -6733,6 +6773,10 @@ where
 
 			let selection = async {
 				let right_key_arrays = key_arrays(&probe_chunk, right_keys)?;
+				// The offset loop visits only nonempty slices. Check cancellation
+				// before validating the first key, as in the row loop.
+				local::check(cancel)?;
+				let keys = SpillProbeKeys::new(key_plan, &right_key_arrays, null_safe_keys)?;
 
 				let mut matches =
 					crate::exec::local::memory::RetainedVec::new(cancel, "spilled join matches");
@@ -6740,8 +6784,7 @@ where
 				for row in 0..probe_chunk.num_rows() {
 					local::check_row(cancel, row)?;
 
-					let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
-					else {
+					let Some(key) = keys.key_at(row)? else {
 						continue;
 					};
 
@@ -16084,6 +16127,8 @@ impl Executor {
 			let probe_chunk = right_batch.slice(offset, len);
 
 			let right_key_arrays = key_arrays(&probe_chunk, right_keys)?;
+			local::check(self.context.cancel())?;
+			let keys = SpillProbeKeys::new(join_key_plan, &right_key_arrays, null_safe_keys)?;
 
 			let mut matches = crate::exec::local::memory::RetainedVec::new(
 				self.context.cancel(),
@@ -16093,8 +16138,7 @@ impl Executor {
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(self.context.cancel(), row)?;
 
-				let Some(key) = join_key_at(join_key_plan, &right_key_arrays, row, null_safe_keys)?
-				else {
+				let Some(key) = keys.key_at(row)? else {
 					continue;
 				};
 
@@ -18097,12 +18141,13 @@ impl Executor {
 				probe_rows = probe_rows.saturating_add(probe_chunk.num_rows() as u64);
 
 				let right_key_arrays = key_arrays(&probe_chunk, right_keys)?;
+				local::check(self.context.cancel())?;
+				let keys = SpillProbeKeys::new(key_plan, &right_key_arrays, null_safe_keys)?;
 
 				for row in 0..probe_chunk.num_rows() {
 					local::check_row(self.context.cancel(), row)?;
 
-					let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
-					else {
+					let Some(key) = keys.key_at(row)? else {
 						continue;
 					};
 
@@ -29408,6 +29453,53 @@ mod tests {
 
 	static NEXT_CHAIN_SEMI_TEST_DIR: std::sync::atomic::AtomicU64 =
 		std::sync::atomic::AtomicU64::new(1);
+
+	#[test]
+	fn adr0777_spill_probe_keys_match_row_encoding() {
+		let small = Arc::new(Int32Array::from(vec![Some(8), Some(-1), None, Some(-1)])) as ArrayRef;
+		let large =
+			Arc::new(Int64Array::from(vec![Some(9), None, Some(i64::MAX), None])) as ArrayRef;
+		for (plan, arrays, null_safe) in [
+			(
+				JoinKeyPlan::Int32,
+				vec![Arc::new(Int32Array::from(vec![None; 3])) as ArrayRef],
+				false,
+			),
+			(
+				JoinKeyPlan::Int64,
+				vec![Arc::new(Int64Array::from(vec![None; 3])) as ArrayRef],
+				false,
+			),
+			(JoinKeyPlan::Int32, vec![small.slice(1, 3)], false),
+			(JoinKeyPlan::Int64, vec![large.slice(1, 3)], false),
+			(
+				JoinKeyPlan::Generic,
+				vec![small.clone(), large.clone()],
+				false,
+			),
+			(
+				JoinKeyPlan::Generic,
+				vec![small.clone(), large.clone()],
+				true,
+			),
+		] {
+			let keys = SpillProbeKeys::new(plan, &arrays, null_safe).unwrap();
+			for row in 0..arrays[0].len() {
+				assert_eq!(
+					keys.key_at(row).unwrap(),
+					join_key_at(plan, &arrays, row, null_safe).unwrap()
+				);
+			}
+		}
+		assert!(matches!(
+			SpillProbeKeys::new(JoinKeyPlan::Int64, &[small], false),
+			Err(ExecutionError::InvalidExpression { .. })
+		));
+		assert!(matches!(
+			SpillProbeKeys::new(JoinKeyPlan::Int32, &[large], false),
+			Err(ExecutionError::InvalidExpression { .. })
+		));
+	}
 
 	struct RecordingMultiBatchTableStorageScan {
 		batches: HashMap<TableId, Vec<RecordBatch>>,
