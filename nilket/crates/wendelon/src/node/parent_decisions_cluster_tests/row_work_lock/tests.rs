@@ -14,9 +14,14 @@ use std::sync::Arc;
 
 const ROWS: usize = 4_096;
 
+/// A grant's length: longer than every bounded wait of a control ([`BOUND`]), so a slow machine
+/// never lets the grant lapse on its own. The controls that need it to lapse move the store's
+/// clock past it.
+const GRANT_MS: u32 = 120_000;
+
 /// How long the held row work leaves the observed apply to complete before it is released.
-/// Only when to release, never what is credited; well inside the grant's 6,000 ms TTL, so the
-/// renewal applied after a release still renews the same generation.
+/// Only when to release, never what is credited; well inside [`GRANT_MS`], so the renewal
+/// applied after a release still renews the same generation.
 const APPLY_WINDOW: Duration = Duration::from_millis(2_000);
 
 async fn until(what: &str, done: impl Fn() -> bool) {
@@ -56,13 +61,15 @@ fn grant(node: &WendelonNode) -> tokio::task::JoinHandle<usize> {
 		node.ring.clone(),
 		node.clock.clone(),
 	);
-	tokio::spawn(async move { server.refresh_leases_once(&ring, &*clock, 6_000).await })
+	tokio::spawn(async move { server.refresh_leases_once(&ring, &*clock, GRANT_MS).await })
 }
 
 /// A one-voter store, renewal stopped, a live grant, and one write
 /// of 4,096 rows on its own task, held where its row work at `site` begins.
 struct Held {
 	node: WendelonNode,
+	/// The store's clock.
+	time: crate::node::test_time::TestTime,
 	key: ParentKey,
 	meta: TableWriteRequestMeta,
 	/// The stall trace's position before the write was submitted.
@@ -95,9 +102,10 @@ async fn held_with(
 		&Arc<Sequence>,
 	) -> Option<AtFacts>,
 ) -> Held {
-	let (dir, node, descriptor) = store().await;
+	let time = crate::node::test_time::TestTime::new();
+	let (dir, node, descriptor) = store_with(|cfg| cfg.test_time = Some(time.clone())).await;
 	stop_test_task(&node.handles.lease_manager).await;
-	manual_grant(&node).await;
+	manual_grant_for(&node, GRANT_MS).await;
 	let (granted, generation, floor) = applied_test_lease(&node).await;
 	wait_for_lease_clock(&node, floor + 1).await;
 	let mut meta = write_meta(&descriptor, ROWS, uuid_v7());
@@ -112,7 +120,9 @@ async fn held_with(
 		.recorded;
 	let sequence = Sequence::new();
 	let pause = row_work_pause::arm(site, node.local_node.id, key, sequence.clone());
-	if let Some(run) = at_facts(&node, &granted, &sequence) {
+	let run = at_facts(&node, &granted, &sequence);
+	let wakes_a_worker_itself = run.is_some();
+	if let Some(run) = run {
 		row_work_pause::at_facts(site, node.local_node.id, key, run);
 	}
 	let server = node.data_server.clone();
@@ -123,10 +133,37 @@ async fn held_with(
 			server.table_write_for_test(meta, batch).await.unwrap().0
 		}
 	});
-	until("the row work was never held", || pause.announced()).await;
+	// The held row work blocks the runtime's worker it runs on. If that worker was the one that
+	// waits for the runtime's timers, and every other worker sleeps, no timer fires until
+	// something else wakes one. So this wait uses no timer, and the empty task, spawned from
+	// outside the workers, wakes one that takes the timers over. What runs at the facts wakes a
+	// worker itself; a control of ADR 0178 gets no other, for it asks who was left asleep.
+	let (pause, write) = tokio::task::spawn_blocking(move || {
+		let deadline = std::time::Instant::now() + BOUND;
+		while !pause.announced() && !write.is_finished() {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"control setup: the row work was never held"
+			);
+			std::thread::sleep(Duration::from_millis(2));
+		}
+		(pause, write)
+	})
+	.await
+	.unwrap();
+	if !wakes_a_worker_itself {
+		tokio::spawn(async {}).await.unwrap();
+	}
+	if !pause.announced() {
+		panic!(
+			"control setup: the write ended before its row work was held: {:?}",
+			write.await
+		);
+	}
 	eprintln!("ADR 0149 held {site:?}: key={key:?} generation={generation}");
 	Held {
 		node,
+		time,
 		key,
 		meta,
 		watermark,
@@ -266,7 +303,11 @@ async fn a_lineage_closed_during_row_work_stops_the_write(
 ) -> (Held, TableWriteResponseMeta) {
 	let mut held = held(site, false).await;
 	let (node, sequence) = (&held.node, &held.sequence);
-	wait_for_lease_clock(node, held.granted.lease_expiry.physical_ms + 1).await;
+	let expiry = held.granted.lease_expiry.physical_ms;
+	held.time
+		.clock
+		.advance(expiry.saturating_sub(held.time.clock.now_ms()) + 1);
+	wait_for_lease_clock(node, expiry + 1).await;
 	let observation = node
 		.state_machine
 		.observe_next_lease_apply_for_test(held.granted.range_start, sequence.clone());
@@ -361,7 +402,7 @@ async fn a_claim_whose_lineage_closes_while_it_hashes_is_refused_at_reserve() {
 }
 
 /// How long a held row work leaves a queued apply, and then a read, before it is released.
-/// Only when to release: both are well inside the grant's 6,000 ms TTL together.
+/// Only when to release: both are well inside [`GRANT_MS`] together.
 const QUEUED_WINDOW: Duration = Duration::from_millis(1_000);
 
 /// Wendelon ADR 0178. A same-generation renewal is proposed inside the write's read of the
@@ -439,9 +480,9 @@ async fn a_renewal_queued_behind_the_facts_applies_while_row_work_is_held(
 					);
 				}
 				let proposal = std::thread::spawn(move || {
-					runtime.spawn(
-						async move { server.refresh_leases_once(&ring, &*clock, 6_000).await },
-					)
+					runtime.spawn(async move {
+						server.refresh_leases_once(&ring, &*clock, GRANT_MS).await
+					})
 				})
 				.join()
 				.unwrap();

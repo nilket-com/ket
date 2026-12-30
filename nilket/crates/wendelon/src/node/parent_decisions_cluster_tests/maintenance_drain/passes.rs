@@ -516,11 +516,19 @@ async fn a_stop_during_the_verification_before_an_activation_ends_it_after_an_un
 /// rows against the staged evidence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_stop_during_the_aged_evidence_of_a_recovered_candidate_ends_it_within_the_row_limit() {
-	use super::super::retention_window::{WINDOW_MS, windowed};
+	use super::super::retention_window::windowed_with;
 	use super::super::time_advance::{Record, advance_to};
+	// Longer than the bounded waits up to the stop of one member together, so that a slow machine
+	// does not age the rows before the shared clock is moved.
+	const WINDOW_MS: u64 = 180_000;
+	// How far the first floor leads the clock. The row after the first cut is issued just past
+	// it, so its key is not old enough to settle, and no generation is due for it, before the
+	// rows have aged.
+	const FLOOR_LEAD_MS: u64 = 600_000;
 	let pass = Pass::RecoveredReport;
 	let time = crate::node::test_time::TestTime::new();
-	let (mut cluster, leader, _pk, append) = windowed(&time).await;
+	let (mut cluster, leader, _pk, append) =
+		windowed_with(&time, std::time::Duration::from_millis(WINDOW_MS)).await;
 	let t0 = time.clock.now_ms();
 	let ids = (1..=WATCHED_ROWS as i64).collect::<Vec<_>>();
 	// One write, so every row has one commit time and a floor hides all of them or none.
@@ -535,7 +543,7 @@ async fn a_stop_during_the_aged_evidence_of_a_recovered_candidate_ends_it_within
 		"DC-339 rows that will age",
 	);
 	// The first generation certifies every row and hides none.
-	let floor1 = time.clock.now_ms() + 60_000;
+	let floor1 = time.clock.now_ms() + FLOOR_LEAD_MS;
 	jump_floor(&cluster, floor1).await;
 	until_active(&cluster, 1).await;
 	tokio::time::timeout(BOUND, async {

@@ -24,7 +24,7 @@ pub(super) async fn windowed(
 }
 
 /// As [`windowed`], with `window` (ADR 0123: zero for the zero-window controls).
-async fn windowed_with(
+pub(super) async fn windowed_with(
 	time: &TestTime,
 	window: Duration,
 ) -> (Cluster, u32, TableSchemaDescriptor, TableSchemaDescriptor) {

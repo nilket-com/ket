@@ -664,9 +664,13 @@ async fn wait_for_lease_clock(node: &WendelonNode, at_ms: u64) {
 }
 
 async fn manual_grant(node: &WendelonNode) {
+	manual_grant_for(node, 6_000).await;
+}
+
+async fn manual_grant_for(node: &WendelonNode, ttl_ms: u32) {
 	assert_eq!(
 		node.data_server
-			.refresh_leases_once(&node.ring, &*node.clock, 6_000)
+			.refresh_leases_once(&node.ring, &*node.clock, ttl_ms)
 			.await,
 		1,
 		"the real one-voter lease grant applied"
