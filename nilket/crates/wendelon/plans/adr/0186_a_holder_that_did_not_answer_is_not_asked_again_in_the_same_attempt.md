@@ -1,7 +1,7 @@
 # ADR 0186 - A holder that did not answer is not asked again in the same attempt
 
 ## Status
-Proposed (DC-388). Base: main 9a6d389a. The number follows the landing order.
+Built on main a50d25c1, not landed (DC-388).
 
 ## Context
 `write_children` (`network/data_server/coordinator.rs`) sends the children of one parent one after the other. A child
@@ -70,3 +70,19 @@ sent side by side under one deadline.
   of skipping one node (T1: the coordinator's child); keep the set over attempts (T2).
 - **Healthy path:** no timeout, no difference in what is sent; shown by reading the diff and by the whole test lane.
 - **Live:** none of its own. DC-391's next live packet has the case, with its limits unchanged (30 s).
+
+## As built (differences from the voted text)
+The voted text is above, draft 2 (sha256 240bee40), its lines wrapped anew, its title numbered and its Status brought
+up to date. The decisions are built as voted, in `network/data_server/coordinator.rs` only: `let_its_deadline_pass`
+names the one kind of error that counts, and `write_children` keeps the set.
+
+**The tests** are in `node/parent_decisions_cluster_tests/silent_holder.rs`: T1 to T5 and one for the kind of error.
+Two things differ from the RED commit. "Nothing is stored at the holder" of T1 was wrong and had never run on main,
+which fails before it: the holder may keep the copy of the coordinator's own child. The check is now that none of the
+holder's own children is stored there. And the test for the kind of error was added with the code.
+
+**Shown before the SOURCE vote** (bigfoot, scratch builds): on main T1 and T5 fail in 20 of 20 rounds and T3 and T4
+pass. With the code all five pass in 20 of 20. The five mutations of the Verification were each caught by the test it
+names.
+
+**Not shown by a live run.** The case is in the next live run of DC-391.

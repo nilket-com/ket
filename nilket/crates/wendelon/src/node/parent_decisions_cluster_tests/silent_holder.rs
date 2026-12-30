@@ -283,9 +283,10 @@ async fn a_silent_holder_of_three_children_costs_one_deadline() {
 	);
 	assert_eq!(came, [0], "the holder is asked once");
 	assert_eq!(own_stored, [3], "the coordinator's own child is written");
+	// It may keep a copy of the coordinator's child, which came as a copy and not as a child write.
 	assert!(
-		holder_stored.is_empty(),
-		"nothing at the holder: {holder_stored:?}"
+		holder_stored.iter().all(|ordinal| *ordinal == 3),
+		"none of its own children at the holder: {holder_stored:?}"
 	);
 	assert_eq!(
 		(first.write.status, first.write.mutation_commit_knowledge()),
@@ -396,4 +397,24 @@ async fn a_holder_that_ended_the_stream_is_asked_for_its_next_child() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_holder_that_refused_is_asked_for_its_next_child() {
 	the_next_child_is_sent(Does::RefusesTheFirst).await;
+}
+
+/// The kernel's own expiry, as a TCP transport passes it through, counts as a passed deadline.
+/// How a stream or a connection ends does not.
+#[test]
+fn a_kernel_timeout_is_a_passed_deadline_and_an_ended_connection_is_not() {
+	use crate::network::data_server::coordinator::let_its_deadline_pass;
+	use std::io::{Error, ErrorKind};
+	assert!(let_its_deadline_pass(&Error::from_raw_os_error(
+		libc::ETIMEDOUT
+	)));
+	for ended in [
+		ErrorKind::ConnectionReset,
+		ErrorKind::ConnectionRefused,
+		ErrorKind::NotConnected,
+		ErrorKind::BrokenPipe,
+		ErrorKind::UnexpectedEof,
+	] {
+		assert!(!let_its_deadline_pass(&ended.into()), "{ended:?}");
+	}
 }

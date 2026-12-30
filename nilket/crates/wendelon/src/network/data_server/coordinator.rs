@@ -41,6 +41,12 @@ macro_rules! diag {
 	}};
 }
 
+/// Whether a child write ended because its holder said nothing: our own deadline, or the
+/// kernel's, which a TCP transport passes through. An ended or refused stream is neither.
+pub(crate) fn let_its_deadline_pass(error: &std::io::Error) -> bool {
+	error.kind() == std::io::ErrorKind::TimedOut
+}
+
 /// A row's ring position: its partition for a partitioned table, its locality
 /// otherwise (ADR 0090), as a stored record of it is placed.
 pub(super) fn row_position(
@@ -1395,7 +1401,9 @@ impl WendelonDataServer {
 
 	/// Each child written at its holder, which writes its own copy and gathers
 	/// its plan's acknowledgements. Failures leave acknowledgements out; quorum
-	/// is the reducer's to judge.
+	/// is the reducer's to judge. A holder that let one child's deadline pass is
+	/// sent no further child by this call: it costs one deadline, not one for
+	/// each of its children.
 	pub(super) async fn write_children(
 		&self,
 		claim: &Claim,
@@ -1414,7 +1422,17 @@ impl WendelonDataServer {
 		let mut holder = HolderSeen::default();
 		// Wendelon ADR 0127 D4: the lease evidence of the first recorded local refusal, if any.
 		let mut lease = None;
+		let mut silent = std::collections::HashSet::new();
 		for (ordinal, (child, rows)) in claim.children.iter().zip(child_rows).enumerate() {
+			if silent.contains(&child.holder.node) {
+				tracing::debug!(
+					rsv,
+					ordinal,
+					holder = child.holder.node,
+					"child write not sent: its holder let an earlier child's deadline pass"
+				);
+				continue;
+			}
 			let Ok(sub) = arrow::compute::take_record_batch(
 				batch,
 				&arrow::array::UInt32Array::from(rows.clone()),
@@ -1489,6 +1507,10 @@ impl WendelonDataServer {
 				match response {
 					Ok(super::child_writes::ChildWriteResponse::Acked(child_acks)) => {
 						acks.extend(child_acks)
+					}
+					Err(error) if let_its_deadline_pass(&error) => {
+						diag!("child {ordinal} at {}: {error}", child.holder.node);
+						silent.insert(child.holder.node);
 					}
 					other => diag!("child {ordinal} at {}: {other:?}", child.holder.node),
 				}
