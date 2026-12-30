@@ -115,6 +115,8 @@ mod expr;
 mod input_processing;
 mod join;
 pub mod local;
+use local::memory::{Batches, Memory};
+use scan_open::scalar_value_from_array;
 mod spill_io;
 
 /// ADR 554 follow-on and ADR 580: the THREE opt-in join diagnostics — the selection locality probe
@@ -726,7 +728,10 @@ impl Executor {
 						return Ok(vec![RecordBatch::new_empty(schema)]);
 					}
 					let input_batches = self.execute(input, morsel).await?;
-					take_batches(input_batches, *limit, self.context.cancel())
+					Memory::default()
+						.wrap(input_batches, "take")?
+						.take(*limit, self.context.cancel(), Memory::default())
+						.map(Batches::handoff)
 				}
 				LogicalPlan::Join { .. } => Err(ExecutionError::NotImplemented {
 					feature: "unbound logical join execution",
@@ -803,14 +808,24 @@ impl Executor {
 		Box<dyn std::future::Future<Output = Result<Vec<RecordBatch>, ExecutionError>> + Send + 'b>,
 	> {
 		Box::pin(async move {
-			self.context.check()?;
-			let result = self.execute_bound_node(plan, morsel).await;
-			if result.is_ok() {
-				self.context.check()?;
-				self.publish_task_phase_receipt();
-			}
-			result
+			self.execute_bound_retained(plan, morsel)
+				.await
+				.map(Batches::handoff)
 		})
+	}
+
+	async fn execute_bound_retained(
+		&self,
+		plan: &ExecutionPlan,
+		morsel: Option<(MorselId, u32)>,
+	) -> Result<Batches, ExecutionError> {
+		self.context.check()?;
+		let result = self.execute_bound_node(plan, morsel).await;
+		if result.is_ok() {
+			self.context.check()?;
+			self.publish_task_phase_receipt();
+		}
+		result
 	}
 
 	fn execute_bound_node<'b>(
@@ -818,7 +833,7 @@ impl Executor {
 		plan: &'b ExecutionPlan,
 		morsel: Option<(MorselId, u32)>,
 	) -> std::pin::Pin<
-		Box<dyn std::future::Future<Output = Result<Vec<RecordBatch>, ExecutionError>> + Send + 'b>,
+		Box<dyn std::future::Future<Output = Result<Batches, ExecutionError>> + Send + 'b>,
 	> {
 		Box::pin(async move {
 			self.context.check()?;
@@ -835,15 +850,22 @@ impl Executor {
 				node_attribution::node_kind_of(plan),
 				&self.context.task_telemetry,
 			);
+			let memory = self.context.memory();
 			match plan {
 				ExecutionPlan::EmptyRelation { schema } => {
-					Ok(vec![RecordBatch::new_empty(schema.clone())])
+					memory.single(RecordBatch::new_empty(schema.clone()), "empty relation")
 				}
 				ExecutionPlan::SystemTable { schema, rows, .. } => {
-					Ok(vec![materialize_scalar_rows(schema, rows)?])
+					let mut leases = Vec::new();
+					let batch = if memory.0.is_some() {
+						materialize_retained_rows(schema, rows, memory, &mut leases)?
+					} else {
+						materialize_scalar_rows(schema, rows)?
+					};
+					memory.single(batch, "system table")
 				}
 				ExecutionPlan::Range { count, schema } => {
-					scan_open::synthesize_range_batches(*count, schema, self.context.cancel())
+					scan_open::retained_range(*count, schema, self.context.cancel(), memory)
 				}
 				ExecutionPlan::Scan { .. } => {
 					let req = self
@@ -863,7 +885,7 @@ impl Executor {
 						.try_streaming_join0_filter(input, predicate, *disposition, morsel)
 						.await?
 					{
-						return Ok(output);
+						return memory.wrap(output, "streaming output");
 					}
 					let input_batches = self.execute_bound_node(input, morsel).await?;
 					if *disposition == FilterDisposition::FullyPushed {
@@ -871,11 +893,36 @@ impl Executor {
 					}
 
 					self.time_input_processing(|| {
-						self.filter_batches_with_bound_predicate(
-							predicate,
-							input_batches,
-							"filter predicate",
-						)
+						if memory.0.is_none() {
+							return memory.wrap(
+								self.filter_batches_with_bound_predicate(
+									predicate,
+									input_batches.handoff(),
+									"filter predicate",
+								)?,
+								"filter",
+							);
+						}
+						let mut output = Batches::default();
+						for (batch, _input) in input_batches.consume() {
+							self.context.check()?;
+							let mask = self.evaluate_bound_single_root(
+								predicate,
+								&batch,
+								"filter predicate",
+							)?;
+							let _mask = memory.array(mask.as_ref(), "filter mask")?;
+							let boolean =
+								mask.as_any()
+									.downcast_ref::<BooleanArray>()
+									.ok_or_else(|| ExecutionError::InvalidExpression {
+										message: "filter predicate must return boolean".into(),
+									})?;
+							self.context.check()?;
+							output.push(filter_record_batch(&batch, boolean)?, memory, "filter")?;
+							self.context.check()?;
+						}
+						Ok(output)
 					})
 				}
 				ExecutionPlan::Project {
@@ -885,22 +932,31 @@ impl Executor {
 				} => {
 					let input_batches = self.execute_bound_node(input, morsel).await?;
 					self.time_input_processing(|| {
-						let mut output = Vec::new();
-						for batch in input_batches {
+						let mut output = Batches::default();
+						for (batch, _input) in input_batches.consume() {
 							self.context.check()?;
 
-							let cols = self.evaluate_bound_program(exprs, &batch)?;
+							let mut leases = Vec::new();
+							let cols = Self::evaluate_program(
+								exprs,
+								&batch,
+								(self.context.cancel(), memory, &mut leases),
+							)?;
 							// A projection preserves cardinality, so carry the input row count
 							// explicitly. An empty projection is legitimate — `COUNT(*)` over a
 							// subquery needs the row count and no column — and a zero-column
 							// batch has no other source of cardinality for Arrow to infer.
 							let options =
 								RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-							output.push(RecordBatch::try_new_with_options(
-								output_schema.clone(),
-								cols,
-								&options,
-							)?);
+							output.push(
+								RecordBatch::try_new_with_options(
+									output_schema.clone(),
+									cols,
+									&options,
+								)?,
+								memory,
+								"projection",
+							)?;
 						}
 						Ok(output)
 					})
@@ -911,9 +967,12 @@ impl Executor {
 					output_schema,
 				} => {
 					let mut output = self.execute_bound_node(left, morsel).await?;
-					output.extend(self.execute_bound_node(right, morsel).await?);
+					output.append(self.execute_bound_node(right, morsel).await?);
 					if output.is_empty() {
-						return Ok(vec![RecordBatch::new_empty(output_schema.clone())]);
+						return memory.single(
+							RecordBatch::new_empty(output_schema.clone()),
+							"empty output",
+						);
 					}
 					Ok(output)
 				}
@@ -946,6 +1005,7 @@ impl Executor {
 						output_schema,
 						self.context.task_budget,
 						self.context.cancel(),
+						memory,
 					)
 				}
 				ExecutionPlan::Aggregate {
@@ -959,10 +1019,13 @@ impl Executor {
 							.try_streaming_global_aggregate(input, aggr_expr, output_schema, morsel)
 							.await?
 						{
-							return Ok(output);
+							return memory.wrap(output, "streaming output");
 						}
 						let input_batches = self.execute_bound_node(input, morsel).await?;
-						self.bound_global_aggregate(&input_batches, aggr_expr, output_schema)
+						memory.wrap(
+							self.bound_global_aggregate(&input_batches, aggr_expr, output_schema)?,
+							"global aggregate",
+						)
 					} else {
 						if let Some(output) = self
 							.try_streaming_grouped_aggregate(
@@ -974,25 +1037,31 @@ impl Executor {
 							)
 							.await?
 						{
-							return Ok(output);
+							return memory.wrap(output, "streaming output");
 						}
 						let input_batches = self.execute_bound_node(input, morsel).await?;
-						self.attributed_bound_grouped_aggregate(
-							&input_batches,
-							group_expr,
-							aggr_expr,
-							output_schema,
+						memory.wrap(
+							self.attributed_bound_grouped_aggregate(
+								&input_batches,
+								group_expr,
+								aggr_expr,
+								output_schema,
+							)?,
+							"grouped aggregate",
 						)
 					}
 				}
 				ExecutionPlan::KernelDensity { input, spec } => {
 					let input_batches = self.execute_bound_node(input, morsel).await?;
-					self.execute_kernel_density(
-						&input_batches,
-						&spec.group_expr,
-						&spec.value_expr,
-						spec.points,
-						&spec.output_schema,
+					memory.wrap(
+						self.execute_kernel_density(
+							&input_batches,
+							&spec.group_expr,
+							&spec.value_expr,
+							spec.points,
+							&spec.output_schema,
+						)?,
+						"density",
 					)
 				}
 				ExecutionPlan::Exchange {
@@ -1043,6 +1112,7 @@ impl Executor {
 						output_schema,
 						self.context.task_budget,
 						self.context.cancel(),
+						memory,
 					)
 				}
 				ExecutionPlan::Take {
@@ -1051,10 +1121,13 @@ impl Executor {
 					output_schema,
 				} => {
 					if *limit == 0 {
-						return Ok(vec![RecordBatch::new_empty(output_schema.clone())]);
+						return memory.single(
+							RecordBatch::new_empty(output_schema.clone()),
+							"empty output",
+						);
 					}
 					let input_batches = self.execute_bound_node(input, morsel).await?;
-					take_batches(input_batches, *limit, self.context.cancel())
+					input_batches.take(*limit, self.context.cancel(), memory)
 				}
 				ExecutionPlan::Join {
 					replay_id,
@@ -1071,27 +1144,30 @@ impl Executor {
 				} => {
 					let left_batches = self.execute_bound_node(left, morsel).await?;
 					let right_batches = self.execute_bound_node(right, morsel).await?;
-					execute_hash_join(
-						left.schema(),
-						right.schema(),
-						&left_batches,
-						&right_batches,
-						*kind,
-						left_keys,
-						right_keys,
-						match_filter.as_ref(),
-						*null_safe_keys,
-						*replay_id,
-						*strategy,
-						output_schema,
-						self.context.task_budget,
-						JoinTiming::from_context(&self.context),
-						self.context.join_runtime_observation_mode.clone(),
-						self.context.join_spill_file_ops.clone(),
-						self.context.join_spill_dir.clone(),
-						self.context.cancel(),
+					memory.wrap(
+						execute_hash_join(
+							left.schema(),
+							right.schema(),
+							&left_batches,
+							&right_batches,
+							*kind,
+							left_keys,
+							right_keys,
+							match_filter.as_ref(),
+							*null_safe_keys,
+							*replay_id,
+							*strategy,
+							output_schema,
+							self.context.task_budget,
+							JoinTiming::from_context(&self.context),
+							self.context.join_runtime_observation_mode.clone(),
+							self.context.join_spill_file_ops.clone(),
+							self.context.join_spill_dir.clone(),
+							self.context.cancel(),
+						)
+						.await?,
+						"join output",
 					)
-					.await
 				}
 				ExecutionPlan::CreateTable { .. } => Err(ExecutionError::NotImplemented {
 					feature: "CREATE TABLE execution is coordinator-only",
@@ -1131,22 +1207,26 @@ impl Executor {
 		recursive: &ExecutionPlan,
 		output_schema: &SchemaRef,
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
 		let mut working = self.execute_bound_node(seed, morsel).await?;
 		let mut result = working.clone();
 		for _ in 0..RECURSIVE_CTE_MAX_ITERATIONS {
 			self.context.check()?;
 			if batches_total_rows(&working) == 0 {
-				return Ok(finalize_recursive_result(result, output_schema));
+				return finalize_recursive_result(result, output_schema, self.context.memory());
 			}
-			let working_rows =
-				batches_to_scalar_rows(&working, output_schema, self.context.cancel())?;
-			let injected = substitute_recursive_ref(recursive, &working_rows, output_schema);
+			let (working_rows, _rows, _cells, _strings) = scan_open::batches_to_scalar_rows(
+				&working,
+				output_schema,
+				self.context.cancel(),
+				self.context.memory(),
+			)?;
+			let injected = substitute_recursive_ref(recursive, working_rows, output_schema);
 			let next = self.execute_bound_node(&injected, morsel).await?;
 			if batches_total_rows(&next) == 0 {
-				return Ok(finalize_recursive_result(result, output_schema));
+				return finalize_recursive_result(result, output_schema, self.context.memory());
 			}
-			result.extend(next.clone());
+			result.append(next.clone());
 			working = next;
 		}
 		Err(ExecutionError::InvalidExpression {
@@ -1157,34 +1237,8 @@ impl Executor {
 	}
 }
 
+#[cfg(test)]
 use exchange::finalize_exchange_partitions;
-
-fn take_batches(
-	batches: Vec<RecordBatch>,
-	limit: usize,
-	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<RecordBatch>, ExecutionError> {
-	let mut rows = 0usize;
-	let mut output = Vec::new();
-	for batch in batches {
-		local::check(cancel)?;
-		if rows >= limit {
-			break;
-		}
-		if batch.num_rows() == 0 {
-			continue;
-		}
-		let remaining = limit - rows;
-		if batch.num_rows() <= remaining {
-			rows += batch.num_rows();
-			output.push(batch);
-		} else {
-			output.push(batch.slice(0, remaining));
-			break;
-		}
-	}
-	Ok(output)
-}
 
 /// ADR 255: total row count across a set of batches (delta-empty termination test).
 fn batches_total_rows(batches: &[RecordBatch]) -> usize {
@@ -1194,13 +1248,17 @@ fn batches_total_rows(batches: &[RecordBatch]) -> usize {
 /// ADR 255: the result-finalizer — an empty result still yields one empty batch carrying the schema
 /// (mirrors the `Union` arm), so downstream operators see the correct column layout.
 fn finalize_recursive_result(
-	result: Vec<RecordBatch>,
+	result: Batches,
 	output_schema: &SchemaRef,
-) -> Vec<RecordBatch> {
+	memory: Memory<'_>,
+) -> Result<Batches, ExecutionError> {
 	if batches_total_rows(&result) == 0 {
-		vec![RecordBatch::new_empty(output_schema.clone())]
+		memory.single(
+			RecordBatch::new_empty(output_schema.clone()),
+			"recursive result",
+		)
 	} else {
-		result
+		Ok(result)
 	}
 }
 
@@ -1210,7 +1268,7 @@ fn finalize_recursive_result(
 /// substituted, so deeper structure is irrelevant — but cloning keeps the helper total).
 fn substitute_recursive_ref(
 	plan: &ExecutionPlan,
-	working_rows: &[Vec<ScalarValue>],
+	working_rows: Vec<Vec<ScalarValue>>,
 	output_schema: &SchemaRef,
 ) -> ExecutionPlan {
 	match plan {
@@ -1219,7 +1277,7 @@ fn substitute_recursive_ref(
 			// `SystemTable` arm reads only `schema`/`rows`, never `kind`.
 			kind: SystemTableKind::OptimizerExplain,
 			schema: output_schema.clone(),
-			rows: working_rows.to_vec(),
+			rows: working_rows,
 		},
 		ExecutionPlan::Filter {
 			input,
@@ -1243,133 +1301,18 @@ fn substitute_recursive_ref(
 	}
 }
 
-/// ADR 255: convert a working table's batches to scalar rows that round-trip through
-/// `materialize_scalar_rows` (the `SystemTable` execution path). Inverts `system_table_array` exactly so
-/// the supported type set matches; an unsupported column type is an error rather than a silent drop.
-fn batches_to_scalar_rows(
-	batches: &[RecordBatch],
-	schema: &SchemaRef,
-	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<Vec<ScalarValue>>, ExecutionError> {
-	local::check(cancel)?;
-	let total = batches_total_rows(batches);
-	let mut rows: Vec<Vec<ScalarValue>> = (0..total)
-		.map(|_| Vec::with_capacity(schema.fields().len()))
-		.collect();
-	let mut row_base = 0;
-	for batch in batches {
-		local::check(cancel)?;
-
-		for (col_index, field) in schema.fields().iter().enumerate() {
-			let array = batch.column(col_index);
-			for row in 0..batch.num_rows() {
-				local::check_row(cancel, row)?;
-
-				let value = scalar_value_from_array(array, row, field.data_type(), field.name())?;
-				rows[row_base + row].push(value);
-			}
-		}
-		row_base += batch.num_rows();
-	}
-	Ok(rows)
-}
-
-/// ADR 255: read one cell of an arrow array as a `ScalarValue`, covering exactly the type set that
-/// `system_table_array` builds (so the SystemTable round-trip is lossless).
-fn scalar_value_from_array(
-	array: &ArrayRef,
-	row: usize,
-	data_type: &DataType,
-	field_name: &str,
-) -> Result<ScalarValue, ExecutionError> {
-	macro_rules! downcast {
-		($ty:ty) => {
-			array.as_any().downcast_ref::<$ty>().ok_or_else(|| {
-				ExecutionError::InvalidExpression {
-					message: format!(
-						"recursive working table column `{field_name}` is not the expected {} array",
-						stringify!($ty)
-					),
-				}
-			})?
-		};
-	}
-	let is_null = array.is_null(row);
-	let value = match data_type {
-		DataType::Boolean => {
-			let arr = downcast!(BooleanArray);
-			ScalarValue::Boolean(if is_null { None } else { Some(arr.value(row)) })
-		}
-		DataType::Int32 => {
-			let arr = downcast!(Int32Array);
-			ScalarValue::Int32(if is_null { None } else { Some(arr.value(row)) })
-		}
-		DataType::Int64 => {
-			let arr = downcast!(Int64Array);
-			ScalarValue::Int64(if is_null { None } else { Some(arr.value(row)) })
-		}
-		DataType::Date32 => {
-			let arr = downcast!(Date32Array);
-			ScalarValue::Date32(if is_null { None } else { Some(arr.value(row)) })
-		}
-		DataType::Timestamp(unit, Some(timezone)) if timezone.as_ref() == "UTC" => {
-			let value = if is_null {
-				None
-			} else {
-				Some(match unit {
-					TimeUnit::Millisecond => downcast!(TimestampMillisecondArray).value(row),
-					TimeUnit::Microsecond => downcast!(TimestampMicrosecondArray).value(row),
-					TimeUnit::Nanosecond => downcast!(TimestampNanosecondArray).value(row),
-					TimeUnit::Second => {
-						return Err(ExecutionError::InvalidExpression {
-							message: format!(
-								"recursive working table column `{field_name}` has unsupported \
-								 Timestamp(Second) type"
-							),
-						});
-					}
-				})
-			};
-			ScalarValue::Timestamp { value, unit: *unit }
-		}
-		DataType::Duration(TimeUnit::Nanosecond) => {
-			let arr = downcast!(DurationNanosecondArray);
-			ScalarValue::Interval(if is_null { None } else { Some(arr.value(row)) })
-		}
-		DataType::Interval(IntervalUnit::YearMonth) => {
-			let arr = downcast!(IntervalYearMonthArray);
-			ScalarValue::CalendarMonthInterval(if is_null { None } else { Some(arr.value(row)) })
-		}
-		DataType::Float32 => {
-			let arr = downcast!(Float32Array);
-			ScalarValue::Float32(if is_null { None } else { Some(arr.value(row)) })
-		}
-		DataType::Float64 => {
-			let arr = downcast!(Float64Array);
-			ScalarValue::Float64(if is_null { None } else { Some(arr.value(row)) })
-		}
-		DataType::Utf8 => {
-			let arr = downcast!(StringArray);
-			ScalarValue::Utf8(if is_null {
-				None
-			} else {
-				Some(arr.value(row).to_string())
-			})
-		}
-		other => {
-			return Err(ExecutionError::InvalidExpression {
-				message: format!(
-					"recursive working table column `{field_name}` has unsupported type {other:?}"
-				),
-			});
-		}
-	};
-	Ok(value)
-}
-
 pub fn materialize_scalar_rows(
 	schema: &SchemaRef,
 	rows: &[Vec<ScalarValue>],
+) -> Result<RecordBatch, ExecutionError> {
+	materialize_retained_rows(schema, rows, Memory::default(), &mut Vec::new())
+}
+
+fn materialize_retained_rows(
+	schema: &SchemaRef,
+	rows: &[Vec<ScalarValue>],
+	memory: Memory<'_>,
+	leases: &mut Vec<Option<Arc<local::memory::Lease>>>,
 ) -> Result<RecordBatch, ExecutionError> {
 	for (row_index, row) in rows.iter().enumerate() {
 		if row.len() != schema.fields().len() {
@@ -1386,23 +1329,17 @@ pub fn materialize_scalar_rows(
 
 	let mut columns = Vec::with_capacity(schema.fields().len());
 	for (field_index, field) in schema.fields().iter().enumerate() {
-		columns.push(system_table_array(
-			field.data_type(),
-			rows,
-			field_index,
-			field.name(),
-		)?);
+		let array = system_table_array(field.data_type(), rows, field_index, field.name())?;
+		memory.keep(leases, &array, "system table")?;
+		columns.push(array);
 	}
-	if columns.is_empty() {
+	let batch = if columns.is_empty() {
 		let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
-		Ok(RecordBatch::try_new_with_options(
-			schema.clone(),
-			columns,
-			&options,
-		)?)
+		RecordBatch::try_new_with_options(schema.clone(), columns, &options)?
 	} else {
-		Ok(RecordBatch::try_new(schema.clone(), columns)?)
-	}
+		RecordBatch::try_new(schema.clone(), columns)?
+	};
+	Ok(batch)
 }
 
 fn system_table_array(
@@ -1658,10 +1595,12 @@ fn execute_repeat(
 	output_schema: &arrow::datatypes::SchemaRef,
 	task_budget: TaskBudget,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<RecordBatch>, ExecutionError> {
+	memory: Memory<'_>,
+) -> Result<Batches, ExecutionError> {
+	let mut leases = Vec::new();
 	local::check(cancel)?;
 	let count_idx = usize::try_from(count_column.0).expect("column ordinal fits usize");
-	let mut output = Vec::new();
+	let mut output = Batches::default();
 	for batch in input_batches {
 		local::check(cancel)?;
 
@@ -1716,7 +1655,7 @@ fn execute_repeat(
 		let estimated_index = output_rows.saturating_mul(std::mem::size_of::<u32>());
 		let estimate =
 			u64::try_from(estimated_payload.saturating_add(estimated_index)).unwrap_or(u64::MAX);
-		if estimate > task_budget.memory.get() {
+		if memory.0.is_none() && estimate > task_budget.memory.get() {
 			return Err(ExecutionError::BudgetExhausted {
 				dimension: BudgetDimension::Memory,
 				producer: "repeat output materialization",
@@ -1727,10 +1666,15 @@ fn execute_repeat(
 		}
 
 		if output_rows == 0 {
-			output.push(RecordBatch::new_empty(output_schema.clone()));
+			output.push(
+				RecordBatch::new_empty(output_schema.clone()),
+				memory,
+				"repeat output",
+			)?;
 			continue;
 		}
 
+		let _index = memory.reserve::<u32>(output_rows, "repeat indices")?;
 		let mut indices = Vec::with_capacity(output_rows);
 		for row in 0..batch.num_rows() {
 			local::check_row(cancel, row)?;
@@ -1751,12 +1695,29 @@ fn execute_repeat(
 			.iter()
 			.enumerate()
 			.filter(|(idx, _)| *idx != count_idx)
-			.map(|(_, column)| take(column, &indices, None))
-			.collect::<Result<Vec<_>, _>>()?;
-		output.push(RecordBatch::try_new(output_schema.clone(), columns)?);
+			.map(|(_, column)| {
+				let taken = take(column, &indices, None)?;
+				memory.keep(&mut leases, &taken, "repeat column")?;
+				Ok(taken)
+			})
+			.collect::<Result<Vec<_>, ExecutionError>>()?;
+		output.push(
+			RecordBatch::try_new_with_options(
+				output_schema.clone(),
+				columns,
+				&RecordBatchOptions::new().with_row_count(Some(output_rows)),
+			)?,
+			memory,
+			"repeat output",
+		)?;
+		leases.clear();
 	}
 	if output.is_empty() {
-		output.push(RecordBatch::new_empty(output_schema.clone()));
+		output.push(
+			RecordBatch::new_empty(output_schema.clone()),
+			memory,
+			"repeat output",
+		)?;
 	}
 	Ok(output)
 }
@@ -1778,7 +1739,9 @@ fn execute_sort(
 	output_schema: &arrow::datatypes::SchemaRef,
 	task_budget: TaskBudget,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<RecordBatch>, ExecutionError> {
+	memory: Memory<'_>,
+) -> Result<Batches, ExecutionError> {
+	let mut leases = Vec::new();
 	local::check(cancel)?;
 	let row_count = input_batches
 		.iter()
@@ -1791,7 +1754,7 @@ fn execute_sort(
 		.saturating_add(row_count.saturating_mul(std::mem::size_of::<u32>()));
 	let estimate = u64::try_from(estimate).unwrap_or(u64::MAX);
 	let materialization_cap = sort_materialization_memory_cap(task_budget.memory.get());
-	if estimate > materialization_cap {
+	if memory.0.is_none() && estimate > materialization_cap {
 		return Err(ExecutionError::BudgetExhausted {
 			dimension: BudgetDimension::Memory,
 			producer: "sort materialization",
@@ -1803,9 +1766,10 @@ fn execute_sort(
 
 	local::check(cancel)?;
 	let batch = concat_or_empty(input_schema, input_batches)?;
+	let _concat = memory.batch(&batch, "sort concat")?;
 	local::check(cancel)?;
 	if batch.num_rows() == 0 || offset >= batch.num_rows() {
-		return Ok(vec![RecordBatch::new_empty(output_schema.clone())]);
+		return memory.single(RecordBatch::new_empty(output_schema.clone()), "sort output");
 	}
 	if order_by.is_empty() {
 		return Err(ExecutionError::InvalidExpression {
@@ -1834,20 +1798,28 @@ fn execute_sort(
 
 	local::check(cancel)?;
 	let sorted_indices = lexsort_to_indices(&sort_columns, None)?;
+	let _indices = memory.array(&sorted_indices, "sort indices")?;
 	local::check(cancel)?;
 	let remaining = batch.num_rows() - offset;
 	let take_count = limit.unwrap_or(remaining).min(remaining);
-	let selected = sorted_indices
-		.values()
-		.iter()
-		.skip(offset)
-		.take(take_count)
-		.copied()
-		.collect::<Vec<_>>();
-	let indices = UInt32Array::from(selected);
-	let columns = take_all(batch.columns(), &indices, cancel)?;
+	let indices = if memory.0.is_some() {
+		sorted_indices.slice(offset, take_count)
+	} else {
+		let selected = sorted_indices
+			.values()
+			.iter()
+			.skip(offset)
+			.take(take_count)
+			.copied()
+			.collect::<Vec<_>>();
+		UInt32Array::from(selected)
+	};
+	let columns = take_all(batch.columns(), &indices, cancel, memory, &mut leases)?;
 
-	Ok(vec![RecordBatch::try_new(output_schema.clone(), columns)?])
+	memory.single(
+		RecordBatch::try_new(output_schema.clone(), columns)?,
+		"sort output",
+	)
 }
 
 /// ADR 249: per-row NTILE bucket index (1-based). Each partition is split into `buckets` near-equal
@@ -1891,20 +1863,26 @@ fn execute_window(
 	output_schema: &arrow::datatypes::SchemaRef,
 	task_budget: TaskBudget,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<RecordBatch>, ExecutionError> {
+	memory: Memory<'_>,
+) -> Result<Batches, ExecutionError> {
+	let mut leases = Vec::new();
 	local::check(cancel)?;
 	let batch = concat_or_empty(input_schema, input_batches)?;
+	let _concat = memory.batch(&batch, "window concat")?;
 	local::check(cancel)?;
 	let rows = batch.num_rows();
 	if rows == 0 {
-		return Ok(vec![RecordBatch::new_empty(output_schema.clone())]);
+		return memory.single(
+			RecordBatch::new_empty(output_schema.clone()),
+			"window output",
+		);
 	}
 
 	let estimate = batch.get_array_memory_size().saturating_add(
 		rows.saturating_mul(std::mem::size_of::<u32>() + std::mem::size_of::<i64>()),
 	);
 	let estimate = u64::try_from(estimate).unwrap_or(u64::MAX);
-	if estimate > task_budget.memory.get() {
+	if memory.0.is_none() && estimate > task_budget.memory.get() {
 		return Err(ExecutionError::BudgetExhausted {
 			dimension: BudgetDimension::Memory,
 			producer: "window materialization",
@@ -1914,7 +1892,8 @@ fn execute_window(
 		});
 	}
 
-	let partition_arrays = Executor::evaluate_bound_program_without_storage(partition_by, &batch)?;
+	let partition_arrays =
+		Executor::evaluate_program(partition_by, &batch, (cancel, memory, &mut leases))?;
 	let order_arrays =
 		order_by
 			.iter()
@@ -1962,25 +1941,34 @@ fn execute_window(
 		});
 	}
 	local::check(cancel)?;
-	let sorted_indices = if sort_columns.is_empty() {
-		(0..u32::try_from(rows).unwrap_or(u32::MAX)).collect::<Vec<u32>>()
+	let indices = if sort_columns.is_empty() {
+		UInt32Array::from_iter_values(0..u32::try_from(rows).unwrap_or(u32::MAX))
 	} else {
-		lexsort_to_indices(&sort_columns, None)?.values().to_vec()
+		lexsort_to_indices(&sort_columns, None)?
 	};
+	let _index = memory.array(&indices, "window indices")?;
 	local::check(cancel)?;
-	let indices = UInt32Array::from(sorted_indices);
-
-	let mut columns = take_all(batch.columns(), &indices, cancel)?;
-	let sorted_partition = take_all(&partition_arrays, &indices, cancel)?;
-	let sorted_order = take_all(&order_arrays, &indices, cancel)?;
+	let mut columns = take_all(batch.columns(), &indices, cancel, memory, &mut leases)?;
+	let sorted_partition = take_all(&partition_arrays, &indices, cancel, memory, &mut leases)?;
+	let sorted_order = take_all(&order_arrays, &indices, cancel, memory, &mut leases)?;
 	let partition_rows = window_comparison_rows(&sorted_partition)?;
+	let _partition_bytes = memory.reserve::<u8>(
+		partition_rows.as_ref().map_or(0, arrow::row::Rows::size),
+		"window partition rows",
+	)?;
 	local::check(cancel)?;
 	let order_rows = window_comparison_rows(&sorted_order)?;
+	let _order_bytes = memory.reserve::<u8>(
+		order_rows.as_ref().map_or(0, arrow::row::Rows::size),
+		"window order rows",
+	)?;
 
 	// Partition + peer-group boundaries (peers detected on the user ORDER BY keys only). These drive
 	// both the ranking functions and the aggregate windows' RANGE default frame (a peer group is the
 	// RANGE unit: ties through the end of the group share one cumulative value).
+	let _is_new_partition = memory.reserve::<bool>(rows, "window is_new_partition")?;
 	let mut is_new_partition = vec![false; rows];
+	let _is_new_peer_group = memory.reserve::<bool>(rows, "window is_new_peer_group")?;
 	let mut is_new_peer_group = vec![false; rows];
 	for row in 0..rows {
 		local::check_row(cancel, row)?;
@@ -1991,6 +1979,7 @@ fn execute_window(
 		is_new_partition[row] = new_partition;
 		is_new_peer_group[row] = new_peer_group;
 	}
+	let _is_peer_group_end = memory.reserve::<bool>(rows, "window is_peer_group_end")?;
 	let mut is_peer_group_end = vec![false; rows];
 	for row in 0..rows {
 		local::check_row(cancel, row)?;
@@ -1999,6 +1988,7 @@ fn execute_window(
 	}
 
 	// ADR 243: per-row partition bounds (inclusive) for ROWS-frame slicing.
+	let _partition_start = memory.reserve::<usize>(rows, "window partition_start")?;
 	let mut partition_start = vec![0_usize; rows];
 	let mut current_start = 0_usize;
 	for row in 0..rows {
@@ -2009,6 +1999,7 @@ fn execute_window(
 		}
 		partition_start[row] = current_start;
 	}
+	let _partition_end = memory.reserve::<usize>(rows, "window partition_end")?;
 	let mut partition_end = vec![rows - 1; rows];
 	let mut current_end = rows - 1;
 	for (checked_rows, row) in (0..rows).rev().enumerate() {
@@ -2021,6 +2012,7 @@ fn execute_window(
 	}
 
 	// ADR 244: per-row peer-group bounds (inclusive) for RANGE `CURRENT ROW` resolution (value-peers).
+	let _peer_start = memory.reserve::<usize>(rows, "window peer_start")?;
 	let mut peer_start = vec![0_usize; rows];
 	let mut current_peer_start = 0_usize;
 	for row in 0..rows {
@@ -2031,6 +2023,7 @@ fn execute_window(
 		}
 		peer_start[row] = current_peer_start;
 	}
+	let _peer_end = memory.reserve::<usize>(rows, "window peer_end")?;
 	let mut peer_end = vec![rows - 1; rows];
 	let mut current_peer_end = rows - 1;
 	for (checked_rows, row) in (0..rows).rev().enumerate() {
@@ -2054,8 +2047,11 @@ fn execute_window(
 		peer_end: &peer_end,
 	};
 
+	let _row_number = memory.reserve::<i64>(rows, "window row_number")?;
 	let mut row_number = vec![0_i64; rows];
+	let _rank = memory.reserve::<i64>(rows, "window rank")?;
 	let mut rank = vec![0_i64; rows];
+	let _dense_rank = memory.reserve::<i64>(rows, "window dense_rank")?;
 	let mut dense_rank = vec![0_i64; rows];
 	let (mut rn, mut rk, mut dr) = (0_i64, 0_i64, 0_i64);
 	for row in 0..rows {
@@ -2104,18 +2100,26 @@ fn execute_window(
 				// COUNT(*) carries none).
 				let sorted_arg = match &call.arg {
 					Some(program) => {
-						let evaluated =
-							Executor::evaluate_bound_program_without_storage(program, &batch)?;
+						let evaluated = Executor::evaluate_program(
+							program,
+							&batch,
+							(cancel, memory, &mut Vec::new()),
+						)?;
 						let arg = evaluated.into_iter().next().ok_or_else(|| {
 							ExecutionError::InvalidExpression {
 								message: "window aggregate argument produced no column".to_string(),
 							}
 						})?;
+						let _arg = memory.array(arg.as_ref(), "window argument")?;
 						Some(take(&arg, &indices, None)?)
 					}
 					None => None,
 				};
 				let output_type = output_schema.field(input_columns + call_idx).data_type();
+				let _arg = sorted_arg
+					.as_ref()
+					.map(|a| memory.array(a.as_ref(), "window sorted argument"))
+					.transpose()?;
 				let column = execute_window_aggregate(
 					function,
 					sorted_arg.as_ref(),
@@ -2129,6 +2133,7 @@ fn execute_window(
 					output_type,
 					cancel,
 				)?;
+				memory.keep(&mut leases, &column, "window column")?;
 				columns.push(column);
 			}
 			WindowFunction::Value(value) => {
@@ -2139,13 +2144,16 @@ fn execute_window(
 						.ok_or_else(|| ExecutionError::InvalidExpression {
 							message: "value window function requires a value argument".to_string(),
 						})?;
-				let evaluated = Executor::evaluate_bound_program_without_storage(program, &batch)?;
+				let evaluated =
+					Executor::evaluate_program(program, &batch, (cancel, memory, &mut Vec::new()))?;
 				let column_value = evaluated.into_iter().next().ok_or_else(|| {
 					ExecutionError::InvalidExpression {
 						message: "value window argument produced no column".to_string(),
 					}
 				})?;
+				let _value = memory.array(column_value.as_ref(), "window value")?;
 				let sorted_value = take(&column_value, &indices, None)?;
+				let _sorted = memory.array(sorted_value.as_ref(), "window sorted value")?;
 				let output_type = output_schema.field(input_columns + call_idx).data_type();
 				let column = execute_window_value(
 					value,
@@ -2160,12 +2168,26 @@ fn execute_window(
 					call.ignore_nulls,
 					cancel,
 				)?;
+				memory.keep(&mut leases, &column, "window column")?;
 				columns.push(column);
 			}
 		}
+		if !matches!(
+			&call.function,
+			WindowFunction::Aggregate(_) | WindowFunction::Value(_)
+		) {
+			memory.keep(
+				&mut leases,
+				columns.last().expect("rank column"),
+				"window rank",
+			)?;
+		}
 	}
 
-	Ok(vec![RecordBatch::try_new(output_schema.clone(), columns)?])
+	memory.single(
+		RecordBatch::try_new(output_schema.clone(), columns)?,
+		"window output",
+	)
 }
 
 /// Compute one aggregate-window column. With no explicit frame (`None`), the 242 default frame
@@ -2952,6 +2974,8 @@ fn take_all(
 	arrays: &[ArrayRef],
 	indices: &UInt32Array,
 	cancel: Option<&local::LocalCancel>,
+	memory: Memory<'_>,
+	leases: &mut Vec<Option<Arc<local::memory::Lease>>>,
 ) -> Result<Vec<ArrayRef>, ExecutionError> {
 	local::check(cancel)?;
 	arrays
@@ -2960,6 +2984,7 @@ fn take_all(
 			local::check(cancel)?;
 			let result = take(array, indices, None)?;
 			local::check(cancel)?;
+			memory.keep(leases, &result, "take column")?;
 			Ok(result)
 		})
 		.collect()
@@ -7451,7 +7476,7 @@ mod tests {
 			.map(|_| Vec::new())
 			.collect();
 		for batch in filtered {
-			for (partition, partitioned) in
+			for (partition, partitioned, _partition_lease) in
 				executor.repartition_exchange_batch(&batch, partition_count, key)?
 			{
 				partition_batches[partition].push(partitioned);

@@ -11,7 +11,7 @@ use futures::StreamExt;
 use futures::stream::StreamExt as _;
 use tracing::Instrument;
 
-use super::{Executor, join};
+use super::{Batches, Executor, Memory, join};
 use crate::distributed::budget::BudgetDimension;
 use crate::error::ExecutionError;
 use crate::storage::ScanRequest;
@@ -73,15 +73,16 @@ impl Executor {
 		&self,
 		stream: crate::scan_metering::MeteredScanStream,
 		row_limit: Option<usize>,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<Batches, ExecutionError> {
 		let task_memory_cap = self.context.task_budget.memory.get();
-		let memory_cap = (task_memory_cap >= 64 * 1024 * 1024)
+		let memory = self.context.memory();
+		let memory_cap = (memory.0.is_none() && task_memory_cap >= 64 * 1024 * 1024)
 			.then(|| join::join_output_materialization_memory_cap(task_memory_cap));
 		let schema = stream.schema().clone();
 		let mut stream = stream;
 		let mut rows = 0usize;
 		let mut output_bytes = 0u64;
-		let mut batches = Vec::new();
+		let mut batches = Batches::default();
 		while row_limit.map(|limit| rows < limit).unwrap_or(true) {
 			self.context.check()?;
 
@@ -111,10 +112,14 @@ impl Executor {
 					memory_cap,
 				));
 			}
-			batches.push(batch);
+			batches.push(batch, memory, "scan output accumulator")?;
 		}
 		if batches.is_empty() {
-			batches.push(RecordBatch::new_empty(schema));
+			batches.push(
+				RecordBatch::new_empty(schema),
+				memory,
+				"scan output accumulator",
+			)?;
 		}
 		Ok(batches)
 	}
@@ -152,6 +157,361 @@ mod tests {
 			vec![Arc::new(Int64Array::from(vec![1_i64, 2, 3]))],
 		)
 		.expect("batch builds")
+	}
+
+	#[derive(Debug)]
+	struct Fixed(Vec<RecordBatch>);
+
+	#[async_trait::async_trait]
+	impl StorageScan for Fixed {
+		async fn scan(&self, req: ScanRequest) -> Result<ScanStream, StorageError> {
+			Ok(ScanStream::from_batches(
+				schema(),
+				req.session_id,
+				req.query_id,
+				ScanOrigin::BaseRelation,
+				self.0.clone(),
+			))
+		}
+	}
+
+	fn collect(limit: u64) -> LocalExecution {
+		use crate::exec::*;
+		LocalExecution::new(
+			SessionId(1),
+			QueryId::from_u128(1),
+			TenantId(1),
+			HlcBound(1),
+			local::LocalLimits {
+				memory: ByteCount(limit),
+				spill_bytes: ByteCount(0),
+				spill_root: std::env::temp_dir(),
+				partition_parallelism: 2,
+			},
+			LocalCancel::new(),
+		)
+		.unwrap()
+	}
+
+	fn project(input: ExecutionPlan, cast: bool) -> ExecutionPlan {
+		use crate::ir::{BoundExprProgramBuilder, ColumnName, ResolvedColumn};
+		let mut builder = BoundExprProgramBuilder::new();
+		let column = builder.append_column(ResolvedColumn {
+			name: ColumnName("k".into()),
+			ordinal: ColumnOrdinal(0),
+			data_type: DataType::Int64,
+			nullable: false,
+			pbc_eligible: false,
+		});
+		let ty = if cast {
+			DataType::Float64
+		} else {
+			DataType::Int64
+		};
+		let root = if cast {
+			builder.append_cast(column, ty.clone(), ty.clone())
+		} else {
+			column
+		};
+		builder.push_root(root);
+		ExecutionPlan::Project {
+			input: Box::new(input),
+			exprs: builder.build(),
+			output_schema: Arc::new(Schema::new(vec![Field::new("k", ty, false)])),
+		}
+	}
+
+	fn refusal(err: ExecutionError, site: &str, requested_bytes: u64, limit: u64) {
+		assert!(
+			matches!(err,ExecutionError::BudgetExhausted{dimension:BudgetDimension::Memory,producer,requested,available,..} if producer==site && requested.get()==requested_bytes && available.get()==limit),
+			"{err:?}"
+		);
+	}
+
+	#[tokio::test]
+	async fn adr0774_scan_union_isolation_and_partial_limit() {
+		let fixed = Arc::new(Fixed(vec![row_batch(), row_batch()]));
+		let plan = scan_plan();
+		let (ok, err) = tokio::join!(
+			collect(48).execute_bound(fixed.clone(), &plan),
+			collect(47).execute_bound(fixed.clone(), &plan)
+		);
+		assert_eq!(ok.unwrap(), fixed.0);
+		refusal(err.unwrap_err(), "scan output accumulator", 48, 47);
+		let a = row_batch();
+		let shared = Arc::new(Fixed(vec![a.slice(0, 1), a.slice(2, 1)]));
+		assert_eq!(
+			collect(24)
+				.execute_bound(shared.clone(), &plan)
+				.await
+				.unwrap(),
+			shared.0
+		);
+		let take = ExecutionPlan::Take {
+			input: Box::new(project(scan_plan(), false)),
+			limit: 1,
+			output_schema: schema(),
+		};
+		let registered = collect(1).with_registered_batches([&a]).unwrap();
+		assert!(
+			collect(1)
+				.with_registered_batches([])
+				.unwrap()
+				.with_registered_batches([&a])
+				.is_err()
+		);
+		drop(a);
+		assert_eq!(
+			registered
+				.execute_bound(shared.clone(), &take)
+				.await
+				.unwrap(),
+			vec![shared.0[0].clone()]
+		);
+		refusal(
+			collect(23)
+				.execute_bound(shared.clone(), &take)
+				.await
+				.unwrap_err(),
+			"scan output accumulator",
+			24,
+			23,
+		);
+		let independent = Arc::new(ScriptedStorage {
+			clock: Arc::new(ManualClock::new()),
+		});
+		let union = ExecutionPlan::Union {
+			left: Box::new(scan_plan()),
+			right: Box::new(scan_plan()),
+			output_schema: schema(),
+		};
+		refusal(
+			collect(47)
+				.execute_bound(independent.clone(), &union)
+				.await
+				.unwrap_err(),
+			"scan output accumulator",
+			48,
+			47,
+		);
+		assert_eq!(
+			collect(48)
+				.execute_bound(independent.clone(), &union)
+				.await
+				.unwrap()
+				.len(),
+			2
+		);
+		refusal(
+			collect(1)
+				.with_registered_batches(&shared.0)
+				.unwrap()
+				.execute_bound(independent, &take)
+				.await
+				.unwrap_err(),
+			"scan output accumulator",
+			24,
+			1,
+		);
+	}
+
+	#[tokio::test]
+	async fn adr0774_registered_copies_and_sort() {
+		let fixed = Arc::new(Fixed(vec![row_batch(), row_batch()]));
+		let cast = project(scan_plan(), true);
+		let registered = |limit| collect(limit).with_registered_batches(&fixed.0).unwrap();
+		let err = registered(1)
+			.execute_bound(fixed.clone(), &cast)
+			.await
+			.unwrap_err();
+		assert!(matches!(
+			err,
+			ExecutionError::BudgetExhausted {
+				producer: "expression column",
+				..
+			}
+		));
+		let sort = ExecutionPlan::Sort {
+			input: Box::new(scan_plan()),
+			order_by: vec![crate::ir::ExecutionSortKey {
+				ordinal: ColumnOrdinal(0),
+				descending: false,
+				nulls_first: true,
+			}],
+			limit: Some(1),
+			offset: 0,
+			output_schema: schema(),
+		};
+		let concat = arrow::compute::concat_batches(&schema(), &fixed.0).unwrap();
+		let capacity = concat.column(0).to_data().buffers()[0].capacity() as u64;
+		refusal(
+			registered(capacity - 1)
+				.execute_bound(fixed.clone(), &sort)
+				.await
+				.unwrap_err(),
+			"sort concat",
+			capacity,
+			capacity - 1,
+		);
+		assert_eq!(
+			registered(4096)
+				.execute_bound(fixed.clone(), &sort)
+				.await
+				.unwrap()[0]
+				.num_rows(),
+			1
+		);
+	}
+
+	#[tokio::test]
+	async fn adr0774_zero_width_and_recursion() {
+		let storage = Arc::new(Fixed(vec![row_batch()]));
+		let empty = ExecutionPlan::Project {
+			input: Box::new(scan_plan()),
+			exprs: crate::ir::BoundExprProgramBuilder::new().build(),
+			output_schema: Arc::new(Schema::empty()),
+		};
+		let out = collect(24)
+			.execute_bound(storage.clone(), &empty)
+			.await
+			.unwrap();
+		assert_eq!((out[0].num_rows(), out[0].num_columns()), (3, 0));
+		let recursive = ExecutionPlan::RecursiveCte {
+			seed: Box::new(scan_plan()),
+			recursive: Box::new(ExecutionPlan::EmptyRelation { schema: schema() }),
+			output_schema: schema(),
+		};
+		let total = 24 + 3 * size_of::<Vec<crate::ir::ScalarValue>>() as u64;
+		refusal(
+			collect(total - 1)
+				.execute_bound(storage.clone(), &recursive)
+				.await
+				.unwrap_err(),
+			"recursive rows",
+			total,
+			total - 1,
+		);
+		assert_eq!(
+			collect(4096)
+				.execute_bound(storage.clone(), &recursive)
+				.await
+				.unwrap(),
+			storage.0
+		);
+	}
+
+	#[tokio::test]
+	async fn adr0774_window_exchange_repeat_and_filter() {
+		use crate::ir::{
+			BoundBinaryOp, BoundExprProgramBuilder, BoundWindowCall, ColumnName, FilterDisposition,
+			ResolvedColumn, ScalarValue, WindowFunction,
+		};
+		let source = Arc::new(Fixed(vec![row_batch()]));
+		let run = |limit| collect(limit).with_registered_batches(&source.0).unwrap();
+		let mut key = BoundExprProgramBuilder::new();
+		let k = key.append_column(ResolvedColumn {
+			name: ColumnName("k".into()),
+			ordinal: ColumnOrdinal(0),
+			data_type: DataType::Int64,
+			nullable: false,
+			pbc_eligible: false,
+		});
+		let one = key.append_literal(ScalarValue::Int64(Some(1)));
+		let predicate = key.append_binary(BoundBinaryOp::Gt, k, one, DataType::Boolean);
+		key.push_root(predicate);
+		let filter = ExecutionPlan::Filter {
+			input: Box::new(scan_plan()),
+			predicate: key.build(),
+			disposition: FilterDisposition::EvaluateInToron,
+		};
+		let ExecutionPlan::Project { exprs, .. } = project(scan_plan(), false) else {
+			unreachable!()
+		};
+		let exchange = ExecutionPlan::Exchange {
+			input: Box::new(scan_plan()),
+			partition_count: 2,
+			key: exprs,
+		};
+		let window = ExecutionPlan::Window {
+			input: Box::new(scan_plan()),
+			partition_by: BoundExprProgramBuilder::new().build(),
+			order_by: vec![],
+			functions: vec![BoundWindowCall {
+				function: WindowFunction::RowNumber,
+				arg: None,
+				frame: None,
+				ignore_nulls: false,
+			}],
+			output_schema: Arc::new(Schema::new(vec![
+				Field::new("k", DataType::Int64, false),
+				Field::new("rn", DataType::Int64, false),
+			])),
+		};
+		let repeat = ExecutionPlan::Repeat {
+			input: Box::new(scan_plan()),
+			count_column: ColumnOrdinal(0),
+			output_schema: Arc::new(Schema::empty()),
+		};
+		refusal(
+			run(23)
+				.execute_bound(source.clone(), &repeat)
+				.await
+				.unwrap_err(),
+			"repeat indices",
+			24,
+			23,
+		);
+		assert_eq!(
+			run(24)
+				.execute_bound(source.clone(), &repeat)
+				.await
+				.unwrap()[0]
+				.num_rows(),
+			6
+		);
+		for plan in [filter, exchange, window] {
+			let expected = Executor::with_context(source.clone(), ExecutionContext::local_test())
+				.execute_bound(&plan, None)
+				.await
+				.unwrap();
+			let mut high = 8192;
+			let mut low = 1;
+			while low < high {
+				let limit = (high + low) / 2;
+				match run(limit).execute_bound(source.clone(), &plan).await {
+					Ok(actual) => {
+						assert_eq!(actual, expected);
+						high = limit;
+					}
+					Err(ExecutionError::BudgetExhausted {
+						dimension: BudgetDimension::Memory,
+						requested,
+						available,
+						..
+					}) => {
+						assert!(requested.get() > limit);
+						assert_eq!(available.get(), limit);
+						low = limit + 1;
+					}
+					Err(err) => panic!("{err:?}"),
+				}
+			}
+			assert!(high > 1);
+			assert_eq!(
+				run(high)
+					.execute_bound(source.clone(), &plan)
+					.await
+					.unwrap(),
+				expected
+			);
+			let err = run(high - 1)
+				.execute_bound(source.clone(), &plan)
+				.await
+				.unwrap_err();
+			assert!(
+				matches!(err,ExecutionError::BudgetExhausted{dimension:BudgetDimension::Memory,requested,available,..} if requested.get()==high && available.get()==high-1)
+			);
+		}
 	}
 
 	/// Storage whose read consumes a fixed, injected amount of time.
@@ -784,11 +1144,20 @@ fn range_shape(schema: &arrow::datatypes::SchemaRef) -> Result<RangeShape, Execu
 /// (ADR 578). The cardinality cap is re-enforced here — a plan can arrive over
 /// the wire without ever passing the binder, and this source materializes, so
 /// an unbounded count is an unbounded memory commitment.
+#[cfg(test)]
 pub(super) fn synthesize_range_batches(
 	count: i64,
 	schema: &arrow::datatypes::SchemaRef,
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {
+	Ok(retained_range(count, schema, cancel, Memory::default())?.handoff())
+}
+pub(super) fn retained_range(
+	count: i64,
+	schema: &arrow::datatypes::SchemaRef,
+	cancel: Option<&local::LocalCancel>,
+	memory: Memory<'_>,
+) -> Result<Batches, ExecutionError> {
 	local::check(cancel)?;
 	const RANGE_BATCH_ROWS: i64 = 8_192;
 	if count > crate::ir::RANGE_MAX_CARDINALITY {
@@ -801,10 +1170,9 @@ pub(super) fn synthesize_range_batches(
 	}
 	let shape = range_shape(schema)?;
 	if count <= 0 {
-		return Ok(vec![RecordBatch::new_empty(schema.clone())]);
+		return memory.single(RecordBatch::new_empty(schema.clone()), "range");
 	}
-	let mut batches =
-		Vec::with_capacity(((count + RANGE_BATCH_ROWS - 1) / RANGE_BATCH_ROWS) as usize);
+	let mut batches = Batches::default();
 	let mut start = 0_i64;
 	while start < count {
 		local::check(cancel)?;
@@ -831,7 +1199,7 @@ pub(super) fn synthesize_range_batches(
 				message: format!("range cardinality batch is malformed: {error}"),
 			})?,
 		};
-		batches.push(batch);
+		batches.push(batch, memory, "range")?;
 		start = end;
 	}
 	Ok(batches)
@@ -903,3 +1271,156 @@ mod update_fence_tests {
 		);
 	}
 }
+
+mod recursive {
+	use crate::exec::*;
+	/// ADR 255: convert a working table's batches to scalar rows that round-trip through
+	/// `materialize_scalar_rows` (the `SystemTable` execution path). Inverts `system_table_array` exactly so
+	/// the supported type set matches; an unsupported column type is an error rather than a silent drop.
+	pub(in crate::exec) fn batches_to_scalar_rows(
+		batches: &[RecordBatch],
+		schema: &SchemaRef,
+		cancel: Option<&local::LocalCancel>,
+		memory: Memory<'_>,
+	) -> Result<
+		(
+			Vec<Vec<ScalarValue>>,
+			local::memory::Charge,
+			local::memory::Charge,
+			local::memory::Charge,
+		),
+		ExecutionError,
+	> {
+		local::check(cancel)?;
+		let total = batches_total_rows(batches);
+		let headers = memory.reserve::<Vec<ScalarValue>>(total, "recursive rows")?;
+		let cells = memory.reserve::<ScalarValue>(
+			total.saturating_mul(schema.fields().len()),
+			"recursive cells",
+		)?;
+		let mut strings = memory.reserve::<u8>(0, "recursive strings")?;
+		let mut bytes = 0usize;
+		let mut rows: Vec<Vec<ScalarValue>> = (0..total)
+			.map(|_| Vec::with_capacity(schema.fields().len()))
+			.collect();
+		let mut row_base = 0;
+		for batch in batches {
+			local::check(cancel)?;
+
+			for (col_index, field) in schema.fields().iter().enumerate() {
+				let array = batch.column(col_index);
+				for row in 0..batch.num_rows() {
+					local::check_row(cancel, row)?;
+
+					let value =
+						scalar_value_from_array(array, row, field.data_type(), field.name())?;
+					if let ScalarValue::Utf8(Some(s)) = &value {
+						bytes = bytes.saturating_add(s.capacity());
+						strings.resize(bytes, "recursive strings")?;
+					}
+					rows[row_base + row].push(value);
+				}
+			}
+			row_base += batch.num_rows();
+		}
+		Ok((rows, headers, cells, strings))
+	}
+
+	/// ADR 255: read one cell of an arrow array as a `ScalarValue`, covering exactly the type set that
+	/// `system_table_array` builds (so the SystemTable round-trip is lossless).
+	pub(in crate::exec) fn scalar_value_from_array(
+		array: &ArrayRef,
+		row: usize,
+		data_type: &DataType,
+		field_name: &str,
+	) -> Result<ScalarValue, ExecutionError> {
+		macro_rules! downcast {
+			($ty:ty) => {
+				array.as_any().downcast_ref::<$ty>().ok_or_else(|| {
+					ExecutionError::InvalidExpression {
+						message: format!(
+							"recursive working table column `{field_name}` is not the expected {} array",
+							stringify!($ty)
+						),
+					}
+				})?
+			};
+		}
+		let is_null = array.is_null(row);
+		let value = match data_type {
+			DataType::Boolean => {
+				let arr = downcast!(BooleanArray);
+				ScalarValue::Boolean(if is_null { None } else { Some(arr.value(row)) })
+			}
+			DataType::Int32 => {
+				let arr = downcast!(Int32Array);
+				ScalarValue::Int32(if is_null { None } else { Some(arr.value(row)) })
+			}
+			DataType::Int64 => {
+				let arr = downcast!(Int64Array);
+				ScalarValue::Int64(if is_null { None } else { Some(arr.value(row)) })
+			}
+			DataType::Date32 => {
+				let arr = downcast!(Date32Array);
+				ScalarValue::Date32(if is_null { None } else { Some(arr.value(row)) })
+			}
+			DataType::Timestamp(unit, Some(timezone)) if timezone.as_ref() == "UTC" => {
+				let value = if is_null {
+					None
+				} else {
+					Some(match unit {
+						TimeUnit::Millisecond => downcast!(TimestampMillisecondArray).value(row),
+						TimeUnit::Microsecond => downcast!(TimestampMicrosecondArray).value(row),
+						TimeUnit::Nanosecond => downcast!(TimestampNanosecondArray).value(row),
+						TimeUnit::Second => {
+							return Err(ExecutionError::InvalidExpression {
+								message: format!(
+									"recursive working table column `{field_name}` has unsupported \
+								 Timestamp(Second) type"
+								),
+							});
+						}
+					})
+				};
+				ScalarValue::Timestamp { value, unit: *unit }
+			}
+			DataType::Duration(TimeUnit::Nanosecond) => {
+				let arr = downcast!(DurationNanosecondArray);
+				ScalarValue::Interval(if is_null { None } else { Some(arr.value(row)) })
+			}
+			DataType::Interval(IntervalUnit::YearMonth) => {
+				let arr = downcast!(IntervalYearMonthArray);
+				ScalarValue::CalendarMonthInterval(if is_null {
+					None
+				} else {
+					Some(arr.value(row))
+				})
+			}
+			DataType::Float32 => {
+				let arr = downcast!(Float32Array);
+				ScalarValue::Float32(if is_null { None } else { Some(arr.value(row)) })
+			}
+			DataType::Float64 => {
+				let arr = downcast!(Float64Array);
+				ScalarValue::Float64(if is_null { None } else { Some(arr.value(row)) })
+			}
+			DataType::Utf8 => {
+				let arr = downcast!(StringArray);
+				ScalarValue::Utf8(if is_null {
+					None
+				} else {
+					Some(arr.value(row).to_string())
+				})
+			}
+			other => {
+				return Err(ExecutionError::InvalidExpression {
+					message: format!(
+						"recursive working table column `{field_name}` has unsupported type {other:?}"
+					),
+				});
+			}
+		};
+		Ok(value)
+	}
+}
+pub(super) use recursive::{batches_to_scalar_rows, scalar_value_from_array};

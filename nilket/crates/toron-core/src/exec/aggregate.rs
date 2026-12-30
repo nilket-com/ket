@@ -99,7 +99,7 @@ impl Executor {
 		partition_count: u32,
 		key: &BoundExprProgram,
 		mut receipt: Option<&mut LocalGroupedExchangeReceipt>,
-	) -> Result<Vec<(usize, RecordBatch)>, ExecutionError> {
+	) -> Result<Vec<(usize, RecordBatch, Option<Arc<local::memory::Lease>>)>, ExecutionError> {
 		let rows = batch.num_rows();
 		if rows == 0 {
 			return Ok(Vec::new());
@@ -111,7 +111,19 @@ impl Executor {
 				.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
 		}
 		let started = receipt.as_ref().map(|_| Instant::now());
-		let keys = self.evaluate_bound_program(key, batch)?;
+		let memory = self.context.memory();
+		let _headers =
+			memory.reserve::<Vec<u32>>(partition_count as usize, "exchange selections")?;
+		let mut charges = if memory.0.is_some() {
+			(0..partition_count)
+				.map(|_| local::memory::Charge::default())
+				.collect::<Vec<_>>()
+		} else {
+			Vec::new()
+		};
+		let mut leases = Vec::new();
+		let keys =
+			Self::evaluate_program(key, batch, (self.context.cancel(), memory, &mut leases))?;
 		if let (Some(r), Some(t)) = (receipt.as_deref_mut(), started) {
 			r.key_eval_micros = r
 				.key_eval_micros
@@ -124,6 +136,14 @@ impl Executor {
 			local::check_row(self.context.cancel(), row)?;
 
 			let bucket = partition_bucket_with_scratch(&keys, row, partition_count, &mut scratch)?;
+			if memory.0.is_some() {
+				memory.grow(
+					&mut builders[bucket],
+					&mut charges[bucket],
+					1,
+					"exchange selection",
+				)?;
+			}
 			builders[bucket].push(row as u32);
 		}
 		if let (Some(r), Some(t)) = (receipt.as_deref_mut(), started) {
@@ -146,6 +166,8 @@ impl Executor {
 			if indices.is_empty() {
 				continue;
 			}
+			let _selection = charges.get_mut(partition).map(std::mem::take);
+			let mut columns_held = Vec::new();
 			let routed_rows = indices.len();
 			let indices = arrow::array::UInt32Array::from(indices);
 			let mut columns = Vec::new();
@@ -163,6 +185,7 @@ impl Executor {
 						u64::try_from(taken.get_buffer_memory_size()).unwrap_or(u64::MAX),
 					);
 				}
+				memory.keep(&mut columns_held, &taken, "exchange column")?;
 				columns.push(taken);
 			}
 			// A count-only input (all columns pruned) still carries rows; arrow requires an
@@ -176,7 +199,8 @@ impl Executor {
 					.partition_rows
 					.saturating_add(u64::try_from(partitioned.num_rows()).unwrap_or(u64::MAX));
 			}
-			output.push((partition, partitioned));
+			let lease = memory.batch(&partitioned, "exchange partition")?;
+			output.push((partition, partitioned, lease));
 		}
 		Ok(output)
 	}
@@ -1415,12 +1439,13 @@ impl Executor {
 			return Ok(());
 		}
 		if let Some((partition_count, exchange_key)) = streaming_input.exchange {
-			for (_partition, partitioned) in self.repartition_exchange_batch_profiled(
-				&batch,
-				partition_count,
-				exchange_key,
-				exchange_receipt.as_deref_mut(),
-			)? {
+			for (_partition, partitioned, _partition_lease) in self
+				.repartition_exchange_batch_profiled(
+					&batch,
+					partition_count,
+					exchange_key,
+					exchange_receipt.as_deref_mut(),
+				)? {
 				self.context.check()?;
 
 				fold_batch(partitioned)?;

@@ -3657,11 +3657,11 @@ impl Join0ChunkRoute {
 enum ReorientedStageScanBuildDecision {
 	Stream,
 
-	StreamMaterializedBatches(Vec<RecordBatch>),
+	StreamMaterializedBatches(crate::exec::Batches),
 
 	Materialized,
 
-	MaterializedBatches(Vec<RecordBatch>),
+	MaterializedBatches(crate::exec::Batches),
 }
 
 fn reoriented_stage_scan_build_decision_for_materialized_batches(
@@ -3671,7 +3671,7 @@ fn reoriented_stage_scan_build_decision_for_materialized_batches(
 
 	materialization_cap: u64,
 
-	batches: Vec<RecordBatch>,
+	batches: crate::exec::Batches,
 ) -> ReorientedStageScanBuildDecision {
 	// A scan-shaped build can fit as Arrow batches while the hash accumulator would not.
 
@@ -9158,7 +9158,7 @@ impl Executor {
 		key: &BoundExprProgram,
 
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	) -> Result<Option<crate::exec::Batches>, ExecutionError> {
 		let ExecutionPlan::Filter {
 			input: filter_input,
 
@@ -9181,8 +9181,10 @@ impl Executor {
 		let partition_count_usize =
 			usize::try_from(partition_count).expect("partition count fits usize");
 
-		let mut partition_batches: Vec<Vec<RecordBatch>> =
-			(0..partition_count_usize).map(|_| Vec::new()).collect();
+		let memory = self.context.memory();
+		let _headers =
+			memory.reserve::<crate::exec::Batches>(partition_count_usize, "exchange partitions")?;
+		let mut partition_batches = vec![crate::exec::Batches::default(); partition_count_usize];
 
 		let accumulator_cap =
 			join_output_materialization_memory_cap(self.context.task_budget.memory.get());
@@ -9196,7 +9198,7 @@ impl Executor {
 				*disposition,
 				morsel,
 				|batch| {
-					for (partition, partitioned) in
+					for (partition, partitioned, _partition_lease) in
 						self.repartition_exchange_batch(&batch, partition_count, key)?
 					{
 						self.context.check()?;
@@ -9204,7 +9206,7 @@ impl Executor {
 						accumulated_bytes = accumulated_bytes
 							.saturating_add(record_batch_memory_bytes(&partitioned));
 
-						if accumulated_bytes > accumulator_cap {
+						if memory.0.is_none() && accumulated_bytes > accumulator_cap {
 							return Err(budget_exhausted(
 								BudgetDimension::Memory,
 								"streamed exchange output accumulator",
@@ -9213,7 +9215,11 @@ impl Executor {
 							));
 						}
 
-						partition_batches[partition].push(partitioned);
+						partition_batches[partition].push(
+							partitioned,
+							memory,
+							"exchange partition",
+						)?;
 					}
 
 					Ok(())
@@ -9225,11 +9231,9 @@ impl Executor {
 			return Ok(None);
 		}
 
-		Ok(Some(finalize_exchange_partitions(
-			schema,
-			partition_batches,
-			self.context.cancel(),
-		)?))
+		Ok(Some(
+			self.finalize_retained_partitions(schema, partition_batches)?,
+		))
 	}
 
 	pub(in crate::exec) async fn try_streaming_correlated_scalar_left_outer_global_aggregate(
@@ -9443,11 +9447,12 @@ impl Executor {
 				});
 
 				let result = (|| {
-					for (partition, partitioned) in self.repartition_exchange_batch(
-						&batch,
-						*partition_count,
-						preserved_exchange_key,
-					)? {
+					for (partition, partitioned, _partition_lease) in self
+						.repartition_exchange_batch(
+							&batch,
+							*partition_count,
+							preserved_exchange_key,
+						)? {
 						self.context.check()?;
 
 						accumulated_bytes = accumulated_bytes
@@ -9591,7 +9596,7 @@ impl Executor {
 		output_schema: &arrow::datatypes::SchemaRef,
 
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Vec<RecordBatch>, ExecutionError> {
+	) -> Result<crate::exec::Batches, ExecutionError> {
 		if let Some(output) = Box::pin(self.try_streaming_correlated_scalar_left_outer_sort(
 			input,
 			order_by,
@@ -9616,6 +9621,7 @@ impl Executor {
 			output_schema,
 			self.context.task_budget,
 			self.context.cancel(),
+			self.context.memory(),
 		)
 	}
 
@@ -9635,7 +9641,7 @@ impl Executor {
 		output_schema: &arrow::datatypes::SchemaRef,
 
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<Option<Vec<RecordBatch>>, ExecutionError> {
+	) -> Result<Option<crate::exec::Batches>, ExecutionError> {
 		let ExecutionPlan::Exchange {
 			input: project,
 
@@ -9792,14 +9798,14 @@ impl Executor {
 
 		let mut accumulated_bytes = 0u64;
 
-		let mut survivors = Vec::new();
+		let mut survivors = crate::exec::Batches::default();
 
 		let matched = self
 			.try_visit_streaming_reoriented_inner_chain(
 				preserved_exchange_input,
 				morsel,
 				&mut |batch| {
-					for (_, partitioned) in self.repartition_exchange_batch(
+					for (_, partitioned, _partition_lease) in self.repartition_exchange_batch(
 						&batch,
 						*partition_count,
 						preserved_exchange_key,
@@ -9832,7 +9838,7 @@ impl Executor {
 								accumulator_cap,
 							)?;
 
-							survivors.push(projected);
+							survivors.push(projected, self.context.memory(), "sort survivors")?;
 						}
 					}
 
@@ -9862,7 +9868,11 @@ impl Executor {
 		);
 
 		if survivors.is_empty() {
-			survivors.push(RecordBatch::new_empty(project_output_schema.clone()));
+			survivors.push(
+				RecordBatch::new_empty(project_output_schema.clone()),
+				self.context.memory(),
+				"sort survivors",
+			)?;
 		}
 
 		execute_sort(
@@ -9874,6 +9884,7 @@ impl Executor {
 			output_schema,
 			self.context.task_budget,
 			self.context.cancel(),
+			self.context.memory(),
 		)
 		.map(Some)
 	}
@@ -12131,7 +12142,7 @@ impl Executor {
 					repartition_started,
 				);
 
-				for (_, partitioned) in partitioned {
+				for (_, partitioned, _partition_lease) in partitioned {
 					self.context.check()?;
 
 					let partitioned = if let Some(join_partition) = join_partition {
@@ -12346,7 +12357,7 @@ impl Executor {
 					timer.finish_with(batch.num_rows() as u64, 0, 0)?;
 				}
 
-				for (_, partitioned) in exchange_batches {
+				for (_, partitioned, _partition_lease) in exchange_batches {
 					self.context.check()?;
 
 					if let Some(profile) = residency_profile.as_deref_mut() {
@@ -12735,13 +12746,13 @@ impl Executor {
 			let batches = if let Some(exchange) = scan_input.exchange {
 				self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key)?
 					.into_iter()
-					.map(|(_, partitioned)| partitioned)
+					.map(|(_, partitioned, lease)| (partitioned, lease))
 					.collect::<Vec<_>>()
 			} else {
-				vec![batch]
+				vec![(batch, None)]
 			};
 
-			for batch in batches {
+			for (batch, _lease) in batches {
 				self.context.check()?;
 
 				estimated = estimated.saturating_add(estimate_streaming_scan_build_batch_bytes(
@@ -12879,7 +12890,7 @@ impl Executor {
 			}
 
 			if let Some(exchange) = scan_input.exchange {
-				for (_, partitioned) in
+				for (_, partitioned, _partition_lease) in
 					self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key)?
 				{
 					self.context.check()?;
@@ -12956,7 +12967,7 @@ impl Executor {
 			}
 
 			if let Some(exchange) = scan_input.exchange {
-				for (_, partitioned) in
+				for (_, partitioned, _partition_lease) in
 					self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key)?
 				{
 					self.context.check()?;
@@ -13100,7 +13111,7 @@ impl Executor {
 		scan_input: StreamingScanProbeInput<'_>,
 
 		morsel: Option<(MorselId, u32)>,
-	) -> Result<(u64, Vec<RecordBatch>), ExecutionError> {
+	) -> Result<(u64, crate::exec::Batches), ExecutionError> {
 		let Some(req) = self.bound_scan_request(scan_input.scan, morsel) else {
 			return Err(ExecutionError::InvalidExpression {
 				message: "streaming scan build expected a scan input".to_string(),
@@ -13113,7 +13124,7 @@ impl Executor {
 
 		let mut estimated = 0u64;
 
-		let mut batches = Vec::new();
+		let mut batches = crate::exec::Batches::default();
 
 		while let Some(batch) = stream.next().await {
 			self.context.check()?;
@@ -13133,7 +13144,7 @@ impl Executor {
 
 			estimated = estimated.saturating_add(batch.get_array_memory_size() as u64);
 
-			batches.push(batch);
+			batches.push(batch, self.context.memory(), "scan output accumulator")?;
 		}
 
 		Ok((estimated, batches))
@@ -13572,7 +13583,7 @@ impl Executor {
 					timer.finish()?;
 				}
 
-				for (_, partitioned) in partitioned? {
+				for (_, partitioned, _partition_lease) in partitioned? {
 					self.context.check()?;
 
 					let (batch_probe_rows, batch_output_rows) = self
@@ -13802,7 +13813,7 @@ impl Executor {
 					timer.finish()?;
 				}
 
-				for (_, partitioned) in partitioned? {
+				for (_, partitioned, _partition_lease) in partitioned? {
 					self.context.check()?;
 
 					let (batch_probe_rows, batch_output_rows) = self
@@ -14349,7 +14360,7 @@ impl Executor {
 					);
 				}
 
-				for (_, partitioned) in self.repartition_exchange_batch(
+				for (_, partitioned, _partition_lease) in self.repartition_exchange_batch(
 					&right_batch,
 					exchange.partition_count,
 					exchange.key,
@@ -15599,7 +15610,7 @@ impl Executor {
 			}
 
 			if let Some(scan_exchange) = scan_input.exchange {
-				for (_partition, partitioned) in self.repartition_exchange_batch(
+				for (_partition, partitioned, _partition_lease) in self.repartition_exchange_batch(
 					&right_batch,
 					scan_exchange.partition_count,
 					scan_exchange.key,
@@ -16016,7 +16027,7 @@ impl Executor {
 			}
 
 			if let Some(scan_exchange) = scan_input.exchange {
-				for (_partition, partitioned) in self.repartition_exchange_batch(
+				for (_partition, partitioned, _partition_lease) in self.repartition_exchange_batch(
 					&right_batch,
 					scan_exchange.partition_count,
 					scan_exchange.key,
@@ -16393,7 +16404,7 @@ impl Executor {
 		}
 
 		if let Some((partition_count, exchange_key)) = exchange {
-			for (_partition, partitioned) in
+			for (_partition, partitioned, _partition_lease) in
 				self.repartition_exchange_batch(&batch, partition_count, exchange_key)?
 			{
 				self.context.check()?;
@@ -16830,7 +16841,7 @@ impl Executor {
 						continue;
 					}
 
-					for (_partition, partitioned) in
+					for (_partition, partitioned, _partition_lease) in
 						self.repartition_exchange_batch(&batch, *partition_count, exchange_key)?
 					{
 						self.context.check()?;
@@ -17810,7 +17821,7 @@ impl Executor {
 			return Ok(());
 		}
 
-		for (_partition, partitioned) in
+		for (_partition, partitioned, _partition_lease) in
 			self.repartition_exchange_batch(&batch, partition_count, exchange_key)?
 		{
 			self.context.check()?;
@@ -17982,7 +17993,7 @@ impl Executor {
 					timer.finish_with(filtered.num_rows() as u64, 0)?;
 				}
 
-				for (_partition, partitioned) in partitioned_batches {
+				for (_partition, partitioned, _partition_lease) in partitioned_batches {
 					self.context.check()?;
 
 					if partitioned.num_rows() == 0 {
@@ -18756,7 +18767,7 @@ impl Executor {
 
 		morsel: Option<(MorselId, u32)>,
 
-		scan_probe_batches: Option<Vec<RecordBatch>>,
+		scan_probe_batches: Option<crate::exec::Batches>,
 	) -> Result<Option<()>, ExecutionError> {
 		let mut sink = ReorientedChainOutputSink::GroupedFold {
 			groups,
@@ -18795,7 +18806,7 @@ impl Executor {
 
 		morsel: Option<(MorselId, u32)>,
 
-		scan_probe_batches: Option<Vec<RecordBatch>>,
+		scan_probe_batches: Option<crate::exec::Batches>,
 	) -> Result<Option<()>, ExecutionError> {
 		// The first adaptive cut only handles a terminal over-cap scan-build stage. If
 
@@ -18874,7 +18885,7 @@ impl Executor {
 
 		morsel: Option<(MorselId, u32)>,
 
-		scan_probe_batches: Option<Vec<RecordBatch>>,
+		scan_probe_batches: Option<crate::exec::Batches>,
 
 		visit_batch: &mut F,
 	) -> Result<Option<()>, ExecutionError>
@@ -19070,7 +19081,7 @@ impl Executor {
 
 		morsel: Option<(MorselId, u32)>,
 
-		scan_probe_batches: Option<Vec<RecordBatch>>,
+		scan_probe_batches: Option<crate::exec::Batches>,
 
 		sink: &mut ReorientedChainOutputSink<'_>,
 	) -> Result<Option<()>, ExecutionError> {
@@ -19194,11 +19205,11 @@ impl Executor {
 			let mut output_rows = 0u64;
 
 			if let Some(scan_probe_batches) = scan_probe_batches {
-				for probe_batch in scan_probe_batches {
+				for (probe_batch, _probe) in scan_probe_batches.consume() {
 					self.context.check()?;
 
 					if let Some(exchange) = scan_input.exchange {
-						for (_, partitioned) in self.repartition_exchange_batch(
+						for (_, partitioned, _partition_lease) in self.repartition_exchange_batch(
 							&probe_batch,
 							exchange.partition_count,
 							exchange.key,
@@ -19281,13 +19292,13 @@ impl Executor {
 							exchange.key,
 						)?
 						.into_iter()
-						.map(|(_, batch)| batch)
+						.map(|(_, batch, lease)| (batch, lease))
 						.collect::<Vec<_>>()
 					} else {
-						vec![probe_batch]
+						vec![(probe_batch, None)]
 					};
 
-					for probe_batch in probe_batches {
+					for (probe_batch, _lease) in probe_batches {
 						self.context.check()?;
 
 						let (batch_probe_rows, batch_output_rows) = self
@@ -19421,7 +19432,7 @@ impl Executor {
 
 		visit_batch: &mut F,
 
-		scan_probe_batches: Vec<RecordBatch>,
+		scan_probe_batches: crate::exec::Batches,
 	) -> Result<(u64, u64), ExecutionError>
 	where
 		F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
@@ -19430,11 +19441,11 @@ impl Executor {
 
 		let mut output_rows = 0u64;
 
-		for probe_batch in scan_probe_batches {
+		for (probe_batch, _probe) in scan_probe_batches.consume() {
 			self.context.check()?;
 
 			if let Some(exchange) = scan_input.exchange {
-				for (_, partitioned) in self.repartition_exchange_batch(
+				for (_, partitioned, _partition_lease) in self.repartition_exchange_batch(
 					&probe_batch,
 					exchange.partition_count,
 					exchange.key,
@@ -19993,7 +20004,7 @@ impl Executor {
 						node_attribution::close_stage(stage, &telemetry);
 					}
 
-					for (_partition, partitioned) in partitioned_batches {
+					for (_partition, partitioned, _partition_lease) in partitioned_batches {
 						self.context.check()?;
 
 						if partitioned.num_rows() == 0 {
@@ -20496,11 +20507,12 @@ impl Executor {
 					for base_batch in base_output {
 						self.context.check()?;
 
-						for (_partition, partitioned) in self.repartition_exchange_batch(
-							&base_batch,
-							*base_partition_count,
-							base_exchange_key,
-						)? {
+						for (_partition, partitioned, _partition_lease) in self
+							.repartition_exchange_batch(
+								&base_batch,
+								*base_partition_count,
+								base_exchange_key,
+							)? {
 							self.context.check()?;
 
 							let mut output = self
@@ -21151,11 +21163,12 @@ impl Executor {
 						})
 						.transpose()?;
 
-					for (_partition, partitioned) in self.repartition_exchange_batch(
-						&base_batch,
-						*base_partition_count,
-						base_exchange_key,
-					)? {
+					for (_partition, partitioned, _partition_lease) in self
+						.repartition_exchange_batch(
+							&base_batch,
+							*base_partition_count,
+							base_exchange_key,
+						)? {
 						self.context.check()?;
 
 						if partitioned.num_rows() == 0 {
@@ -22823,11 +22836,9 @@ impl Executor {
 						continue;
 					}
 
-					for (_partition, partitioned) in self.repartition_exchange_batch(
-						&batch,
-						*partition_count,
-						base_exchange_key,
-					)? {
+					for (_partition, partitioned, _partition_lease) in self
+						.repartition_exchange_batch(&batch, *partition_count, base_exchange_key)?
+					{
 						self.context.check()?;
 
 						if partitioned.num_rows() == 0 {
@@ -24313,7 +24324,7 @@ impl Executor {
 
 					let partitioned_batches = partitioned_result?;
 
-					for (_partition, partitioned) in partitioned_batches {
+					for (_partition, partitioned, _partition_lease) in partitioned_batches {
 						self.context.check()?;
 
 						if partitioned.num_rows() == 0 {
@@ -25424,7 +25435,7 @@ impl Executor {
 
 		stage: ReorientedInnerJoinStage<'a>,
 
-		build_batches: Vec<RecordBatch>,
+		build_batches: crate::exec::Batches,
 
 		prep: Option<&PrepAttribution>,
 	) -> Result<Option<ReorientedInnerJoinRuntime<'a>>, ExecutionError> {
@@ -25442,7 +25453,7 @@ impl Executor {
 
 		stage: ReorientedInnerJoinStage<'a>,
 
-		build_batches: Vec<RecordBatch>,
+		build_batches: crate::exec::Batches,
 
 		resident_baseline_bytes: u64,
 
@@ -26058,7 +26069,7 @@ impl Executor {
 								});
 							}
 
-							for (routed, partitioned) in
+							for (routed, partitioned, _partition_lease) in
 								self.repartition_exchange_batch(&batch, *partition_count, key)?
 							{
 								self.context.check()?;
@@ -26309,7 +26320,7 @@ impl Executor {
 								});
 							}
 
-							for (_partition, partitioned) in
+							for (_partition, partitioned, _partition_lease) in
 								self.repartition_exchange_batch(&batch, *partition_count, key)?
 							{
 								self.context.check()?;
@@ -26423,7 +26434,7 @@ impl Executor {
 			None,
 			coalesced_page_index_mode()?,
 			|batch| {
-				for (_partition, partitioned) in
+				for (_partition, partitioned, _partition_lease) in
 					self.repartition_exchange_batch(&batch, *partition_count, key)?
 				{
 					self.context.check()?;
@@ -28846,7 +28857,7 @@ mod tests {
 			512,
 			1025,
 			1024,
-			vec![batch.clone()],
+			vec![batch.clone()].into(),
 		) {
 			ReorientedStageScanBuildDecision::StreamMaterializedBatches(batches) => {
 				assert_eq!(batches.len(), 1)
@@ -28860,7 +28871,7 @@ mod tests {
 				1025,
 				512,
 				1024,
-				vec![batch.clone()]
+				vec![batch.clone()].into()
 			),
 			ReorientedStageScanBuildDecision::Stream
 		));
@@ -28869,7 +28880,7 @@ mod tests {
 			512,
 			1024,
 			1024,
-			vec![batch],
+			vec![batch].into(),
 		);
 
 		match decision {
@@ -32887,7 +32898,7 @@ mod tests {
 		let mut spilled_runtime = low_budget_executor
 			.prepare_reoriented_inner_join_runtime_from_build_batches(
 				reoriented_scan_build_stage(&build, probe_schema.clone(), output_schema.clone()),
-				vec![build_a.clone(), build_b.clone()],
+				vec![build_a.clone(), build_b.clone()].into(),
 				None,
 			)
 			.await
@@ -32931,7 +32942,7 @@ mod tests {
 		let mut in_memory_runtime = high_budget_executor
 			.prepare_reoriented_inner_join_runtime_from_build_batches(
 				reoriented_scan_build_stage(&build, probe_schema.clone(), output_schema.clone()),
-				vec![build_a, build_b],
+				vec![build_a, build_b].into(),
 				None,
 			)
 			.await
@@ -39686,7 +39697,7 @@ mod tests {
 				}),
 			);
 			let exchanged = executor
-				.exchange_input_batches(raw.clone(), adr606_schema(), 4, &key)
+				.exchange_input_batches(raw.clone().into(), adr606_schema(), 4, &key)
 				.expect("exchange");
 			let stage =
 				|| reoriented_scan_build_stage(&build, probe_schema.clone(), output_schema.clone());
@@ -39699,7 +39710,7 @@ mod tests {
 			let mut bypassed = executor
 				.prepare_reoriented_inner_join_runtime_from_build_batches(
 					stage(),
-					raw.clone(),
+					raw.clone().into(),
 					None,
 				)
 				.await
@@ -39869,7 +39880,7 @@ mod tests {
 				10,
 				5,
 				8,
-				batches.clone()
+				batches.clone().into()
 			),
 			ReorientedStageScanBuildDecision::Stream
 		));
@@ -39878,12 +39889,12 @@ mod tests {
 				5,
 				10,
 				8,
-				batches.clone()
+				batches.clone().into()
 			),
 			ReorientedStageScanBuildDecision::StreamMaterializedBatches(_)
 		));
 		assert!(matches!(
-			reoriented_stage_scan_build_decision_for_materialized_batches(5, 5, 8, batches),
+			reoriented_stage_scan_build_decision_for_materialized_batches(5, 5, 8, batches.into()),
 			ReorientedStageScanBuildDecision::MaterializedBatches(_)
 		));
 	}

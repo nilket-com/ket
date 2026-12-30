@@ -1,5 +1,30 @@
 use super::*;
 
+// A retaining consumer supplies the lease list beside its stop token. Public
+// expression callers receive their arrays directly at the kernel boundary.
+type ColumnLeases = Vec<Option<Arc<local::memory::Lease>>>;
+type Evaluation<'a> = (
+	Option<&'a local::LocalCancel>,
+	Memory<'a>,
+	Option<&'a mut ColumnLeases>,
+);
+
+pub(super) trait EvaluationScope {
+	fn parts(&mut self) -> Evaluation<'_>;
+}
+
+impl EvaluationScope for Option<&local::LocalCancel> {
+	fn parts(&mut self) -> Evaluation<'_> {
+		(*self, Memory::default(), None)
+	}
+}
+
+impl EvaluationScope for (Option<&local::LocalCancel>, Memory<'_>, &mut ColumnLeases) {
+	fn parts(&mut self) -> Evaluation<'_> {
+		(self.0, self.1, Some(self.2))
+	}
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(in crate::exec) enum ArithmeticOp {
 	Add,
@@ -418,11 +443,13 @@ impl Executor {
 		Self::evaluate_program(program, batch, None)
 	}
 
-	fn evaluate_program(
+	pub(super) fn evaluate_program(
 		program: &BoundExprProgram,
 		batch: &RecordBatch,
-		cancel: Option<&local::LocalCancel>,
+		mut scope: impl EvaluationScope,
 	) -> Result<Vec<ArrayRef>, ExecutionError> {
+		let (cancel, memory, retained) = scope.parts();
+		let mut leases = Vec::new();
 		local::check(cancel)?;
 
 		program
@@ -529,13 +556,20 @@ impl Executor {
 				}
 			};
 			local::check(cancel)?;
+			memory.keep(&mut leases, &output, "expression column")?;
 			outputs[idx] = Some(output);
 		}
-		program
+		let roots = program
 			.roots
 			.iter()
 			.map(|root| evaluated_child(&outputs, *root))
-			.collect()
+			.collect::<Result<Vec<_>, _>>()?;
+		if let Some(retained) = retained {
+			for column in &roots {
+				memory.keep(retained, column, "expression root")?;
+			}
+		}
+		Ok(roots)
 	}
 
 	pub(in crate::exec) fn evaluate_bound_single_root(

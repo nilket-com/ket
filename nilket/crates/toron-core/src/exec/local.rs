@@ -1,4 +1,5 @@
 //! Single-use execution of a bound plan on the caller's runtime.
+pub(super) mod memory;
 use super::*;
 use crate::error::StorageError;
 use futures::FutureExt;
@@ -153,6 +154,7 @@ impl ExecutionContext {
 }
 
 pub(super) struct LocalState {
+	memory: Arc<memory::QueryMemory>,
 	pub(super) cancel: LocalCancel,
 	#[cfg(test)]
 	pub(super) test_host: Option<usize>,
@@ -254,6 +256,7 @@ impl LocalExecution {
 			JoinRuntimeObservationMode::Disabled,
 		);
 		context.local = Some(Arc::new(LocalState {
+			memory: memory::QueryMemory::new(memory.get()),
 			cancel,
 			#[cfg(test)]
 			test_host: None,
@@ -267,6 +270,17 @@ impl LocalExecution {
 			drained: Notify::new(),
 		}));
 		Ok(Self { context })
+	}
+
+	/// Exempt the backing buffers of the scanned subset of the session snapshot.
+	/// The declaration is optional and may be supplied only once.
+	pub fn with_registered_batches<'a>(
+		self,
+		batches: impl IntoIterator<Item = &'a RecordBatch>,
+	) -> Result<Self, ExecutionError> {
+		let state = self.context.local.as_ref().expect("local owner");
+		state.memory.register(batches, &state.cancel)?;
+		Ok(self)
 	}
 
 	/// Pass this instant to the binder for the whole statement.
@@ -292,7 +306,7 @@ impl LocalExecution {
 			let mut context = self.context;
 			spill_io::prepare(&mut context).await?;
 			Executor::with_context(storage, context)
-				.execute_bound(plan, None)
+				.execute_bound_retained(plan, None)
 				.await
 		};
 		let outcome = std::panic::AssertUnwindSafe(run).catch_unwind().await;
@@ -323,7 +337,7 @@ impl LocalExecution {
 		}
 		let batches = result?;
 		check(Some(&state.cancel))?;
-		Ok(batches)
+		Ok(batches.handoff())
 	}
 }
 
