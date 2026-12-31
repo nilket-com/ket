@@ -415,7 +415,15 @@ impl Executor {
 					.iter()
 					.map(|item| self.evaluate_expr(item, batch))
 					.collect::<Result<Vec<_>, _>>()?;
-				evaluate_in_list(&expr_arr, &item_arrs, *negated, batch.num_rows())
+				evaluate_in_list(
+					&expr_arr,
+					&item_arrs,
+					*negated,
+					batch.num_rows(),
+					None,
+					Memory::default(),
+					&mut None,
+				)
 			}
 			Expr::Like {
 				expr,
@@ -455,7 +463,7 @@ impl Executor {
 						})?;
 					arrow::array::new_null_array(&data_type, batch.num_rows())
 				};
-				evaluate_case(&when_then, else_array)
+				evaluate_case(&when_then, else_array, None, Memory::default(), &mut None)
 			}
 			Expr::IsNull(inner) => {
 				let arr = self.evaluate_expr(inner, batch)?;
@@ -609,6 +617,7 @@ impl Executor {
 		let mut outputs: Vec<Option<ArrayRef>> = vec![None; program.nodes.len()];
 		for (idx, node) in program.nodes.iter().enumerate() {
 			local::check(cancel)?;
+			let mut intermediate = None;
 			let output = match node {
 				BoundExprNode::Column(column) => {
 					let ordinal = column.ordinal.0 as usize;
@@ -656,7 +665,15 @@ impl Executor {
 						.iter()
 						.map(|item| evaluated_child(&outputs, *item))
 						.collect::<Result<Vec<_>, _>>()?;
-					evaluate_in_list(&expr_arr, &item_arrs, *negated, batch.num_rows())?
+					evaluate_in_list(
+						&expr_arr,
+						&item_arrs,
+						*negated,
+						batch.num_rows(),
+						cancel,
+						memory,
+						&mut intermediate,
+					)?
 				}
 				BoundExprNode::Like {
 					expr,
@@ -690,7 +707,7 @@ impl Executor {
 						})
 						.collect::<Result<Vec<_>, ExecutionError>>()?;
 					let else_array = evaluated_child(&outputs, *else_input)?;
-					evaluate_case(&when_then, else_array)?
+					evaluate_case(&when_then, else_array, cancel, memory, &mut intermediate)?
 				}
 				BoundExprNode::ScalarFunction {
 					id,
@@ -705,7 +722,11 @@ impl Executor {
 				}
 			};
 			local::check(cancel)?;
-			if !input_held || !matches!(node, BoundExprNode::Column(_)) {
+			if intermediate.is_some() {
+				// The final kernel already admitted this node. Keep that lease
+				// through the common expression-root handoff below.
+				leases.push(intermediate);
+			} else if !input_held || !matches!(node, BoundExprNode::Column(_)) {
 				memory.keep(leases, &output, "expression column")?;
 			}
 			outputs[idx] = Some(output);
@@ -2641,18 +2662,49 @@ fn evaluate_in_list(
 	item_arrs: &[ArrayRef],
 	negated: bool,
 	num_rows: usize,
+	cancel: Option<&local::LocalCancel>,
+	memory: Memory<'_>,
+	held: &mut Option<Arc<local::memory::Lease>>,
 ) -> Result<ArrayRef, ExecutionError> {
 	let mut combined: Option<BooleanArray> = None;
 	for item_arr in item_arrs {
+		local::check(cancel)?;
 		let mask = eq(expr_arr, item_arr)?;
+		let equality = memory.array(&mask, "expression column")?;
+		#[cfg(test)]
+		adr0780::completed();
 		combined = Some(match combined {
-			Some(current) => or_kleene(&current, &mask)?,
-			None => mask,
+			Some(current) => {
+				local::check(cancel)?;
+				let union = or_kleene(&current, &mask)?;
+				// The union can share validity with an operand. Acquire it
+				// before releasing either operand, even on the last item.
+				let next = memory.array(&union, "IN union")?;
+				drop((current, mask, equality));
+				*held = next;
+				union
+			}
+			None => {
+				*held = equality;
+				mask
+			}
 		});
 	}
-	let mask = combined.unwrap_or_else(|| BooleanArray::from(vec![Some(false); num_rows]));
+	let mask = match combined {
+		Some(a) => a,
+		None => {
+			let a = BooleanArray::from_iter(std::iter::repeat_n(Some(false), num_rows));
+			*held = memory.array(&a, "expression column")?;
+			a
+		}
+	};
 	if negated {
-		Ok(Arc::new(not(&mask)?))
+		local::check(cancel)?;
+		let inverted = not(&mask)?;
+		let next = memory.array(&inverted, "NOT IN")?;
+		drop(mask);
+		*held = next;
+		Ok(Arc::new(inverted))
 	} else {
 		Ok(Arc::new(mask))
 	}
@@ -2666,11 +2718,20 @@ fn evaluate_in_list(
 fn evaluate_case(
 	when_then: &[(ArrayRef, ArrayRef)],
 	else_array: ArrayRef,
+	cancel: Option<&local::LocalCancel>,
+	memory: Memory<'_>,
+	held: &mut Option<Arc<local::memory::Lease>>,
 ) -> Result<ArrayRef, ExecutionError> {
 	let mut acc = else_array;
 	for (condition, result) in when_then.iter().rev() {
+		local::check(cancel)?;
 		let mask = as_boolean(condition, "CASE WHEN condition")?;
-		acc = arrow::compute::kernels::zip::zip(mask, &result.as_ref(), &acc.as_ref())?;
+		let zipped = arrow::compute::kernels::zip::zip(mask, &result.as_ref(), &acc.as_ref())?;
+		let next = memory.array(zipped.as_ref(), "CASE zip")?;
+		acc = zipped;
+		*held = next;
+		#[cfg(test)]
+		adr0780::completed();
 	}
 	Ok(acc)
 }
@@ -5735,6 +5796,365 @@ fn adr0774_predicate_holds_large_pair_and_computed_result_until_consumed() {
 	let exact = evaluate(u64::MAX, true);
 	assert_eq!(evaluate(exact, true), exact);
 	assert!(evaluate(exact - 1, false) < exact);
+}
+
+#[cfg(test)]
+mod adr0780 {
+	use super::*;
+	use crate::ir::{BoundExprProgramBuilder, ColumnName, ResolvedColumn};
+
+	fn columns(batch: &RecordBatch) -> (BoundExprProgramBuilder, Vec<crate::ir::BoundExprId>) {
+		let mut builder = BoundExprProgramBuilder::new();
+		let ids = batch
+			.schema()
+			.fields()
+			.iter()
+			.enumerate()
+			.map(|(i, f)| {
+				builder.append_column(ResolvedColumn {
+					name: ColumnName(f.name().clone()),
+					ordinal: ColumnOrdinal(i as u32),
+					data_type: f.data_type().clone(),
+					nullable: true,
+					pbc_eligible: false,
+				})
+			})
+			.collect();
+		(builder, ids)
+	}
+
+	// Compare flat Arrow backing allocations independently. A validity bitmap can
+	// be shared with a registered operand or with the next operation.
+	fn owned(batch: &RecordBatch, arrays: &[&dyn Array]) -> u64 {
+		let buffers = |a: &dyn Array| {
+			let data = a.to_data();
+			data.buffers()
+				.iter()
+				.chain(a.nulls().map(|n| n.buffer()))
+				.map(|b| (b.data_ptr(), b.capacity()))
+				.collect::<Vec<_>>()
+		};
+		let mut seen = batch
+			.columns()
+			.iter()
+			.flat_map(|a| buffers(a.as_ref()))
+			.collect::<std::collections::HashSet<_>>();
+		arrays
+			.iter()
+			.flat_map(|a| buffers(*a))
+			.filter(|b| seen.insert(*b))
+			.map(|(_, bytes)| bytes as u64)
+			.sum()
+	}
+	fn boundary(
+		input: &RecordBatch,
+		program: BoundExprProgram,
+		expected: &dyn Array,
+		peak: u64,
+		site: &str,
+	) {
+		let output = owned(input, &[expected]);
+		let other = 137;
+		for short in [0, 1] {
+			let limit = peak + other - short;
+			let mut ex = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([input])
+				.unwrap();
+			let ctx = ex.test_context();
+			let memory = ctx.memory();
+			let owner = memory.0.unwrap();
+			let held = memory
+				.reserve::<u8>(other as usize, "competing worker")
+				.unwrap();
+			let mut roots = Vec::new();
+			let result =
+				Executor::evaluate_program(&program, input, (ctx.cancel(), memory, &mut roots));
+			if short == 0 {
+				let out = result.unwrap();
+				assert_eq!(out.len(), 1);
+				assert_eq!(out[0].to_data(), expected.to_data());
+				let (used, high, _) = owner.snapshot();
+				assert_eq!(used, other + output);
+				assert_eq!(high, limit, "{site} overlap missing");
+			} else {
+				adr0778::refusal(result.err().expect("intermediate not held"), site, limit);
+				assert!(roots.is_empty());
+			}
+			drop(roots);
+			let (used, _, refs) = owner.snapshot();
+			assert_eq!((used, refs), (other, 0));
+			drop(held);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	fn membership(items: usize, negated: bool) {
+		let ints = |pattern: [Option<i64>; 4]| {
+			Arc::new(Int64Array::from_iter(pattern.into_iter().cycle().take(513))) as ArrayRef
+		};
+		let batch = RecordBatch::try_from_iter(
+			[
+				("v", ints([Some(1), Some(2), Some(3), None])),
+				("a", ints([Some(1), Some(9), Some(9), Some(4)])),
+				("b", ints([None, None, Some(9), Some(4)])),
+				("c", ints([Some(9), Some(2), Some(9), Some(4)])),
+			][..=items]
+				.iter()
+				.cloned(),
+		)
+		.unwrap();
+		let (mut b, c) = columns(&batch);
+		let root = b.append_in_list(c[0], c[1..].to_vec(), negated);
+		b.push_root(root);
+		let equality = |i| eq(batch.column(0), batch.column(i)).unwrap();
+		let mut acc = if items == 0 {
+			BooleanArray::from(vec![Some(false); batch.num_rows()])
+		} else {
+			equality(1)
+		};
+		let mut peak = owned(&batch, &[&acc]);
+		let mut site = "expression column";
+		for i in 2..=items {
+			let next = equality(i);
+			let result = or_kleene(&acc, &next).unwrap();
+			let overlap = owned(&batch, &[&acc, &next, &result]);
+			if overlap > peak {
+				peak = overlap;
+				site = "IN union";
+			}
+			acc = result;
+		}
+		if negated {
+			let inverted = not(&acc).unwrap();
+			let overlap = owned(&batch, &[&acc, &inverted]);
+			if overlap > peak {
+				peak = overlap;
+				site = "NOT IN";
+			}
+			acc = inverted;
+		}
+		if items == 3 {
+			assert_eq!(
+				acc.iter().take(4).collect::<Vec<_>>(),
+				vec![Some(!negated), Some(!negated), Some(negated), None]
+			);
+		}
+		boundary(&batch, b.build(), &acc, peak, site);
+	}
+
+	#[test]
+	fn single_equality_alias() {
+		membership(1, false)
+	}
+	#[test]
+	fn not_in_retains_last_mask() {
+		membership(1, true)
+	}
+	#[test]
+	fn in_equality_and_previous_union() {
+		membership(3, false)
+	}
+	#[test]
+	fn not_in_with_nulls() {
+		membership(3, true)
+	}
+
+	#[test]
+	fn case_keeps_previous_zip_and_releases_older_results() {
+		let mask = |k| {
+			Arc::new(BooleanArray::from_iter(
+				(0..67).map(|i| (i % 5 != 4).then_some(i % 5 == k)),
+			)) as ArrayRef
+		};
+		let text = |n| {
+			let text = "x".repeat(n);
+			Arc::new(StringArray::from_iter(
+				(0..67).map(|i| (i % 5 != 3).then_some(text.as_str())),
+			)) as ArrayRef
+		};
+		let batch = RecordBatch::try_from_iter([
+			("p", mask(0)),
+			("q", mask(1)),
+			("r", mask(2)),
+			("big", text(8193)),
+			("medium", text(4099)),
+			("small", text(93)),
+			("fallback", text(7)),
+		])
+		.unwrap();
+		let (mut b, c) = columns(&batch);
+		let root = b.append_case(
+			vec![(c[0], c[3]), (c[1], c[4]), (c[2], c[5])],
+			c[6],
+			DataType::Utf8,
+		);
+		b.push_root(root);
+		let mut prior = batch.column(6).clone();
+		let mut peak = 0;
+		for i in (0..3).rev() {
+			let mask = batch
+				.column(i)
+				.as_any()
+				.downcast_ref::<BooleanArray>()
+				.unwrap();
+			let zipped = arrow::compute::kernels::zip::zip(
+				mask,
+				&batch.column(i + 3).as_ref(),
+				&prior.as_ref(),
+			)
+			.unwrap();
+			peak = peak.max(owned(&batch, &[prior.as_ref(), zipped.as_ref()]));
+			prior = zipped;
+		}
+		let strings = prior.as_any().downcast_ref::<StringArray>().unwrap();
+		assert_eq!(
+			strings
+				.iter()
+				.take(5)
+				.map(|x| x.map(str::len))
+				.collect::<Vec<_>>(),
+			vec![Some(8193), Some(4099), Some(93), None, Some(7)]
+		);
+		boundary(&batch, b.build(), prior.as_ref(), peak, "CASE zip");
+	}
+	thread_local! {
+	 static STOP:std::cell::Cell<Option<local::LocalCancel>>=const{std::cell::Cell::new(None)};
+	 static STEPS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+	}
+	pub(super) fn completed() {
+		STEPS.set(STEPS.get() + 1);
+		if let Some(token) = STOP.take() {
+			token.cancel();
+		}
+	}
+	fn cancel_between(case: bool) {
+		let batch = RecordBatch::try_from_iter([
+			("v", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
+			("a", Arc::new(Int64Array::from(vec![1, 9, 9])) as ArrayRef),
+			("b", Arc::new(Int64Array::from(vec![9, 2, 9])) as ArrayRef),
+			(
+				"p",
+				Arc::new(BooleanArray::from(vec![true, false, false])) as ArrayRef,
+			),
+		])
+		.unwrap();
+		let (mut b, c) = columns(&batch);
+		let root = if case {
+			b.append_case(vec![(c[3], c[1]), (c[3], c[2])], c[0], DataType::Int64)
+		} else {
+			b.append_in_list(c[0], vec![c[1], c[2]], false)
+		};
+		b.push_root(root);
+		let mut ex = local::LocalExecution::test_limit(1 << 20)
+			.with_registered_batches([&batch])
+			.unwrap();
+		let ctx = ex.test_context();
+		let memory = ctx.memory();
+		let owner = memory.0.unwrap();
+		let held = memory.reserve::<u8>(137, "competing worker").unwrap();
+		let mut roots = Vec::new();
+		STEPS.set(0);
+		STOP.set(ctx.cancel().cloned());
+		let result =
+			Executor::evaluate_program(&b.build(), &batch, (ctx.cancel(), memory, &mut roots));
+		STOP.take();
+		assert!(matches!(
+			result,
+			Err(ExecutionError::Storage(
+				crate::error::StorageError::Cancelled
+			))
+		));
+		assert_eq!(STEPS.get(), 1, "started another arm after cancellation");
+		assert!(roots.is_empty());
+		let (used, peak, refs) = owner.snapshot();
+		assert_eq!((used, refs), (137, 0));
+		assert!(peak > 137);
+		drop(held);
+		assert_eq!(owner.snapshot().0, 0);
+	}
+	#[test]
+	fn cancelled_between_in_items() {
+		cancel_between(false)
+	}
+	#[test]
+	fn cancelled_between_case_arms() {
+		cancel_between(true)
+	}
+
+	#[test]
+	fn computed_case_arms_and_masks_survive_two_zips() {
+		let ints = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+		let batch = RecordBatch::try_from_iter([
+			("v", ints((0..131).collect())),
+			("lo", ints(vec![41; 131])),
+			("hi", ints(vec![97; 131])),
+		])
+		.unwrap();
+		let (mut b, c) = columns(&batch);
+		let p = b.append_binary(BoundBinaryOp::Lt, c[0], c[1], DataType::Boolean);
+		let q = b.append_binary(BoundBinaryOp::Gt, c[0], c[2], DataType::Boolean);
+		let [a, z, f] = [0, 1, 2].map(|i| b.append_cast(c[i], DataType::Utf8, DataType::Utf8));
+		let root = b.append_case(vec![(p, a), (q, z)], f, DataType::Utf8);
+		b.push_root(root);
+		let p = lt(batch.column(0), batch.column(1)).unwrap();
+		let q = gt(batch.column(0), batch.column(2)).unwrap();
+		let [a, z, f] = [0, 1, 2].map(|i| evaluate_cast(batch.column(i), &DataType::Utf8).unwrap());
+		let first = arrow::compute::kernels::zip::zip(&q, &z.as_ref(), &f.as_ref()).unwrap();
+		let last = arrow::compute::kernels::zip::zip(&p, &a.as_ref(), &first.as_ref()).unwrap();
+		let peak = owned(
+			&batch,
+			&[
+				&p,
+				&q,
+				a.as_ref(),
+				z.as_ref(),
+				f.as_ref(),
+				first.as_ref(),
+				last.as_ref(),
+			],
+		);
+		let out = last.as_any().downcast_ref::<StringArray>().unwrap();
+		assert_eq!(
+			[out.value(0), out.value(50), out.value(130)],
+			["0", "97", "41"]
+		);
+		boundary(&batch, b.build(), last.as_ref(), peak, "CASE zip");
+	}
+	#[test]
+	fn unselected_case_still_evaluates_bad_cast() {
+		let input = RecordBatch::try_from_iter([
+			("yes", Arc::new(BooleanArray::from(vec![true])) as ArrayRef),
+			("v", Arc::new(Int64Array::from(vec![42])) as ArrayRef),
+			(
+				"bad",
+				Arc::new(StringArray::from(vec!["invalid-int"])) as ArrayRef,
+			),
+		])
+		.unwrap();
+		let (mut b, c) = columns(&input);
+		let fail = b.append_cast(c[2], DataType::Int64, DataType::Int64);
+		let root = b.append_case(vec![(c[0], c[1])], fail, DataType::Int64);
+		b.push_root(root);
+		let program = b.build();
+		let expected =
+			Executor::evaluate_bound_program_without_storage(&program, &input).unwrap_err();
+		let mut ex = local::LocalExecution::test_limit(1 << 20)
+			.with_registered_batches([&input])
+			.unwrap();
+		let ctx = ex.test_context();
+		let mut roots = Vec::new();
+		let err =
+			Executor::evaluate_program(&program, &input, (ctx.cancel(), ctx.memory(), &mut roots))
+				.unwrap_err();
+		assert_eq!(err.to_string(), expected.to_string());
+		assert!(err.to_string().contains("invalid-int"));
+		assert!(roots.is_empty());
+		assert_eq!(ctx.memory().0.unwrap().snapshot().0, 0);
+	}
+	#[test]
+	fn empty_list_holds_false_mask_through_not() {
+		membership(0, true)
+	}
 }
 
 #[cfg(test)]
