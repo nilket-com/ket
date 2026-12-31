@@ -174,23 +174,24 @@ impl SlabManager {
 		};
 		// A dropped run whose Complete waits for the lead stops counting once this open has
 		// established again what its phase rests on.
-		let holds = |op: &LoadedOp| {
-			use crate::storage::index::OpProgress;
-			op_needs_receipt(op)
-				&& !(matches!(op.progress(), Some(OpProgress::RunDropped(_)))
-					&& self
-						.tier_authority
-						.dropped_run_is_confirmed(op.key().op_seq))
+		let dropped = match &rows {
+			Ok(Some(loaded)) => loaded
+				.iter()
+				.filter(|op| op_needs_receipt(op))
+				.map(|op| {
+					use crate::storage::index::OpProgress;
+					matches!(op.progress(), Some(OpProgress::RunDropped(_)))
+						.then(|| op.key().op_seq)
+				})
+				.collect::<Option<Vec<_>>>(),
+			_ => None,
 		};
-		let clear = matches!(&rows, Ok(Some(loaded)) if !loaded.iter().any(holds));
 		// Serialize only the test record with its store, so a reader that observed
 		// the cleared bit can also retrieve the check that performed the store.
 		#[cfg(test)]
 		let mut trace = self.op_fence_trace_for_test();
+		let clear = dropped.is_some_and(|dropped| self.tier_authority.lift_op_fence_past(&dropped));
 		if clear {
-			self.tier_authority
-				.unresolved_op_fence
-				.store(false, Ordering::Release);
 			self.tier_authority.notify_publication_change();
 		}
 		#[cfg(test)]

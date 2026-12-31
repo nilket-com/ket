@@ -524,6 +524,7 @@ impl SlabManager {
 			return Ok(());
 		};
 		let fence = |why: String| {
+			self.tier_authority.contradict_dropped_run(complete.op_seq);
 			Err(Error::new(
 				ErrorKind::WouldBlock,
 				format!("the cleanup of {id}: {why}; it remains fenced"),
@@ -579,8 +580,13 @@ impl SlabManager {
 					..
 				})
 				| ViewOutcome::None,
-				None | Some(OpProgress::QuarantineRecorded(_)),
-			) if follows => Ok(()),
+				None,
+			)
+			| (ViewOutcome::None, Some(OpProgress::QuarantineRecorded(_)))
+				if follows =>
+			{
+				Ok(())
+			}
 			// Its Cancel landed and its handoff did not. The claim's own answer still decides.
 			(
 				ViewOutcome::Recorded(RecordedOutcome::Rejected {
@@ -672,10 +678,9 @@ impl SlabManager {
 				// entry that was read is held until Complete has been sent for it. Its name
 				// is bound to it at the send, after the preparation below.
 				let quarantine = gc_quarantine_path(&self.config.dir, id, job_id);
-				let held = match &file {
-					Some(file) => Some(RecordedFile::verify(&quarantine, file).await?),
-					None => None,
-				};
+				let held = self
+					.read_dropped_file(complete.op_seq, &quarantine, file.as_ref())
+					.await?;
 				let ticket = match complete_row.clone() {
 					LoadedOp::Submittable(ticket) => ticket,
 					LoadedOp::Reserved(reserved) => index.mark_may_be_submitted(reserved).await?,

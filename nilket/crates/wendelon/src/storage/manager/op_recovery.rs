@@ -359,6 +359,10 @@ impl SlabManager {
 		if follows(committer) && self.waits_confirmed(&loaded) {
 			return Ok(());
 		}
+		let contradicted = |why: String| {
+			self.tier_authority.contradict_dropped_run(key.op_seq);
+			Err(fenced(why))
+		};
 		// Handed off by its mark and not begun: the sweep's local stage starts it.
 		if progress.is_none() && linked.is_none() {
 			return Ok(());
@@ -370,25 +374,25 @@ impl SlabManager {
 			return Ok(());
 		}
 		if key.op_seq <= view.acked_through {
-			return Err(fenced(format!(
+			return contradicted(format!(
 				"removal {} is an intent at or below the acknowledged prefix {}; it remains fenced",
 				key.op_seq, view.acked_through
-			)));
+			));
 		}
 		let claimed = view.slabs.iter().any(|(slab, standing)| {
 			*slab == remove.slab && *standing == SlabStanding::Claimed(remove.job_id)
 		});
 		let phase = progress.clone();
 		match (view.outcome, progress) {
-			(ViewOutcome::Conflict, _) => Err(fenced(format!(
+			(ViewOutcome::Conflict, _) => contradicted(format!(
 				"removal {} was decided under another digest; it remains fenced",
 				key.op_seq
-			))),
+			)),
 			(ViewOutcome::Recorded(RecordedOutcome::Rejected { reason, .. }), _) => {
-				Err(fenced(format!(
+				contradicted(format!(
 					"the Complete of an accepted claim was rejected ({reason:?}); removal {} remains fenced",
 					key.op_seq
-				)))
+				))
 			}
 			(
 				ViewOutcome::Recorded(RecordedOutcome::Applied { .. }),
@@ -399,10 +403,10 @@ impl SlabManager {
 				),
 			) => {
 				let LoadedOp::Submittable(ticket) = loaded else {
-					return Err(fenced(format!(
+					return contradicted(format!(
 						"removal {} applied without its submission; it remains fenced",
 						key.op_seq
-					)));
+					));
 				};
 				tokio::spawn(
 					self.clone()
@@ -415,24 +419,24 @@ impl SlabManager {
 				Ok(())
 			}
 			// Applied never justifies disposal not yet performed.
-			(ViewOutcome::Recorded(RecordedOutcome::Applied { .. }), _) => Err(fenced(format!(
+			(ViewOutcome::Recorded(RecordedOutcome::Applied { .. }), _) => contradicted(format!(
 				"removal {} applied at {phase:?}; it remains fenced",
 				key.op_seq
-			))),
-			(ViewOutcome::None, _) if !claimed => Err(fenced(format!(
+			)),
+			(ViewOutcome::None, _) if !claimed => contradicted(format!(
 				"removal {} has no decision and its claim is gone; it remains fenced",
 				key.op_seq
-			))),
+			)),
 			(ViewOutcome::None, None) => {
 				self.restart_removal_disposal(loaded, remove, linked, ownership)
 					.await
 			}
 			(ViewOutcome::None, Some(OpProgress::QuarantineRecorded(file))) => {
 				let Some(intent) = linked else {
-					return Err(fenced(format!(
+					return contradicted(format!(
 						"removal {} has lost its linked intent; it remains fenced",
 						key.op_seq
-					)));
+					));
 				};
 				tokio::spawn(self.clone().gc_resume_disposal(
 					remove,
@@ -462,12 +466,9 @@ impl SlabManager {
 					slab_id,
 					remove.job_id,
 				);
-				let held = match &file {
-					Some(file) => {
-						Some(super::gc_disposal::RecordedFile::verify(&quarantine, file).await?)
-					}
-					None => None,
-				};
+				let held = self
+					.read_dropped_file(key.op_seq, &quarantine, file.as_ref())
+					.await?;
 				committer.preflight(key.owner).await?;
 				let ticket = match loaded {
 					LoadedOp::Submittable(ticket) => ticket,
@@ -478,10 +479,10 @@ impl SlabManager {
 						.await?,
 				)
 			}
-			(ViewOutcome::None, _) => Err(fenced(format!(
+			(ViewOutcome::None, _) => contradicted(format!(
 				"removal {} has no decision at {phase:?}; it remains fenced",
 				key.op_seq
-			))),
+			)),
 		}
 	}
 

@@ -91,6 +91,15 @@ enum AuthorityStatus {
 	Closed,
 }
 
+/// Operation sequences, of this open only.
+#[derive(Default)]
+struct ConfirmedDroppedRuns {
+	/// Their evidence was checked again.
+	confirmed: BTreeSet<u64>,
+	/// The reopen fence was lifted while they were undecided.
+	excused: BTreeSet<u64>,
+}
+
 /// The worker owns a weak manager reference. Its join handle stays in this
 /// worker across cancellation of a bounded owner close.
 pub(super) struct TierAuthority {
@@ -120,8 +129,8 @@ pub(super) struct TierAuthority {
 	pub(super) awaiting_leadership: AtomicBool,
 	/// Operations that a follower which may act left for the lead. A report, not a refusal.
 	pub(super) waiting_for_leadership: AtomicUsize,
-	/// Operations at their run drop whose evidence this open has checked again, by sequence.
-	confirmed_dropped_runs: std::sync::Mutex<BTreeSet<u64>>,
+	/// Operations at their run drop whose evidence this open has checked again.
+	confirmed_dropped_runs: std::sync::Mutex<ConfirmedDroppedRuns>,
 	snapshot_reconciliation: std::sync::Mutex<Option<SnapshotReconciliation>>,
 	retirements: DashMap<SlabId, Option<u64>>,
 	snapshot_retirements: DashMap<SlabId, (u64, Option<u64>)>,
@@ -782,19 +791,48 @@ impl TierAuthority {
 		})
 	}
 
-	/// Whether this open has checked again what the operation at its run drop rests on.
-	pub(super) fn dropped_run_is_confirmed(&self, op_seq: u64) -> bool {
+	fn confirmed_dropped_runs(&self) -> std::sync::MutexGuard<'_, ConfirmedDroppedRuns> {
 		self.confirmed_dropped_runs
 			.lock()
 			.unwrap_or_else(|poisoned| poisoned.into_inner())
-			.contains(&op_seq)
+	}
+
+	/// Whether this open has checked again what the operation at its run drop rests on.
+	pub(super) fn dropped_run_is_confirmed(&self, op_seq: u64) -> bool {
+		self.confirmed_dropped_runs().confirmed.contains(&op_seq)
 	}
 
 	pub(super) fn confirm_dropped_run(&self, op_seq: u64) {
-		self.confirmed_dropped_runs
-			.lock()
-			.unwrap_or_else(|poisoned| poisoned.into_inner())
-			.insert(op_seq);
+		self.confirmed_dropped_runs().confirmed.insert(op_seq);
+	}
+
+	pub(super) fn unconfirm_dropped_run(&self, op_seq: u64) {
+		self.confirmed_dropped_runs().confirmed.remove(&op_seq);
+	}
+
+	/// Lifts the reopen fence if each of `dropped`, all that would still hold it, is confirmed.
+	/// Under the lock that takes a confirmation back, so neither undoes the other.
+	pub(super) fn lift_op_fence_past(&self, dropped: &[u64]) -> bool {
+		let mut runs = self.confirmed_dropped_runs();
+		if !dropped.iter().all(|op_seq| runs.confirmed.contains(op_seq)) {
+			return false;
+		}
+		runs.excused.extend(dropped);
+		self.unresolved_op_fence.store(false, Ordering::Release);
+		true
+	}
+
+	/// What was read of this operation contradicts its phase, or its file could not be read again.
+	/// Its confirmation goes, and if the reopen fence was lifted past it, the fence stands again.
+	pub(super) fn contradict_dropped_run(&self, op_seq: u64) {
+		let mut runs = self.confirmed_dropped_runs();
+		runs.confirmed.remove(&op_seq);
+		if !runs.excused.remove(&op_seq) {
+			return;
+		}
+		self.unresolved_op_fence.store(true, Ordering::Release);
+		drop(runs);
+		self.notify_publication_change();
 	}
 
 	pub(super) fn notify_publication_change(&self) {

@@ -242,6 +242,34 @@ impl SlabManager {
 		Ok(Some(held))
 	}
 
+	/// The file of a dropped run, read again at the lead before its Complete goes out.
+	pub(super) async fn read_dropped_file(
+		&self,
+		op_seq: u64,
+		quarantine: &Path,
+		file: Option<&GcFileIdentity>,
+	) -> std::io::Result<Option<RecordedFile>> {
+		let Some(file) = file else {
+			return Ok(None);
+		};
+		let read = RecordedFile::verify(quarantine, file).await;
+		self.still_holds_dropped_run(op_seq, read).map(Some)
+	}
+
+	/// A follower's confirmation of a dropped run speaks for its moment. If the lead cannot read
+	/// the file again, for whatever reason, the confirmation goes, and the reopen fence stands as
+	/// on a store that led all along: until a later pass can.
+	fn still_holds_dropped_run<T>(
+		&self,
+		op_seq: u64,
+		read: std::io::Result<T>,
+	) -> std::io::Result<T> {
+		if read.is_err() {
+			self.tier_authority.contradict_dropped_run(op_seq);
+		}
+		read
+	}
+
 	/// Complete's submission, on every route. It goes out for the quarantine entry `held`
 	/// names, compared here, after everything that had to be prepared and immediately
 	/// before the send, and `held` is kept by the caller until the send has returned. An
@@ -257,8 +285,11 @@ impl SlabManager {
 		#[cfg(test)]
 		self.pause_cleanup_validated_for_test(5).await;
 		if let Some(held) = held {
-			held.require_at(quarantine)?;
+			self.still_holds_dropped_run(ticket.key().op_seq, held.require_at(quarantine))?;
 		}
+		// From here on it may be decided.
+		self.tier_authority
+			.unconfirm_dropped_run(ticket.key().op_seq);
 		committer.submit_op(ticket).await
 	}
 
