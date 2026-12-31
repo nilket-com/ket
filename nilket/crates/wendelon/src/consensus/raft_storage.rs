@@ -129,6 +129,8 @@ use crate::hash::blake3 as control_artifact_hash;
 #[cfg(feature = "fips")]
 use crate::hash::sha256 as control_artifact_hash;
 
+#[cfg(test)]
+mod append_limits;
 // Offline, read-only scan of a node's retained Control log over the same replay readers.
 mod read_only;
 mod slab_op_apply;
