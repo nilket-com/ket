@@ -129,11 +129,19 @@ whole product now attaches to at startup.
 A sanctioned unit sets an explicit restart budget in `[Unit]`:
 
 ```ini
-StartLimitIntervalSec=60s
+StartLimitIntervalSec=600s
 StartLimitBurst=5
 ```
 
-Five attempts within a minute, then a terminal `failed` state a user can see and
+(Amended 2026-12-30 for DC-402; it was 60 s.) Sixty seconds counts failures at
+startup, which take little more than `RestartSec` each. A Wendelon whose Raft core
+ends on a storage fault fails later: it starts, runs until its first log write,
+drains and exits, and a drain may take up to its watchdog's 85 s at the default
+timeout. Five such rounds do not fit into a minute, and the unit would flap for
+good. Ten minutes hold five of them. The price is that five starts by an operator
+within ten minutes use up the same budget; `systemctl --user reset-failed` clears it.
+
+Five attempts within ten minutes, then a terminal `failed` state a user can see and
 `systemctl --user status` explains. The budget is stated concretely rather than
 as "consistent with `RestartSec`", so a unit either satisfies it or does not.
 
