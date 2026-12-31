@@ -918,8 +918,27 @@ impl SlabManager {
 	pub(crate) async fn stored_copies_reusing_frames<T>(
 		&self,
 		versions: &[Vec<RecordLocation>],
-		mut each: impl FnMut(usize, usize, RecordLocation, &RecordBatch) -> T,
+		each: impl FnMut(usize, usize, RecordLocation, &RecordBatch) -> T,
 	) -> (Option<Vec<Vec<T>>>, super::lsm_driver::FrameReuseStats) {
+		let (copies, stats) = self
+			.stored_copies_reusing_frames_until(versions, || Ok(()), each)
+			.await;
+		(copies.ok(), stats)
+	}
+
+	/// [`Self::stored_copies_reusing_frames`] for a pass that can be stopped: `look` is asked
+	/// before every copy, so before every frame that is read, and its `Err` ends the call there.
+	/// The two ends are told apart: a stop is the pass's, a copy that could not be read is not
+	/// an answer about any version (the reader goes in location order and keeps no error).
+	pub(crate) async fn stored_copies_reusing_frames_until<T>(
+		&self,
+		versions: &[Vec<RecordLocation>],
+		mut look: impl FnMut() -> Result<(), crate::storage::index::certified_base::Stopped>,
+		mut each: impl FnMut(usize, usize, RecordLocation, &RecordBatch) -> T,
+	) -> (
+		Result<Vec<Vec<T>>, CopiesNotRead>,
+		super::lsm_driver::FrameReuseStats,
+	) {
 		let mut reuse = super::lsm_driver::FrameReuse::default();
 		let mut work: Vec<(RecordLocation, usize, usize)> =
 			Vec::with_capacity(versions.iter().map(Vec::len).sum());
@@ -950,9 +969,16 @@ impl SlabManager {
 			)
 		});
 		for (location, version, copy) in work {
+			if look().is_err() {
+				return (Err(CopiesNotRead::Stopped), reuse.stats);
+			}
+			#[cfg(test)]
+			if stale_once::taken(self.data_dir()) {
+				return (Err(CopiesNotRead::Unreadable), reuse.stats);
+			}
 			match self.stored_row_reusing_frame(location, &mut reuse).await {
 				Ok(row) => out[version][copy] = Some(each(version, copy, location, &row)),
-				Err(_) => return (None, reuse.stats),
+				Err(_) => return (Err(CopiesNotRead::Unreadable), reuse.stats),
 			}
 		}
 		let copies = out
@@ -964,6 +990,45 @@ impl SlabManager {
 					.collect()
 			})
 			.collect();
-		(Some(copies), reuse.stats)
+		(Ok(copies), reuse.stats)
+	}
+}
+
+/// Why [`SlabManager::stored_copies_reusing_frames_until`] has no copies to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopiesNotRead {
+	/// The pass was stopped.
+	Stopped,
+	/// A copy could not be read. Which one, and why, the reader does not say.
+	Unreadable,
+}
+
+/// Tests: the next copy the stopping reader comes to at a store is not readable, once, as a
+/// location that went stale between its listing and its read.
+#[cfg(test)]
+pub(crate) mod stale_once {
+	use std::path::{Path, PathBuf};
+	use std::sync::Mutex;
+
+	static ARMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+	pub(crate) fn arm(store: &Path) {
+		ARMED.lock().unwrap().push(store.to_path_buf());
+	}
+
+	/// Whether an armed one is still waiting at `store`.
+	pub(crate) fn waits(store: &Path) -> bool {
+		ARMED.lock().unwrap().iter().any(|armed| armed == store)
+	}
+
+	pub(super) fn taken(store: &Path) -> bool {
+		let mut armed = ARMED.lock().unwrap();
+		match armed.iter().position(|armed| armed == store) {
+			Some(at) => {
+				armed.remove(at);
+				true
+			}
+			None => false,
+		}
 	}
 }

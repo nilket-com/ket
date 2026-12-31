@@ -1151,23 +1151,42 @@ impl RecoveryDriver {
 			Some(certificate) if gid > 0 => certificate.chunks.clone(),
 			_ => crate::storage::index::certified_base::chunk_sums(std::iter::empty()),
 		};
+		use crate::network::data_server::certification::{
+			NotStored, StoredCheck, entries_are_stored, stored_check_chunk,
+		};
 		let mut sums = crate::consensus::decisions::generations::ChunkAccumulator::new();
 		let mut after: Option<[u8; 56]> = None;
+		// The pages' entries are proved a chunk at a time, so that a frame is read once for
+		// all of a chunk's rows in it. Nothing stops this pass.
+		let mut held = Vec::new();
+		let mut check = StoredCheck::default();
+		let mut look = || Ok(());
 		loop {
 			let page = index.base_page(after, 1024).await?;
-			let Some(last) = page.last() else {
-				break;
-			};
-			after = Some(last.key());
-			for entry in &page {
-				sums.add(entry.chunk(), &entry.preimage());
-				crate::network::data_server::certification::entry_is_stored(
+			if let Some(last) = page.last() {
+				after = Some(last.key());
+				for entry in &page {
+					sums.add(entry.chunk(), &entry.preimage());
+				}
+				held.extend_from_slice(&page);
+			}
+			if held.len() >= stored_check_chunk(&self.slab) || page.is_empty() {
+				entries_are_stored(
 					&self.slab,
 					&self.state_machine,
-					entry,
+					&held,
+					&mut look,
+					&mut check,
 				)
 				.await
-				.map_err(Error::other)?;
+				.map_err(|not| match not {
+					NotStored::Stopped => Error::other("a pass that nothing stops was stopped"),
+					NotStored::Refused(why) => Error::other(why),
+				})?;
+				held.clear();
+			}
+			if page.is_empty() {
+				break;
 			}
 		}
 		if sums.finish() != expected {

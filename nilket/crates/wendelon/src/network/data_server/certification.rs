@@ -902,23 +902,43 @@ impl WendelonDataServer {
 			.as_ref()
 			.is_some_and(|owner| !owner.previous_shutdown_clean());
 		if unclean {
-			// Each row awaits a read of its stored copy, of a length nobody bounds: the stop
-			// is looked at before every row.
-			for entry in stop.awaited(Pass::ValidateStored, &entries) {
-				self.entry_is_stored(entry.map_err(stopped)?).await?;
-			}
+			// Each copy awaits a read, of a length nobody bounds: the stop is looked at
+			// before every copy, and so at least once for every row.
+			let began = std::time::Instant::now();
+			let mut looks = stop.awaited(Pass::ValidateStored, std::iter::repeat(()));
+			let mut look = || looks.next().expect("the looks do not end");
+			let mut check = StoredCheck::default();
+			entries_are_stored(
+				&self.slab,
+				&self.state_machine,
+				&entries,
+				&mut look,
+				&mut check,
+			)
+			.await
+			.map_err(|not| match not {
+				NotStored::Stopped => stopped(Stopped),
+				NotStored::Refused(why) => why,
+			})?;
+			tracing::info!(
+				entries = entries.len(),
+				took_ms = began.elapsed().as_millis() as u64,
+				frames_read = check.frames_read,
+				copies_from_a_held_frame = check.copies_reused,
+				rows_decoded = check.rows_decoded,
+				chunks = check.chunks,
+				chunks_one_by_one = check.chunks_one_by_one,
+				listing_ms = check.listing.as_millis() as u64,
+				reading_ms = check.reading.as_millis() as u64,
+				digests_ms = check.digests.as_millis() as u64,
+				"the active base's stored copies are proved after an unclean stop"
+			);
 			if let Some(owner) = &owner {
 				owner.complete_base_recovery();
 			}
 		}
 		self.decisions.base_validated.store(true, Ordering::Release);
 		Ok(())
-	}
-
-	/// A certified entry's stored copy, with its content, or typed tombstone
-	/// locations.
-	async fn entry_is_stored(&self, entry: &BaseEntry) -> Result<(), String> {
-		entry_is_stored(&self.slab, &self.state_machine, entry).await
 	}
 
 	/// Activates the committed generation's staged candidate, if it is not
@@ -2357,6 +2377,36 @@ impl StoreCertification<'_> {
 			window.report_to(peer.proof_reads.clone());
 		}
 		let window_rows = early.as_ref().map_or(usize::MAX, ProofWindow::rows);
+		// ADR 0107 C5: a recovered replacement proves what it inherits from its own stored
+		// data before it signs for it: all of it here, a chunk at a time, before any child.
+		if build.reprove_inherited() {
+			let inherited =
+				cpu_bound_off_the_runtime_worker(|| -> Result<Vec<BaseEntry>, Stopped> {
+					let mut inherited = Vec::new();
+					for winner in stop.computed(Pass::BuildCandidate, winners.values()) {
+						let (entry, source) = winner?;
+						if source.is_none() {
+							inherited.push(*entry);
+						}
+					}
+					Ok(inherited)
+				})
+				.map_err(stopped)?;
+			let mut look = || stop.check();
+			let mut check = StoredCheck::default();
+			entries_are_stored(
+				self.slab,
+				self.state_machine,
+				&inherited,
+				&mut look,
+				&mut check,
+			)
+			.await
+			.map_err(|not| match not {
+				NotStored::Stopped => BuildRefusal::Stopped,
+				NotStored::Refused(why) => BuildRefusal::Incomplete(why),
+			})?;
+		}
 		let mut repaired = std::collections::BTreeSet::new();
 		let mut after: Option<Slot> = None;
 		loop {
@@ -2415,13 +2465,7 @@ impl StoreCertification<'_> {
 					return Err(BuildRefusal::Stopped);
 				}
 				let Some(at) = *source else {
-					// ADR 0107 C5: a recovered replacement proves what it inherits
-					// from its own stored data before it signs for it.
-					if build.reprove_inherited() {
-						entry_is_stored(self.slab, self.state_machine, entry)
-							.await
-							.map_err(BuildRefusal::Incomplete)?;
-					}
+					// Inherited: proved before this loop where it has to be.
 					continue;
 				};
 				let child = &children[at];
@@ -2525,6 +2569,250 @@ impl StoreCertification<'_> {
 			.map_err(stopped)?;
 		Ok((entries, aged))
 	}
+}
+
+/// How many entries [`entries_are_stored`] lists, reads and judges together. Its entries lie in
+/// every frame of a large base, so each chunk reads each frame once.
+pub(crate) const STORED_CHECK_CHUNK: usize = 65_536;
+
+/// The entries of a chunk at this store: [`STORED_CHECK_CHUNK`].
+pub(crate) fn stored_check_chunk(slab: &SlabManager) -> usize {
+	#[cfg(test)]
+	if let Some(entries) = stored_checks::chunk(slab.data_dir()) {
+		return entries;
+	}
+	let _ = slab;
+	STORED_CHECK_CHUNK
+}
+
+/// Why [`entries_are_stored`] did not prove its entries.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotStored {
+	/// The pass was stopped.
+	Stopped,
+	/// The first entry, in the order given, that [`entry_is_stored`] refuses, in its words.
+	Refused(String),
+}
+
+/// What [`entries_are_stored`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StoredCheck {
+	pub(crate) chunks: u64,
+	/// Chunks that were not proved together and were gone through one entry at a time.
+	pub(crate) chunks_one_by_one: u64,
+	pub(crate) frames_read: u64,
+	pub(crate) copies_reused: u64,
+	pub(crate) rows_decoded: u64,
+	pub(crate) listing: std::time::Duration,
+	/// Reading and decoding the frames, the digests of their rows not counted.
+	pub(crate) reading: std::time::Duration,
+	pub(crate) digests: std::time::Duration,
+}
+
+/// Tests: what the proofs at a store did, added up since a test began to watch it.
+#[cfg(test)]
+pub(crate) mod stored_checks {
+	use super::StoredCheck;
+	use std::path::{Path, PathBuf};
+	use std::sync::Mutex;
+
+	static WATCHED: Mutex<Vec<(PathBuf, StoredCheck)>> = Mutex::new(Vec::new());
+	static CHUNKS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+
+	/// From now on the proofs at `store` take `entries` to a chunk.
+	pub(crate) fn chunks_of(store: &Path, entries: usize) {
+		CHUNKS.lock().unwrap().push((store.to_path_buf(), entries));
+	}
+
+	pub(super) fn chunk(store: &Path) -> Option<usize> {
+		let chunks = CHUNKS.lock().unwrap();
+		chunks
+			.iter()
+			.rev()
+			.find(|(of, _)| of == store)
+			.map(|(_, entries)| *entries)
+	}
+
+	pub(crate) fn watch(store: &Path) {
+		WATCHED
+			.lock()
+			.unwrap()
+			.push((store.to_path_buf(), StoredCheck::default()));
+	}
+
+	/// What was added up at `store`, which is watched no longer.
+	pub(crate) fn taken(store: &Path) -> StoredCheck {
+		let mut watched = WATCHED.lock().unwrap();
+		let at = watched
+			.iter()
+			.position(|(watched, _)| watched == store)
+			.expect("the store is watched");
+		watched.remove(at).1
+	}
+
+	pub(super) fn add(store: &Path, check: &StoredCheck) {
+		let mut watched = WATCHED.lock().unwrap();
+		if let Some((_, sum)) = watched.iter_mut().find(|(watched, _)| watched == store) {
+			sum.chunks += check.chunks;
+			sum.chunks_one_by_one += check.chunks_one_by_one;
+			sum.frames_read += check.frames_read;
+			sum.copies_reused += check.copies_reused;
+			sum.rows_decoded += check.rows_decoded;
+		}
+	}
+}
+
+/// Every one of `entries` is stored with its certified content: [`entry_is_stored`] for many.
+///
+/// A chunk's copies are read in location order, each frame once for all its rows. Only "all
+/// proved" is taken from that order. Whatever else a chunk gives (a copy that could not be read, a
+/// copy with other content, a listing that failed) is not an answer: the reader names no entry and
+/// keeps no error, and the store is not still while a chunk is read. Such a chunk is gone through
+/// with [`entry_is_stored`], one entry at a time in the order given, each listed anew, and that
+/// answer counts.
+///
+/// `look` is asked before every copy that is read and at least once for every entry.
+pub(crate) async fn entries_are_stored(
+	slab: &SlabManager,
+	state_machine: &crate::consensus::raft_storage::WendelonStateMachine,
+	entries: &[BaseEntry],
+	look: &mut impl FnMut() -> Result<(), Stopped>,
+	check: &mut StoredCheck,
+) -> Result<(), NotStored> {
+	#[cfg(test)]
+	let before = *check;
+	let mut proved = Ok(());
+	for chunk in entries.chunks(stored_check_chunk(slab)) {
+		proved = chunk_or_each_is_stored(slab, state_machine, chunk, look, check).await;
+		if proved.is_err() {
+			break;
+		}
+	}
+	#[cfg(test)]
+	stored_checks::add(
+		slab.data_dir(),
+		&StoredCheck {
+			chunks: check.chunks - before.chunks,
+			chunks_one_by_one: check.chunks_one_by_one - before.chunks_one_by_one,
+			frames_read: check.frames_read - before.frames_read,
+			copies_reused: check.copies_reused - before.copies_reused,
+			rows_decoded: check.rows_decoded - before.rows_decoded,
+			..StoredCheck::default()
+		},
+	);
+	proved
+}
+
+/// One chunk: proved together, or else gone through one entry at a time.
+async fn chunk_or_each_is_stored(
+	slab: &SlabManager,
+	state_machine: &crate::consensus::raft_storage::WendelonStateMachine,
+	chunk: &[BaseEntry],
+	look: &mut impl FnMut() -> Result<(), Stopped>,
+	check: &mut StoredCheck,
+) -> Result<(), NotStored> {
+	check.chunks += 1;
+	if chunk_is_stored(slab, state_machine, chunk, look, check)
+		.await
+		.map_err(|Stopped| NotStored::Stopped)?
+	{
+		return Ok(());
+	}
+	check.chunks_one_by_one += 1;
+	for entry in chunk {
+		look().map_err(|Stopped| NotStored::Stopped)?;
+		entry_is_stored(slab, state_machine, entry)
+			.await
+			.map_err(NotStored::Refused)?;
+	}
+	Ok(())
+}
+
+/// Whether every entry of `chunk` is proved, its copies read in location order. `false` says
+/// only that this way did not prove them.
+async fn chunk_is_stored(
+	slab: &SlabManager,
+	state_machine: &crate::consensus::raft_storage::WendelonStateMachine,
+	chunk: &[BaseEntry],
+	look: &mut impl FnMut() -> Result<(), Stopped>,
+	check: &mut StoredCheck,
+) -> Result<bool, Stopped> {
+	let began = std::time::Instant::now();
+	// The row entries, and the copies of each as `entry_is_stored` lists them.
+	let mut rows: Vec<&BaseEntry> = Vec::new();
+	let mut copies: Vec<Vec<crate::storage::RecordLocation>> = Vec::new();
+	let mut tables = BTreeMap::new();
+	for entry in chunk {
+		look()?;
+		// The listing awaits nothing of its own: it takes its turn among the tasks as the
+		// reads do, entry by entry.
+		tokio::task::consume_budget().await;
+		let Ok(locations) =
+			slab.version_locations(entry.tenant, Identity::new(entry.key_identity), entry.hlc)
+		else {
+			return Ok(false);
+		};
+		if locations.is_empty() {
+			return Ok(false);
+		}
+		if entry.tombstone {
+			if !locations.iter().all(|location| location.is_tombstone) {
+				return Ok(false);
+			}
+			continue;
+		}
+		tables.insert((entry.tenant, entry.table), None);
+		rows.push(entry);
+		copies.push(locations);
+	}
+	// A table's recorded generations, read once for the chunk.
+	for ((tenant, table), generations) in &mut tables {
+		let (tenant, table) = (*tenant, *table);
+		let read = state_machine
+			.read_state(move |state| {
+				super::child_writes::recorded_table_generations(state, tenant, table)
+			})
+			.await;
+		let Some(read) = read else {
+			return Ok(false);
+		};
+		*generations = Some(read);
+	}
+	check.listing += began.elapsed();
+	let began = std::time::Instant::now();
+	let mut digests = std::time::Duration::ZERO;
+	let (marks, reader) = slab
+		.stored_copies_reusing_frames_until(&copies, &mut *look, |version, copy, _, stored| {
+			let began = std::time::Instant::now();
+			let entry = rows[version];
+			let generations = tables[&(entry.tenant, entry.table)]
+				.as_ref()
+				.expect("every table of the chunk was read");
+			let mark = generations.copy_mark(copy == 0, stored, entry.row_digest);
+			digests += began.elapsed();
+			mark
+		})
+		.await;
+	check.frames_read += reader.reads;
+	check.copies_reused += reader.reused;
+	check.rows_decoded += reader.rows_decoded;
+	check.reading += began.elapsed().saturating_sub(digests);
+	check.digests += digests;
+	let marks = match marks {
+		Ok(marks) => marks,
+		Err(crate::storage::manager::version_identity::CopiesNotRead::Stopped) => {
+			return Err(Stopped);
+		}
+		Err(crate::storage::manager::version_identity::CopiesNotRead::Unreadable) => {
+			return Ok(false);
+		}
+	};
+	Ok(rows.iter().zip(&marks).all(|(entry, marks)| {
+		tables[&(entry.tenant, entry.table)]
+			.as_ref()
+			.expect("every table of the chunk was read")
+			.marks_resolve(marks)
+	}))
 }
 
 /// A certified entry's stored copy, with its content, or typed tombstone

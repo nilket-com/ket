@@ -429,6 +429,103 @@ fn a_base_page_serves_a_row_only_when_every_copy_verifies_at_one_generation() {
 	assert!(served_base_row(&generations, &[old, written(1, 34)], old_digest).is_none());
 }
 
+/// DC-369: the judgement from each copy's own mark is `resolve_copies`: for every list of one,
+/// two and three copies out of a row written at each generation, a first-generation row read
+/// with a later column NULL, and a foreign row, against each generation's digest.
+#[test]
+fn the_marks_of_a_versions_copies_judge_as_resolve_copies_does() {
+	let generations = retained();
+	let lens = stored(vec![
+		(fields(2)[0].clone(), Arc::new(Int64Array::from(vec![1]))),
+		(fields(2)[1].clone(), text(Some("value"))),
+		(fields(2)[2].clone(), text(None)),
+	]);
+	let pool = [
+		written(1, 1),
+		written(2, 1),
+		written(3, 1),
+		lens,
+		written(3, 2),
+	];
+	let digests: Vec<[u8; 32]> = (1..=3)
+		.map(|at| committed(at, &pool[at as usize - 1]))
+		.collect();
+	let mut lists: Vec<Vec<usize>> = Vec::new();
+	for a in 0..pool.len() {
+		lists.push(vec![a]);
+		for b in 0..pool.len() {
+			lists.push(vec![a, b]);
+			for c in 0..pool.len() {
+				lists.push(vec![a, b, c]);
+			}
+		}
+	}
+	assert_eq!(lists.len(), 5 + 25 + 125);
+	let (mut proved, mut by_order) = (0, 0);
+	for list in &lists {
+		for digest in &digests {
+			let copies: Vec<RecordBatch> = list.iter().map(|at| pool[*at].clone()).collect();
+			let whole = generations.resolve_copies(&copies, *digest);
+			let marks: Vec<Option<CopyMark>> = copies
+				.iter()
+				.enumerate()
+				.map(|(at, copy)| generations.copy_mark(at == 0, copy, *digest))
+				.collect();
+			assert_eq!(
+				generations.marks_resolve(&marks),
+				whole.is_some(),
+				"copies {list:?}"
+			);
+			if let Some(whole) = &whole {
+				proved += 1;
+				assert_eq!(marks[0], Some(CopyMark::First(Some(whole.generation()))));
+				let mut turned = copies.clone();
+				turned.reverse();
+				by_order += usize::from(generations.resolve_copies(&turned, *digest).is_none());
+			}
+		}
+	}
+	eprintln!("DC-369 marks: {proved} lists proved, {by_order} of them not when turned round");
+	assert!(
+		proved >= 3 * 3,
+		"each generation's row proves alone, twice and three times"
+	);
+	// No copies: no first copy.
+	assert!(!generations.marks_resolve(&[]));
+	// A first copy's mark where another copy's stands does not prove.
+	let row = written(1, 1);
+	let digest = committed(1, &row);
+	let other = generations.copy_mark(false, &row, digest);
+	assert!(matches!(other, Some(CopyMark::Other(carried)) if carried != 0));
+	assert!(!generations.marks_resolve(&[other]));
+	assert!(!generations.marks_resolve(&[
+		generations.copy_mark(true, &row, digest),
+		generations.copy_mark(true, &row, digest),
+	]));
+}
+
+/// DC-369: a mark has a bit for each of 64 generations. A table with more has no mark for
+/// another copy, so such a version is not proved from marks (it is proved one entry at a time).
+#[test]
+fn a_table_of_more_generations_than_a_mark_has_bits_gives_no_mark() {
+	let row = written(3, 1);
+	let digest = committed(3, &row);
+	for (count, marked) in [(64_u64, true), (65, false)] {
+		let generations =
+			SchemaGenerations::new((3..3 + count).rev().map(generation).collect()).unwrap();
+		let first = generations.copy_mark(true, &row, digest);
+		assert_eq!(first, Some(CopyMark::First(Some(3))));
+		let other = generations.copy_mark(false, &row, digest);
+		assert_eq!(other.is_some(), marked, "{count} generations");
+		assert_eq!(generations.marks_resolve(&[first, other]), marked);
+		assert!(
+			generations
+				.resolve_copies(&[row.clone(), row.clone()], digest)
+				.is_some()
+		);
+	}
+}
+
 /// The byte range of the one item of `source` whose header is `header`, through its
 /// matching closing brace.
 fn item_span(source: &str, header: &str) -> std::ops::Range<usize> {

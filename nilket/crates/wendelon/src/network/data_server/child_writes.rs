@@ -1430,6 +1430,54 @@ impl SchemaGenerations {
 			.then_some(resolved)
 	}
 
+	/// [`Self::resolve_copies`] for a reader that meets a version's copies in an order
+	/// of its own: what one copy says by itself. The first copy listed says the
+	/// generation it resolves at, as [`Self::resolve`]; any other says every candidate
+	/// at which it carries `committed`, as [`ResolvedGeneration::verifies`] would be
+	/// asked. `None` for more candidates than a mark has bits.
+	pub(crate) fn copy_mark(
+		&self,
+		first: bool,
+		stored: &RecordBatch,
+		committed: [u8; 32],
+	) -> Option<CopyMark> {
+		if first {
+			let resolved = self.resolve(stored, committed);
+			return Some(CopyMark::First(
+				resolved.map(|resolved| resolved.generation()),
+			));
+		}
+		if self.newest_first.len() > u64::BITS as usize {
+			return None;
+		}
+		let mut carried = 0u64;
+		for (at, descriptor) in self.newest_first.iter().enumerate() {
+			if stored_row_digest(descriptor, stored).is_ok_and(|digest| digest == committed) {
+				carried |= 1 << at;
+			}
+		}
+		Some(CopyMark::Other(carried))
+	}
+
+	/// [`Self::resolve_copies`] from the marks of a version's copies, in the order
+	/// they are listed: whether the first resolves, and every other carries the
+	/// digest at that same generation.
+	pub(crate) fn marks_resolve(&self, marks: &[Option<CopyMark>]) -> bool {
+		let Some(Some(CopyMark::First(Some(generation)))) = marks.first() else {
+			return false;
+		};
+		let Some(at) = self
+			.newest_first
+			.iter()
+			.position(|descriptor| descriptor.schema_generation == *generation)
+		else {
+			return false;
+		};
+		marks[1..]
+			.iter()
+			.all(|mark| matches!(mark, Some(CopyMark::Other(carried)) if carried & (1 << at) != 0))
+	}
+
 	/// [`Self::resolve_copies`] for a reader that meets a version's copies apart
 	/// (wendelon ADR 0174): `generation`, the one the version's first copy
 	/// resolved at, if this other copy carries `committed` there.
@@ -1506,6 +1554,15 @@ impl<'a> ResolvedGeneration<'a> {
 	pub(crate) fn project(&self, stored: &RecordBatch) -> Result<RecordBatch, String> {
 		stored_row_projected(self.descriptor, stored)
 	}
+}
+
+/// What one stored copy of a version says by itself. See [`SchemaGenerations::copy_mark`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyMark {
+	/// The first copy listed: the generation it resolves at, if any.
+	First(Option<u64>),
+	/// Another copy: a bit for every candidate, newest first, at which it carries the digest.
+	Other(u64),
 }
 
 /// The proof an acknowledgement attests: every manifest version is stored, every
