@@ -3767,6 +3767,45 @@ mod adr0780 {
 	}
 
 	#[test]
+	fn adr0780_cancel_between_string_groups_in_both_passes() {
+		let state = StringAggState::default();
+		let call = crate::ir::StringAggCall {
+			separator: ",".into(),
+			descending: vec![],
+		};
+		for stop in [1, 3] {
+			let owner = local::memory::QueryMemory::new(4096);
+			let token = local::LocalCancel::with_memory(&owner);
+			let calls = std::cell::Cell::new(0);
+			let mut leases = vec![];
+			let result = local_string_column(
+				Memory(Some(&owner)),
+				Some(&token),
+				&mut leases,
+				2,
+				|_| {
+					calls.set(calls.get() + 1);
+					if calls.get() == stop {
+						token.cancel();
+					}
+					Ok(&state)
+				},
+				&call,
+				&DataType::Utf8,
+			);
+			assert!(matches!(
+				result,
+				Err(ExecutionError::Storage(
+					crate::error::StorageError::Cancelled
+				))
+			));
+			assert_eq!(calls.get(), stop);
+			assert!(leases.is_empty());
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
 	fn adr0780_large_utf8_direct_append_empty_and_descending() {
 		let mut state = StringAggState::default();
 		let input = Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef;
@@ -3795,6 +3834,7 @@ mod adr0780 {
 		let mut leases = vec![];
 		let local = local_string_column(
 			Memory(Some(&owner)),
+			None,
 			&mut leases,
 			2,
 			|i| Ok(if i == 0 { &empty } else { &state }),

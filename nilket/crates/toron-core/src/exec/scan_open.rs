@@ -11,6 +11,7 @@ use futures::StreamExt;
 use futures::stream::StreamExt as _;
 use tracing::Instrument;
 
+use super::runtime_filter::WithFilterCharge;
 use super::{Batches, Executor, Memory, join};
 use crate::distributed::budget::BudgetDimension;
 use crate::error::ExecutionError;
@@ -37,6 +38,23 @@ impl super::ExecutionContext {
 }
 
 impl Executor {
+	/// Keep the descriptor's reservation across open and until the metered reader drops.
+	pub(super) async fn open_filtered_scan(
+		&self,
+		mut req: ScanRequest,
+		filter: Option<WithFilterCharge<super::RuntimeFilterDescriptor>>,
+	) -> Result<WithFilterCharge<crate::scan_metering::MeteredScanStream>, crate::error::StorageError>
+	{
+		let charge = if let Some(filter) = filter {
+			req.runtime_filter = Some(filter.value);
+			filter.charge
+		} else {
+			local::memory::Charge::default()
+		};
+		let value = self.open_scan(req).await?;
+		Ok(WithFilterCharge { value, charge })
+	}
+
 	/// ADR 551: the one way an execution path acquires rows — bare node, fused
 	/// aggregate and fused join alike — so `scan` means base-relation acquisition
 	/// rather than acquisition that happened not to be fused.

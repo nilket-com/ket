@@ -2285,6 +2285,7 @@ pub(in crate::exec) fn finalize_global_aggregate_state(
 				if memory.0.is_some() {
 					results_cols.push(local_string_column(
 						memory,
+						None,
 						&mut leases,
 						1,
 						|_| Ok(state),
@@ -3329,6 +3330,7 @@ impl Executor {
 						if memory.0.is_some() {
 							columns.push(local_string_column(
 								memory,
+								self.context.cancel(),
 								&mut leases,
 								entries.len(),
 								|i| match &entries[i].states[agg_idx] {
@@ -7332,6 +7334,7 @@ pub(in crate::exec) fn string_agg_accumulate_row(
 // continues to use string_agg_finalize and its established Arrow conversion.
 fn local_string_column<'a>(
 	memory: Memory<'_>,
+	cancel: Option<&local::LocalCancel>,
 	leases: &mut Vec<Option<Arc<local::memory::Lease>>>,
 	count: usize,
 	get: impl Fn(usize) -> Result<&'a StringAggState, ExecutionError>,
@@ -7340,6 +7343,7 @@ fn local_string_column<'a>(
 ) -> Result<ArrayRef, ExecutionError> {
 	fn build<'a, O: arrow::array::OffsetSizeTrait>(
 		memory: Memory<'_>,
+		cancel: Option<&local::LocalCancel>,
 		leases: &mut Vec<Option<Arc<local::memory::Lease>>>,
 		count: usize,
 		get: impl Fn(usize) -> Result<&'a StringAggState, ExecutionError>,
@@ -7358,6 +7362,7 @@ fn local_string_column<'a>(
 		let mut length = 0usize;
 		let mut validity = None;
 		for i in 0..count {
+			local::check(cancel)?;
 			let state = get(i)?;
 			if state.rows.is_empty() {
 				if validity.is_none() {
@@ -7387,6 +7392,7 @@ fn local_string_column<'a>(
 		let (mut data, payload) = window_buffer::<u8>(memory, length, "string aggregate bytes")?;
 		held.merge(payload);
 		for i in 0..count {
+			local::check(cancel)?;
 			let rows = &get(i)?.rows;
 			if rows.is_empty() {
 				continue;
@@ -7415,8 +7421,8 @@ fn local_string_column<'a>(
 		Ok(Arc::new(array))
 	}
 	match output {
-		DataType::Utf8 => build::<i32>(memory, leases, count, get, call),
-		DataType::LargeUtf8 => build::<i64>(memory, leases, count, get, call),
+		DataType::Utf8 => build::<i32>(memory, cancel, leases, count, get, call),
+		DataType::LargeUtf8 => build::<i64>(memory, cancel, leases, count, get, call),
 		other => Err(ExecutionError::InvalidExpression {
 			message: format!("STRING_AGG output must be a string type, got {other:?}"),
 		}),

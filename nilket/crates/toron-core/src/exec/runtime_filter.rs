@@ -1,4 +1,7 @@
-use crate::exec::local;
+use crate::exec::local::{
+	self,
+	memory::{Charge, Memory},
+};
 use std::collections::HashSet;
 
 use arrow::array::ArrayRef;
@@ -8,10 +11,11 @@ use arrow::record_batch::RecordBatch;
 use nilket_primitives::schema::runtime_filter_might_contain as schema_runtime_filter_might_contain;
 use nilket_primitives::schema::{
 	PhysicalDescriptorFingerprint, RUNTIME_FILTER_HASH_SEED, RUNTIME_FILTER_KEY_ENCODING_VERSION,
-	RuntimeFilterBloom, RuntimeFilterDescriptor, RuntimeFilterDropReason, RuntimeFilterKeyType,
-	RuntimeFilterKind, encode_runtime_filter_key, insert_runtime_filter_encoded_key,
-	insert_runtime_filter_exact_set_into_bloom, runtime_filter_exact_set_from_encoded_keys,
-	runtime_filter_exact_set_keys, runtime_filter_key_type as schema_runtime_filter_key_type,
+	RuntimeFilterBloom, RuntimeFilterDescriptor, RuntimeFilterDropReason, RuntimeFilterExactSet,
+	RuntimeFilterKeyType, RuntimeFilterKind, encode_runtime_filter_key,
+	insert_runtime_filter_encoded_key, insert_runtime_filter_exact_set_into_bloom,
+	runtime_filter_exact_set_from_encoded_keys, runtime_filter_exact_set_keys,
+	runtime_filter_key_type as schema_runtime_filter_key_type,
 };
 
 use crate::distributed::task_telemetry::RuntimeFilterFragment;
@@ -41,34 +45,119 @@ pub(crate) fn build_runtime_filter_fragment_for_ordinal(
 	ordinal: ColumnOrdinal,
 	key_type: RuntimeFilterKeyType,
 ) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
-	build_cancellable_fragment(batches, ordinal, key_type, None)
+	Ok(build_cancellable_fragment(batches, ordinal, key_type, None)?.map(|f| f.value))
 }
 
-// A failed advisory filter is discarded before any request is opened.
-pub(super) fn descriptor_charge(
-	filter: &RuntimeFilterDescriptor,
-	memory: local::memory::Memory<'_>,
-) -> Result<local::memory::Charge, ExecutionError> {
-	let payload = match &filter.kind {
-		RuntimeFilterKind::Bloom(b) => b.payload.capacity(),
-		RuntimeFilterKind::ExactSet(e) => e.encoded_keys.capacity(),
-	};
-	memory.reserve::<u8>(
-		payload
-			.saturating_add(
-				filter
-					.key_types
-					.capacity()
-					.saturating_mul(size_of::<RuntimeFilterKeyType>()),
-			)
-			.saturating_add(
-				filter
-					.probe_key_columns
-					.capacity()
-					.saturating_mul(size_of::<u32>()),
-			),
-		"runtime filter",
-	)
+/// Storage drops before its reservation, including on early stream drop.
+pub(super) struct WithFilterCharge<T> {
+	pub(super) value: T,
+	pub(super) charge: Charge,
+}
+
+impl<T> WithFilterCharge<Vec<T>> {
+	fn buffer(
+		memory: Memory<'_>,
+		count: usize,
+		site: &'static str,
+	) -> Result<Self, ExecutionError> {
+		let (value, charge) = super::aggregate::window_buffer(memory, count, site)?;
+		Ok(Self { value, charge })
+	}
+
+	fn single(memory: Memory<'_>, item: T, site: &'static str) -> Result<Self, ExecutionError> {
+		let mut out = Self::buffer(memory, 1, site)?;
+		out.value.push(item);
+		Ok(out)
+	}
+}
+
+impl WithFilterCharge<RuntimeFilterFragment> {
+	fn finish(
+		mut kind: WithFilterCharge<RuntimeFilterKind>,
+		key_type: RuntimeFilterKeyType,
+	) -> Result<Option<Self>, ExecutionError> {
+		let key_types = if kind.charge.active() {
+			let types = WithFilterCharge::single(
+				kind.charge.memory(),
+				key_type,
+				"runtime filter key types",
+			)?;
+			kind.charge.merge(types.charge);
+			types.value
+		} else {
+			vec![key_type]
+		};
+		Ok(Some(Self {
+			value: RuntimeFilterFragment {
+				key_encoding_version: RUNTIME_FILTER_KEY_ENCODING_VERSION,
+				key_types,
+				kind: kind.value,
+			},
+			charge: kind.charge,
+		}))
+	}
+
+	pub(super) fn descriptor(
+		mut self,
+		ordinal: u32,
+		fingerprint: PhysicalDescriptorFingerprint,
+	) -> Result<WithFilterCharge<RuntimeFilterDescriptor>, ExecutionError> {
+		if !self.charge.active() {
+			return Ok(WithFilterCharge {
+				value: descriptor_from_fragment(&self.value, vec![ordinal], fingerprint),
+				charge: self.charge,
+			});
+		}
+		let columns = WithFilterCharge::single(
+			self.charge.memory(),
+			ordinal,
+			"runtime filter probe columns",
+		)?;
+		self.charge.merge(columns.charge);
+		Ok(WithFilterCharge {
+			value: RuntimeFilterDescriptor {
+				key_encoding_version: self.value.key_encoding_version,
+				key_types: self.value.key_types,
+				kind: self.value.kind,
+				probe_key_columns: columns.value,
+				probe_descriptor_fingerprint: fingerprint,
+			},
+			charge: self.charge,
+		})
+	}
+}
+
+fn local_exact_set(
+	storage: FilterStorage,
+	keys: HashSet<Vec<u8>>,
+	bytes: usize,
+	byte_budget: u32,
+	memory: Memory<'_>,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<WithFilterCharge<RuntimeFilterKind>, ExecutionError> {
+	let mut sorted = WithFilterCharge::buffer(memory, keys.len(), "runtime filter sorted keys")?;
+	sorted.value.extend(keys);
+	drop(storage.slots);
+	// The set already removed duplicates. An unstable sort needs no extra buffer.
+	sorted.value.sort_unstable();
+	let mut payload = WithFilterCharge::buffer(memory, bytes, "runtime filter output")?;
+	let invalid = || runtime_filter_error(RuntimeFilterDropReason::UnsupportedShape);
+	for (i, key) in sorted.value.iter().enumerate() {
+		local::check_row(cancel, i)?;
+		let len = u32::try_from(key.len()).map_err(|_| invalid())?;
+		payload.value.extend_from_slice(&len.to_le_bytes());
+		payload.value.extend_from_slice(key);
+	}
+	let encoded_key_count = u32::try_from(sorted.value.len()).map_err(|_| invalid())?;
+	debug_assert_eq!(payload.value.len(), bytes);
+	Ok(WithFilterCharge {
+		value: RuntimeFilterKind::ExactSet(RuntimeFilterExactSet {
+			byte_budget,
+			encoded_key_count,
+			encoded_keys: payload.value,
+		}),
+		charge: payload.charge,
+	})
 }
 
 #[derive(Default)]
@@ -119,7 +208,7 @@ pub(super) fn build_cancellable_fragment(
 	ordinal: ColumnOrdinal,
 	key_type: RuntimeFilterKeyType,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
+) -> Result<Option<WithFilterCharge<RuntimeFilterFragment>>, ExecutionError> {
 	local::check(cancel)?;
 	let owner = local::ledger(cancel);
 	let memory = local::memory::Memory(owner.as_ref());
@@ -140,10 +229,14 @@ pub(super) fn build_cancellable_fragment(
 
 			if let Some(encoded) =
 				encode_runtime_filter_key(array.as_ref(), row).map_err(runtime_filter_error)?
-				&& storage.insert(&mut exact_keys, encoded.clone(), memory)?
 			{
-				exact_payload_bytes = exact_payload_bytes
-					.saturating_add(exact_payload_len(&encoded).map_err(runtime_filter_error)?);
+				let len = exact_payload_len(&encoded).map_err(runtime_filter_error)?;
+				if !storage.insert(&mut exact_keys, encoded, memory)? {
+					continue;
+				}
+				exact_payload_bytes = exact_payload_bytes.checked_add(len).ok_or_else(|| {
+					runtime_filter_error(RuntimeFilterDropReason::UnsupportedShape)
+				})?;
 				if exact_payload_bytes > EXACT_FILTER_MAX_BYTES {
 					exact_overflow = true;
 					break;
@@ -156,19 +249,28 @@ pub(super) fn build_cancellable_fragment(
 	}
 
 	if !exact_overflow {
-		let _encoded = memory.reserve::<u8>(exact_payload_bytes, "runtime filter output")?;
-		let exact_set = runtime_filter_exact_set_from_encoded_keys(
-			exact_keys.into_iter().collect(),
-			exact_byte_budget,
-		)
-		.map_err(runtime_filter_error)?;
-		return Ok(Some(RuntimeFilterFragment {
-			key_encoding_version: RUNTIME_FILTER_KEY_ENCODING_VERSION,
-			key_types: vec![key_type],
-			kind: RuntimeFilterKind::ExactSet(exact_set),
-		}));
+		let kind = if memory.0.is_some() {
+			local_exact_set(
+				storage,
+				exact_keys,
+				exact_payload_bytes,
+				exact_byte_budget,
+				memory,
+				cancel,
+			)?
+		} else {
+			let exact_set = runtime_filter_exact_set_from_encoded_keys(
+				exact_keys.into_iter().collect(),
+				exact_byte_budget,
+			)
+			.map_err(runtime_filter_error)?;
+			WithFilterCharge {
+				value: RuntimeFilterKind::ExactSet(exact_set),
+				charge: Charge::default(),
+			}
+		};
+		return WithFilterCharge::finish(kind, key_type);
 	}
-
 	drop((exact_keys, storage));
 	build_bloom_runtime_filter_fragment(batches, ordinal, key_type, non_null_count, cancel)
 }
@@ -268,81 +370,85 @@ fn build_bloom_runtime_filter_fragment(
 	key_type: RuntimeFilterKeyType,
 	non_null_count: usize,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Option<RuntimeFilterFragment>, ExecutionError> {
+) -> Result<Option<WithFilterCharge<RuntimeFilterFragment>>, ExecutionError> {
 	let owner = local::ledger(cancel);
 	let memory = local::memory::Memory(owner.as_ref());
 	let mut storage = FilterStorage::default();
 	local::check(cancel)?;
-	if non_null_count > cap_distinct_threshold() {
-		let sizing = bloom_sizing(non_null_count);
-		let _payload = memory.reserve::<u8>(sizing.byte_budget, "runtime filter bloom")?;
-		let mut payload = vec![0u8; sizing.byte_budget];
+	let direct = non_null_count > cap_distinct_threshold();
+	let mut keys = HashSet::new();
+	if !direct {
 		for batch in batches {
 			local::check(cancel)?;
-
 			let array = runtime_filter_key_array(batch, ordinal)?;
 			for row in 0..batch.num_rows() {
 				local::check_row(cancel, row)?;
-
 				if let Some(encoded) =
 					encode_runtime_filter_key(array.as_ref(), row).map_err(runtime_filter_error)?
 				{
-					insert_key(&mut payload, sizing.bit_count, sizing.hash_count, &encoded);
+					storage.insert(&mut keys, encoded, memory)?;
 				}
 			}
 		}
-		return Ok(Some(RuntimeFilterFragment {
-			key_encoding_version: RUNTIME_FILTER_KEY_ENCODING_VERSION,
-			key_types: vec![key_type],
-			kind: RuntimeFilterKind::Bloom(RuntimeFilterBloom {
+	}
+	let sizing = bloom_sizing(if direct { non_null_count } else { keys.len() });
+	let mut payload = if memory.0.is_some() {
+		let mut bytes =
+			WithFilterCharge::buffer(memory, sizing.byte_budget, "runtime filter bloom")?;
+		bytes.value.resize(sizing.byte_budget, 0u8);
+		bytes
+	} else {
+		WithFilterCharge {
+			value: vec![0u8; sizing.byte_budget],
+			charge: Charge::default(),
+		}
+	};
+	if direct {
+		for batch in batches {
+			local::check(cancel)?;
+			let array = runtime_filter_key_array(batch, ordinal)?;
+			for row in 0..batch.num_rows() {
+				local::check_row(cancel, row)?;
+				if let Some(encoded) =
+					encode_runtime_filter_key(array.as_ref(), row).map_err(runtime_filter_error)?
+				{
+					insert_key(
+						&mut payload.value,
+						sizing.bit_count,
+						sizing.hash_count,
+						&encoded,
+					);
+				}
+			}
+		}
+	} else {
+		for (row, encoded) in keys.iter().enumerate() {
+			local::check_row(cancel, row)?;
+			insert_key(
+				&mut payload.value,
+				sizing.bit_count,
+				sizing.hash_count,
+				encoded,
+			);
+		}
+	}
+	drop(keys);
+	drop(storage);
+	WithFilterCharge::finish(
+		WithFilterCharge {
+			value: RuntimeFilterKind::Bloom(RuntimeFilterBloom {
 				hash_seed: RUNTIME_FILTER_HASH_SEED,
 				bit_count: sizing.bit_count,
 				hash_count: sizing.hash_count,
 				byte_budget: u32::try_from(sizing.byte_budget)
 					.expect("filter byte budget fits u32"),
 				target_fp_rate_bp: TARGET_FP_RATE_BP,
-				payload,
+				payload: payload.value,
 			}),
-		}));
-	}
-
-	let mut keys = HashSet::new();
-	for batch in batches {
-		local::check(cancel)?;
-
-		let array = runtime_filter_key_array(batch, ordinal)?;
-		for row in 0..batch.num_rows() {
-			local::check_row(cancel, row)?;
-
-			if let Some(encoded) =
-				encode_runtime_filter_key(array.as_ref(), row).map_err(runtime_filter_error)?
-			{
-				storage.insert(&mut keys, encoded, memory)?;
-			}
-		}
-	}
-
-	let sizing = bloom_sizing(keys.len());
-	let _payload = memory.reserve::<u8>(sizing.byte_budget, "runtime filter bloom")?;
-	let mut payload = vec![0u8; sizing.byte_budget];
-	for (checked_rows, encoded) in keys.iter().enumerate() {
-		local::check_row(cancel, checked_rows)?;
-
-		insert_key(&mut payload, sizing.bit_count, sizing.hash_count, encoded);
-	}
-
-	Ok(Some(RuntimeFilterFragment {
-		key_encoding_version: RUNTIME_FILTER_KEY_ENCODING_VERSION,
-		key_types: vec![key_type],
-		kind: RuntimeFilterKind::Bloom(RuntimeFilterBloom {
-			hash_seed: RUNTIME_FILTER_HASH_SEED,
-			bit_count: sizing.bit_count,
-			hash_count: sizing.hash_count,
-			byte_budget: u32::try_from(sizing.byte_budget).expect("filter byte budget fits u32"),
-			target_fp_rate_bp: TARGET_FP_RATE_BP,
-			payload,
-		}),
-	}))
+			charge: payload.charge,
+		},
+		key_type,
+	)
 }
 
 fn runtime_filter_key_array(
@@ -598,6 +704,186 @@ mod tests {
 		TableObjectId, TableSchemaDescriptor,
 	};
 	use std::sync::Arc;
+
+	fn adr0780_batch() -> RecordBatch {
+		RecordBatch::try_from_iter([(
+			"key",
+			Arc::new(Int64Array::from(vec![
+				Some(3),
+				None,
+				Some(2),
+				Some(3),
+				Some(1),
+			])) as ArrayRef,
+		)])
+		.unwrap()
+	}
+
+	#[test]
+	fn adr0780_sorted_keys_overlap_set_and_moved_key_buffers() {
+		let batch = adr0780_batch();
+		let slots = HashSet::<Vec<u8>>::with_capacity(3).capacity() * (size_of::<Vec<u8>>() + 16);
+		let keys: usize = [0, 2, 4]
+			.into_iter()
+			.map(|i| {
+				encode_runtime_filter_key(batch.column(0).as_ref(), i)
+					.unwrap()
+					.unwrap()
+					.capacity()
+			})
+			.sum();
+		let peak = (slots + keys + 3 * size_of::<Vec<u8>>()) as u64;
+		let expected = build_runtime_filter_fragment_for_ordinal(
+			std::slice::from_ref(&batch),
+			ColumnOrdinal(0),
+			RuntimeFilterKeyType::Int64,
+		)
+		.unwrap()
+		.unwrap();
+		let RuntimeFilterKind::ExactSet(exact) = &expected.kind else {
+			panic!()
+		};
+		assert!(exact.encoded_keys.capacity() > exact.encoded_keys.len());
+		for limit in [peak - 1, peak] {
+			let owner = local::memory::QueryMemory::new(limit);
+			let token = local::LocalCancel::with_memory(&owner);
+			match build_cancellable_fragment(
+				std::slice::from_ref(&batch),
+				ColumnOrdinal(0),
+				RuntimeFilterKeyType::Int64,
+				Some(&token),
+			) {
+				Ok(Some(fragment)) => {
+					assert_eq!(limit, peak);
+					assert_eq!(fragment.value.kind, expected.kind);
+					let RuntimeFilterKind::ExactSet(payload) = &fragment.value.kind else {
+						panic!()
+					};
+					let bytes = payload.encoded_keys.capacity() + size_of::<RuntimeFilterKeyType>();
+					assert_eq!(owner.snapshot(), (bytes as u64, peak, 0));
+					drop(fragment);
+				}
+				Err(ExecutionError::BudgetExhausted {
+					dimension: crate::distributed::budget::BudgetDimension::Memory,
+					producer: "runtime filter sorted keys",
+					requested,
+					available,
+					..
+				}) => assert_eq!(
+					(limit, requested.get(), available.get()),
+					(peak - 1, peak, peak - 1)
+				),
+				_ => panic!("wrong sorted-key outcome"),
+			}
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn adr0780_bloom_overlaps_distinct_keys_then_owns_payload() {
+		let batch = adr0780_batch();
+		let key = encode_runtime_filter_key(batch.column(0).as_ref(), 0)
+			.unwrap()
+			.unwrap();
+		let slots = HashSet::<Vec<u8>>::with_capacity(3).capacity() * (size_of::<Vec<u8>>() + 16);
+		for count in [4, cap_distinct_threshold() + 1] {
+			let payload = bloom_sizing(if count == 4 { 3 } else { count }).byte_budget;
+			let held = payload + size_of::<RuntimeFilterKeyType>();
+			let peak = if count == 4 {
+				payload + slots + 3 * key.capacity()
+			} else {
+				held
+			} as u64;
+			let build = |token: Option<&local::LocalCancel>| {
+				build_bloom_runtime_filter_fragment(
+					std::slice::from_ref(&batch),
+					ColumnOrdinal(0),
+					RuntimeFilterKeyType::Int64,
+					count,
+					token,
+				)
+			};
+			let server = build(None).unwrap().unwrap();
+			for limit in [peak - 1, peak] {
+				let owner = local::memory::QueryMemory::new(limit);
+				let token = local::LocalCancel::with_memory(&owner);
+				match build(Some(&token)) {
+					Ok(Some(fragment)) => {
+						assert_eq!(limit, peak);
+						assert_eq!(fragment.value.kind, server.value.kind);
+						assert_eq!(owner.snapshot(), (held as u64, peak, 0));
+						drop(fragment);
+					}
+					Err(ExecutionError::BudgetExhausted {
+						dimension: crate::distributed::budget::BudgetDimension::Memory,
+						producer,
+						requested,
+						available,
+						..
+					}) => {
+						assert_eq!(
+							producer,
+							if count == 4 {
+								"runtime filter bloom"
+							} else {
+								"runtime filter key types"
+							}
+						);
+						assert_eq!(
+							(limit, requested.get(), available.get()),
+							(peak - 1, peak, peak - 1)
+						);
+					}
+					_ => panic!("wrong bloom outcome"),
+				}
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
+	#[test]
+	fn adr0780_every_limit_below_exact_and_bloom_peaks_refuses_cleanly() {
+		let batch = adr0780_batch();
+		let slots = HashSet::<Vec<u8>>::with_capacity(3).capacity() * (size_of::<Vec<u8>>() + 16);
+		let bytes = slots
+			+ 3 * encode_runtime_filter_key(batch.column(0).as_ref(), 0)
+				.unwrap()
+				.unwrap()
+				.capacity();
+		for bloom in [false, true] {
+			let peak = bytes
+				+ if bloom {
+					MIN_FILTER_BYTES
+				} else {
+					3 * size_of::<Vec<u8>>()
+				};
+			for limit in 0..peak as u64 {
+				let owner = local::memory::QueryMemory::new(limit);
+				let token = local::LocalCancel::with_memory(&owner);
+				let batches = std::slice::from_ref(&batch);
+				let result = if bloom {
+					build_bloom_runtime_filter_fragment(
+						batches,
+						ColumnOrdinal(0),
+						RuntimeFilterKeyType::Int64,
+						4,
+						Some(&token),
+					)
+				} else {
+					build_cancellable_fragment(
+						batches,
+						ColumnOrdinal(0),
+						RuntimeFilterKeyType::Int64,
+						Some(&token),
+					)
+				};
+				assert!(
+					matches!(result,Err(ExecutionError::BudgetExhausted{dimension:crate::distributed::budget::BudgetDimension::Memory,requested,available,..}) if available.get()==limit && requested.get()>limit),
+					"bloom={bloom}, limit={limit}"
+				);
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
 
 	#[test]
 	fn adr461_bloom_cap_covers_measured_key_counts_without_small_filter_drift() {

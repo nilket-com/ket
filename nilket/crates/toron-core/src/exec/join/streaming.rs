@@ -15,7 +15,7 @@ use super::*;
 use crate::exec::{expr::FilteredBatch, node_attribution};
 
 use crate::exec::runtime_filter::{
-	build_cancellable_fragment, descriptor_from_fragment, runtime_filter_key_type,
+	WithFilterCharge, build_cancellable_fragment, runtime_filter_key_type,
 };
 
 use crate::phase_ledger::{OperatorKind as PhaseOperatorKind, OperatorTransition};
@@ -259,7 +259,7 @@ fn build_local_terminal_runtime_filter(
 	probe_key: Option<crate::ir::ColumnOrdinal>,
 
 	morsel: Option<(MorselId, u32)>,
-) -> Result<Option<RuntimeFilterDescriptor>, ExecutionError> {
+) -> Result<Option<WithFilterCharge<RuntimeFilterDescriptor>>, ExecutionError> {
 	executor.context.check()?;
 	let inputs = (|| {
 		if executor.context.runtime_filter.is_some() {
@@ -312,26 +312,21 @@ fn build_local_terminal_runtime_filter(
 		return Ok(None);
 	};
 	let result =
-		build_cancellable_fragment(base_batches, base_key, key_type, executor.context.cancel());
-	// Stop is mandatory. All other filter failures retain the advisory fallback.
+		build_cancellable_fragment(base_batches, base_key, key_type, executor.context.cancel())
+			.and_then(|fragment| {
+				fragment
+					.map(|f| f.descriptor(source_probe_key.0, fingerprint))
+					.transpose()
+			});
 	executor.context.check()?;
 	match result {
-		Ok(Some(fragment)) if executor.context.local.is_some() => {
-			Ok(Some(RuntimeFilterDescriptor {
-				key_encoding_version: fragment.key_encoding_version,
-				key_types: fragment.key_types,
-				kind: fragment.kind,
-				probe_key_columns: vec![source_probe_key.0],
-				probe_descriptor_fingerprint: fingerprint,
-			}))
-		}
-		Ok(Some(fragment)) => Ok(Some(descriptor_from_fragment(
-			&fragment,
-			vec![source_probe_key.0],
-			fingerprint,
-		))),
 		Err(err @ ExecutionError::Storage(crate::error::StorageError::Cancelled)) => Err(err),
-		_ => Ok(None),
+		Err(_) if executor.context.local.is_none() => Ok(None),
+		Err(ExecutionError::BudgetExhausted {
+			dimension: BudgetDimension::Memory,
+			..
+		}) => Ok(None),
+		other => other,
 	}
 }
 
@@ -12622,28 +12617,25 @@ impl Executor {
 
 		grouped_chain_observer: Option<&GroupedChainSpillObserver<'_>>,
 
-		local_runtime_filter: Option<RuntimeFilterDescriptor>,
+		local_runtime_filter: Option<WithFilterCharge<RuntimeFilterDescriptor>>,
 	) -> Result<(), ExecutionError> {
 		let partition_count =
 			u32::try_from(partitioned_builds.len()).map_err(|_| ExecutionError::Kernel {
 				message: "partitioned streamed inner build count exceeds u32".to_string(),
 			})?;
 
+		let Some(req) = self.bound_scan_request(scan_input.scan, morsel) else {
+			return Err(ExecutionError::InvalidExpression {
+				message: "streaming scan build expected a scan input".to_string(),
+			});
+		};
+
+		let mut remaining = req.row_limit;
+
+		let filter = local_runtime_filter.filter(|_| req.runtime_filter.is_none());
+		let mut stream = self.open_filtered_scan(req, filter).await?;
+
 		if let Some(exchange) = scan_input.exchange {
-			let Some(mut req) = self.bound_scan_request(scan_input.scan, morsel) else {
-				return Err(ExecutionError::InvalidExpression {
-					message: "streaming scan build expected a scan input".to_string(),
-				});
-			};
-
-			if req.runtime_filter.is_none() {
-				req.runtime_filter = local_runtime_filter;
-			}
-
-			let mut remaining = req.row_limit;
-
-			let mut stream = self.open_scan(req).await?;
-
 			loop {
 				self.context.check()?;
 
@@ -12657,7 +12649,7 @@ impl Executor {
 					})
 					.transpose()?;
 
-				let next_batch = stream.next().await;
+				let next_batch = stream.value.next().await;
 
 				if let Some(timer) = grouped_scan_timer {
 					timer.finish_with(
@@ -12763,20 +12755,6 @@ impl Executor {
 				}
 			}
 		} else {
-			let Some(mut req) = self.bound_scan_request(scan_input.scan, morsel) else {
-				return Err(ExecutionError::InvalidExpression {
-					message: "streaming scan build expected a scan input".to_string(),
-				});
-			};
-
-			if req.runtime_filter.is_none() {
-				req.runtime_filter = local_runtime_filter;
-			}
-
-			let mut remaining = req.row_limit;
-
-			let mut stream = self.open_scan(req).await?;
-
 			loop {
 				self.context.check()?;
 
@@ -12790,7 +12768,7 @@ impl Executor {
 					})
 					.transpose()?;
 
-				let next_batch = stream.next().await;
+				let next_batch = stream.value.next().await;
 
 				if let Some(timer) = grouped_scan_timer {
 					timer.finish_with(
@@ -12869,6 +12847,8 @@ impl Executor {
 				}
 			}
 		}
+
+		drop(stream);
 
 		// The unindexed reservoir writer deliberately delays partial pages until
 
@@ -22474,7 +22454,7 @@ impl Executor {
 			profile.record_reservoir_dispatch(runtime.replay_id, partition_count, group_count)?;
 		}
 
-		let mut local_runtime_filter = if local_runtime_filter_enabled()
+		let local_runtime_filter = if local_runtime_filter_enabled()
 			&& local_runtime_filter_shape_is_admitted(
 				null_safe_keys,
 				key_plan,
@@ -22489,21 +22469,6 @@ impl Executor {
 				partition_build_keys.first().copied(),
 				build_morsel.or(morsel),
 			)?
-		} else {
-			None
-		};
-		let _descriptor = if let Some(filter) = &local_runtime_filter {
-			match crate::exec::runtime_filter::descriptor_charge(filter, self.context.memory()) {
-				Ok(lease) => Some(lease),
-				Err(ExecutionError::BudgetExhausted {
-					dimension: BudgetDimension::Memory,
-					..
-				}) => {
-					local_runtime_filter = None;
-					None
-				}
-				Err(err) => return Err(err),
-			}
 		} else {
 			None
 		};
@@ -27701,7 +27666,7 @@ impl Executor {
 
 		grouped_chain_observer: Option<&GroupedChainSpillObserver<'_>>,
 
-		local_runtime_filter: Option<RuntimeFilterDescriptor>,
+		local_runtime_filter: Option<WithFilterCharge<RuntimeFilterDescriptor>>,
 	) -> Result<
 		Option<(
 			Vec<Option<SpilledInnerJoinBuild>>,
@@ -32066,6 +32031,259 @@ mod tests {
 		));
 	}
 
+	fn adr0780_filter_input(rows: usize) -> (RecordBatch, ExecutionPlan) {
+		let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+		let base = RecordBatch::try_new(
+			schema.clone(),
+			vec![Arc::new(Int64Array::from_iter_values(0..rows as i64))],
+		)
+		.unwrap();
+		(
+			base,
+			test_scan_plan_with_first_field_key(TableId(47), schema, 47),
+		)
+	}
+
+	#[test]
+	fn adr0780_filter_metadata_and_optional_refusal() {
+		use nilket_primitives::schema::RuntimeFilterKeyType;
+		let metadata = size_of::<RuntimeFilterKeyType>() + size_of::<u32>();
+		for (rows, peak) in [
+			(0, metadata),
+			(
+				3,
+				std::collections::HashSet::<Vec<u8>>::with_capacity(3).capacity()
+					* (size_of::<Vec<u8>>() + 16)
+					+ 3 * (size_of::<Vec<u8>>()
+						+ nilket_primitives::schema::encode_runtime_filter_key(
+							adr0780_filter_input(3).0.column(0).as_ref(),
+							0,
+						)
+						.unwrap()
+						.unwrap()
+						.capacity()),
+			),
+		] {
+			let (base, scan) = adr0780_filter_input(rows);
+			for limit in [peak - 1, peak] {
+				let mut execution = local::LocalExecution::test_limit(limit as u64);
+				let executor = adr0778_reader(&base, execution.test_context());
+				let owner = executor.context.memory().0.unwrap();
+				let filter = build_local_terminal_runtime_filter(
+					&executor,
+					std::slice::from_ref(&base),
+					Some(ColumnOrdinal(0)),
+					&scan,
+					Some(ColumnOrdinal(0)),
+					None,
+				)
+				.unwrap();
+				assert_eq!(filter.is_some(), limit == peak);
+				if let Some(filter) = filter {
+					let nilket_primitives::schema::RuntimeFilterKind::ExactSet(e) =
+						&filter.value.kind
+					else {
+						panic!()
+					};
+					assert_eq!(
+						owner.snapshot(),
+						(
+							(metadata + e.encoded_keys.capacity()) as u64,
+							peak as u64,
+							0
+						)
+					);
+					drop(filter);
+				}
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
+
+	#[test]
+	fn adr0780_filter_propagates_invalid_batch() {
+		let (base, scan) = adr0780_filter_input(3);
+		let mut execution = local::LocalExecution::test_limit(1 << 20);
+		let executor = adr0778_reader(&base, execution.test_context());
+		let result = build_local_terminal_runtime_filter(
+			&executor,
+			&[base, RecordBatch::new_empty(Arc::new(Schema::empty()))],
+			Some(ColumnOrdinal(0)),
+			&scan,
+			Some(ColumnOrdinal(0)),
+			None,
+		);
+		assert!(matches!(
+			result,
+			Err(ExecutionError::InvalidExpression { .. })
+		));
+		assert_eq!(executor.context.memory().0.unwrap().snapshot().0, 0);
+	}
+
+	#[derive(Debug)]
+	struct ParkFilter(Arc<Mutex<Vec<u64>>>, bool);
+	struct FilterRead(ScanRequest, Arc<Mutex<Vec<u64>>>);
+	impl FilterRead {
+		fn observe(&self) {
+			self.1.lock().unwrap().push(
+				local::ledger(self.0.local_cancel.as_ref())
+					.unwrap()
+					.snapshot()
+					.0,
+			);
+		}
+	}
+	impl Drop for FilterRead {
+		fn drop(&mut self) {
+			self.observe();
+		}
+	}
+	#[async_trait::async_trait]
+	impl StorageScan for ParkFilter {
+		async fn scan(&self, req: ScanRequest) -> Result<ScanStream, StorageError> {
+			assert_eq!(req.runtime_filter.is_some(), self.1);
+			let read = FilterRead(req, self.0.clone());
+			read.observe();
+			tokio::task::yield_now().await;
+			let mut parked = false;
+			Ok(ScanStream::new(
+				Arc::new(Schema::empty()),
+				read.0.session_id,
+				read.0.query_id,
+				crate::storage::ScanOrigin::BaseRelation,
+				futures::stream::poll_fn(move |cx| {
+					if parked {
+						return std::task::Poll::Ready(None);
+					}
+					read.observe();
+					parked = true;
+					cx.waker().wake_by_ref();
+					std::task::Poll::Pending
+				})
+				.boxed(),
+			))
+		}
+	}
+	#[tokio::test]
+	async fn adr0780_filter_owned_during_open_read_and_drop() {
+		use nilket_primitives::schema::{RuntimeFilterKeyType, RuntimeFilterKind};
+		for exchange in [false, true] {
+			for stage in [
+				"open drop",
+				"read drop",
+				"open cancel",
+				"read cancel",
+				"complete",
+				"bloom",
+				"refused",
+			] {
+				let (base, scan) = adr0780_filter_input(if stage == "bloom" { 1300 } else { 3 });
+				let plan = if exchange {
+					exchange_plan(
+						scan,
+						bound_column_root("key", ColumnOrdinal(0), DataType::Int64, false),
+						8,
+					)
+				} else {
+					scan
+				};
+				let scan_input = decompose_streaming_scan_probe_input(&plan).unwrap();
+				let storage = Arc::new(ParkFilter(Arc::default(), stage != "refused"));
+				let mut execution =
+					local::LocalExecution::test_limit(if stage == "refused" { 1 } else { 1 << 20 });
+				let executor =
+					Executor::with_context(storage.clone(), execution.test_context().clone());
+				let owner = executor.context.memory().0.unwrap();
+				let keys = [ColumnOrdinal(0)];
+				let filter = build_local_terminal_runtime_filter(
+					&executor,
+					&[base],
+					Some(keys[0]),
+					scan_input.scan,
+					Some(keys[0]),
+					None,
+				)
+				.unwrap();
+				assert_eq!(filter.is_none(), stage == "refused");
+				let expected = filter.as_ref().map_or(0, |f| {
+					let payload = match &f.value.kind {
+						RuntimeFilterKind::ExactSet(e) => {
+							assert_ne!(stage, "bloom");
+							e.encoded_keys.capacity()
+						}
+						RuntimeFilterKind::Bloom(e) => {
+							assert_eq!(stage, "bloom");
+							e.payload.capacity()
+						}
+					};
+					(payload + size_of::<RuntimeFilterKeyType>() + size_of::<u32>()) as u64
+				});
+				let mut builds = [const { None }; 8];
+				let mut spill = 0;
+				let mut run = Box::pin(
+					executor.write_partitioned_streaming_scan_inner_build_batches(
+						&mut builds,
+						&mut spill,
+						scan_input,
+						None,
+						&keys,
+						&keys,
+						JoinKeyPlan::Int64,
+						false,
+						CoalescedPageIndexMode::RebuildAfterWrite,
+						None,
+						0,
+						8,
+						false,
+						None,
+						None,
+						None,
+						None,
+						filter,
+					),
+				);
+				assert!(futures::poll!(&mut run).is_pending());
+				assert_eq!(owner.snapshot().0, expected);
+				let open = stage.starts_with("open");
+				if !open {
+					assert!(futures::poll!(&mut run).is_pending());
+					assert_eq!(owner.snapshot().0, expected);
+				}
+				if stage.ends_with("cancel") {
+					executor.context.cancel().unwrap().cancel();
+					assert!(matches!(
+						run.await,
+						Err(ExecutionError::Storage(StorageError::Cancelled))
+					));
+				} else if stage.ends_with("drop") {
+					drop(run)
+				} else {
+					run.await.unwrap()
+				}
+				assert_eq!(
+					*storage.0.lock().unwrap(),
+					vec![expected; if open { 2 } else { 3 }]
+				);
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
+	#[test]
+	fn adr0780_server_keeps_invalid_filter_advisory() {
+		let (base, scan) = adr0780_filter_input(3);
+		let executor = adr0778_reader(&base, &ExecutionContext::local_test());
+		assert!(executor.context.memory().0.is_none());
+		let result = build_local_terminal_runtime_filter(
+			&executor,
+			&[base, RecordBatch::new_empty(Arc::new(Schema::empty()))],
+			Some(ColumnOrdinal(0)),
+			&scan,
+			Some(ColumnOrdinal(0)),
+			None,
+		);
+		assert!(result.unwrap().is_none());
+	}
+
 	#[test]
 
 	fn adr0774_runtime_filter_fallback_releases_storage() {
@@ -32147,7 +32365,8 @@ mod tests {
 			None,
 		)
 		.unwrap()
-		.expect("supported local filter");
+		.expect("supported local filter")
+		.value;
 
 		assert_eq!(descriptor.probe_key_columns, vec![0]);
 
@@ -32387,7 +32606,7 @@ mod tests {
 		.unwrap()
 		.expect("source-ordinal filter");
 
-		assert_eq!(descriptor.probe_key_columns, vec![1]);
+		assert_eq!(descriptor.value.probe_key_columns, vec![1]);
 	}
 
 	#[test]
@@ -32451,7 +32670,7 @@ mod tests {
 		.unwrap()
 		.expect("projected source-ordinal filter");
 
-		assert_eq!(descriptor.probe_key_columns, vec![4]);
+		assert_eq!(descriptor.value.probe_key_columns, vec![4]);
 	}
 
 	#[tokio::test]
