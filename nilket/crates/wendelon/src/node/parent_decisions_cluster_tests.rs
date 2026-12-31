@@ -9183,6 +9183,8 @@ mod placement_races;
 
 #[path = "parent_decisions_cluster_tests/silent_coordinator.rs"]
 mod silent_coordinator;
+#[path = "parent_decisions_cluster_tests/stored_check_reads.rs"]
+mod stored_check_reads;
 
 #[path = "parent_decisions_cluster_tests/silent_holder.rs"]
 mod silent_holder;

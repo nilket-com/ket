@@ -780,6 +780,46 @@ impl SlabManager {
 	}
 }
 
+/// Tests: the whole frames that `rows_at_locations` read and decoded for one row each, at the stores
+/// a test watches. A store that no test watches is not counted.
+#[cfg(test)]
+pub(crate) mod whole_frames {
+	use std::collections::HashMap;
+	use std::path::{Path, PathBuf};
+	use std::sync::Mutex;
+
+	/// For a watched store: frames read and decoded, and the rows those frames held.
+	static WATCHED: Mutex<Option<HashMap<PathBuf, (u64, u64)>>> = Mutex::new(None);
+
+	/// Counts at `store` from zero, from now on.
+	pub(crate) fn watch(store: &Path) {
+		WATCHED
+			.lock()
+			.unwrap()
+			.get_or_insert_with(HashMap::new)
+			.insert(store.to_path_buf(), (0, 0));
+	}
+
+	/// What was counted at `store`, which is watched no longer.
+	pub(crate) fn taken(store: &Path) -> (u64, u64) {
+		WATCHED
+			.lock()
+			.unwrap()
+			.as_mut()
+			.and_then(|watched| watched.remove(store))
+			.expect("the store is watched")
+	}
+
+	pub(super) fn count(store: &Path, rows: usize) {
+		if let Some(watched) = WATCHED.lock().unwrap().as_mut()
+			&& let Some((frames, held)) = watched.get_mut(store)
+		{
+			*frames += 1;
+			*held += rows as u64;
+		}
+	}
+}
+
 impl SlabManager {
 	/// ADR 0699 S3b: every stored copy of the version `(tenant, key, hlc)`, as
 	/// the one-row batch its frame holds at its record index. Read through the
@@ -851,6 +891,8 @@ impl SlabManager {
 		for location in locations {
 			let stored = self.read_reusing(location, tails).await?;
 			let batch = decode_record_batch(&stored)?;
+			#[cfg(test)]
+			whole_frames::count(self.data_dir(), batch.num_rows());
 			let row = location.record_row_index.get() as usize;
 			if row >= batch.num_rows() {
 				return Err(Error::new(

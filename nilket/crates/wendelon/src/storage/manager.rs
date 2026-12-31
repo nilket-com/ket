@@ -231,7 +231,7 @@ pub use tier_tokens::{TierProposal, TierSubmission};
 mod lock_recovery;
 mod tier_plan;
 mod tier_transition;
-mod version_identity;
+pub(crate) mod version_identity;
 mod witnessed_reads;
 use lock_recovery::{recover_rwlock_read, recover_rwlock_write};
 pub(crate) use lsm_driver::{FrameReuse, WEAK_STORE_BYTES};

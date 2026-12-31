@@ -2431,12 +2431,12 @@ async fn until_children_held(cluster: &Cluster, slab: &SlabManager, slot: u32) {
 /// ADR 0107 (wendelon): a lost follower replaced, promoted and (unless the
 /// caller blocks it) recording its recovery. The certified base at gid 1 holds
 /// rows 1 and 2; row 3 is written before the loss and stays uncertified.
-struct Replaced {
-	cluster: Cluster,
-	descriptor: TableSchemaDescriptor,
-	lost: u32,
-	cfg: NodeBootstrapConfig,
-	now: u64,
+pub(super) struct Replaced {
+	pub(super) cluster: Cluster,
+	pub(super) descriptor: TableSchemaDescriptor,
+	pub(super) lost: u32,
+	pub(super) cfg: NodeBootstrapConfig,
+	pub(super) now: u64,
 }
 
 async fn replaced_after_gid_one(block_recovery: bool) -> (Replaced, ControlOnlyNode) {
@@ -2467,7 +2467,7 @@ async fn replaced_after_gid_one_probed(
 	replace_after_writes(cluster, leader, descriptor, now, block_recovery, probe).await
 }
 
-async fn replace_after_writes(
+pub(super) async fn replace_after_writes(
 	mut cluster: Cluster,
 	leader: u32,
 	descriptor: TableSchemaDescriptor,
@@ -2532,7 +2532,7 @@ async fn replace_after_writes(
 }
 
 /// A committed write at `at` (its identity issued then), entering at the leader.
-async fn write_at(
+pub(super) async fn write_at(
 	cluster: &Cluster,
 	descriptor: &TableSchemaDescriptor,
 	at: u64,
@@ -2646,7 +2646,7 @@ async fn floor_is_current(
 	lineage.floor_ms <= real
 }
 
-async fn until_recorded(
+pub(super) async fn until_recorded(
 	cluster: &Cluster,
 	control: &ControlOnlyNode,
 ) -> crate::consensus::decisions::instances::Recovery {
