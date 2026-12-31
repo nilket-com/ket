@@ -209,8 +209,9 @@ pub enum IndexTransition {
 
 /// ADR 0729: how long past a lease's own expiry, on the ring clock, before its
 /// range may be taken over. A margin, not a bound: a lease's start is the
-/// requester's clock reading, which nothing gates (only its TTL is clamped), so
-/// a future-dated lease delays eligibility by however far ahead it was dated.
+/// requester's clock reading, and a future-dated lease delays eligibility by
+/// however far ahead it was dated. The leader proposes none that starts further
+/// ahead of its gated stamp than this (Wendelon ADR 0198); the reducer does not ask.
 pub const TAKEOVER_GRACE_MS: u64 = 2 * crate::consensus::monitor::MAX_OFFSET_MS;
 /// ADR 0729: a successor's protection when no lease was on record to size it.
 pub const TAKEOVER_PROTECT_DEFAULT_MS: u64 = 3_000;

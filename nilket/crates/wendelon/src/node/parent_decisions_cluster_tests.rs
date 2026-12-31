@@ -4218,7 +4218,7 @@ async fn a_lease_batch_is_stamped_when_it_is_built() {
 		.duration_since(std::time::UNIX_EPOCH)
 		.unwrap()
 		.as_millis() as u64
-		+ 1_000;
+		+ 500;
 	let clock = Ticking(std::sync::atomic::AtomicU64::new(start));
 	let ranges = node
 		.ring

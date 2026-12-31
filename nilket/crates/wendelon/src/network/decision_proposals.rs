@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::consensus::decision_mode::DecisionMode;
 use crate::consensus::decisions::{
 	AbortBody, ChildAckBody, Claim, DECISION_EXPIRY_MS, DecisionCommand, DecisionResult, ParentKey,
-	Signed, Signer,
+	Signed, Signer, TAKEOVER_GRACE_MS,
 };
 use crate::consensus::monitor::{MAX_OFFSET_MS, PhysicalClock};
 use crate::consensus::owner_ops::{OwnerOpAnswer, OwnerOpChannel, OwnerOpOutcome};
@@ -568,6 +568,30 @@ pub(crate) fn clock_gate(
 		return Err(ProposalRefusal::ClockUnhealthy);
 	}
 	Ok(now_ms)
+}
+
+/// Wendelon ADR 0198: why a lease that starts at `start_ms`, its holder's bare clock, and ends at
+/// `end_ms` is not proposed in a batch with this gated stamp, or `None` if it may be.
+///
+/// Ahead, the bound is what two clocks can differ by when each is within [`MAX_OFFSET_MS`] of the
+/// median: a lease from further ahead would keep its range from a successor, and from its own
+/// holder once that clock is right. Behind, only a lease that is over already is refused, for a
+/// request that is late cannot be told from a clock that is behind.
+///
+/// The stamp and not the ring's clock: where that one runs ahead of every wall clock, each
+/// renewal would be refused until they caught up.
+pub(crate) fn lease_outside_clock(
+	start_ms: u64,
+	end_ms: u64,
+	stamp_ms: u64,
+) -> Option<&'static str> {
+	if start_ms > stamp_ms.saturating_add(TAKEOVER_GRACE_MS) {
+		Some("the holder's clock is too far ahead")
+	} else if end_ms <= stamp_ms {
+		Some("the lease would be over already")
+	} else {
+		None
+	}
 }
 
 /// Turns a forwarded request from `sender` into the command the leader

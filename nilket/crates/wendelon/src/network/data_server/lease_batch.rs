@@ -258,6 +258,20 @@ impl WendelonDataServer {
 			physical_ms: requested_hlc.physical_ms.saturating_add(ttl_ms as u64),
 			..requested_hlc
 		};
+		#[cfg(test)]
+		lease_passes::marker("stamp");
+		let stamp_ms = self.lease_batch_stamp().await?;
+		// Wendelon ADR 0198: a follower's request passes the same at the leader.
+		if let Some(why) = crate::network::decision_proposals::lease_outside_clock(
+			requested_hlc.physical_ms,
+			expiry_hlc.physical_ms,
+			stamp_ms,
+		) {
+			return Err(Error::other(format!(
+				"own lease batch refused: {why} (requested {}, stamp {stamp_ms}, ttl {ttl_ms})",
+				requested_hlc.physical_ms
+			)));
+		}
 		let leases: Vec<LeaseDescriptor> = chunk
 			.iter()
 			.map(|(range_start, range_end, _)| {
@@ -271,9 +285,6 @@ impl WendelonDataServer {
 				)
 			})
 			.collect();
-		#[cfg(test)]
-		lease_passes::marker("stamp");
-		let stamp_ms = self.lease_batch_stamp().await?;
 		// ADR 0108 (wendelon): the holder's own store incarnation, carried.
 		let holder_incarnation = self.slab.owner_ref()?.incarnation();
 		#[cfg(test)]

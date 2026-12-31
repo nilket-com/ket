@@ -4864,6 +4864,23 @@ impl WendelonControlServer {
 			None => return self.leases_response(&frame, LeaseStatus::INTERNAL_ERROR, &[]),
 		};
 		let ttl_ms = header.ttl_ms.clamp(1, self.lease_ttl_cap_ms);
+		// Wendelon ADR 0198: before anything is signed.
+		let start_ms = header.requested_hlc.physical_ms;
+		if let Some(why) = crate::network::decision_proposals::lease_outside_clock(
+			start_ms,
+			start_ms.saturating_add(ttl_ms as u64),
+			stamp_ms,
+		) {
+			tracing::warn!(
+				holder = header.holder.id,
+				requested_ms = start_ms,
+				stamp_ms,
+				ttl_ms,
+				ranges = ranges.len(),
+				"lease request refused: {why}"
+			);
+			return self.leases_response(&frame, LeaseStatus::INTERNAL_ERROR, &[]);
+		}
 		let leases: Vec<LeaseDescriptor> = ranges
 			.iter()
 			.map(|range| {
