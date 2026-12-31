@@ -440,6 +440,8 @@ mod fenced_updates {
 		KnownAfter,
 		LookupFailed,
 		Empty,
+		/// The first lookup ends so, before anything was read or sent.
+		Refused(fn() -> StorageError),
 	}
 
 	struct Probe {
@@ -479,6 +481,9 @@ mod fenced_updates {
 			let mut events = self.events.lock().unwrap();
 			let first = events.is_empty();
 			events.push("lookup");
+			if let Case::Refused(why) = self.case {
+				return Err(why());
+			}
 			if matches!(self.case, Case::KnownBefore)
 				|| (!first && matches!(self.case, Case::KnownAfter))
 			{
@@ -520,6 +525,14 @@ mod fenced_updates {
 	}
 
 	async fn exercise(distributed: bool, case: Case) {
+		let (result, events) = run(distributed, case).await;
+		judge(case, result, &events);
+	}
+
+	async fn run(
+		distributed: bool,
+		case: Case,
+	) -> (Result<Vec<RecordBatch>, QueryError>, Vec<&'static str>) {
 		let catalog = Arc::new(catalog_with_tables([table_descriptor(
 			1,
 			"people",
@@ -559,11 +572,16 @@ mod fenced_updates {
 			.execute_mutation_with_query_id(&plan, id)
 			.await
 		};
-		let events = probe.events.lock().unwrap();
+		let events = probe.events.lock().unwrap().clone();
+		(result, events)
+	}
+
+	fn judge(case: Case, result: Result<Vec<RecordBatch>, QueryError>, events: &[&str]) {
 		match case {
+			Case::Refused(_) => unreachable!("has its own tests"),
 			Case::Write => {
 				result.unwrap();
-				assert_eq!(*events, ["lookup", "scan", "write"]);
+				assert_eq!(events, ["lookup", "scan", "write"]);
 			}
 			Case::KnownBefore | Case::KnownAfter => {
 				assert!(matches!(
@@ -571,13 +589,13 @@ mod fenced_updates {
 					Err(QueryError::Storage(StorageError::OperationRecorded(_)))
 				));
 				if matches!(case, Case::KnownBefore) {
-					assert_eq!(*events, ["lookup"]);
+					assert_eq!(events, ["lookup"]);
 				} else {
-					assert_eq!(*events, ["lookup", "scan", "lookup"]);
+					assert_eq!(events, ["lookup", "scan", "lookup"]);
 				}
 			}
 			Case::Empty | Case::LookupFailed => {
-				assert_eq!(*events, ["lookup", "scan", "lookup"]);
+				assert_eq!(events, ["lookup", "scan", "lookup"]);
 				if matches!(case, Case::Empty) {
 					assert_eq!(deleted_count(&result.unwrap()), 0);
 				} else {
@@ -586,6 +604,56 @@ mod fenced_updates {
 						Err(QueryError::Storage(StorageError::MutationUnknown))
 					));
 				}
+			}
+		}
+	}
+
+	const NOT_BEGUN: &str = "the UPDATE did not begin: storage did not confirm the state of its \
+		operation. This attempt sent no write. If this operation id was used before, resolve that \
+		operation; otherwise the statement may be sent again.";
+
+	/// DC-395: the first lookup comes before the scan and the write. A caller that is told
+	/// "mutation outcome unknown" there looks for a write that this attempt never sent.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn an_update_whose_first_lookup_fails_says_that_it_sent_no_write() {
+		type Failure = fn() -> StorageError;
+		let in_time = format!("statement timeout: {NOT_BEGUN}");
+		let cases: [(Failure, &str); 2] = [
+			(|| StorageError::MutationUnknown, NOT_BEGUN),
+			(|| StorageError::MutationTimeout, &in_time),
+		];
+		for distributed in [false, true] {
+			for (why, says) in cases {
+				let (result, events) = run(distributed, Case::Refused(why)).await;
+				assert_eq!(events, ["lookup"], "distributed {distributed}");
+				let error = result.expect_err("the lookup failed");
+				assert!(
+					matches!(error, QueryError::Storage(_)),
+					"distributed {distributed}: {error:?}"
+				);
+				assert_eq!(error.to_string(), says, "distributed {distributed}");
+			}
+		}
+	}
+
+	/// What storage does say at the first lookup reaches the caller as it is.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn an_answer_at_the_first_lookup_is_not_reworded() {
+		let answers: [fn() -> StorageError; 4] = [
+			|| StorageError::OperationRecorded("applied".into()),
+			|| StorageError::UpdateTableChanged,
+			|| StorageError::Cancelled,
+			|| StorageError::PermissionDenied {
+				source: "fixed refusal".into(),
+			},
+		];
+		for distributed in [false, true] {
+			for why in answers {
+				let (result, events) = run(distributed, Case::Refused(why)).await;
+				assert_eq!(events, ["lookup"], "distributed {distributed}");
+				let error = result.expect_err("the lookup was refused");
+				assert!(matches!(error, QueryError::Storage(_)), "{error:?}");
+				assert_eq!(error.to_string(), why().to_string());
 			}
 		}
 	}
