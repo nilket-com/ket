@@ -328,6 +328,9 @@ pub(crate) async fn observed(
 	begun: u64,
 	refresh: impl Future<Output = ()>,
 ) {
+	if let Some(wake) = wake {
+		wake.lease_pass_may_refresh().await;
+	}
 	let Some((wake, history)) = wake.as_ref().and_then(|w| Some((w, w.lease_passes.get()?))) else {
 		return refresh.await;
 	};

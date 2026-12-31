@@ -154,6 +154,8 @@ pub(crate) struct PassWake {
 	/// A one-shot hold the owner reaches right after finishing a pass (`after_pass`), so a
 	/// control can make a stop and a wake ready together before the owner's next `select!`.
 	hold: Mutex<Option<PassHold>>,
+	/// A hold a lease owner's pass waits at before its refresh, until it is released.
+	lease_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 struct PassHold {
@@ -343,6 +345,26 @@ impl PassWake {
 		if let Some(hold) = hold {
 			hold.entered.add_permits(1);
 			let _ = hold.release.acquire().await;
+		}
+	}
+
+	/// Holds the lease owner's passes before their refresh, from the next one to begin, until
+	/// the returned semaphore gets a permit: a renewal that does not come.
+	pub(crate) fn hold_lease_passes(&self) -> Arc<tokio::sync::Semaphore> {
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*self.lease_hold.lock().unwrap() = Some(release.clone());
+		release
+	}
+
+	/// The lease owner, before a pass's refresh: waits at an armed hold, which ends with its
+	/// release.
+	pub(crate) async fn lease_pass_may_refresh(&self) {
+		let hold = self.lease_hold.lock().unwrap().clone();
+		if let Some(hold) = hold {
+			if let Ok(permit) = hold.acquire().await {
+				permit.forget();
+			}
+			self.lease_hold.lock().unwrap().take();
 		}
 	}
 
