@@ -223,11 +223,12 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(cancel, row)?;
 
-				let Some(key) = keys.key_at(row)? else {
+				let Some(key) = keys.key_at(row, cancel)? else {
 					continue;
 				};
 
-				for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
+				let hits = key.lookup(|k| spilled.lookup(k))?;
+				for (checked_rows, build) in hits.into_iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 
 					let rows = tree.tree_value(
@@ -663,7 +664,7 @@ pub(in crate::exec) fn select_join_partition_batch(
 	local::check(cancel)?;
 	let key_arrays = key_arrays(batch, keys)?;
 
-	let mut scratch = Vec::new();
+	let mut scratch = PartitionScratch::default();
 
 	let owner = local::ledger(cancel);
 	let memory = local::memory::Memory(owner.as_ref());
@@ -673,22 +674,9 @@ pub(in crate::exec) fn select_join_partition_batch(
 	for row in 0..batch.num_rows() {
 		local::check_row(cancel, row)?;
 
-		let row_partition = if null_safe_keys {
-			Some(
-				u32::try_from(partition_bucket_with_scratch(
-					&key_arrays,
-					row,
-					partition_count,
-					&mut scratch,
-				)?)
-				.expect("partition bucket fits u32"),
-			)
-		} else if let Some(bucket) = partition_bucket_if_non_null_with_scratch(
-			&key_arrays,
-			row,
-			partition_count,
-			&mut scratch,
-		)? {
+		let row_partition = if let Some(bucket) =
+			scratch.bucket(&key_arrays, row, partition_count, !null_safe_keys, memory)?
+		{
 			Some(u32::try_from(bucket).expect("partition bucket fits u32"))
 		} else if retain_unkeyed_rows {
 			Some(0)
@@ -702,6 +690,7 @@ pub(in crate::exec) fn select_join_partition_batch(
 		}
 	}
 
+	drop(scratch);
 	finish_partition(batch, indices, charge, memory, cancel)
 }
 
@@ -720,7 +709,9 @@ pub(in crate::exec) fn precompute_join_partition_buckets(
 	local::check(cancel)?;
 	let key_arrays = key_arrays(batch, keys)?;
 
-	let mut scratch = Vec::new();
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	let mut scratch = PartitionScratch::default();
 
 	let mut buckets = local::memory::RetainedVec::with_capacity(
 		batch.num_rows(),
@@ -731,17 +722,9 @@ pub(in crate::exec) fn precompute_join_partition_buckets(
 	for row in 0..batch.num_rows() {
 		local::check_row(cancel, row)?;
 
-		let bucket = if null_safe_keys {
-			let bucket =
-				partition_bucket_with_scratch(&key_arrays, row, partition_count, &mut scratch)?;
-
-			Some(u32::try_from(bucket).expect("partition bucket fits u32"))
-		} else if let Some(bucket) = partition_bucket_if_non_null_with_scratch(
-			&key_arrays,
-			row,
-			partition_count,
-			&mut scratch,
-		)? {
+		let bucket = if let Some(bucket) =
+			scratch.bucket(&key_arrays, row, partition_count, !null_safe_keys, memory)?
+		{
 			Some(u32::try_from(bucket).expect("partition bucket fits u32"))
 		} else if retain_unkeyed_rows {
 			Some(0)
@@ -902,11 +885,12 @@ where
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(cancel, row)?;
 
-				let Some(key) = keys.key_at(row)? else {
+				let Some(key) = keys.key_at(row, cancel)? else {
 					continue;
 				};
 
-				for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
+				let hits = key.lookup(|k| spilled.lookup(k))?;
+				for (checked_rows, build) in hits.into_iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 
 					spilled.mark_page_row_matched(&mut matched, build);
@@ -2106,6 +2090,123 @@ mod adr0777_tests {
 			for file in [include_str!("streaming.rs"), include_str!("spill.rs")] {
 				assert!(!file.contains(needle), "{needle}");
 			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod adr0780_scratch {
+	use super::*;
+	use crate::exec::expr::adr0778::refusal;
+	use crate::ir::ColumnOrdinal;
+	use arrow::array::{Int64Array, StringArray};
+	fn input(widths: &[Option<usize>]) -> RecordBatch {
+		let values = StringArray::from_iter(widths.iter().map(|v| v.map(|n| "v".repeat(n - 10))));
+		RecordBatch::try_from_iter([
+			("a", Arc::new(values) as ArrayRef),
+			(
+				"b",
+				Arc::new(StringArray::from(vec![""; widths.len()])) as ArrayRef,
+			),
+		])
+		.unwrap()
+	}
+	#[test]
+	fn partition_growth_frees_old_scratch_first() {
+		let batch = input(&[Some(1024), Some(65537), Some(65537), Some(65535), None]);
+		let keys = [ColumnOrdinal(0), ColumnOrdinal(1)];
+		let buckets = (batch.num_rows() * size_of::<Option<u32>>()) as u64;
+		let peak = buckets + 65537;
+		for (safe, retain) in [(false, false), (false, true), (true, false)] {
+			let expected =
+				precompute_join_partition_buckets(&batch, &keys, 7, safe, retain, None).unwrap();
+			assert_eq!(expected[4].is_some(), safe || retain);
+			for limit in [peak - 1, peak] {
+				let owner = local::memory::QueryMemory::new(limit);
+				let token = local::LocalCancel::with_memory(&owner);
+				match precompute_join_partition_buckets(
+					&batch,
+					&keys,
+					7,
+					safe,
+					retain,
+					Some(&token),
+				) {
+					Ok(actual) => {
+						assert_eq!(limit, peak);
+						assert_eq!(&*actual, &*expected);
+						assert_eq!(owner.snapshot(), (buckets, peak, 0));
+						drop(actual);
+					}
+					Err(err) => {
+						assert_eq!(limit, peak - 1);
+						refusal(err, "partition key scratch", limit)
+					}
+				}
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
+	#[test]
+	fn direct_selector_prices_even_short_reusable_keys() {
+		for width in [21, 65535, 65536, 65537] {
+			let batch = input(&[Some(width), Some(width)]);
+			let keys = [ColumnOrdinal(0), ColumnOrdinal(1)];
+			for safe in [true, false] {
+				let routed =
+					precompute_join_partition_buckets(&batch, &keys, 7, safe, false, None).unwrap();
+				let other = (routed[0].unwrap() + 1) % 7;
+				for limit in [width as u64 - 1, width as u64] {
+					let owner = local::memory::QueryMemory::new(limit);
+					let token = local::LocalCancel::with_memory(&owner);
+					match select_join_partition_batch(
+						&batch,
+						&keys,
+						7,
+						other,
+						safe,
+						false,
+						Some(&token),
+					) {
+						Ok(part) => {
+							assert_eq!(limit, width as u64);
+							drop(part);
+							assert_eq!(owner.snapshot().1, limit);
+						}
+						Err(err) => {
+							assert_eq!(limit + 1, width as u64);
+							refusal(err, "partition key scratch", limit);
+						}
+					}
+					assert_eq!(owner.snapshot().0, 0);
+				}
+			}
+		}
+	}
+	#[test]
+	fn fixed_width_buckets_skip_scratch() {
+		let batch = RecordBatch::try_from_iter([(
+			"v",
+			Arc::new(Int64Array::from(vec![2, 1, 2])) as ArrayRef,
+		)])
+		.unwrap();
+		let bytes = 3 * size_of::<Option<u32>>() as u64;
+		let owner = local::memory::QueryMemory::new(bytes);
+		let token = local::LocalCancel::with_memory(&owner);
+		for safe in [false, true] {
+			let build = |cancel: Option<&local::LocalCancel>| {
+				precompute_join_partition_buckets(
+					&batch,
+					&[ColumnOrdinal(0)],
+					3,
+					safe,
+					false,
+					cancel,
+				)
+				.unwrap()
+			};
+			assert_eq!(&*build(Some(&token)), &*build(None));
+			assert_eq!(owner.snapshot(), (0, bytes, 0));
 		}
 	}
 }

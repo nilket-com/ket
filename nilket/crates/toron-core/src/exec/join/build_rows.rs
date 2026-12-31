@@ -14,6 +14,98 @@ use super::{
 	join_key_bytes_null_safe,
 };
 
+/// One lookup key. Drop the encoding before its reservation. Larger keys
+/// transfer their reservation on insertion.
+pub(super) struct TemporaryKey {
+	pub(super) key: JoinKey,
+	pub(super) charge: local::memory::Charge,
+}
+
+impl TemporaryKey {
+	pub(super) fn plain(key: JoinKey) -> Self {
+		Self {
+			key,
+			charge: Default::default(),
+		}
+	}
+
+	// Consume the key here so neither it nor its reservation can
+	// survive into match expansion. The result may borrow the table.
+	#[inline]
+	pub(super) fn lookup<R>(self, get: impl FnOnce(&JoinKey) -> R) -> R {
+		get(&self.key)
+	}
+
+	pub(super) fn retain(
+		&mut self,
+		destination: &mut local::memory::Charge,
+		site: &'static str,
+	) -> Result<(), ExecutionError> {
+		if let JoinKey::Generic(bytes) = &self.key {
+			if self.charge.active() {
+				destination.merge(std::mem::take(&mut self.charge));
+			} else {
+				destination.add(bytes.capacity(), site)?;
+			}
+		}
+		Ok(())
+	}
+
+	pub(super) fn encoded(&self) -> &[u8] {
+		let JoinKey::Generic(bytes) = &self.key else {
+			unreachable!("encoded lookup needs a generic key")
+		};
+		bytes
+	}
+}
+
+#[inline]
+pub(super) fn temporary_key(
+	plan: JoinKeyPlan,
+	arrays: &[ArrayRef],
+	row: usize,
+	safe: bool,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<Option<TemporaryKey>, ExecutionError> {
+	if cancel.is_none() || plan != JoinKeyPlan::Generic {
+		return Ok(join_key_at(plan, arrays, row, safe)?.map(TemporaryKey::plain));
+	}
+	let Some(width) = super::spill::local_key_width(arrays, row, !safe)? else {
+		return Ok(None);
+	};
+	const SITE: &str = "temporary join key";
+	// Even upgrading the weak ledger handle is unnecessary on small hits.
+	let reserve =
+		|bytes| local::memory::Memory(local::ledger(cancel).as_ref()).reserve::<u8>(bytes, SITE);
+	let mut charge = if width > crate::exec::aggregate::TEMPORARY_COPY_LIMIT {
+		reserve(width)?
+	} else {
+		Default::default()
+	};
+	let mut bytes = Vec::new();
+	bytes
+		.try_reserve_exact(width)
+		.map_err(|error| ExecutionError::Kernel {
+			message: error.to_string(),
+		})?;
+	if bytes.capacity() != width && bytes.capacity() > crate::exec::aggregate::TEMPORARY_COPY_LIMIT
+	{
+		if charge.active() {
+			charge.resize(bytes.capacity(), SITE)?;
+		} else {
+			charge = reserve(bytes.capacity())?;
+		}
+	}
+	for array in arrays {
+		crate::exec::encode_partition_key_value(array.as_ref(), row, &mut bytes)?;
+	}
+	debug_assert_eq!(bytes.len(), width);
+	Ok(Some(TemporaryKey {
+		key: JoinKey::Generic(bytes),
+		charge,
+	}))
+}
+
 pub(in crate::exec) fn join_key_at(
 	join_key_plan: JoinKeyPlan,
 	key_arrays: &[ArrayRef],
@@ -597,14 +689,15 @@ pub(in crate::exec) fn build_in_memory_join_rows_with_storage_with_cancel(
 			insert_mode.window()
 		};
 		for first in (0..rows).step_by(window) {
-			let mut staged: [Option<JoinKey>; PROBE_BATCH_WINDOW] = std::array::from_fn(|_| None);
+			let mut staged: [Option<TemporaryKey>; PROBE_BATCH_WINDOW] =
+				std::array::from_fn(|_| None);
 			let count = window.min(rows - first);
 			for (offset, slot) in staged[..count].iter_mut().enumerate() {
 				let row = first + offset;
 				local::check_row(cancel, row)?;
-				*slot = join_key_at(join_key_plan, left_key_arrays, row, null_safe_keys)?;
+				*slot = temporary_key(join_key_plan, left_key_arrays, row, null_safe_keys, cancel)?;
 				if window > 1 {
-					match (&build_rows.inner, slot) {
+					match (&build_rows.inner, slot.as_ref().map(|k| &k.key)) {
 						(JoinBuildRowsInner::Int32(t), Some(JoinKey::Int32(k))) => {
 							prefetch_read(&t.buckets[t.bucket_for_key(*k)])
 						}
@@ -746,26 +839,36 @@ fn primitive_build_bytes<K>(rows: usize) -> usize {
 impl JoinBuildRows {
 	// The outer table is sized for every input row. A hit can grow only its
 	// duplicate list. A miss can acquire only an owned generic key.
-	fn insert_retained(&mut self, key: JoinKey, row: u32) -> Result<(), ExecutionError> {
-		let growth = match self.get(&key) {
-			Some(list) => match &list.overflow {
-				BuildRowOverflow::Inline { len, .. }
-					if usize::from(*len) == BUILD_ROW_INLINE_OVERFLOW_CAP =>
-				{
-					Some((0, 2 * BUILD_ROW_INLINE_OVERFLOW_CAP))
-				}
-				BuildRowOverflow::Heap(rows) if rows.len() == rows.capacity() => {
-					Some((rows.capacity(), rows.capacity().saturating_mul(2)))
-				}
-				_ => None,
-			},
-			None => {
-				if let (JoinBuildRowsInner::Hash(_), JoinKey::Generic(bytes)) = (&self.inner, &key)
-				{
-					self.charge.add(bytes.capacity(), "join key")?;
-				}
-				None
+	fn insert_retained(&mut self, mut fresh: TemporaryKey, row: u32) -> Result<(), ExecutionError> {
+		let list = match (&mut self.inner, &fresh.key) {
+			(JoinBuildRowsInner::Int32(t), JoinKey::Int32(k)) => t.list_mut(*k),
+			(JoinBuildRowsInner::Int64(t), JoinKey::Int64(k)) => t.list_mut(*k),
+			(JoinBuildRowsInner::Hash(t), key) => t.get_mut(key),
+			(JoinBuildRowsInner::InlineGeneric(t), JoinKey::Generic(key)) => {
+				InlineJoinKey::from_slice(key).and_then(|k| t.get_mut(&k))
 			}
+			_ => None,
+		};
+		let Some(list) = list else {
+			if matches!(self.inner, JoinBuildRowsInner::Hash(_)) {
+				fresh.retain(&mut self.charge, "join key")?;
+			}
+			self.insert(fresh.key, row);
+			return Ok(());
+		};
+		// This duplicate no longer participates in the lookup. Release it
+		// before old and new row buffers overlap.
+		drop(fresh);
+		let growth = match &list.overflow {
+			BuildRowOverflow::Inline { len, .. }
+				if usize::from(*len) == BUILD_ROW_INLINE_OVERFLOW_CAP =>
+			{
+				Some((0, 2 * BUILD_ROW_INLINE_OVERFLOW_CAP))
+			}
+			BuildRowOverflow::Heap(rows) if rows.len() == rows.capacity() => {
+				Some((rows.capacity(), rows.capacity().saturating_mul(2)))
+			}
+			_ => None,
 		};
 		if let Some((old, new)) = growth {
 			let mut pending = self
@@ -781,23 +884,13 @@ impl JoinBuildRows {
 				heap.capacity().saturating_mul(size_of::<u32>()),
 				"join duplicates",
 			)?;
-			let list = match (&mut self.inner, &key) {
-				(JoinBuildRowsInner::Int32(t), JoinKey::Int32(k)) => t.list_mut(*k),
-				(JoinBuildRowsInner::Int64(t), JoinKey::Int64(k)) => t.list_mut(*k),
-				(JoinBuildRowsInner::Hash(t), key) => t.get_mut(key),
-				(JoinBuildRowsInner::InlineGeneric(t), JoinKey::Generic(key)) => {
-					InlineJoinKey::from_slice(key).and_then(|k| t.get_mut(&k))
-				}
-				_ => None,
-			}
-			.expect("existing duplicate list");
 			heap.extend(list.rows().skip(1));
 			heap.push(row);
 			list.overflow = BuildRowOverflow::Heap(heap);
 			self.charge.merge(pending);
 			self.charge.release(old * size_of::<u32>());
 		} else {
-			self.insert(key, row);
+			list.push(row);
 		}
 		Ok(())
 	}
@@ -1529,7 +1622,16 @@ mod tests {
 					)
 				};
 				let control = run(None).unwrap().unwrap();
-				let current = control.accounted_bytes();
+				// The server grows the owned key incrementally. Local builds
+				// reserve its exact encoded length before encoding.
+				let spare = match &control.inner {
+					JoinBuildRowsInner::Hash(table) => match table.keys().next().unwrap() {
+						JoinKey::Generic(key) => key.capacity() - key.len(),
+						_ => 0,
+					},
+					_ => 0,
+				};
+				let current = control.accounted_bytes() - spare as u64;
 				// Row 14 replaces the twelve-element overflow with 24 slots.
 				let peak = current + 12 * size_of::<u32>() as u64;
 				for limit in [peak - 1, peak] {
@@ -2741,5 +2843,181 @@ fn adr0774_full_outer_reserves_before_marking_and_preserves_unmatched_rows() {
 		}
 		drop(selection);
 		assert_eq!(owner.snapshot().0, 0);
+	}
+}
+
+#[cfg(test)]
+mod adr0780_keys {
+	use super::*;
+	use crate::exec::expr::adr0778::refusal;
+	use crate::exec::join::probe_in_memory_join_rows_profiled;
+	use arrow::array::StringArray;
+	use arrow::record_batch::RecordBatch;
+	use std::sync::Arc;
+
+	fn composite(width: usize, rows: usize, safe: bool) -> RecordBatch {
+		let text = "k".repeat(width - if safe { 6 } else { 10 });
+		let a = StringArray::from(vec![text.as_str(); rows]);
+		let b = StringArray::from(vec![(!safe).then_some(""); rows]);
+		RecordBatch::try_from_iter([
+			("a", Arc::new(a) as ArrayRef),
+			("b", Arc::new(b) as ArrayRef),
+		])
+		.unwrap()
+	}
+	#[test]
+	fn generic_misses_at_copy_limit_and_null_safe_routing() {
+		for safe in [false, true] {
+			for width in [65535, 65536, 65537] {
+				let batch = composite(width, 9, safe);
+				let table = new_join_build_rows(0);
+				let other = 137;
+				let peak = other + if width > 65536 { width as u64 } else { 0 };
+				for limit in peak.saturating_sub(1).max(other)..=peak {
+					let owner = local::memory::QueryMemory::new(limit);
+					let cancel = local::LocalCancel::with_memory(&owner);
+					let _worker = local::memory::Memory(Some(&owner))
+						.reserve::<u8>(other as usize, "other worker")
+						.unwrap();
+					let result = probe_in_memory_join_rows_profiled(
+						JoinKind::Inner,
+						JoinKeyPlan::Generic,
+						&table,
+						0,
+						batch.columns(),
+						batch.num_rows(),
+						None,
+						&batch,
+						&batch,
+						safe,
+						None,
+						Some(&cancel),
+					);
+					if limit == peak {
+						assert!(result.unwrap().is_empty());
+						assert_eq!(owner.snapshot(), (other, peak, 0));
+					} else {
+						refusal(
+							result.err().expect("wide probe was free"),
+							"temporary join key",
+							limit,
+						);
+						assert_eq!(owner.snapshot().0, other);
+					}
+				}
+			}
+		}
+	}
+	#[test]
+	fn wide_hit_releases_key_before_expanding_matches() {
+		let batch = composite(65537, 1, false);
+		let mut rows = new_join_build_rows(1);
+		let key = join_key_at(JoinKeyPlan::Generic, batch.columns(), 0, false)
+			.unwrap()
+			.unwrap();
+		insert_join_build_row(&mut rows, key, 0);
+		let owner = local::memory::QueryMemory::new(65537);
+		let cancel = local::LocalCancel::with_memory(&owner);
+		let result = probe_in_memory_join_rows_profiled(
+			JoinKind::Inner,
+			JoinKeyPlan::Generic,
+			&rows,
+			1,
+			batch.columns(),
+			1,
+			None,
+			&batch,
+			&batch,
+			false,
+			None,
+			Some(&cancel),
+		)
+		.unwrap();
+		assert_eq!(result.len(), 1);
+		assert_eq!(owner.snapshot().1, 65537);
+		drop(result);
+		assert_eq!(owner.snapshot().0, 0);
+	}
+	#[test]
+	fn widest_insert_stages_only_one_generic_or_null_safe_key() {
+		let n = BuildInsertMode::Windowed.window();
+		assert!(n > 1);
+		let slots = HashMap::<JoinKey, BuildRowList>::with_capacity(n).capacity()
+			* (size_of::<(JoinKey, BuildRowList)>() + 16);
+		for safe in [false, true] {
+			let width = 65537;
+			let input = composite(width, n, safe);
+			// One retained key plus one fresh duplicate. Old/new overflow lists are smaller.
+			let mut heap = BUILD_ROW_INLINE_OVERFLOW_CAP;
+			while heap < n - 2 {
+				heap *= 2;
+			}
+			let cap = (slots + 2 * width + heap * size_of::<u32>()) as u64;
+			for limit in [cap, cap - 1] {
+				let owner = local::memory::QueryMemory::new(limit);
+				let cancel = local::LocalCancel::with_memory(&owner);
+				let result = build_in_memory_join_rows_with_storage_with_cancel(
+					JoinKeyPlan::Generic,
+					input.columns(),
+					n,
+					limit,
+					safe,
+					BuildInsertMode::Windowed,
+					GenericBuildKeyStorage::Owned,
+					Some(&cancel),
+				);
+				if limit == cap {
+					let rows = result.unwrap().unwrap();
+					assert_eq!(owner.snapshot().1, cap);
+					assert_eq!(owner.snapshot().0, rows.accounted_bytes());
+					let key = join_key_at(JoinKeyPlan::Generic, input.columns(), 0, safe)
+						.unwrap()
+						.unwrap();
+					assert_eq!(rows.get(&key).unwrap().rows().count(), n);
+					drop(rows);
+				} else {
+					refusal(
+						result.err().expect("duplicate key not held"),
+						"temporary join key",
+						limit,
+					);
+				}
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
+	#[test]
+	fn small_key_is_paid_when_stored() {
+		let width = 65536;
+		let input = composite(width, 1, false);
+		let slots = HashMap::<JoinKey, BuildRowList>::with_capacity(1).capacity()
+			* (size_of::<(JoinKey, BuildRowList)>() + 16);
+		let cap = (slots + width) as u64;
+		for limit in [cap, cap - 1] {
+			let owner = local::memory::QueryMemory::new(limit);
+			let cancel = local::LocalCancel::with_memory(&owner);
+			let result = build_in_memory_join_rows_with_storage_with_cancel(
+				JoinKeyPlan::Generic,
+				input.columns(),
+				1,
+				limit,
+				false,
+				BuildInsertMode::Windowed,
+				GenericBuildKeyStorage::Owned,
+				Some(&cancel),
+			);
+			if limit == cap {
+				let rows = result.unwrap().unwrap();
+				assert_eq!(owner.snapshot(), (cap, cap, 0));
+				drop(rows);
+			} else {
+				refusal(
+					result.err().expect("retained key not paid"),
+					"join key",
+					limit,
+				);
+			}
+			assert_eq!(owner.snapshot().0, 0);
+		}
 	}
 }

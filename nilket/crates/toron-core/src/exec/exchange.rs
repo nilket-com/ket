@@ -7,6 +7,66 @@ use std::time::Instant;
 use arrow::record_batch::RecordBatch;
 
 use super::{Batches, ExecutionPlan, Executor, MorselId, join, local::memory::Lease};
+pub(super) type Partition = (usize, RecordBatch, Option<Arc<Lease>>);
+
+/// The batch and lease handles are metadata. The partition numbers are data.
+/// Keep their capacity charged until the iterator's backing allocation drops.
+#[derive(Debug, Default)]
+pub(super) struct Partitions {
+	rows: Vec<Partition>,
+	numbers: super::local::memory::Charge,
+}
+impl Partitions {
+	pub(super) fn new(
+		builders: &[Vec<u32>],
+		memory: super::Memory<'_>,
+	) -> Result<Self, ExecutionError> {
+		if memory.0.is_none() {
+			return Ok(Self::default());
+		}
+		let count = builders.iter().filter(|v| !v.is_empty()).count();
+		let site = "exchange partition numbers";
+		let mut numbers = memory.reserve::<usize>(count, site)?;
+		let mut rows = Vec::<Partition>::new();
+		rows.try_reserve_exact(count)
+			.map_err(|e| ExecutionError::Kernel {
+				message: e.to_string(),
+			})?;
+		numbers.resize(rows.capacity() * size_of::<usize>(), site)?;
+		Ok(Self { rows, numbers })
+	}
+	pub(super) fn push(&mut self, item: Partition) {
+		debug_assert!(!self.numbers.active() || self.rows.len() < self.rows.capacity());
+		self.rows.push(item);
+	}
+}
+impl std::ops::Deref for Partitions {
+	type Target = [Partition];
+	fn deref(&self) -> &Self::Target {
+		&self.rows
+	}
+}
+pub(super) struct PartitionIter {
+	rows: std::vec::IntoIter<Partition>,
+	_numbers: super::local::memory::Charge,
+}
+impl IntoIterator for Partitions {
+	type Item = Partition;
+	type IntoIter = PartitionIter;
+	fn into_iter(self) -> PartitionIter {
+		PartitionIter {
+			rows: self.rows.into_iter(),
+			_numbers: self.numbers,
+		}
+	}
+}
+impl Iterator for PartitionIter {
+	type Item = Partition;
+	fn next(&mut self) -> Option<Partition> {
+		self.rows.next()
+	}
+}
+
 use crate::error::ExecutionError;
 use crate::ir::BoundExprProgram;
 
@@ -99,7 +159,7 @@ impl Executor {
 		batch: &RecordBatch,
 		partition_count: u32,
 		key: &BoundExprProgram,
-	) -> Result<Vec<(usize, RecordBatch, Option<Arc<Lease>>)>, ExecutionError> {
+	) -> Result<Partitions, ExecutionError> {
 		self.repartition_exchange_batch_profiled(batch, partition_count, key, None)
 	}
 }

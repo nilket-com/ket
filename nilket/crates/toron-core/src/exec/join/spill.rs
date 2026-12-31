@@ -22,11 +22,77 @@ fn batch_has_spillable_join_key(
 	let arrays = key_arrays(batch, build_keys)?;
 	for row in 0..batch.num_rows() {
 		local::check_row(cancel, row)?;
-		if join_key_at(key_plan, &arrays, row, null_safe_keys)?.is_some() {
+		if temporary_key(key_plan, &arrays, row, null_safe_keys, cancel)?.is_some() {
 			return Ok(true);
 		}
 	}
 	Ok(false)
+}
+
+/// Size the same key encoded by encode_partition_key_value. A non-null-safe
+/// join never encodes a row containing NULL, even after a wide first column.
+pub(in crate::exec) fn local_key_width(
+	arrays: &[ArrayRef],
+	row: usize,
+	skip_null: bool,
+) -> Result<Option<usize>, ExecutionError> {
+	if skip_null && arrays.iter().any(|a| a.is_null(row)) {
+		return Ok(None);
+	}
+	let invalid = || ExecutionError::InvalidExpression {
+		message: "unsupported or oversized partition key".into(),
+	};
+	let mut width = 0usize;
+	for array in arrays {
+		let bytes = if array.is_null(row) {
+			1
+		} else if let Some(fixed) = crate::exec::encoded_join_key_width(array.data_type()) {
+			fixed
+		} else if let Some(text) = array.as_any().downcast_ref::<StringArray>() {
+			let len = text.value(row).len();
+			u32::try_from(len).map_err(|_| invalid())?;
+			len.checked_add(5).ok_or_else(invalid)?
+		} else {
+			return Err(invalid());
+		};
+		width = width.checked_add(bytes).ok_or_else(invalid)?;
+	}
+	Ok(Some(width))
+}
+
+#[derive(Default)]
+pub(in crate::exec) struct PartitionScratch {
+	bytes: Vec<u8>,
+	charge: local::memory::Charge,
+}
+impl PartitionScratch {
+	pub(in crate::exec) fn bucket(
+		&mut self,
+		arrays: &[ArrayRef],
+		row: usize,
+		count: u32,
+		skip_null: bool,
+		memory: local::memory::Memory<'_>,
+	) -> Result<Option<usize>, ExecutionError> {
+		if memory.0.is_some()
+			&& !matches!(arrays,[a] if matches!(a.data_type(),DataType::Int32|DataType::Int64))
+		{
+			let Some(width) = local_key_width(arrays, row, skip_null)? else {
+				return Ok(None);
+			};
+			if self.bytes.capacity() < width {
+				// Keys are written from byte zero. No old bytes need copying.
+				*self = Self::default();
+				(self.bytes, self.charge) =
+					crate::exec::aggregate::window_buffer(memory, width, "partition key scratch")?;
+			}
+		}
+		if skip_null {
+			partition_bucket_if_non_null_with_scratch(arrays, row, count, &mut self.bytes)
+		} else {
+			partition_bucket_with_scratch(arrays, row, count, &mut self.bytes).map(Some)
+		}
+	}
 }
 
 pub fn partition_bucket(
@@ -3436,13 +3502,12 @@ impl SpilledInnerJoinBuild {
 		}
 		for row in 0..batch.num_rows() {
 			local::check_row(cancel, row)?;
-			let Some(key) = join_key_at(key_plan, &key_arrays, row, null_safe_keys)? else {
+			let Some(mut key) = temporary_key(key_plan, &key_arrays, row, null_safe_keys, cancel)?
+			else {
 				continue;
 			};
-			if let JoinKey::Generic(bytes) = &key {
-				keys.add(bytes.capacity(), "scratch key")?;
-			}
-			refs.push((key, join_build_row_index(row)?));
+			key.retain(&mut keys, "scratch key")?;
+			refs.push((key.key, join_build_row_index(row)?));
 		}
 		let keyed_rows = refs.len() as u64;
 		BuildWriteLedger::finish(&mut ledger, BuildWriteChild::KeyExtract, key_started);
@@ -3736,15 +3801,19 @@ impl SpilledInnerJoinBuild {
 			let key_arrays = key_arrays(&batch, build_keys)?;
 			for row in 0..batch.num_rows() {
 				local::check_row(cancel, row)?;
-				let Some(key) = join_key_at(key_plan, &key_arrays, row, null_safe_keys)? else {
+				let Some(mut key) =
+					temporary_key(key_plan, &key_arrays, row, null_safe_keys, cancel)?
+				else {
 					continue;
 				};
+				let source = key.charge.active().then_some(&mut key.charge);
+				let key = key.key;
 				let row_ref = SpilledBatchRowRef {
 					page_index,
 					row: join_build_row_index(row)?,
 				};
 				if let Some(index) = &mut self.compact_index {
-					index.insert(cancel, key, row_ref)?;
+					index.insert_transferring(cancel, key, row_ref, source)?;
 				} else {
 					#[cfg(test)]
 					{
@@ -3753,7 +3822,7 @@ impl SpilledInnerJoinBuild {
 					}
 					if let Some(owner) = local::ledger(cancel) {
 						self.storage
-							.insert(&mut self.index, key, Some(row_ref), None, &owner)?;
+							.insert(&mut self.index, key, Some(row_ref), source, &owner)?;
 					} else {
 						append_spilled_batch_row_ref(
 							&mut self.index,
@@ -3828,9 +3897,13 @@ impl SpilledInnerJoinBuild {
 			let key_arrays = key_arrays(&batch, build_keys)?;
 			for row in 0..batch.num_rows() {
 				local::check_row(cancel, row)?;
-				let Some(key) = join_key_at(key_plan, &key_arrays, row, null_safe_keys)? else {
+				let Some(mut key) =
+					temporary_key(key_plan, &key_arrays, row, null_safe_keys, cancel)?
+				else {
 					continue;
 				};
+				let source = key.charge.active().then_some(&mut key.charge);
+				let key = key.key;
 				let row_ref = SpilledBatchRowRef {
 					page_index,
 					row: join_build_row_index(row)?,
@@ -3838,7 +3911,7 @@ impl SpilledInnerJoinBuild {
 				self.compact_index
 					.as_mut()
 					.expect("combined rebuild initialized compact index")
-					.insert(cancel, key, row_ref)?;
+					.insert_transferring(cancel, key, row_ref, source)?;
 				self.rows = self.rows.saturating_add(1);
 			}
 			self.resident_index_bytes = self
@@ -5312,12 +5385,14 @@ impl SpilledSemiAntiExistenceBuild {
 		let key_arrays = key_arrays(batch, existence_keys)?;
 		for row in 0..batch.num_rows() {
 			local::check_row(cancel, row)?;
-			let Some(key) = join_key_at(key_plan, &key_arrays, row, false)? else {
+			let Some(mut key) = temporary_key(key_plan, &key_arrays, row, false, cancel)? else {
 				continue;
 			};
+			let source = key.charge.active().then_some(&mut key.charge);
+			let key = key.key;
 			if let Some(owner) = local::ledger(cancel) {
 				self.storage
-					.insert(&mut self.index, key, None, None, &owner)?;
+					.insert(&mut self.index, key, None, source, &owner)?;
 			} else {
 				index_membership_key(&mut self.index, &mut self.resident_index_bytes, key);
 			}
@@ -5347,14 +5422,12 @@ impl SpilledSemiAntiExistenceBuild {
 		let mut keys = memory.reserve::<u8>(0, "membership keys")?;
 		for row in 0..batch.num_rows() {
 			local::check_row(cancel, row)?;
-			let Some(key) = join_key_at(key_plan, &key_arrays, row, false)? else {
+			let Some(mut key) = temporary_key(key_plan, &key_arrays, row, false, cancel)? else {
 				continue;
 			};
 			memory.grow(&mut refs, &mut refs_charge, 1, "membership row references")?;
-			if let JoinKey::Generic(bytes) = &key {
-				keys.add(bytes.capacity(), "membership keys")?;
-			}
-			refs.push((key, join_build_row_index(row)?));
+			key.retain(&mut keys, "membership keys")?;
+			refs.push((key.key, join_build_row_index(row)?));
 		}
 		if refs.is_empty() {
 			return Ok(());
@@ -9929,5 +10002,51 @@ mod tests {
 		);
 		second_existence.cleanup().await;
 		let _ = std::fs::remove_dir_all(existence_dir);
+	}
+}
+
+#[cfg(test)]
+mod adr0780_width {
+	use super::*;
+	#[test]
+	fn checked_width_matches_encoder_for_values_and_nulls() {
+		let arrays: Vec<ArrayRef> = vec![
+			Arc::new(BooleanArray::from(vec![Some(true), None])),
+			Arc::new(Int8Array::from(vec![Some(-1), None])),
+			Arc::new(Int16Array::from(vec![Some(-1), None])),
+			Arc::new(Int32Array::from(vec![Some(-1), None])),
+			Arc::new(Int64Array::from(vec![Some(-1), None])),
+			Arc::new(UInt8Array::from(vec![Some(1), None])),
+			Arc::new(UInt16Array::from(vec![Some(1), None])),
+			Arc::new(UInt32Array::from(vec![Some(1), None])),
+			Arc::new(UInt64Array::from(vec![Some(1), None])),
+			Arc::new(Float32Array::from(vec![Some(1.), None])),
+			Arc::new(Float64Array::from(vec![Some(1.), None])),
+			Arc::new(Date32Array::from(vec![Some(1), None])),
+			Arc::new(TimestampMillisecondArray::from(vec![Some(1), None]).with_timezone("UTC")),
+			Arc::new(TimestampMicrosecondArray::from(vec![Some(1), None]).with_timezone("UTC")),
+			Arc::new(TimestampNanosecondArray::from(vec![Some(1), None]).with_timezone("UTC")),
+			Arc::new(Decimal128Array::from(vec![Some(-1), None])),
+			Arc::new(StringArray::from(vec![Some("水"), None])),
+		];
+		for row in [0, 1] {
+			let mut all = vec![];
+			for a in &arrays {
+				let start = all.len();
+				encode_partition_key_value(a.as_ref(), row, &mut all).unwrap();
+				assert_eq!(
+					local_key_width(std::slice::from_ref(a), row, false).unwrap(),
+					Some(all.len() - start)
+				);
+			}
+			assert_eq!(
+				local_key_width(&arrays, row, false).unwrap(),
+				Some(all.len())
+			);
+			assert_eq!(
+				local_key_width(&arrays, row, true).unwrap(),
+				(row == 0).then_some(all.len())
+			);
+		}
 	}
 }

@@ -150,7 +150,7 @@ pub(in crate::exec) use self::aggregate::{
 };
 pub use self::expr::evaluate_cast;
 pub use self::join::partition_bucket;
-use self::join::{JoinTiming, execute_hash_join, partition_bucket_with_scratch};
+use self::join::{JoinTiming, execute_hash_join};
 
 pub mod runtime_filter;
 
@@ -687,7 +687,7 @@ impl Executor {
 							(0..*partition_count).map(|_| Vec::new()).collect();
 						let mut partition_scratch = Vec::new();
 						for i in 0..num_rows {
-							let bucket = partition_bucket_with_scratch(
+							let bucket = join::partition_bucket_with_scratch(
 								&key_arrays,
 								i,
 								*partition_count,

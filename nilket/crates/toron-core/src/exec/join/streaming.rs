@@ -5302,7 +5302,7 @@ fn partition_streaming_join_batch_with_buckets(
 
 	partition_count: u32,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<JoinPartition>, ExecutionError> {
+) -> Result<crate::exec::exchange::Partitions, ExecutionError> {
 	local::check(cancel)?;
 	if buckets.len() != batch.num_rows() {
 		return Err(ExecutionError::InvalidExpression {
@@ -5352,7 +5352,7 @@ fn partition_streaming_join_batch_with_buckets(
 		indices.push(join_probe_row_index(row)?);
 	}
 
-	let mut partitioned = Vec::new();
+	let mut partitioned = crate::exec::exchange::Partitions::new(&builders, memory)?;
 
 	for (partition, indices) in builders.into_iter().enumerate() {
 		local::check(cancel)?;
@@ -5379,7 +5379,7 @@ fn partition_streaming_join_batch_active_group_with_buckets(
 
 	partition_end: usize,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<JoinPartition>, ExecutionError> {
+) -> Result<crate::exec::exchange::Partitions, ExecutionError> {
 	local::check(cancel)?;
 	if buckets.len() != batch.num_rows() {
 		return Err(ExecutionError::InvalidExpression {
@@ -5450,7 +5450,7 @@ fn partition_streaming_join_batch_active_group_with_buckets(
 		builders[slot].push(join_probe_row_index(row)?);
 	}
 
-	let mut partitioned = Vec::new();
+	let mut partitioned = crate::exec::exchange::Partitions::new(&builders, memory)?;
 
 	for (offset, indices) in builders.into_iter().enumerate() {
 		local::check(cancel)?;
@@ -6465,16 +6465,20 @@ impl<'a> SpillProbeKeys<'a> {
 	}
 
 	#[inline]
-	pub(super) fn key_at(&self, row: usize) -> Result<Option<JoinKey>, ExecutionError> {
+	pub(super) fn key_at(
+		&self,
+		row: usize,
+		cancel: Option<&local::LocalCancel>,
+	) -> Result<Option<TemporaryKey>, ExecutionError> {
 		match self {
 			Self::Int32(values) => Ok(values
 				.is_valid(row)
-				.then(|| JoinKey::Int32(values.value(row)))),
+				.then(|| TemporaryKey::plain(JoinKey::Int32(values.value(row))))),
 			Self::Int64(values) => Ok(values
 				.is_valid(row)
-				.then(|| JoinKey::Int64(values.value(row)))),
+				.then(|| TemporaryKey::plain(JoinKey::Int64(values.value(row))))),
 			Self::Generic(arrays, null_safe) => {
-				join_key_at(JoinKeyPlan::Generic, arrays, row, *null_safe)
+				temporary_key(JoinKeyPlan::Generic, arrays, row, *null_safe, cancel)
 			}
 		}
 	}
@@ -6542,11 +6546,12 @@ where
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(cancel, row)?;
 
-				let Some(key) = keys.key_at(row)? else {
+				let Some(key) = keys.key_at(row, cancel)? else {
 					continue;
 				};
 
-				for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
+				let hits = key.lookup(|k| spilled.lookup(k))?;
+				for (checked_rows, build) in hits.into_iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 
 					matches.push(SpilledInnerJoinMatch {
@@ -6779,11 +6784,12 @@ where
 				for row in 0..probe_chunk.num_rows() {
 					local::check_row(cancel, row)?;
 
-					let Some(key) = keys.key_at(row)? else {
+					let Some(key) = keys.key_at(row, cancel)? else {
 						continue;
 					};
 
-					for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
+					let hits = key.lookup(|k| spilled.lookup(k))?;
+					for (checked_rows, build) in hits.into_iter().enumerate() {
 						local::check_row(cancel, checked_rows)?;
 
 						matches.push(SpilledInnerJoinMatch {
@@ -7315,18 +7321,19 @@ impl LoadedSpilledInnerBuild {
 			for row in 0..page.num_rows() {
 				local::check_row(cancel, row)?;
 
-				let Some(key) = join_key_at(key_plan, &key_arrays, row, null_safe_keys)? else {
+				let Some(mut key) =
+					temporary_key(key_plan, &key_arrays, row, null_safe_keys, cancel)?
+				else {
 					continue;
 				};
 
 				if owner.is_some() {
-					if !index.contains_key(&key) {
+					if !index.contains_key(&key.key) {
 						memory.hash_capacity(&mut index, &mut slots, "loaded index")?;
-						if let JoinKey::Generic(bytes) = &key {
-							payload.add(bytes.capacity(), "loaded key")?;
-						}
+						key.retain(&mut payload, "loaded key")?;
 					}
-					let refs = index.entry(key).or_insert_with(Vec::new);
+					let refs = index.entry(key.key).or_insert_with(Vec::new);
+					drop(key.charge);
 					memory.grow_shared(refs, &mut payload, "loaded references")?;
 					refs.push(SpilledBatchRowRef {
 						page_index,
@@ -7337,7 +7344,7 @@ impl LoadedSpilledInnerBuild {
 				append_loaded_spilled_batch_row_ref(
 					&mut index,
 					&mut resident_index_bytes,
-					key,
+					key.key,
 					SpilledBatchRowRef {
 						page_index,
 
@@ -7496,12 +7503,14 @@ where
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(cancel, row)?;
 
-				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
+				let Some(key) =
+					temporary_key(key_plan, &right_key_arrays, row, null_safe_keys, cancel)?
 				else {
 					continue;
 				};
 
-				for (checked_rows, build) in loaded.lookup(&key).iter().enumerate() {
+				let hits = key.lookup(|k| loaded.lookup(k));
+				for (checked_rows, build) in hits.iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 
 					matches.push(SpilledInnerJoinMatch {
@@ -7631,12 +7640,14 @@ where
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(cancel, row)?;
 
-				let Some(key) = join_key_at(key_plan, &right_key_arrays, row, null_safe_keys)?
+				let Some(key) =
+					temporary_key(key_plan, &right_key_arrays, row, null_safe_keys, cancel)?
 				else {
 					continue;
 				};
 
-				for (checked_rows, build) in loaded.lookup(&key).iter().enumerate() {
+				let hits = key.lookup(|k| loaded.lookup(k));
+				for (checked_rows, build) in hits.iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 
 					matches.push(SpilledInnerJoinMatch {
@@ -14802,7 +14813,7 @@ impl Executor {
 		batch: FilteredBatch,
 		partition_count: u32,
 		key: &BoundExprProgram,
-	) -> Result<Vec<JoinPartition>, ExecutionError> {
+	) -> Result<crate::exec::exchange::Partitions, ExecutionError> {
 		self.repartition_exchange_batch(&batch, partition_count, key)
 	}
 
@@ -16118,11 +16129,12 @@ impl Executor {
 			for row in 0..probe_chunk.num_rows() {
 				local::check_row(self.context.cancel(), row)?;
 
-				let Some(key) = keys.key_at(row)? else {
+				let Some(key) = keys.key_at(row, self.context.cancel())? else {
 					continue;
 				};
 
-				for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
+				let hits = key.lookup(|k| spilled.lookup(k))?;
+				for (checked_rows, build) in hits.into_iter().enumerate() {
 					local::check_row(self.context.cancel(), checked_rows)?;
 
 					spilled.mark_page_row_matched(matched_build_rows, build);
@@ -16589,17 +16601,18 @@ impl Executor {
 					for row in 0..probe_chunk.num_rows() {
 						local::check_row(self.context.cancel(), row)?;
 
-						let key = if null_safe_keys {
-							join_key_bytes_null_safe(&right_key_arrays, row)?
-						} else {
-							let Some(key) = join_key_bytes(&right_key_arrays, row)? else {
-								continue;
-							};
-
-							key
+						let Some(key) = temporary_key(
+							JoinKeyPlan::Generic,
+							&right_key_arrays,
+							row,
+							null_safe_keys,
+							self.context.cancel(),
+						)?
+						else {
+							continue;
 						};
-
-						if let Some(matches) = build_rows.get(&JoinKey::Generic(key)) {
+						let matches = key.lookup(|k| build_rows.get(k));
+						if let Some(matches) = matches {
 							append_join_matches_for_kind(
 								JoinKind::LeftOuter,
 								row,
@@ -18111,11 +18124,12 @@ impl Executor {
 				for row in 0..probe_chunk.num_rows() {
 					local::check_row(self.context.cancel(), row)?;
 
-					let Some(key) = keys.key_at(row)? else {
+					let Some(key) = keys.key_at(row, self.context.cancel())? else {
 						continue;
 					};
 
-					for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
+					let hits = key.lookup(|k| spilled.lookup(k))?;
+					for (checked_rows, build) in hits.into_iter().enumerate() {
 						local::check_row(self.context.cancel(), checked_rows)?;
 
 						let rows = tree.tree_value(
@@ -24685,7 +24699,7 @@ impl Executor {
 						};
 
 						if batch.num_rows() == 0 {
-							Ok(Vec::new())
+							Ok(Default::default())
 						} else {
 							self.repartition_filtered(batch, *partition_count, base_exchange_key)
 						}
@@ -26912,14 +26926,19 @@ impl Executor {
 		for row in 0..preserved_batch.num_rows() {
 			local::check_row(self.context.cancel(), row)?;
 
-			if let Some(key) = join_key_at(runtime.key_plan, &preserved_key_arrays, row, false)? {
-				if memory.0.is_some() && !preserved_by_key.contains_key(&key) {
+			if let Some(mut key) = temporary_key(
+				runtime.key_plan,
+				&preserved_key_arrays,
+				row,
+				false,
+				self.context.cancel(),
+			)? {
+				if memory.0.is_some() && !preserved_by_key.contains_key(&key.key) {
 					memory.hash_capacity(&mut preserved_by_key, &mut slots, "semi hash")?;
-					if let JoinKey::Generic(bytes) = &key {
-						payload.add(bytes.capacity(), "semi key")?;
-					}
+					key.retain(&mut payload, "semi key")?;
 				}
-				let rows = preserved_by_key.entry(key).or_default();
+				let rows = preserved_by_key.entry(key.key).or_default();
+				drop(key.charge);
 				memory.grow_shared(rows, &mut payload, "semi row refs")?;
 				rows.push(join_probe_row_index(row)?);
 			}
@@ -27039,13 +27058,15 @@ impl Executor {
 
 			let left = join_build_row_index(row)?;
 
-			let matched = if let Some(key) = join_key_at(
+			let matched = if let Some(key) = temporary_key(
 				runtime.key_plan,
 				&preserved_key_arrays,
 				row,
 				runtime.null_safe_keys,
+				self.context.cancel(),
 			)? {
-				if let Some(matches) = runtime.scalar_rows.get(&key) {
+				let matches = key.lookup(|k| runtime.scalar_rows.get(k));
+				if let Some(matches) = matches {
 					let mut matched = false;
 
 					for (checked_rows, right) in matches.rows().enumerate() {
@@ -29143,6 +29164,132 @@ fn matching_preserved_rows_in_memory(
 #[cfg(test)]
 
 mod tests {
+	#[test]
+	fn adr0780_duplicate_loaded_key_drops_before_refs_grow() {
+		let (batch, peak) =
+			crate::exec::join::spilled_hash::duplicate_fixture::<JoinKey, SpilledBatchRowRef>();
+		for limit in [peak, peak - 1] {
+			let owner = local::memory::QueryMemory::new(limit);
+			let cancel = local::LocalCancel::with_memory(&owner);
+			let result = LoadedSpilledInnerBuild::new(
+				vec![batch.clone()].into(),
+				JoinKeyPlan::Generic,
+				&[ColumnOrdinal(0)],
+				false,
+				limit,
+				0,
+				Some(&cancel),
+			);
+			if limit == peak {
+				let loaded = result.unwrap();
+				assert_eq!(loaded.index.values().next().unwrap().len(), 5);
+				assert_eq!(owner.snapshot().1, peak);
+			} else {
+				crate::exec::expr::adr0778::refusal(
+					result.err().expect("expected refusal"),
+					"temporary join key",
+					limit,
+				);
+			}
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[tokio::test]
+	async fn adr0780_duplicate_semi_key_drops_before_refs_grow() {
+		let (batch, peak) = crate::exec::join::spilled_hash::duplicate_fixture::<JoinKey, u32>();
+		for limit in [peak, peak - 1] {
+			let mut execution = local::LocalExecution::test_limit(limit);
+			let ctx = execution.test_context();
+			let owner = ctx.memory().0.unwrap();
+			let executor = adr0778_reader(&batch, ctx);
+			let mut runtime = StreamingSemiAntiRuntime {
+				replay_id: JoinReplayId(0),
+				kind: JoinKind::LeftSemi,
+				strategy: JoinStrategy::HashPartitioned,
+				existence: StreamingSemiAntiExistence::InMemory {
+					batch: batch.slice(0, 0),
+					rows: crate::exec::join::build_rows::new_join_build_rows(0),
+				},
+				existence_row_count: 0,
+				key_plan: JoinKeyPlan::Generic,
+				preserved_keys: vec![ColumnOrdinal(0)],
+				match_filter: None,
+				output_schema: batch.schema(),
+				probe_rows: 0,
+				output_rows: 0,
+			};
+			let result = executor
+				.probe_streaming_semi_anti(&mut runtime, &batch)
+				.await;
+			if limit == peak {
+				assert!(result.unwrap().is_empty());
+				assert_eq!(owner.snapshot().1, peak);
+			} else {
+				crate::exec::expr::adr0778::refusal(
+					result.unwrap_err(),
+					"temporary join key",
+					limit,
+				);
+			}
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn adr0780_streaming_partition_numbers_in_both_builders() {
+		let batch = RecordBatch::try_from_iter([(
+			"k",
+			Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+		)])
+		.unwrap();
+		let buckets = [Some(0), Some(1), Some(2)];
+		for active in [false, true] {
+			let n = if active { 2 } else { 3 };
+			let numbers = n * size_of::<usize>();
+			let staged = (n * (size_of::<Vec<u32>>() + 4 * size_of::<u32>()) + numbers) as u64;
+			let peak = staged + size_of::<i64>() as u64;
+			for limit in [staged - 1, peak - 1, peak] {
+				let owner = local::memory::QueryMemory::new(limit);
+				let token = local::LocalCancel::with_memory(&owner);
+				let parts = if active {
+					partition_streaming_join_batch_active_group_with_buckets(
+						&batch,
+						&buckets,
+						3,
+						1,
+						3,
+						Some(&token),
+					)
+				} else {
+					partition_streaming_join_batch_with_buckets(&batch, &buckets, 3, Some(&token))
+				};
+				if limit == peak {
+					let parts = parts.unwrap();
+					assert_eq!(owner.snapshot().1, peak);
+					assert_eq!(owner.snapshot().0, (numbers + n * size_of::<i64>()) as u64);
+					let mut iter = parts.into_iter();
+					assert_eq!(iter.next().unwrap().0, usize::from(active));
+					assert_eq!(
+						owner.snapshot().0,
+						(numbers + (n - 1) * size_of::<i64>()) as u64
+					);
+					drop(iter);
+				} else {
+					crate::exec::expr::adr0778::refusal(
+						parts.err().expect("missing partition number admission"),
+						if limit < staged {
+							"exchange partition numbers"
+						} else {
+							"join partition column"
+						},
+						limit,
+					);
+				}
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
 
 	use super::*;
 
@@ -29542,7 +29689,7 @@ mod tests {
 		assert_eq!(&routed[0].1, filtered);
 		// One builder with exactly 32 indices. The evaluated key aliases k.
 		assert_eq!(filtered.num_rows(), 32);
-		let selections = size_of::<Vec<u32>>() + 32 * size_of::<u32>();
+		let selections = size_of::<Vec<u32>>() + 32 * size_of::<u32>() + size_of::<usize>();
 		(
 			bytes(&[filtered, &routed[0].1]) + selections as u64,
 			bytes(&[&routed[0].1]),
@@ -30150,7 +30297,7 @@ mod tests {
 			.repartition_exchange_batch(&batch, 1, &key)
 			.unwrap();
 		let source = &partitioned[0].1;
-		let bytes = source.column(0).to_data().buffers()[0].capacity();
+		let bytes = source.column(0).to_data().buffers()[0].capacity() + size_of::<usize>();
 		assert_eq!(owner.snapshot().0, bytes as u64);
 		let selected = select_join_partition_batch(
 			source,
@@ -30408,7 +30555,7 @@ mod tests {
 			let keys = SpillProbeKeys::new(plan, &arrays, null_safe).unwrap();
 			for row in 0..arrays[0].len() {
 				assert_eq!(
-					keys.key_at(row).unwrap(),
+					keys.key_at(row, None).unwrap().map(|k| k.key),
 					join_key_at(plan, &arrays, row, null_safe).unwrap()
 				);
 			}

@@ -100,10 +100,10 @@ impl Executor {
 		partition_count: u32,
 		key: &BoundExprProgram,
 		mut receipt: Option<&mut LocalGroupedExchangeReceipt>,
-	) -> Result<Vec<(usize, RecordBatch, Option<Arc<local::memory::Lease>>)>, ExecutionError> {
+	) -> Result<super::exchange::Partitions, ExecutionError> {
 		let rows = batch.num_rows();
 		if rows == 0 {
-			return Ok(Vec::new());
+			return Ok(Default::default());
 		}
 		if let Some(r) = receipt.as_deref_mut() {
 			r.source_batches = r.source_batches.saturating_add(1);
@@ -132,11 +132,13 @@ impl Executor {
 		}
 		let started = receipt.as_ref().map(|_| Instant::now());
 		let mut builders: Vec<Vec<u32>> = (0..partition_count).map(|_| Vec::new()).collect();
-		let mut scratch = Vec::new();
+		let mut scratch = join::PartitionScratch::default();
 		for row in 0..rows {
 			local::check_row(self.context.cancel(), row)?;
 
-			let bucket = partition_bucket_with_scratch(&keys, row, partition_count, &mut scratch)?;
+			let bucket = scratch
+				.bucket(&keys, row, partition_count, false, memory)?
+				.expect("exchange routes nulls");
 			if memory.0.is_some() {
 				memory.grow(
 					&mut builders[bucket],
@@ -160,7 +162,8 @@ impl Executor {
 					)
 				}));
 		}
-		let mut output = Vec::new();
+		drop(scratch);
+		let mut output = super::exchange::Partitions::new(&builders, memory)?;
 		for (partition, indices) in builders.into_iter().enumerate() {
 			self.context.check()?;
 
@@ -2949,6 +2952,18 @@ impl Executor {
 					.iter()
 					.any(|call| matches!(call.function, AggregateFunction::StringAgg(_))),
 		);
+		// Only fixed-width values may remain in the owned scratch across
+		// rows or into phase two. Local UTF-8 lookups always borrow.
+		debug_assert!(
+			memory.0.is_none()
+				|| !group_readers
+					.iter()
+					.any(|r| matches!(r, GroupArrayReader::Utf8(_)))
+				|| matches!(
+					lookup_path,
+					GroupKeyLookupPath::SingleUtf8 | GroupKeyLookupPath::BorrowedMulti
+				)
+		);
 		let count_lookup_keys = groups.group_key_lookup_receipt_armed();
 		groups.note_group_key_lookup_batch(
 			"fold_bound_grouped_aggregate_batch",
@@ -2957,8 +2972,23 @@ impl Executor {
 			GROUP_KEY_LOOKUP,
 			batch.num_rows(),
 		);
-		let mut key = Vec::with_capacity(group_arrays.len());
-		let mut key_refs = Vec::with_capacity(group_arrays.len());
+		let (_lookup, mut key, mut key_refs) = if memory.0.is_none() {
+			(
+				Default::default(),
+				Vec::with_capacity(group_arrays.len()),
+				Vec::with_capacity(group_arrays.len()),
+			)
+		} else if lookup_path == GroupKeyLookupPath::SingleUtf8 {
+			(Default::default(), Vec::new(), Vec::new())
+		} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
+			let (refs, charge) =
+				window_buffer::<GroupKeyRef>(memory, group_arrays.len(), "group lookup scratch")?;
+			(charge, Vec::new(), refs)
+		} else {
+			let (values, charge) =
+				window_buffer::<GroupValue>(memory, group_arrays.len(), "group lookup scratch")?;
+			(charge, values, Vec::new())
+		};
 		let initialize = |key: &[GroupValue]| {
 			if quantile_populations == 0 {
 				return init_bound_states_with_seed(aggr_expr, quantile_seed, &[]);
@@ -7676,6 +7706,133 @@ mod adr610_fold_shape_tests {
 		Executor::new(Arc::new(InMemoryStorageScan {
 			table_data: RecordBatch::new_empty(Arc::new(Schema::empty())),
 		}))
+	}
+
+	#[test]
+	fn adr0780_exchange_prices_scratch_before_routing() {
+		let batch = RecordBatch::try_from_iter([(
+			"a",
+			Arc::new(StringArray::from(vec!["w".repeat(65532)])) as ArrayRef,
+		)])
+		.unwrap();
+		let key = program(&[("a", 0, DataType::Utf8, false)]);
+		let limit = (3 * size_of::<Vec<u32>>() + 65537 - 1) as u64;
+		let mut ex = local::LocalExecution::test_limit(limit)
+			.with_registered_batches([&batch])
+			.unwrap();
+		let mut e = executor();
+		e.context = ex.test_context().clone();
+		let result = e.repartition_exchange_batch(&batch, 3, &key);
+		crate::exec::expr::adr0778::refusal(
+			result.err().expect("unpaid exchange key"),
+			"partition key scratch",
+			limit,
+		);
+		assert_eq!(e.context.memory().0.unwrap().snapshot().0, 0);
+	}
+	#[test]
+	fn adr0780_exchange_partition_numbers_survive_return_and_partial_use() {
+		let batch = RecordBatch::try_from_iter([(
+			"a",
+			Arc::new(Int64Array::from_iter_values(0..65)) as ArrayRef,
+		)])
+		.unwrap();
+		let key = program(&[("a", 0, DataType::Int64, false)]);
+		let mut ex = local::LocalExecution::test_limit(1 << 20)
+			.with_registered_batches([&batch])
+			.unwrap();
+		let mut e = executor();
+		e.context = ex.test_context().clone();
+		let owner = e.context.memory().0.unwrap();
+		let parts = e.repartition_exchange_batch(&batch, 3, &key).unwrap();
+		let expected = executor()
+			.repartition_exchange_batch(&batch, 3, &key)
+			.unwrap();
+		assert_eq!(expected.len(), 3);
+		let bytes = |i| {
+			crate::exec::expr::adr0778::bytes(
+				&expected[i..].iter().map(|(_, b, _)| b).collect::<Vec<_>>(),
+			)
+		};
+		let slots = 3 * size_of::<usize>() as u64;
+		assert_eq!(owner.snapshot().0, bytes(0) + slots);
+		let mut iter = parts.into_iter();
+		for (i, (partition, reference, _)) in expected.iter().enumerate() {
+			let (index, batch, lease) = iter.next().unwrap();
+			assert_eq!((index, &batch), (*partition, reference));
+			drop(batch);
+			drop(lease);
+			if i == 0 {
+				assert_eq!(owner.snapshot().0, bytes(1) + slots);
+			}
+		}
+		drop(iter);
+		assert_eq!(owner.snapshot().0, 0);
+	}
+	#[test]
+	fn adr0780_group_lookup_vectors_on_repeated_hits_in_both_loops() {
+		use crate::exec::expr::adr0778::refusal;
+		for text in [true, false] {
+			let nums = Arc::new(Int64Array::from(vec![2; 9])) as ArrayRef;
+			let first = if text {
+				Arc::new(StringArray::from(vec!["hello"; 9])) as ArrayRef
+			} else {
+				nums.clone()
+			};
+			let key = program(&[
+				("x", 0, first.data_type().clone(), false),
+				("y", 1, DataType::Int64, false),
+			]);
+			let input = RecordBatch::try_from_iter([("x", first), ("y", nums)]).unwrap();
+			let bytes = 2 * if text {
+				size_of::<GroupKeyRef>()
+			} else {
+				size_of::<GroupValue>()
+			};
+			let calls = [call(AggregateFunction::CountAll, None)];
+			for shape in [GroupedFoldShape::RowAtATime, GroupedFoldShape::TwoPhase] {
+				let cap = 1 << 22;
+				let mut ex = local::LocalExecution::test_limit(cap)
+					.with_registered_batches([&input])
+					.unwrap();
+				let mut e = executor();
+				e.context = ex.test_context().clone();
+				let mut groups = BoundGroupedAggregateGroups::new();
+				let mut types = vec![];
+				let memory = e.context.memory();
+				let owner = memory.0.unwrap();
+				let mut fold = |g: &mut BoundGroupedAggregateGroups| {
+					e.fold_bound_grouped_aggregate_batch_configured(
+						g,
+						&mut types,
+						&key,
+						&calls,
+						&input,
+						shape,
+						TwoPhaseEligibility::AllTyped,
+					)
+				};
+				fold(&mut groups).unwrap();
+				let baseline = owner.snapshot().0;
+				for free in [bytes, bytes - 1] {
+					let pressure = memory
+						.reserve::<u8>((cap - baseline) as usize - free, "other worker")
+						.unwrap();
+					let result = fold(&mut groups);
+					if free == bytes {
+						result.unwrap();
+						assert_eq!(owner.snapshot().1, cap)
+					} else {
+						refusal(result.unwrap_err(), "group lookup scratch", cap)
+					}
+					assert_eq!(owner.snapshot().0, cap - free as u64);
+					drop(pressure);
+				}
+				assert_eq!(groups.len(), 1);
+				drop(groups);
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
 	}
 
 	/// Folds `batches` under `shape` and returns each group's key and its states' `Debug` form, in

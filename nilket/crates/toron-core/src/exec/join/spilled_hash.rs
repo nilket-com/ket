@@ -1,6 +1,48 @@
 use super::*;
 use crate::exec::expr::FilteredBatch;
 
+fn build_spill_rows(
+	rows: usize,
+	left_key_arrays: &[ArrayRef],
+	null_safe_keys: bool,
+	cancel: Option<&local::LocalCancel>,
+	build_rows: &mut HashMap<Vec<u8>, Vec<u32>>,
+	slots: &mut local::memory::Charge,
+	payload: &mut local::memory::Charge,
+) -> Result<(), ExecutionError> {
+	let owner = local::ledger(cancel);
+	let memory = local::memory::Memory(owner.as_ref());
+	for row in 0..rows {
+		local::check_row(cancel, row)?;
+
+		let Some(mut key) = temporary_key(
+			JoinKeyPlan::Generic,
+			left_key_arrays,
+			row,
+			null_safe_keys,
+			cancel,
+		)?
+		else {
+			continue;
+		};
+		if memory.0.is_some() && !build_rows.contains_key(key.encoded()) {
+			memory.hash_capacity(build_rows, slots, "spill slots")?;
+			key.retain(payload, "spill key")?;
+		}
+		let JoinKey::Generic(encoded) = key.key else {
+			unreachable!()
+		};
+		let rows = build_rows.entry(encoded).or_default();
+		drop(key.charge);
+		memory.grow_shared(rows, payload, "spill rows")?;
+		rows.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
+			message: "join build row index exceeds UInt32 take index".to_string(),
+		})?);
+	}
+
+	Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 
 pub(in crate::exec) async fn execute_spilled_hash_join(
@@ -42,33 +84,15 @@ pub(in crate::exec) async fn execute_spilled_hash_join(
 
 	let mut build_scope = telemetry.open_operator_transition(PhaseOperatorKind::Build);
 
-	let build_result = (|| -> Result<(), ExecutionError> {
-		for row in 0..left_batch.num_rows() {
-			local::check_row(cancel, row)?;
-
-			let key = if null_safe_keys {
-				join_key_bytes_null_safe(left_key_arrays, row)?
-			} else {
-				let Some(key) = join_key_bytes(left_key_arrays, row)? else {
-					continue;
-				};
-
-				key
-			};
-
-			if owner.is_some() && !build_rows.contains_key(&key) {
-				memory.hash_capacity(&mut build_rows, &mut slots, "spill slots")?;
-				payload.add(key.capacity(), "spill key")?;
-			}
-			let rows = build_rows.entry(key).or_default();
-			memory.grow_shared(rows, &mut payload, "spill rows")?;
-			rows.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
-				message: "join build row index exceeds UInt32 take index".to_string(),
-			})?);
-		}
-
-		Ok(())
-	})();
+	let build_result = build_spill_rows(
+		left_batch.num_rows(),
+		left_key_arrays,
+		null_safe_keys,
+		cancel,
+		&mut build_rows,
+		&mut slots,
+		&mut payload,
+	);
 
 	if let Err(error) = build_result {
 		build_scope.discard_before_measurement();
@@ -239,33 +263,15 @@ pub(in crate::exec) async fn execute_spilled_hash_join_into_global_aggregate(
 
 	let mut build_scope = telemetry.open_operator_transition(PhaseOperatorKind::Build);
 
-	let build_result = (|| -> Result<(), ExecutionError> {
-		for row in 0..left_batch.num_rows() {
-			local::check_row(cancel, row)?;
-
-			let key = if null_safe_keys {
-				join_key_bytes_null_safe(left_key_arrays, row)?
-			} else {
-				let Some(key) = join_key_bytes(left_key_arrays, row)? else {
-					continue;
-				};
-
-				key
-			};
-
-			if owner.is_some() && !build_rows.contains_key(&key) {
-				memory.hash_capacity(&mut build_rows, &mut slots, "spill slots")?;
-				payload.add(key.capacity(), "spill key")?;
-			}
-			let rows = build_rows.entry(key).or_default();
-			memory.grow_shared(rows, &mut payload, "spill rows")?;
-			rows.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
-				message: "join build row index exceeds UInt32 take index".to_string(),
-			})?);
-		}
-
-		Ok(())
-	})();
+	let build_result = build_spill_rows(
+		left_batch.num_rows(),
+		left_key_arrays,
+		null_safe_keys,
+		cancel,
+		&mut build_rows,
+		&mut slots,
+		&mut payload,
+	);
 
 	if let Err(error) = build_result {
 		build_scope.discard_before_measurement();
@@ -441,33 +447,15 @@ where
 
 	let mut build_scope = telemetry.open_operator_transition(PhaseOperatorKind::Build);
 
-	let build_result = (|| -> Result<(), ExecutionError> {
-		for row in 0..left_batch.num_rows() {
-			local::check_row(cancel, row)?;
-
-			let key = if null_safe_keys {
-				join_key_bytes_null_safe(left_key_arrays, row)?
-			} else {
-				let Some(key) = join_key_bytes(left_key_arrays, row)? else {
-					continue;
-				};
-
-				key
-			};
-
-			if owner.is_some() && !build_rows.contains_key(&key) {
-				memory.hash_capacity(&mut build_rows, &mut slots, "spill slots")?;
-				payload.add(key.capacity(), "spill key")?;
-			}
-			let rows = build_rows.entry(key).or_default();
-			memory.grow_shared(rows, &mut payload, "spill rows")?;
-			rows.push(u32::try_from(row).map_err(|_| ExecutionError::Kernel {
-				message: "join build row index exceeds UInt32 take index".to_string(),
-			})?);
-		}
-
-		Ok(())
-	})();
+	let build_result = build_spill_rows(
+		left_batch.num_rows(),
+		left_key_arrays,
+		null_safe_keys,
+		cancel,
+		&mut build_rows,
+		&mut slots,
+		&mut payload,
+	);
 
 	if let Err(error) = build_result {
 		build_scope.discard_before_measurement();
@@ -622,19 +610,19 @@ pub(in crate::exec) async fn probe_spilled_hash_join(
 	for row in 0..right_batch.num_rows() {
 		local::check_row(cancel, row)?;
 
-		let key = if null_safe_keys {
-			join_key_bytes_null_safe(right_key_arrays, row)?
-		} else {
-			let Some(key) = join_key_bytes(right_key_arrays, row)? else {
-				append_unmatched_probe_row(kind, row, &mut selection)?;
-
-				continue;
-			};
-
-			key
+		let Some(key) = temporary_key(
+			JoinKeyPlan::Generic,
+			right_key_arrays,
+			row,
+			null_safe_keys,
+			cancel,
+		)?
+		else {
+			append_unmatched_probe_row(kind, row, &mut selection)?;
+			continue;
 		};
-
-		let matches = spilled.lookup(&key).await?;
+		let matches = spilled.lookup(key.encoded()).await?;
+		drop(key);
 
 		let matched = append_join_matches_for_kind(
 			kind,
@@ -717,19 +705,19 @@ pub(in crate::exec) async fn probe_spilled_hash_join_into_global_aggregate(
 	for row in 0..right_batch.num_rows() {
 		local::check_row(cancel, row)?;
 
-		let key = if null_safe_keys {
-			join_key_bytes_null_safe(right_key_arrays, row)?
-		} else {
-			let Some(key) = join_key_bytes(right_key_arrays, row)? else {
-				append_unmatched_probe_row(kind, row, &mut selection)?;
-
-				continue;
-			};
-
-			key
+		let Some(key) = temporary_key(
+			JoinKeyPlan::Generic,
+			right_key_arrays,
+			row,
+			null_safe_keys,
+			cancel,
+		)?
+		else {
+			append_unmatched_probe_row(kind, row, &mut selection)?;
+			continue;
 		};
-
-		let matches = spilled.lookup(&key).await?;
+		let matches = spilled.lookup(key.encoded()).await?;
+		drop(key);
 
 		let matched = append_join_matches_for_kind(
 			kind,
@@ -815,19 +803,19 @@ where
 	for row in 0..right_batch.num_rows() {
 		local::check_row(cancel, row)?;
 
-		let key = if null_safe_keys {
-			join_key_bytes_null_safe(right_key_arrays, row)?
-		} else {
-			let Some(key) = join_key_bytes(right_key_arrays, row)? else {
-				append_unmatched_probe_row(kind, row, &mut selection)?;
-
-				continue;
-			};
-
-			key
+		let Some(key) = temporary_key(
+			JoinKeyPlan::Generic,
+			right_key_arrays,
+			row,
+			null_safe_keys,
+			cancel,
+		)?
+		else {
+			append_unmatched_probe_row(kind, row, &mut selection)?;
+			continue;
 		};
-
-		let matches = spilled.lookup(&key).await?;
+		let matches = spilled.lookup(key.encoded()).await?;
+		drop(key);
 
 		let matched = append_join_matches_for_kind(
 			kind,
@@ -1152,5 +1140,281 @@ pub(in crate::exec) fn budget_exhausted_with_detail(
 		available: ByteCount::new(available),
 
 		detail,
+	}
+}
+
+// Five identical rows fill the first four row slots, then grow.
+// The peak is the fifth key beside the retained key and the old
+// vector. The new vector must never overlap the duplicate key.
+#[cfg(test)]
+pub(super) fn duplicate_fixture<K, R>() -> (RecordBatch, u64) {
+	let width = 65537;
+	let text = "k".repeat(width - 5);
+	let batch = RecordBatch::try_from_iter([(
+		"k",
+		Arc::new(arrow::array::StringArray::from(vec![text.as_str(); 5])) as ArrayRef,
+	)])
+	.unwrap();
+	let slots = HashMap::<K, Vec<R>>::with_capacity(1).capacity() * (size_of::<(K, Vec<R>)>() + 16);
+	(batch, (slots + 2 * width + 4 * size_of::<R>()) as u64)
+}
+
+#[cfg(test)]
+mod adr0780_spill_keys {
+	use super::*;
+	use crate::exec::spill_io;
+	use arrow::array::StringArray;
+	use std::sync::{
+		Mutex,
+		atomic::{AtomicBool, Ordering},
+	};
+	use std::time::Duration;
+
+	#[test]
+	fn duplicate_spill_key_drops_before_rows_grow() {
+		let (batch, peak) = super::duplicate_fixture::<Vec<u8>, u32>();
+		for limit in [peak, peak - 1] {
+			let owner = local::memory::QueryMemory::new(limit);
+			let cancel = local::LocalCancel::with_memory(&owner);
+			{
+				let memory = local::memory::Memory(Some(&owner));
+				let mut slots = memory.reserve::<u8>(0, "spill slots").unwrap();
+				let mut payload = memory.reserve::<u8>(0, "spill payload").unwrap();
+				let mut rows = HashMap::new();
+				let result = build_spill_rows(
+					batch.num_rows(),
+					batch.columns(),
+					false,
+					Some(&cancel),
+					&mut rows,
+					&mut slots,
+					&mut payload,
+				);
+				if limit == peak {
+					result.unwrap();
+					assert_eq!(rows.values().next().unwrap(), &[0, 1, 2, 3, 4]);
+					assert_eq!(owner.snapshot().1, peak);
+				} else {
+					crate::exec::expr::adr0778::refusal(
+						result.unwrap_err(),
+						"temporary join key",
+						limit,
+					);
+				}
+			}
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	async fn parked(stop: bool) {
+		let root = std::env::temp_dir().join(format!("toron-keys-{}", uuid::Uuid::new_v4()));
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new());
+		let ctx = execution.test_context();
+		let (tx, rx) = std::sync::mpsc::channel();
+		let release = Mutex::new(rx);
+		let armed = Arc::new(AtomicBool::new(false));
+		let gate = armed.clone();
+		let entered = Arc::new(tokio::sync::Notify::new());
+		let signal = entered.clone();
+		Arc::get_mut(ctx.local.as_mut().unwrap()).unwrap().io_hook = Some(Arc::new(move || {
+			if gate.swap(false, Ordering::AcqRel) {
+				signal.notify_one();
+				release
+					.lock()
+					.unwrap()
+					.recv_timeout(Duration::from_secs(10))
+					.unwrap();
+			}
+		}));
+		spill_io::prepare(ctx).await.unwrap();
+		let owner = ctx.memory().0.unwrap();
+		let text = "k".repeat(65532);
+		let batch = RecordBatch::try_from_iter([(
+			"k",
+			Arc::new(StringArray::from(vec![text.as_str()])) as ArrayRef,
+		)])
+		.unwrap();
+		let encoded = join_key_bytes(batch.columns(), 0).unwrap().unwrap();
+		let mut build = SpilledJoinBuild::write(
+			HashMap::from([(encoded.clone(), vec![0, 0])]),
+			JoinKeyPlan::Generic,
+			ctx.task_budget,
+			ctx.join_spill_file_ops.clone(),
+			ctx.join_spill_dir.clone(),
+		)
+		.await
+		.unwrap();
+		let baseline = owner.snapshot().0;
+		let cap = ctx.task_budget.memory.get();
+		armed.store(true, Ordering::Release);
+		let schema = batch.schema();
+		let probe = probe_spilled_hash_join(
+			JoinKind::Inner,
+			&mut build,
+			&batch,
+			batch.columns(),
+			&batch,
+			&schema,
+			None,
+			false,
+			cap,
+			ctx.cancel(),
+		);
+		let observe = async {
+			entered.notified().await;
+			let used = owner.snapshot().0;
+			if stop {
+				ctx.cancel().unwrap().cancel();
+			} else {
+				// Truncate only this fixture's private spill while the read is parked.
+				let file = std::fs::read_dir(&ctx.join_spill_dir)
+					.unwrap()
+					.next()
+					.unwrap()
+					.unwrap()
+					.path();
+				std::fs::OpenOptions::new()
+					.write(true)
+					.open(file)
+					.unwrap()
+					.set_len(0)
+					.unwrap();
+			}
+			tx.send(()).unwrap();
+			used
+		};
+		let (result, used) = tokio::time::timeout(Duration::from_secs(15), async {
+			tokio::join!(probe, observe)
+		})
+		.await
+		.unwrap();
+		let after = owner.snapshot().0;
+		build.cleanup().await;
+		let state = ctx.local.as_ref().unwrap();
+		state.drain().await;
+		spill_io::finish(state).await.unwrap();
+		assert_eq!(state.outstanding(), 0);
+		assert!(!ctx.join_spill_dir.exists());
+		std::fs::remove_dir(root).unwrap();
+		assert_eq!(owner.snapshot().0, 0);
+		if stop {
+			assert!(matches!(
+				result,
+				Err(ExecutionError::Storage(
+					crate::error::StorageError::Cancelled
+				))
+			));
+		} else {
+			assert!(
+				matches!(result,Err(ExecutionError::Kernel{message}) if message.contains("join spill read failed"))
+			);
+		}
+		assert_eq!(after, baseline);
+		assert_eq!(used, baseline + 65537);
+	}
+
+	#[tokio::test]
+	async fn key_refusal_precedes_read_and_partial_matches_remain_paid() {
+		let root = std::env::temp_dir().join(format!("toron-keys-{}", uuid::Uuid::new_v4()));
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new());
+		let ctx = execution.test_context();
+		spill_io::prepare(ctx).await.unwrap();
+		let memory = ctx.memory();
+		let owner = memory.0.unwrap();
+		let text = "k".repeat(65532);
+		let batch = RecordBatch::try_from_iter([(
+			"k",
+			Arc::new(StringArray::from(vec![text.as_str()])) as ArrayRef,
+		)])
+		.unwrap();
+		let key = join_key_bytes(batch.columns(), 0).unwrap().unwrap();
+		let mut build = SpilledJoinBuild::write(
+			HashMap::from([(key.clone(), vec![0, 0])]),
+			JoinKeyPlan::Generic,
+			ctx.task_budget,
+			ctx.join_spill_file_ops.clone(),
+			ctx.join_spill_dir.clone(),
+		)
+		.await
+		.unwrap();
+		let cap = ctx.task_budget.memory.get();
+		let pressure = memory
+			.reserve::<u8>(memory.remaining(0) as usize - 65536, "other worker")
+			.unwrap();
+		let refused = probe_spilled_hash_join(
+			JoinKind::Inner,
+			&mut build,
+			&batch,
+			batch.columns(),
+			&batch,
+			&batch.schema(),
+			None,
+			false,
+			cap,
+			ctx.cancel(),
+		)
+		.await;
+		let remaining = memory.remaining(0);
+		drop(pressure);
+		// Prime the page cache separately so only the returned row buffer is new.
+		drop(build.lookup(&key).await.unwrap());
+		let cached = owner.snapshot().0;
+		let mut iter = build.lookup(&key).await.unwrap().into_iter();
+		assert_eq!(iter.next(), Some(0));
+		assert_eq!(iter.len(), 1);
+		let partial = owner.snapshot().0;
+		drop(iter);
+		let released = owner.snapshot().0;
+		// The cached lookup needs the wide key and four decoded slots.
+		// It must release the key before reserving the selection. Use
+		// narrow payloads to isolate lookup from output materialization.
+		let free = 65537 + 4 * size_of::<u32>();
+		let pressure = memory
+			.reserve::<u8>(memory.remaining(0) as usize - free, "other worker")
+			.unwrap();
+		let narrow = RecordBatch::try_from_iter([(
+			"id",
+			Arc::new(arrow::array::Int64Array::from(vec![1])) as ArrayRef,
+		)])
+		.unwrap();
+		let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+			arrow::datatypes::Field::new("a", DataType::Int64, true),
+			arrow::datatypes::Field::new("b", DataType::Int64, true),
+		]));
+		let hit = probe_spilled_hash_join(
+			JoinKind::Inner,
+			&mut build,
+			&narrow,
+			batch.columns(),
+			&narrow,
+			&schema,
+			None,
+			false,
+			cap,
+			ctx.cancel(),
+		)
+		.await;
+		drop(pressure);
+		let count = hit.map(|b| b.iter().map(RecordBatch::num_rows).sum::<usize>());
+		build.cleanup().await;
+		spill_io::finish(ctx.local.as_ref().unwrap()).await.unwrap();
+		std::fs::remove_dir(root).unwrap();
+		assert_eq!(owner.snapshot().0, 0);
+		assert_eq!(count.unwrap(), 2);
+		assert_eq!(partial, cached + 4 * size_of::<u32>() as u64);
+		assert_eq!(released, cached);
+		assert_eq!(remaining, 65536);
+		crate::exec::expr::adr0778::refusal(refused.err().unwrap(), "temporary join key", cap);
+	}
+
+	#[tokio::test]
+	async fn probe_cancelled_during_read() {
+		parked(true).await
+	}
+	#[tokio::test]
+	async fn probe_io_error_during_read() {
+		parked(false).await
 	}
 }

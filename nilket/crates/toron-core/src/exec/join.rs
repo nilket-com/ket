@@ -8,7 +8,9 @@ use crate::phase_ledger::OperatorKind as PhaseOperatorKind;
 mod build_profile;
 
 mod build_rows;
-use build_rows::{probe_primitive_key_rows, try_build_in_memory_join_rows};
+use build_rows::{
+	TemporaryKey, probe_primitive_key_rows, temporary_key, try_build_in_memory_join_rows,
+};
 
 mod columns;
 
@@ -47,8 +49,10 @@ pub(in crate::exec) use self::build_profile::{
 	record_existence_summary_profile, record_join_build_profile,
 };
 
+#[cfg(test)]
+use self::build_rows::join_key_at;
 pub(super) use self::build_rows::{
-	BuildRowList, JoinBuildRows, build_in_memory_join_rows, insert_join_build_row, join_key_at,
+	BuildRowList, JoinBuildRows, build_in_memory_join_rows, insert_join_build_row,
 	single_join_key_array,
 };
 
@@ -91,14 +95,15 @@ pub(in crate::exec) use self::membership_chain_profile::{
 };
 
 pub(in crate::exec) use self::spill::{
-	BuildWriteChild, BuildWriteLedger, BuildWriteTermination, ExchangeHandling,
+	BuildWriteChild, BuildWriteLedger, BuildWriteTermination, ExchangeHandling, PartitionScratch,
 	PinnedSpilledInnerBuildStats, SpilledBatchRowRef, SpilledInnerJoinBuild, SpilledInnerJoinMatch,
 	SpilledInnerJoinResidencySnapshot, SpilledJoinBuild, SpilledLookupForm,
 	SpilledSemiAntiExistenceBuild, finish_built_index_admitted,
-	partition_bucket_if_non_null_with_scratch,
 };
 
-pub use self::spill::{partition_bucket, partition_bucket_with_scratch};
+pub use self::spill::partition_bucket;
+#[cfg(test)]
+pub(super) use self::spill::partition_bucket_with_scratch;
 
 pub(in crate::exec) use self::spill_placement::default_join_spill_dir;
 
@@ -2544,21 +2549,19 @@ pub(super) fn probe_in_memory_join_rows_profiled_into(
 			for row in 0..rows {
 				local::check_row(cancel, row)?;
 
-				let key = if null_safe_keys {
-					join_key_bytes_null_safe(right_key_arrays, row)?
-				} else {
-					let Some(key) = join_key_bytes(right_key_arrays, row)? else {
-						append_unmatched_probe_row(kind, row, selection)?;
-
-						continue;
-					};
-
-					key
+				let Some(key) = temporary_key(
+					JoinKeyPlan::Generic,
+					right_key_arrays,
+					row,
+					null_safe_keys,
+					cancel,
+				)?
+				else {
+					append_unmatched_probe_row(kind, row, selection)?;
+					continue;
 				};
-
-				let key = JoinKey::Generic(key);
-
-				let matched = if let Some(matches) = build_rows.get(&key) {
+				let matches = key.lookup(|k| build_rows.get(k));
+				let matched = if let Some(matches) = matches {
 					append_join_matches_for_kind(
 						kind,
 						row,
