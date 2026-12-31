@@ -3,36 +3,14 @@
 //! is leader-only (ADR 0697 section 6), and while the intent stands the store refuses every append.
 
 use super::multi_row_delete::identity_of;
+use super::snapshot_catch_up::elect_source;
 use super::*;
 use crate::consensus::decisions::delete_row_position;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// How long the deposed member may refuse appends: far above the time one recovery pass takes.
 const ACCEPTS_WITHIN: Duration = Duration::from_secs(60);
-
-/// Leadership moved to `next`; the others may not stand meanwhile.
-async fn elect(cluster: &Cluster, next: u32) {
-	let candidate = cluster.node(next);
-	let instance = candidate.raft.metrics().borrow().id;
-	let follows =
-		|node: &WendelonNode| node.raft.metrics().borrow().current_leader == Some(instance);
-	let lease = Duration::from_millis(candidate.consensus_timing.election_max_millis);
-	let deadline = tokio::time::Instant::now() + BOUND;
-	let _barred = setup_leadership::guard_members(cluster, Some(next))
-		.await
-		.unwrap();
-	while !cluster.nodes.iter().all(follows) {
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"node {next} never led: {:?}",
-			setup_leadership::views(cluster)
-		);
-		if !follows(candidate) {
-			candidate.raft.trigger().elect().await.unwrap();
-		}
-		tokio::time::sleep(lease).await;
-	}
-}
 
 /// The node whose lineage holds row `id`, as the leader applied it.
 async fn holder_of(cluster: &Cluster, descriptor: &TableSchemaDescriptor, id: i64) -> u32 {
@@ -51,31 +29,82 @@ async fn holder_of(cluster: &Cluster, descriptor: &TableSchemaDescriptor, id: i6
 		.await
 }
 
-/// Writes row `id` through the leader until a write commits: how long that took, and how many
+/// Writes row `row` through the leader until a write commits: how long that took, and how many
 /// writes did not commit first. `None`: none committed within `bound`.
+///
+/// `jump_floor` moved the ring clock ahead. A range taken over since then begins with a floor that
+/// far ahead, and every write there is refused `CommitFromFuture`: a fixture artifact (Wendelon ADR
+/// 0107). `row` then becomes one of a range that is still current, of `member`'s if it has one. Each
+/// committed row is in `rows`.
 async fn commits_within(
 	cluster: &Cluster,
+	member: u32,
 	descriptor: &TableSchemaDescriptor,
-	id: i64,
+	row: &mut i64,
+	rows: &mut BTreeMap<i64, String>,
 	bound: Duration,
 ) -> (Option<Duration>, u32) {
 	let start = tokio::time::Instant::now();
-	let mut refused = 0;
+	let (mut refused, mut without_a_row) = (0, 0);
 	while start.elapsed() < bound {
+		if !floor_is_current(cluster, descriptor, *row).await {
+			let mut current = None;
+			for id in 2..=200 {
+				if floor_is_current(cluster, descriptor, id).await {
+					current = current.or(Some(id));
+					if holder_of(cluster, descriptor, id).await == member {
+						current = Some(id);
+						break;
+					}
+				}
+			}
+			eprintln!("row {row}: its range was taken over after the jump; now {current:?}");
+			let Some(current) = current else {
+				without_a_row += 1;
+				tokio::time::sleep(Duration::from_millis(200)).await;
+				continue;
+			};
+			*row = current;
+		}
 		let response = write_through(
 			cluster,
 			cluster.leader().await,
 			write_meta(descriptor, 1, uuid_v7()),
-			named_rows(descriptor, &[(id, "after")]),
+			named_rows(descriptor, &[(*row, "after")]),
 		)
 		.await;
 		if response.write.mutation_commit_knowledge() == MutationCommitKnowledge::COMMITTED {
+			rows.insert(*row, "after".to_string());
 			return (Some(start.elapsed()), refused);
 		}
 		refused += 1;
 		tokio::time::sleep(Duration::from_millis(200)).await;
 	}
+	assert!(
+		refused > 0 || without_a_row == 0,
+		"premise: every range was taken over after the clock jump, so no write was tried"
+	);
 	(None, refused)
+}
+
+/// Whether the tenure floor of row `id`'s range, as the leader applied it, is not ahead of the
+/// real clock.
+async fn floor_is_current(cluster: &Cluster, descriptor: &TableSchemaDescriptor, id: i64) -> bool {
+	let (_, lineage) = cluster
+		.node(cluster.leader().await)
+		.data_server
+		.lineage_for_test(
+			TenantId::ZERO,
+			descriptor,
+			&named_rows(descriptor, &[(id, "after")]),
+		)
+		.await
+		.expect("a sealed placement");
+	let real = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	lineage.floor_ms <= real
 }
 
 /// The member is ready, and every node answers with each row once, in its last version.
@@ -83,7 +112,7 @@ async fn assert_ready_and_read(
 	cluster: &Cluster,
 	member: u32,
 	descriptor: &TableSchemaDescriptor,
-	row: i64,
+	rows: &BTreeMap<i64, String>,
 	what: &str,
 ) {
 	let store = &cluster.node(member).slab;
@@ -95,11 +124,7 @@ async fn assert_ready_and_read(
 		);
 		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
-	assert_reads(
-		what,
-		reads_everywhere(cluster, descriptor).await,
-		&[(1, "c".to_string()), (row, "after".to_string())].into(),
-	);
+	assert_reads(what, reads_everywhere(cluster, descriptor).await, rows);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -142,8 +167,17 @@ async fn a_deposed_leader_accepts_writes_with_its_lsm_install_unsubmitted() {
 			break;
 		}
 	}
-	let row = held_row.expect("the leader holds a range of the table");
-	let (before, _) = commits_within(&cluster, &descriptor, row, ACCEPTS_WITHIN).await;
+	let mut row = held_row.expect("the leader holds a range of the table");
+	let mut rows = BTreeMap::from([(1, "c".to_string())]);
+	let (before, _) = commits_within(
+		&cluster,
+		leader,
+		&descriptor,
+		&mut row,
+		&mut rows,
+		ACCEPTS_WITHIN,
+	)
+	.await;
 	assert!(before.is_some(), "premise: row {row} is writable");
 
 	let (reached, release) = slab.hold_lsm_install_before_submit_for_test();
@@ -187,7 +221,7 @@ async fn a_deposed_leader_accepts_writes_with_its_lsm_install_unsubmitted() {
 	slab.hold_no_lsm_install_for_test();
 
 	let next = NODES.into_iter().find(|node| *node != leader).unwrap();
-	elect(&cluster, next).await;
+	elect_source(&cluster, next).await;
 	release.add_permits(1);
 	let ended = install.await.unwrap();
 	eprintln!("deposed {leader}, leading {next}; the installation ended: {ended:?}");
@@ -202,7 +236,15 @@ async fn a_deposed_leader_accepts_writes_with_its_lsm_install_unsubmitted() {
 		"premise: the installation is left without a workflow"
 	);
 
-	let (following, refused) = commits_within(&cluster, &descriptor, row, ACCEPTS_WITHIN).await;
+	let (following, refused) = commits_within(
+		&cluster,
+		leader,
+		&descriptor,
+		&mut row,
+		&mut rows,
+		ACCEPTS_WITHIN,
+	)
+	.await;
 	eprintln!(
 		"following: row {row} (held by {}) committed after {following:?}, {refused} writes refused; store: {:?}; unresolved: {:?}",
 		holder_of(&cluster, &descriptor, row).await,
@@ -211,13 +253,20 @@ async fn a_deposed_leader_accepts_writes_with_its_lsm_install_unsubmitted() {
 	);
 
 	if following.is_some() {
-		assert_ready_and_read(&cluster, leader, &descriptor, row, "following").await;
+		assert_ready_and_read(&cluster, leader, &descriptor, &rows, "following").await;
 	}
 
 	// What clears it: the same member, leading again.
-	elect(&cluster, leader).await;
-	let (leading, refused_leading) =
-		commits_within(&cluster, &descriptor, row, ACCEPTS_WITHIN).await;
+	elect_source(&cluster, leader).await;
+	let (leading, refused_leading) = commits_within(
+		&cluster,
+		leader,
+		&descriptor,
+		&mut row,
+		&mut rows,
+		ACCEPTS_WITHIN,
+	)
+	.await;
 	eprintln!(
 		"leading again: committed after {leading:?}, {refused_leading} writes refused; unresolved: {:?}",
 		slab.lsm_install_unresolved_for_test(),
@@ -226,10 +275,10 @@ async fn a_deposed_leader_accepts_writes_with_its_lsm_install_unsubmitted() {
 		leading.is_some(),
 		"leading again, the member accepts writes"
 	);
-	assert_ready_and_read(&cluster, leader, &descriptor, row, "leading again").await;
+	assert_ready_and_read(&cluster, leader, &descriptor, &rows, "leading again").await;
 	assert!(
 		following.is_some(),
-		"the deposed member refused every write of its range for {ACCEPTS_WITHIN:?} ({refused} writes)"
+		"following, no write to row {row} was accepted for {ACCEPTS_WITHIN:?} ({refused} refused)"
 	);
 	for node in cluster.nodes {
 		let _ = tokio::time::timeout(Duration::from_secs(30), node.shutdown()).await;

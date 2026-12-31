@@ -269,6 +269,9 @@ impl Cluster {
 
 	/// The leader's slot. Wendelon ADR 0108: a replacement leads as its own Raft
 	/// instance, which is not its slot; applied state maps one to the other.
+	///
+	/// `close` takes a node off the network before its Raft ends, so a closing node misses the
+	/// heartbeats and can still win an election: it is no leader to ask, and another follows.
 	async fn leader(&self) -> u32 {
 		let deadline = tokio::time::Instant::now() + BOUND;
 		loop {
@@ -279,6 +282,7 @@ impl Cluster {
 						crate::consensus::decisions::instances::slot_of(state, leader).ok()
 					})
 					.await
+				&& self.nodes.iter().any(|node| node.local_node.id == slot)
 			{
 				return slot;
 			}
