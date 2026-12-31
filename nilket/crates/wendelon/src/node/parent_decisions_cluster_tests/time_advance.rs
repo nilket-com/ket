@@ -10,7 +10,10 @@
 //!   (renew interval + 500 ms) of wall life.
 //! - **After it**, each Full follower without a post-step sample sends the ordinary
 //!   authenticated CUT (the test-directed sampling entry); each current Full lifetime's
-//!   control owner, then data owner, then lease owner, answers a fresh ticket.
+//!   control owner answers a fresh ticket, then its data owner is asked for one and, without
+//!   waiting for it, its lease owner answers one. The production owners do not wait for each
+//!   other, and a data pass has no bound of its own there, so a long build may not use up the
+//!   time a renewal has.
 //! - **Restoration**, all observed together in one observation at one leader (ADR 0147), no
 //!   later than the step's one real deadline (clamped by the lease slack and the overall
 //!   deadline):
@@ -23,6 +26,10 @@
 //!     applied lease, expiring past `W + margin`;
 //!   - no lineage of a Full holder changed (no takeover, regrant or new generation);
 //!   - the cluster's abort latch is empty and every Full maintenance owner is running.
+//! - **After the restoration** the step waits for the data tickets, no later than the step's
+//!   own bound ([`STEP_BOUND`] and the overall deadline) and with no part in the verdict, so a
+//!   step still ends with every Full data owner's pass done. What those passes proposed is
+//!   scanned then, apart from the judged observation's scan.
 //!
 //! An observation belongs to one [`Leadership`]: a leader slot, its Raft instance and term,
 //! with that node reporting itself leader immediately before and after every input is read
@@ -236,6 +243,10 @@ pub(super) struct Record {
 	pub(super) begun: Option<Instant>,
 	pub(super) restore_total: Duration,
 	pub(super) restore_max: Duration,
+	/// Real time from a step's judged restoration to the end of its data passes, over all
+	/// steps, and the longest: kept apart from the restoration, which it is no part of.
+	pub(super) data_wait_total: Duration,
+	pub(super) data_wait_max: Duration,
 	/// Real time per phase, over all steps: before the step (age-out and sizing), directed
 	/// samples, maintenance passes, lease passes, and observation.
 	pub(super) phases: [Duration; 5],
@@ -1411,6 +1422,9 @@ async fn one_step(
 	};
 	pause_at(&pause, Point::Stepped).await;
 	let mut current = selected;
+	// The data tickets of the last wake: asked for after its control passes, waited for only
+	// after the restoration is judged.
+	let mut data_tickets: Vec<Ticket> = Vec::new();
 	let restored = async {
 		// ADR 0147: one pass per leadership. A change moves the step to the new leadership and
 		// runs only the wake again, with the same W, pre-step baselines and deadline.
@@ -1558,8 +1572,11 @@ async fn one_step(
 				restore_deadline,
 			)
 			.await?;
-			restoration.enter("data passes");
-			passes(time, full, |wakes| &*wakes.data, "data", restore_deadline).await?;
+			// Asked for here, after the control passes, and not waited for: the lease owners
+			// do not wait for a build in production, and neither does the restoration. A wake
+			// that runs again at a new leadership asks again; a pass's completions only rise,
+			// so the last wake's tickets answered are every earlier one answered.
+			data_tickets = request_passes(time, full, |wakes| &*wakes.data);
 			phase(record, 2);
 			restoration.enter("lease passes");
 			for id in full {
@@ -1754,6 +1771,20 @@ async fn one_step(
 	// Bookkeeping after the judged restoration: the generation events its own observation read.
 	record_generations(record, &scan, restored_through)?;
 	let restored = stepped.elapsed();
+	// The data passes: no part of the verdict above. Bounded by the step, never by the lease.
+	let judged_at = Instant::now();
+	data_passes_end(cluster, time, full, &data_tickets, step_deadline, record)
+		.await
+		.map_err(|why| {
+			format!(
+				"W {w}, step {step} ms: {why}; the step was restored after {restored:?}, and its \
+				 data passes did not end within the step ({:?} after it began)",
+				step_started.elapsed()
+			)
+		})?;
+	let data_wait = judged_at.elapsed();
+	record.data_wait_total += data_wait;
+	record.data_wait_max = record.data_wait_max.max(data_wait);
 	record.renewals += pre
 		.leases
 		.values()
@@ -1764,6 +1795,71 @@ async fn one_step(
 	record.restore_total += restored;
 	record.restore_max = record.restore_max.max(restored);
 	Ok(true)
+}
+
+/// After a judged restoration: waits for the step's data tickets, no later than `deadline`
+/// (the step's bound, not the lease's), checks the latch and the owners once more, and records
+/// the generation events applied since the judged observation's scan.
+///
+/// The scan is one read at one leadership, bracketed as an observation is: the events are
+/// recorded, and the mark moved, only if that node reported the same leadership before and
+/// after the read. Across a change it is read again at the new leadership, since what is
+/// applied is committed and the same at every member.
+async fn data_passes_end(
+	cluster: &Cluster,
+	time: &TestTime,
+	full: &BTreeSet<u32>,
+	tickets: &[Ticket],
+	deadline: Instant,
+	record: &mut Record,
+) -> Result<(), String> {
+	await_passes(time, tickets, |wakes| &*wakes.data, "data", deadline).await?;
+	let latched = time.abort.latched();
+	if !latched.is_empty() {
+		return Err(format!("the cluster's abort latched: {latched:?}"));
+	}
+	for id in full {
+		if cluster
+			.node(*id)
+			.handles
+			.decision_maintenance
+			.as_ref()
+			.is_none_or(|task| task.is_finished())
+		{
+			return Err(format!("node {id}'s data owner is not running"));
+		}
+	}
+	loop {
+		let opening = current_leadership(cluster, deadline).await?;
+		let through = within(
+			deadline,
+			"the view after the data passes",
+			view(cluster, opening.slot),
+		)
+		.await?
+		.applied;
+		let entries = if through > record.scanned_through {
+			within(
+				deadline,
+				"the generation scan after the data passes",
+				log_entries(cluster, opening.slot, record.scanned_through + 1..=through),
+			)
+			.await?
+		} else {
+			Vec::new()
+		};
+		// Read across a change of leadership: discarded whole, the mark unmoved.
+		if leadership(cluster, opening.slot) != Some(opening) {
+			if Instant::now() > deadline {
+				return Err(
+					"no leadership held through the generation scan after the data passes"
+						.to_owned(),
+				);
+			}
+			continue;
+		}
+		return record_generations(record, &entries, through);
+	}
 }
 
 // ------------------------------------------------------------------
