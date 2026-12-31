@@ -76,9 +76,12 @@ authorized with `--force`.
 `KillSignal=SIGINT` enters Nilket's ordered drain, while `KillMode=mixed` keeps
 systemd from broadcasting that first signal to both roles. The 90-second stop
 deadline sits above Nilket's two 35-second role deadlines and leaves systemd as
-the final orphan backstop. `StartLimitIntervalSec=60s` and
-`StartLimitBurst=5` turn recurring startup failures into a terminal, inspectable
-state instead of indefinite restart flapping.
+the final orphan backstop. `StartLimitIntervalSec=600s` and
+`StartLimitBurst=5` turn recurring failures into a terminal, inspectable state
+instead of indefinite restart flapping. The interval is long enough to count five
+rounds of a node that starts, fails some time later and drains. Every start counts,
+an operator's too: after five in ten minutes the next one is refused until
+`systemctl --user reset-failed nilket-local.service`.
 
 No Debian package is required for this user-local path. A future machine-owned
 package may install a system unit and binary under `/usr`; that is a distinct

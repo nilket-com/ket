@@ -1,4 +1,5 @@
 pub mod core;
+pub(crate) mod core_end;
 mod root2_carrier;
 pub use root2_carrier::{
 	ROOT2_COMMAND_ENVELOPE_MAX1, ROOT2_ENTRY_MAX1, ROOT2_GOVERNANCE_MAX1, Root2Carrier1,

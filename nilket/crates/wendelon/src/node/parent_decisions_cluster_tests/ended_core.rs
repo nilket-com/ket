@@ -89,3 +89,30 @@ async fn a_follower_whose_core_ended_says_so() {
 async fn a_leader_whose_core_ended_says_so() {
 	assert_named(&reasons_after_the_core_ended(true).await);
 }
+
+/// A Raft that this node stopped itself, as a start behind the persisted distrust fence does, has
+/// not ended on a fault: the node does not say so, and its daemon does not stop for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_core_that_was_stopped_on_purpose_is_no_fault() {
+	let (cluster, leader, _descriptor) = ready().await;
+	let id = *NODES.iter().find(|id| **id != leader).unwrap();
+	cluster.node(id).raft.shutdown().await.unwrap();
+	assert!(
+		cluster
+			.node(id)
+			.raft
+			.metrics()
+			.borrow()
+			.running_state
+			.is_err(),
+		"premise: the core has ended"
+	);
+	let raft = cluster.node(id).raft.clone();
+	let told = tokio::time::timeout(
+		Duration::from_secs(5),
+		crate::consensus::core_end::ended_on_a_fault(&raft),
+	)
+	.await;
+	assert!(told.is_err(), "{told:?}");
+	assert_ne!(reason(&cluster, id).await.as_deref(), Some("RaftCoreEnded"));
+}

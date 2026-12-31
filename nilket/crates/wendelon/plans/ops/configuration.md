@@ -254,6 +254,13 @@ TimeoutStopSec=100
 Restart=on-failure
 ```
 
+and in its `[Unit]` section
+
+```text
+StartLimitIntervalSec=600
+StartLimitBurst=5
+```
+
 - `KillMode=control-group` delivers the stop signal and the final SIGKILL to every
   process in the unit's cgroup, not only the main PID.
 - `TimeoutStopSec` must exceed Wendelon's own shutdown watchdog, which fires at
@@ -266,6 +273,16 @@ Restart=on-failure
   restarts it, and the next start finds no clean-shutdown record and runs recovery.
   `nilket local` applies the same grace and reports a supervisor SIGKILL as
   "unclean stop (killed by supervisor)".
+- Exit status 87 means that the node's Raft core ended on a fault, a failed log write
+  for one (DC-402). Such a node can neither vote nor write. It reports `RaftCoreEnded`,
+  shuts down in order and exits, and `Restart=on-failure` starts it again; the start
+  recovers from the log. The error is on stderr and in the log.
+  - A disk that goes on failing makes this a loop, and one round can take longer than
+    systemd's default limit looks back (5 starts in 10 s), which then never trips. With
+    the limit above, a node that fails five times within ten minutes stays down, and the
+    unit is `failed`.
+  - The limit counts every start, an operator's too. After five starts in ten minutes
+    the next is refused until `systemctl reset-failed <unit>`.
 - Exit status 75 (`EX_TEMPFAIL`) is a restart request, not an error (Wendelon ADR
   0108). A ParentDecisions replacement runs control-only until it activates. It then
   closes every control-only part, rewrites its role to Full, closes its store and
@@ -274,8 +291,8 @@ Restart=on-failure
   startup, including its start-authority check and recovery after an unclean stop;
   nothing new is minted. No full start runs in the exiting process.
   - Under the unit above, `Restart=on-failure` restarts on 75 like any nonzero
-    status, after `RestartSec` (default 100 ms), counted against systemd's start
-    rate limit (`StartLimitIntervalSec`/`StartLimitBurst`, defaults 10 s and 5).
+    status, after `RestartSec` (default 100 ms), counted against the unit's start
+    rate limit (`StartLimitIntervalSec`/`StartLimitBurst`).
     A replacement hands over once, so one restart is spent.
   - An operator stop is not resurrected. A stop signal that arrives during the
     handoff lets it finish and exits 0, and the next start follows the role on

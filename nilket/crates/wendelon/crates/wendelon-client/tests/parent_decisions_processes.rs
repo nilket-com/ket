@@ -4727,6 +4727,297 @@ async fn three_daemons_keep_serving_when_the_serving_node_is_killed_and_it_retur
 }
 
 // ============================================================
+//  A NODE WHOSE RAFT CORE ENDS ROUND AFTER ROUND (DC-402)
+// ============================================================
+
+const CORE_END_ROUNDS: i64 = 5;
+/// A round's end: the lowered limit to the daemon's own exit. Its watchdog is at 85 s.
+const CORE_END_BOUND: Duration = Duration::from_secs(120);
+
+/// Lowers the file-size limit of node `member`'s running daemon to its log's present length and
+/// returns that length: its next write past it fails with EFBIG. This process, and so every
+/// daemon it starts, must ignore SIGXFSZ.
+fn stop_the_log_growing(daemons: &Daemons, member: &Member) -> u64 {
+	let child = daemons.children.iter().find(|(id, _)| *id == member.id);
+	let pid = libc::pid_t::try_from(child.unwrap().1.id()).unwrap();
+	let length = log_segment_length(member);
+	let limit = libc::rlimit {
+		rlim_cur: length,
+		rlim_max: libc::RLIM_INFINITY,
+	};
+	let set = unsafe { libc::prlimit(pid, libc::RLIMIT_FSIZE, &limit, std::ptr::null_mut()) };
+	assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+	length
+}
+
+/// The length of a node's longest log segment, 0 before it has one.
+fn log_segment_length(member: &Member) -> u64 {
+	let mut longest = 0;
+	let mut open = vec![member.config.parent().unwrap().join("data")];
+	while let Some(dir) = open.pop() {
+		for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+			let path = entry.path();
+			match entry.metadata() {
+				Ok(kind) if kind.is_dir() => open.push(path),
+				Ok(kind) if path.extension().is_some_and(|suffix| suffix == "seg") => {
+					longest = longest.max(kind.len());
+				}
+				_ => {}
+			}
+		}
+	}
+	longest
+}
+
+/// DC-402. One of three daemons cannot make its log longer: its file-size limit is lowered from
+/// outside while it runs, so its next growing log write fails, with no hook in the daemon. It
+/// says that its Raft core ended and exits with a status of its own; it is started again and
+/// fails again, `CORE_END_ROUNDS` times, as under a supervisor over a disk that refuses writes.
+/// In every round the other two, the same processes throughout, acknowledge a new logical row
+/// inside `RECOVERY_BOUND` of the failure. Started once more without the limit it is ready, and
+/// a client that begins at it reads every acknowledged row.
+///
+/// The first round takes the control leader. Reported, not judged: the leaders that the two name
+/// and how often that changes, and how long a round takes, which the supervisor's start limit
+/// has to cover. Not covered: a disk that hangs, two nodes at once, a store that refuses reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "spawns three daemons and makes one fail five times; run alone under an external owner (see the module text)"]
+async fn three_daemons_keep_serving_while_one_ends_for_its_log_round_after_round() {
+	assert!(
+		node_control().is_none(),
+		"this test needs its own processes"
+	);
+	// Inherited by the daemons: a write past the limit is then an error and not a signal.
+	unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+	let deadline = Instant::now() + TIERING_TEST_BOUND;
+	let started = Instant::now();
+	let mut formed = form(deadline, None).await;
+	let failing = observed_leader(&formed.members, &formed.pki, Instant::now() + READY_BOUND);
+	let at = (0..NODES.len())
+		.find(|at| formed.members[*at].id == failing)
+		.unwrap();
+	let others: Vec<usize> = (0..NODES.len()).filter(|other| *other != at).collect();
+	let unchanged: Vec<(u32, String)> = others
+		.iter()
+		.map(|other| {
+			let id = formed.members[*other].id;
+			(id, formed.daemons.identity(id))
+		})
+		.collect();
+	let client = client_through(
+		&formed.members[others[0]],
+		&formed.pki,
+		Credential::Storage,
+		deadline,
+	)
+	.await;
+	let mut journal = Journal {
+		clock: started,
+		operations: Vec::new(),
+		probes: Vec::new(),
+		first_refusal: None,
+		refusals: 0,
+		replacements: 0,
+	};
+	ingest_logical_row(
+		&client,
+		&formed.descriptor,
+		&mut journal,
+		1,
+		deadline,
+		"before the first failure",
+	)
+	.await;
+
+	let mut leaders = vec![failing];
+	for round in 1..=CORE_END_ROUNDS {
+		let begun = Instant::now();
+		if round > 1 {
+			let said = log_lines(&formed.members[at], "wendelon: ready listening on");
+			formed.daemons.start(&formed.members[at]);
+			until_logged(&formed.members[at], "wendelon: ready listening on", said);
+		}
+		let up = begun.elapsed();
+		let identity = formed.daemons.identity(failing);
+		let limit = stop_the_log_growing(&formed.daemons, &formed.members[at]);
+		assert!(limit > 0, "node {failing} has no log segment");
+		let failed = Instant::now();
+		let written = ingest_logical_row(
+			&client,
+			&formed.descriptor,
+			&mut journal,
+			1 + round,
+			(failed + RECOVERY_BOUND).min(deadline),
+			"while one node fails",
+		)
+		.await;
+		let status = loop {
+			if let Some(status) = formed.daemons.ended(failing, &identity) {
+				break status;
+			}
+			assert!(
+				failed.elapsed() < CORE_END_BOUND,
+				"round {round}: node {failing} is still running"
+			);
+			for other in &others {
+				if let Some(leader) = inspect(&formed.members[*other], &formed.pki).leader()
+					&& leaders.last() != Some(&leader)
+				{
+					leaders.push(leader);
+				}
+			}
+			std::thread::sleep(Duration::from_millis(50));
+		};
+		eprintln!(
+			"smoke: DC402 round {round}: node {failing} was up after {up:?}, ended {status} {:?} after the limit of {} bytes, the round took {:?}; the row was acknowledged after {:?}; leaders named so far {leaders:?}",
+			failed.elapsed(),
+			limit,
+			begun.elapsed(),
+			written - failed
+		);
+		assert_eq!(
+			status.code(),
+			Some(i32::from(wendelon::cli::RAFT_CORE_FAULT_EXIT)),
+			"round {round}"
+		);
+		assert_eq!(
+			log_lines(
+				&formed.members[at],
+				"wendelon: the Raft core ended on a fault"
+			),
+			usize::try_from(round).unwrap()
+		);
+		for (id, identity) in &unchanged {
+			assert_eq!(&formed.daemons.identity(*id), identity, "round {round}");
+		}
+	}
+
+	// The disk takes writes again.
+	formed.daemons.start(&formed.members[at]);
+	for member in &formed.members {
+		wait_ready(
+			member,
+			&formed.pki,
+			&mut formed.daemons,
+			deadline,
+			"after the last round",
+		);
+	}
+	let back = client_through(
+		&formed.members[at],
+		&formed.pki,
+		Credential::Storage,
+		deadline,
+	)
+	.await;
+	exact_query_within(
+		&back,
+		&formed.descriptor,
+		&journal.acknowledged(),
+		deadline,
+		"every acknowledged row, after the last round",
+	)
+	.await;
+	eprintln!(
+		"smoke: DC402 done after {:?}: {} rows, {} refusals; leader views {:?}",
+		started.elapsed(),
+		journal.acknowledged().len(),
+		journal.refusals,
+		leader_views(&formed.members, &formed.pki, Instant::now() + READY_BOUND)
+	);
+	for member in &formed.members {
+		eprintln!(
+			"smoke: DC402 node {} saw the votes {:?}",
+			member.id,
+			logged_votes(member)
+		);
+	}
+	for id in NODES {
+		formed.daemons.stop(id, deadline);
+	}
+	std::fs::remove_dir_all(&formed.root).unwrap();
+}
+
+/// DC-402: a replacement that still waits for its activation, a control-only process with a wait
+/// of its own, ends for its log in the same way and with the same status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "spawns three daemons and replaces one; run alone under an external owner (see the module text)"]
+async fn a_control_only_replacement_ends_for_its_log_with_the_same_status() {
+	assert!(
+		node_control().is_none(),
+		"this test needs its own processes"
+	);
+	unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+	let deadline = Instant::now() + REPLACEMENT_TEST_BOUND;
+	let mut formed = form(deadline, None).await;
+	let leader = observed_leader(&formed.members, &formed.pki, Instant::now() + READY_BOUND);
+	let lost = formed.members.iter().find(|m| m.id != leader).unwrap();
+	let survivor = formed.members.iter().find(|m| m.id == leader).unwrap();
+	eprintln!("smoke: {}", formed.daemons.crash(lost.id));
+	let node_dir = lost.config.parent().unwrap();
+	let (data, old) = (node_dir.join("data"), node_dir.join("old-data"));
+	std::fs::rename(&data, &old).unwrap();
+	let sealed_root = Path::new(".wendelon").join("local-sealed-root-kek.bin");
+	std::fs::create_dir_all(data.join(".wendelon")).unwrap();
+	write_private(
+		&data.join(&sealed_root),
+		&std::fs::read(old.join(&sealed_root)).unwrap(),
+	);
+	let mut arguments: Vec<std::ffi::OsString> =
+		vec!["begin".into(), "--slot".into(), lost.id.to_string().into()];
+	arguments.extend(operator_connection(survivor, &formed.pki));
+	let began = replace_command("replace-begin", &arguments, deadline);
+	assert!(began.succeeded(), "replace begin: {}", began.text());
+	let token = began
+		.stdout
+		.lines()
+		.find_map(|line| announced_token(line, lost.id))
+		.unwrap_or_else(|| panic!("no token: {}", began.text()));
+	let arguments: [std::ffi::OsString; 5] = [
+		"provision".into(),
+		"--data-dir".into(),
+		data.clone().into_os_string(),
+		"--token".into(),
+		format!("{token:032x}").into(),
+	];
+	let provisioned = replace_command("replace-provision", &arguments, deadline);
+	assert!(provisioned.succeeded(), "{}", provisioned.text());
+
+	let said = |needle: &str| log_lines(lost, needle);
+	formed.daemons.start(lost);
+	let identity = formed.daemons.identity(lost.id);
+	let bound = Instant::now() + READY_BOUND;
+	while said("wendelon: started control-only slot") == 0 || log_segment_length(lost) == 0 {
+		assert!(Instant::now() < bound, "no control-only start with a log");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let limit = stop_the_log_growing(&formed.daemons, lost);
+	let failed = Instant::now();
+	let status = loop {
+		if let Some(status) = formed.daemons.ended(lost.id, &identity) {
+			break status;
+		}
+		assert!(failed.elapsed() < CORE_END_BOUND, "it is still running");
+		std::thread::sleep(Duration::from_millis(20));
+	};
+	eprintln!(
+		"smoke: DC402 control-only node {} ended {status} {:?} after the limit of {limit} bytes",
+		lost.id,
+		failed.elapsed()
+	);
+	// Not read from its log: the limit holds for that file too, so its last words are lost. That
+	// must not change how it ends. An activated replacement never ends with this status.
+	assert_eq!(
+		status.code(),
+		Some(i32::from(wendelon::cli::RAFT_CORE_FAULT_EXIT))
+	);
+	for member in formed.members.iter().filter(|m| m.id != lost.id) {
+		formed.daemons.stop(member.id, deadline);
+	}
+	std::fs::remove_dir_all(&formed.root).unwrap();
+}
+
+// ============================================================
 //  THE OBJECT-STORE WORKFLOW THAT GOES ON AFTER A REFUSED WRITE
 // ============================================================
 
@@ -5945,6 +6236,21 @@ fn previous_builds_lookup_request() -> Vec<u8> {
 	(0..hex.len())
 		.step_by(2)
 		.map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+		.collect()
+}
+
+/// The votes `member`'s log says it changed to, in order: "T2-N3:committed" is node 3 leading
+/// in term 2.
+fn logged_votes(member: &Member) -> Vec<String> {
+	std::fs::read_to_string(&member.log)
+		.unwrap_or_default()
+		.lines()
+		.filter_map(|line| {
+			line.split_once("vote is changing from ")?
+				.1
+				.split_once(" to ")
+		})
+		.map(|(_, to)| to.trim().to_string())
 		.collect()
 }
 

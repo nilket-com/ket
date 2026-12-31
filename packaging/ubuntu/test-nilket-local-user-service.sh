@@ -25,7 +25,7 @@ PATH="$mock_path" "${installer[@]}" --enable-linger
 unit="$fixture/units/nilket-local.service"
 grep -Fqx "ExecStart=\"$fixture/bin/nilket\" local --data-dir \"$fixture/profile with spaces and %%percent\"" "$unit"
 for directive in \
-	"StartLimitIntervalSec=60s" \
+	"StartLimitIntervalSec=600s" \
 	"StartLimitBurst=5" \
 	"Type=exec" \
 	"LimitNOFILE=524288" \

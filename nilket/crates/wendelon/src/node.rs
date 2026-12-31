@@ -4543,9 +4543,12 @@ impl ReadinessReporter for NodeReadinessView {
 		let fips_build_state = build_info::current_fips_build_state();
 		// ADR 0700: in ParentDecisions mode, Ready means this store can serve.
 		let decision_reason = self.data_server.decision_readiness_reason().await;
-		let degraded_reason = self
-			.data_server
-			.degraded_reason()
+		// DC-402: first, since every other reason is then a consequence or beside the point. A
+		// Raft that was stopped on purpose is no fault and keeps the reason it was stopped for.
+		let core_ended = crate::consensus::core_end::fault(&self.raft).is_some();
+		let degraded_reason = core_ended
+			.then(|| "RaftCoreEnded".to_string())
+			.or_else(|| self.data_server.degraded_reason())
 			.or_else(|| {
 				self.data_server
 					.certified_base_unvalidated()
@@ -4580,7 +4583,12 @@ impl ReadinessReporter for NodeReadinessView {
 			epoch: epoch.epoch,
 			// ADR 0104 (wendelon): the leader's Raft instance, as reported; a
 			// routing hint is a slot and comes from the servers.
-			leader_id: self.raft.current_leader().await,
+			// An ended core knows no leader: its last word may be itself.
+			leader_id: if core_ended {
+				None
+			} else {
+				self.raft.current_leader().await
+			},
 			cluster_members: members,
 			drain_state,
 			audit_materialization_lag_entries,

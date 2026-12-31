@@ -1,6 +1,7 @@
 [Unit]
 Description=Nilket local Toron workspace
-StartLimitIntervalSec=60s
+# Long enough to count five rounds of a node that fails after its start and drains.
+StartLimitIntervalSec=600s
 StartLimitBurst=5
 
 [Service]

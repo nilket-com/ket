@@ -983,17 +983,11 @@ fn supervise(
 		match wendelon.child.try_wait() {
 			Ok(Some(status)) => {
 				let outcome = StopOutcome::classify(Some(status), false);
-				if outcome == StopOutcome::UncleanRestartIntoRecovery {
-					eprintln!(
-						"nilket local: Wendelon {outcome}; logs/profile: {}",
-						paths.root.display()
-					);
-				} else {
-					eprintln!(
-						"nilket local: Wendelon exited unexpectedly ({status}); logs/profile: {}",
-						paths.root.display()
-					);
-				}
+				eprintln!(
+					"nilket local: Wendelon {}; logs/profile: {}",
+					own_end(outcome, status),
+					paths.root.display()
+				);
 				toron.stop(GRACEFUL_STOP_SIGNAL, TORON_DRAIN_TIMEOUT);
 				wendelon.drain_readers(READER_DRAIN_DEADLINE);
 				return if outcome.needs_recovery() {
@@ -1010,6 +1004,17 @@ fn supervise(
 			Ok(None) => {}
 		}
 		thread::sleep(POLL_INTERVAL);
+	}
+}
+
+/// How a Wendelon that ended by itself is named.
+fn own_end(outcome: StopOutcome, status: ExitStatus) -> String {
+	if outcome == StopOutcome::UncleanRestartIntoRecovery {
+		outcome.to_string()
+	} else if status.code() == Some(i32::from(wendelon::cli::RAFT_CORE_FAULT_EXIT)) {
+		format!("stopped itself because its Raft core ended on a fault ({status})")
+	} else {
+		format!("exited unexpectedly ({status})")
 	}
 }
 
@@ -1759,6 +1764,25 @@ mod tests {
 		);
 		assert!(child.readers.is_empty(), "readers drained or detached");
 		fs::remove_dir_all(root).unwrap();
+	}
+
+	/// DC-402: a Wendelon that stopped for its ended Raft core is named as such, and is neither
+	/// an unclean stop nor an unexplained one.
+	#[test]
+	fn a_wendelon_that_stopped_for_its_raft_core_is_named() {
+		use std::os::unix::process::ExitStatusExt;
+		let named = |code: i32| {
+			let status = ExitStatus::from_raw(code << 8);
+			let outcome = StopOutcome::classify(Some(status), false);
+			(own_end(outcome, status), outcome.needs_recovery())
+		};
+		let (text, recovery) = named(87);
+		assert!(text.contains("its Raft core ended on a fault"), "{text}");
+		assert!(!recovery);
+		let (text, recovery) = named(UNCLEAN_SHUTDOWN_EXIT_CODE);
+		assert!(text.contains("restart into recovery"), "{text}");
+		assert!(recovery);
+		assert!(named(1).0.starts_with("exited unexpectedly"));
 	}
 
 	#[test]

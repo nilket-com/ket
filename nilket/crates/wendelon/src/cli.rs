@@ -658,6 +658,14 @@ fn verify_audit(audit_path: &str, trust_path: Option<&str>) -> ExitCode {
 	}
 }
 
+/// `eprintln!` for a daemon that is stopping. A full disk ends the Raft core and can hold stderr's
+/// file too; `eprintln!` panics when it cannot write, and the daemon would die of its own words.
+macro_rules! say {
+	($($word:tt)*) => {
+		let _ = writeln!(io::stderr(), $($word)*);
+	};
+}
+
 fn run_daemon(config_path: PathBuf) -> ExitCode {
 	let runtime = match tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
@@ -798,33 +806,79 @@ async fn start_daemon(config_path: PathBuf) -> DaemonExit {
 		_ => None,
 	};
 
-	let _ = stop.wait_for(|stopped| *stopped).await;
-	eprintln!("wendelon: draining");
+	let core_ended = stop_or_core_end(
+		&mut stop,
+		crate::consensus::core_end::ended_on_a_fault(&node.raft),
+	)
+	.await;
+	say!("wendelon: draining");
 	// From here the process must exit within the deadline. A shutdown that
 	// cannot prove every writer stopped terminates instead of lingering with the
 	// lock held; the next start finds no clean-shutdown record and recovers.
 	let watchdog = crate::shutdown_watchdog::ShutdownWatchdog::arm(shutdown_deadline);
 	if let Err(e) = node.shutdown().await {
-		if is_shutdown_incomplete(&e) {
-			crate::shutdown_watchdog::terminate_unclean(&format!(
-				"storage shutdown incomplete: {e}"
-			));
-		}
-		eprintln!("shutdown failed: {e}");
-		return DaemonExit::armed(ExitCode::from(1), watchdog);
+		end_if_storage_is_not_closed(&e);
+		say!("shutdown failed: {e}");
+		return DaemonExit::armed(stop_exit(core_ended, *stop.borrow(), true), watchdog);
 	}
 	if let Some(handles) = observability {
 		if let Err(e) = shutdown_observability(handles).await {
-			eprintln!("observability shutdown failed: {e}");
-			return DaemonExit::armed(ExitCode::from(1), watchdog);
+			say!("observability shutdown failed: {e}");
+			return DaemonExit::armed(stop_exit(core_ended, *stop.borrow(), true), watchdog);
 		}
 	}
 	if let Err(e) = telemetry.shutdown().await {
-		eprintln!("telemetry shutdown failed: {e}");
-		return DaemonExit::armed(ExitCode::from(1), watchdog);
+		say!("telemetry shutdown failed: {e}");
+		return DaemonExit::armed(stop_exit(core_ended, *stop.borrow(), true), watchdog);
 	}
-	eprintln!("wendelon: shutdown complete");
-	DaemonExit::armed(ExitCode::SUCCESS, watchdog)
+	say!("wendelon: shutdown complete");
+	DaemonExit::armed(stop_exit(core_ended, *stop.borrow(), false), watchdog)
+}
+
+/// DC-402: the exit status of a daemon whose Raft core ended on a fault (a failed log write, for
+/// one) and which then shut down: it can neither vote nor write, so it asks its supervisor to
+/// start it again, and says so with a status of its own. A storage close that could not be proven
+/// is still 86, and a stop that was asked for is still a stop.
+pub const RAFT_CORE_FAULT_EXIT: u8 = 87;
+
+/// Waits for the stop signal or for the faulty end of the Raft core; true if it was the core.
+/// Where both have come it is the stop.
+async fn stop_or_core_end(
+	stop: &mut tokio::sync::watch::Receiver<bool>,
+	core_end: impl Future<Output = openraft::error::Fatal<u32>>,
+) -> bool {
+	let fault = tokio::select! {
+		biased;
+		_ = stop.wait_for(|stopped| *stopped) => return false,
+		fault = core_end => fault,
+	};
+	say!("wendelon: the Raft core ended on a fault: {fault}");
+	tracing::error!(%fault, "the Raft core ended on a fault; this node stops");
+	true
+}
+
+/// A storage close that could not be proven ends the process here, with 86, whatever it was
+/// shutting down for: the next start finds no clean-shutdown record and recovers.
+fn end_if_storage_is_not_closed(error: &std::io::Error) {
+	if is_shutdown_incomplete(error) {
+		crate::shutdown_watchdog::terminate_unclean(&format!(
+			"storage shutdown incomplete: {error}"
+		));
+	}
+}
+
+/// How a daemon that has shut down exits. `stopped` is read at the end: a stop that arrived while
+/// it was shutting down for its core is honoured as a stop.
+fn stop_exit(core_ended: bool, stopped: bool, failed: bool) -> ExitCode {
+	ExitCode::from(stop_status(core_ended, stopped, failed))
+}
+
+fn stop_status(core_ended: bool, stopped: bool, failed: bool) -> u8 {
+	match (core_ended && !stopped, failed) {
+		(true, _) => RAFT_CORE_FAULT_EXIT,
+		(false, true) => 1,
+		(false, false) => 0,
+	}
 }
 
 /// How the daemon body ended. An armed watchdog stays armed until the runtime
@@ -910,18 +964,28 @@ async fn run_control_only(
 		node.local_node.id, node.identity.instance
 	);
 	let mut activated = node.activated();
+	// DC-402: a core that ended on a fault cannot apply an activation any more.
+	let mut core_ended = false;
 	let activation = tokio::select! {
-		_ = stop.wait_for(|stopped| *stopped) => false,
+		biased;
+		ended = stop_or_core_end(
+			&mut stop,
+			crate::consensus::core_end::ended_on_a_fault(&node.raft),
+		) => {
+			core_ended = ended;
+			false
+		}
 		result = activated.wait_for(|activated| *activated) => result.is_ok(),
 	};
 	let watchdog = crate::shutdown_watchdog::ShutdownWatchdog::arm(shutdown_deadline);
 	if !activation {
 		if let Err(e) = node.shutdown().await {
-			eprintln!("control-only shutdown failed: {e}");
-			return DaemonExit::armed(ExitCode::from(1), watchdog);
+			end_if_storage_is_not_closed(&e);
+			say!("control-only shutdown failed: {e}");
+			return DaemonExit::armed(stop_exit(core_ended, *stop.borrow(), true), watchdog);
 		}
-		eprintln!("wendelon: shutdown complete");
-		return DaemonExit::armed(ExitCode::SUCCESS, watchdog);
+		say!("wendelon: shutdown complete");
+		return DaemonExit::armed(stop_exit(core_ended, *stop.borrow(), false), watchdog);
 	}
 	eprintln!("wendelon: replacement activated; handing over to a full member");
 	let handover = node.hand_over().await;
@@ -1052,6 +1116,42 @@ mod tests {
 		let unclean = crate::storage::ownership::UNCLEAN_SHUTDOWN_EXIT_CODE;
 		for other in [0, 1, 2, unclean] {
 			assert_ne!(i32::from(ACTIVATION_RESTART_EXIT), other);
+			assert_ne!(i32::from(RAFT_CORE_FAULT_EXIT), other);
+		}
+		assert_ne!(RAFT_CORE_FAULT_EXIT, ACTIVATION_RESTART_EXIT);
+	}
+
+	/// DC-402: a core's faulty end stops the daemon, with its own status; a stop stays a stop,
+	/// whenever it comes.
+	#[tokio::test]
+	async fn a_daemon_stops_for_its_stop_signal_or_for_the_faulty_end_of_its_core() {
+		use openraft::error::Fatal;
+		use std::future::{pending, ready};
+		let ended = || ready(Fatal::Panicked);
+		let (signal, mut stop) = tokio::sync::watch::channel(false);
+		assert!(stop_or_core_end(&mut stop, ended()).await);
+		signal.send(true).unwrap();
+		assert!(!stop_or_core_end(&mut stop, ended()).await, "both");
+		assert!(
+			!stop_or_core_end(&mut stop, pending()).await,
+			"the stop alone"
+		);
+		let (_signal, mut stop) = tokio::sync::watch::channel(false);
+		let neither = tokio::time::timeout(
+			std::time::Duration::from_millis(100),
+			stop_or_core_end(&mut stop, pending()),
+		);
+		assert!(neither.await.is_err());
+
+		for (core_ended, stopped, failed, status) in [
+			(false, true, false, 0),
+			(false, true, true, 1),
+			(true, false, false, RAFT_CORE_FAULT_EXIT),
+			(true, false, true, RAFT_CORE_FAULT_EXIT),
+			(true, true, false, 0),
+			(true, true, true, 1),
+		] {
+			assert_eq!(stop_status(core_ended, stopped, failed), status);
 		}
 	}
 	use std::net::SocketAddr;
