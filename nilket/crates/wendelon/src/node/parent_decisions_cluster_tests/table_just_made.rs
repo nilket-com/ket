@@ -7,7 +7,10 @@
 //! Staged, not timed: one follower's apply of the CREATE is held.
 use super::read_after_alter::{alter_update, with_nullable_note};
 use super::schema_unservable::{anything_recorded, apply_directly};
+use super::silent_coordinator::client_at;
 use super::*;
+use crate::client::TableWriteRequest;
+use crate::network::data_server::child_writes::MutationCutFault;
 
 /// A second table of `first`'s shape; nobody has made it.
 fn unmade_table(first: &TableSchemaDescriptor) -> TableSchemaDescriptor {
@@ -151,5 +154,168 @@ async fn a_write_to_a_table_that_nobody_made_is_refused_soon() {
 		);
 		assert!(!anything_recorded(&cluster, key_of(&unmade, &meta)).await);
 	}
+	write_deadline::shut_down(cluster).await;
+}
+
+fn fail_the_next_cut(cluster: &Cluster, node: u32, fault: MutationCutFault) {
+	let peer = cluster.node(node).data_server.decision_peer_for_test();
+	*peer.mutation_cut_fault.lock().unwrap() = Some(fault);
+}
+
+fn is_unfailed(cluster: &Cluster, node: u32) -> bool {
+	let peer = cluster.node(node).data_server.decision_peer_for_test();
+	peer.mutation_cut_fault.lock().unwrap().is_some()
+}
+
+fn catch_ups(cluster: &Cluster) -> [usize; 3] {
+	NODES.map(|node| {
+		let peer = cluster.node(node).data_server.decision_peer_for_test();
+		peer.catch_ups.load(std::sync::atomic::Ordering::Relaxed)
+	})
+}
+
+/// A node that gets no cut, or does not apply it in time, cannot say that a table does not
+/// exist. It says "try again", not a refusal, and has recorded nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_node_that_cannot_catch_up_does_not_refuse() {
+	let (cluster, leader, first) = ready().await;
+	let unmade = unmade_table(&first);
+	let server = cluster.node(leader).data_server.clone();
+	let stalled = (
+		WriteStatus::WRITE_STALLED,
+		MutationCommitKnowledge::INDETERMINATE,
+	);
+	for fault in [MutationCutFault::Cut, MutationCutFault::WaitApplied] {
+		let meta = write_meta(&unmade, 1, uuid_v7());
+		fail_the_next_cut(&cluster, leader, fault);
+		let (answer, _) = server
+			.table_write_for_test(meta, rows(&unmade, &[1]))
+			.await
+			.unwrap();
+		let write = answer.write;
+		assert_eq!(
+			(write.status, write.mutation_commit_knowledge()),
+			stalled,
+			"an INSERT under {fault:?}"
+		);
+		assert!(!is_unfailed(&cluster, leader), "the fault was reached");
+		assert!(!anything_recorded(&cluster, key_of(&unmade, &meta)).await);
+
+		let row = schema_unservable::row_identity(&cluster, leader, &unmade, 1);
+		fail_the_next_cut(&cluster, leader, fault);
+		let write = server
+			.table_delete_for_test(delete_meta(&unmade), vec![row])
+			.await
+			.write;
+		assert_eq!(
+			(write.status, write.mutation_commit_knowledge()),
+			stalled,
+			"a DELETE under {fault:?}"
+		);
+		assert!(!is_unfailed(&cluster, leader), "the fault was reached");
+	}
+	write_deadline::shut_down(cluster).await;
+}
+
+/// The price of that, known and accepted: a client told "try again" by one node and "no such
+/// table" by the next does not know that the first recorded nothing, so its call ends unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_refusal_after_a_node_that_could_not_catch_up_ends_the_call_unknown() {
+	let (cluster, leader, first) = ready().await;
+	let unmade = unmade_table(&first);
+	let (client, _way) = client_at(&cluster, leader);
+	let meta = write_meta(&unmade, 1, uuid_v7());
+	fail_the_next_cut(&cluster, leader, MutationCutFault::Cut);
+	let answer = client
+		.table_write(TableWriteRequest {
+			meta,
+			payload: rows(&unmade, &[1]),
+			descriptor: unmade.clone(),
+			deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(20)),
+		})
+		.await
+		.unwrap();
+	let write = answer.response.write;
+	assert!(!is_unfailed(&cluster, leader), "the fault was reached");
+	assert_eq!(
+		(write.status, write.mutation_commit_knowledge()),
+		(
+			WriteStatus::WRITE_STALLED,
+			MutationCommitKnowledge::INDETERMINATE
+		),
+	);
+	assert!(!anything_recorded(&cluster, key_of(&unmade, &meta)).await);
+	write_deadline::shut_down(cluster).await;
+}
+
+/// The wait ends with the caller's time, for an INSERT and for a DELETE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_node_that_is_behind_keeps_no_caller_past_its_time() {
+	const LESS_THAN_THE_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(3);
+	let (cluster, leader, first) = ready().await;
+	let made = unmade_table(&first);
+	let (id, behind) = row_off_the_leader(&cluster, leader, &made, 1).await;
+	let node = cluster.node(behind);
+	let hold = node.state_machine.hold_next_schema_update_apply_for_test();
+	apply_directly(&cluster, schema_update(&made), "the CREATE").await;
+	tokio::time::timeout(BOUND, hold.entered.notified())
+		.await
+		.expect("the node's apply is held");
+	let mut insert = write_meta(&made, 1, uuid_v7());
+	insert.deadline_remaining_millis = 500;
+	let (answer, _) = tokio::time::timeout(
+		LESS_THAN_THE_CATCH_UP,
+		node.data_server
+			.table_write_for_test(insert, rows(&made, &[id])),
+	)
+	.await
+	.expect("an INSERT is answered at its caller's deadline")
+	.unwrap();
+	assert_eq!(answer.write.status, WriteStatus::WRITE_DEADLINE_EXCEEDED);
+	let mut delete = delete_meta(&made);
+	delete.deadline_remaining_millis = 500;
+	let row = schema_unservable::row_identity(&cluster, leader, &made, id);
+	let answer = tokio::time::timeout(
+		LESS_THAN_THE_CATCH_UP,
+		node.data_server.table_delete_for_test(delete, vec![row]),
+	)
+	.await
+	.expect("a DELETE is answered at its caller's deadline");
+	assert_eq!(answer.write.status, WriteStatus::WRITE_DEADLINE_EXCEEDED);
+	hold.release.notify_one();
+	write_deadline::shut_down(cluster).await;
+}
+
+/// Only a write that names what its node does not know pays for this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_write_whose_table_is_known_does_not_catch_up() {
+	let (cluster, leader, first) = ready().await;
+	let server = cluster.node(leader).data_server.clone();
+	let before = catch_ups(&cluster);
+	let written = write_through(
+		&cluster,
+		leader,
+		write_meta(&first, 1, uuid_v7()),
+		rows(&first, &[1]),
+	)
+	.await;
+	assert_committed(&written, "an INSERT into a table that is known");
+	let row = schema_unservable::row_identity(&cluster, leader, &first, 1);
+	server
+		.table_delete_for_test(delete_meta(&first), vec![row])
+		.await;
+	assert_eq!(catch_ups(&cluster), before, "a known table");
+
+	let unmade = unmade_table(&first);
+	server
+		.table_write_for_test(write_meta(&unmade, 1, uuid_v7()), rows(&unmade, &[1]))
+		.await
+		.unwrap();
+	let after: usize = catch_ups(&cluster).iter().sum();
+	assert_eq!(
+		after,
+		before.iter().sum::<usize>() + 1,
+		"the counter counts"
+	);
 	write_deadline::shut_down(cluster).await;
 }

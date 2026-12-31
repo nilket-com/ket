@@ -516,6 +516,31 @@ impl WendelonDataServer {
 		self.hlc.merge(client_hlc)
 	}
 
+	/// DC-404: whether this node has applied all that was committed before this call: a
+	/// linearizable cut, and its application here within [`CTAS_CATCH_UP`]. Only a coordinator
+	/// that does not know what its write names asks this. Nothing is staged or proposed.
+	pub(super) async fn caught_up(
+		&self,
+		proposals: &crate::network::decision_proposals::DecisionProposals,
+	) -> bool {
+		#[cfg(test)]
+		self.decisions
+			.catch_ups
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let cut = proposals.cut().await;
+		#[cfg(test)]
+		let (cut, fault) =
+			super::child_writes::faulted_cut(&self.decisions.mutation_cut_fault, cut);
+		let CutResponse::Cut(k) = cut else {
+			return false;
+		};
+		#[cfg(test)]
+		if let Some(super::child_writes::MutationCutFault::WaitApplied) = fault {
+			return false;
+		}
+		proposals.wait_applied(k, CTAS_CATCH_UP).await.is_ok()
+	}
+
 	/// Wendelon ADR 0156 D6: why `table` is unservable at a fresh linearizable cut applied
 	/// here, or `None`; `Err` when the cut, or waiting (bounded) for its application here,
 	/// fails. Nothing is staged or proposed either way.
@@ -836,14 +861,11 @@ impl WendelonDataServer {
 				})
 		};
 		let mut found = lookup().await;
-		if found.is_none() && credential.is_some() {
-			// This coordinator may not yet have applied the Begin the leader
-			// answered: a linearizable cut, its application here, and a second
-			// look. Absent after that is absent; a cut that fails is no answer.
-			let CutResponse::Cut(k) = proposals.cut().await else {
-				return stalled;
-			};
-			if proposals.wait_applied(k, CTAS_CATCH_UP).await.is_err() {
+		if found.is_none() {
+			// This coordinator may not yet have applied the CREATE, the ALTER or
+			// the Begin the leader answered (DC-404): a second look once it has
+			// caught up. Absent after that is absent; a cut that fails is no answer.
+			if !self.caught_up(&proposals).await {
 				return stalled;
 			}
 			found = lookup().await;
@@ -1783,8 +1805,8 @@ pub(super) fn child_sections_fit(
 	})
 }
 
-/// Wendelon ADR 0120 D6: how long a chunk's coordinator waits to apply a cut
-/// before it judges a credential whose chain it has not seen.
+/// Wendelon ADR 0120 D6, DC-404: how long a coordinator waits to apply a cut before it judges
+/// a table, a generation or a chain that it has not seen.
 const CTAS_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Wendelon ADR 0156 D6: how long a fresh table write waits for its unservable-schema cut

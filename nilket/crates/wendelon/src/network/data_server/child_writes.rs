@@ -2501,6 +2501,10 @@ pub(crate) struct DecisionPeer {
 	/// member fails as given (a write's own cut, or a DELETE's evaluation cut).
 	#[cfg(test)]
 	pub(crate) mutation_cut_fault: Arc<std::sync::Mutex<Option<MutationCutFault>>>,
+	/// Test-only (DC-404): how often a write at this member did not know its table and caught
+	/// up before it looked again.
+	#[cfg(test)]
+	pub(crate) catch_ups: Arc<std::sync::atomic::AtomicUsize>,
 	/// Test-only (Wendelon ADR 0156 D3): the next table query proved at this member hands
 	/// its rows to the executor altered as given.
 	#[cfg(test)]
@@ -2843,6 +2847,8 @@ impl Default for DecisionPeer {
 			leaderless_table_cuts_made: Default::default(),
 			#[cfg(test)]
 			mutation_cut_fault: Default::default(),
+			#[cfg(test)]
+			catch_ups: Default::default(),
 			#[cfg(test)]
 			proved_row_fault: Default::default(),
 		}

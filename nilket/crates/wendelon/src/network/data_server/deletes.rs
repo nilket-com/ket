@@ -341,11 +341,32 @@ impl WendelonDataServer {
 		};
 		let (tenant, table, generation) =
 			(meta.tenant_id, meta.table_object_id, meta.schema_generation);
-		let Some(descriptor) = self
-			.state_machine
-			.read_state(move |state| state.table_schemas.get(tenant, table, generation).cloned())
-			.await
-		else {
+		let lookup = || {
+			self.state_machine.read_state(move |state| {
+				state.table_schemas.get(tenant, table, generation).cloned()
+			})
+		};
+		let mut found = lookup().await;
+		if found.is_none() {
+			// DC-404: this node may not have applied the CREATE or the ALTER yet. It waits
+			// no longer than its caller does; an INSERT's whole attempt is bounded so.
+			let caught_up = self.caught_up(&proposals);
+			let caught_up = match deadline {
+				Some(deadline) => {
+					let Ok(caught_up) = tokio::time::timeout_at(deadline.into(), caught_up).await
+					else {
+						return DeleteSettled::Deadline;
+					};
+					caught_up
+				}
+				None => caught_up.await,
+			};
+			if !caught_up {
+				return stalled;
+			}
+			found = lookup().await;
+		}
+		let Some(descriptor) = found else {
 			return unsupported(PbcRejectCode::NONE);
 		};
 		let Some(positions) = rows
