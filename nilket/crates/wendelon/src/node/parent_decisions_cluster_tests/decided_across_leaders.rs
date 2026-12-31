@@ -59,13 +59,27 @@ pub(super) struct Ready {
 
 impl Case {
 	pub(super) async fn start(what: What) -> Self {
+		Self::start_in(what, Cluster::start()).await
+	}
+
+	/// For a test that changes leaders. No leader renews a lease meanwhile. One that ended would
+	/// have its range taken over, and the write refused: true, but not what is asked there.
+	pub(super) async fn start_with_long_leases(what: What) -> Self {
+		let start = Cluster::start_with(|_, config| {
+			config.data_ring_lease_ttl = Duration::from_secs(30);
+			None
+		});
+		Self::start_in(what, start).await
+	}
+
+	async fn start_in(what: What, start: impl std::future::Future<Output = Cluster>) -> Self {
 		let (cluster, leader, descriptor) = match what {
-			What::Of(Kind::Append) => super::append_only::append_only_cluster().await,
+			What::Of(Kind::Append) => super::append_only::append_only_cluster_with(start).await,
 			What::Chunk => {
-				let (cluster, leader, _) = ready_with(Cluster::start()).await;
+				let (cluster, leader, _) = ready_with(start).await;
 				(cluster, leader, super::ctas::target(0x91, "across_leaders"))
 			}
-			_ => ready().await,
+			_ => ready_with(start).await,
 		};
 		if what != What::Chunk {
 			until_settled(&cluster, &descriptor).await;
@@ -273,7 +287,7 @@ async fn the_leader_is_closed(what: What) {
 			Closed::BeforeFinalize if what == What::DeleteOfNothing => continue,
 			Closed::BeforeFinalize => PauseStage::BeforeFinalize,
 		};
-		let mut case = Case::start(what).await;
+		let mut case = Case::start_with_long_leases(what).await;
 		let ready = case.prepare().await;
 		let server = case.cluster.node(ready.holder).data_server.clone();
 		let (reached, release) = server.pause_coordinator_for_test(stage);
@@ -310,7 +324,7 @@ async fn an_ask_of_the_old_leader_is_unanswered(what: What) {
 			continue;
 		}
 		let told = format!("{at:?}");
-		let mut case = Case::start(what).await;
+		let mut case = Case::start_with_long_leases(what).await;
 		let ready = case.prepare().await;
 		let (old, holder) = (case.leader, ready.holder);
 		let next = NODES

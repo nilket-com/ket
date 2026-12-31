@@ -103,7 +103,14 @@ pub(super) async fn expect_multiset_everywhere(
 
 /// A ready cluster with the AppendOnly table applied on every node.
 pub(super) async fn append_only_cluster() -> (Cluster, u32, TableSchemaDescriptor) {
-	let (cluster, leader, _) = ready_with(Cluster::start()).await;
+	append_only_cluster_with(Cluster::start()).await
+}
+
+/// `append_only_cluster` over a cluster started by `start`.
+pub(super) async fn append_only_cluster_with(
+	start: impl std::future::Future<Output = Cluster>,
+) -> (Cluster, u32, TableSchemaDescriptor) {
+	let (cluster, leader, _) = ready_with(start).await;
 	let descriptor = append_only_descriptor();
 	cluster
 		.node(leader)

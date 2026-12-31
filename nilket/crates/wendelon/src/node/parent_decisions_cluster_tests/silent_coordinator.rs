@@ -589,7 +589,7 @@ async fn an_append_only_row_whose_node_falls_silent_is_there_once() {
 	}
 }
 
-/// The first node goes on only after the caller's deadline has ended the call. A write that it
+/// The first node goes on only after the caller's deadline has passed there too. A write that it
 /// had reserved it still commits. What it had not, it never writes, and a DELETE that it had
 /// reserved it leaves to be settled later. The caller was told neither.
 async fn a_call_ends_before_its_node_goes_on(
@@ -617,20 +617,23 @@ async fn a_call_ends_before_its_node_goes_on(
 	};
 	let server = cluster.node(holder).data_server.clone();
 	let (reached, release) = server.pause_coordinator_for_test(stage);
-	let answer = {
+	let (answer, ended_there) = {
 		let sending = operation.send(&client);
 		tokio::pin!(sending);
 		tokio::select! {
 			early = &mut sending => panic!("{what}: answered before its hold: {early:?}"),
 			held = tokio::time::timeout(BOUND, reached.notified()) => held.expect("held"),
 		}
+		// The node counts the caller's time from the request's arrival, which was before this.
+		let ended_there = tokio::time::Instant::now() + SHORT_CALLER;
 		mute.node.store(holder, Ordering::SeqCst);
-		sending.await
+		(sending.await, ended_there)
 	};
 	assert!(
 		mute.elsewhere.load(Ordering::SeqCst) > 0,
 		"{what}: premise: another node was asked"
 	);
+	tokio::time::sleep_until(ended_there).await;
 	let recorded = operation.record(cluster).await.map(|record| record.status);
 	release.notify_one();
 	assert_eq!(

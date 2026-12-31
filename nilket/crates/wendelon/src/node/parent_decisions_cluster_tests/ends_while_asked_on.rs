@@ -10,6 +10,7 @@ use crate::integration::compute::DropOperationId;
 use crate::network::data_server::child_writes::PauseStage;
 use crate::network::decision_proposals::{ForwardedDecision, ForwardedHold};
 use crate::schema::WriteResponseMeta;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -48,7 +49,11 @@ fn ends(answer: &WriteResponseMeta) -> (WriteStatus, MutationCommitKnowledge) {
 /// refusal says "unknown". Either way the call ends at once.
 async fn the_table_is_dropped(what: What, after_a_stall: bool) {
 	let told = format!("{what:?}, after a stall: {after_a_stall}");
-	let mut case = Case::start(what).await;
+	let mut case = if after_a_stall {
+		Case::start_with_long_leases(what).await
+	} else {
+		Case::start(what).await
+	};
 	let ready = case.prepare().await;
 	let server = case.cluster.node(ready.holder).data_server.clone();
 	let mut old_ask = None;
@@ -162,6 +167,15 @@ async fn an_identity_that_becomes_too_old_ends_the_call_or_is_decided() {
 		for reserved in [false, true] {
 			let told = format!("{kind:?}, reserved: {reserved}");
 			let mut case = Case::start(What::Of(kind)).await;
+			// The jump of the clock is also past the time after which a write that is still
+			// reserved is refused, and past every lease. Neither is asked here.
+			for id in NODES {
+				let server = &case.cluster.node(id).data_server;
+				let proposals = server.decision_proposals_for_test();
+				proposals.settle_paused.store(true, Ordering::Release);
+				let peer = server.decision_peer_for_test();
+				peer.pause_takeover.store(true, Ordering::Release);
+			}
 			let ready = case.prepare().await;
 			let stage = match (reserved, kind) {
 				(false, _) => absent_stage(What::Of(kind)),
