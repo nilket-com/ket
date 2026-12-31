@@ -579,19 +579,15 @@ impl Executor {
 		Self::evaluate_program(program, batch, None)
 	}
 
-	// The predicate consumes its result before releasing this pair. Hold the
-	// input and all computed nodes together until then. Column nodes and
-	// returned roots are aliases of those buffers, even for variable-width data.
-	pub(super) fn evaluate_join_pair(
+	/// The caller admitted each take. Keep those leases and all computed nodes
+	/// until the predicate is consumed. Column nodes and roots alias their buffers.
+	pub(super) fn evaluate_held_join_pair(
 		program: &BoundExprProgram,
 		batch: &RecordBatch,
 		cancel: Option<&local::LocalCancel>,
 		memory: Memory<'_>,
 		leases: &mut ColumnLeases,
 	) -> Result<Vec<ArrayRef>, ExecutionError> {
-		if let Some(pair) = memory.batch(batch, "join predicate pair")? {
-			leases.push(Some(pair));
-		}
 		Self::evaluate_program(program, batch, (cancel, memory, JoinPairLeases(leases)))
 	}
 
@@ -5765,9 +5761,9 @@ fn adr0774_predicate_holds_large_pair_and_computed_result_until_consumed() {
 	let program = builder.build();
 	let evaluate = |limit, fits| {
 		let owner = local::memory::QueryMemory::new(limit);
-		let mut leases = Vec::new();
-		let result =
-			Executor::evaluate_join_pair(&program, &batch, None, Memory(Some(&owner)), &mut leases);
+		let memory = Memory(Some(&owner));
+		let mut leases = vec![memory.batch(&batch, "join predicate pair").unwrap()];
+		let result = Executor::evaluate_held_join_pair(&program, &batch, None, memory, &mut leases);
 		let used = owner.snapshot().0;
 		assert!(used >= text.len() as u64);
 		if fits {

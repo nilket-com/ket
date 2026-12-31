@@ -1922,9 +1922,13 @@ pub(super) fn materialize_preserved_selection(
 	let owner = local::ledger(cancel);
 	let memory = local::memory::Memory(owner.as_ref());
 
-	let _indices = memory.reserve::<Option<u32>>(selection.len(), "join gather indices")?;
-	let indices = UInt32Array::from(selection.iter().copied().map(Some).collect::<Vec<_>>());
-
+	let (mut rows, _indices) = if memory.0.is_some() {
+		super::aggregate::window_buffer::<u32>(memory, selection.len(), "join gather indices")?
+	} else {
+		(Vec::with_capacity(selection.len()), Default::default())
+	};
+	rows.extend_from_slice(selection);
+	let indices = UInt32Array::from(rows);
 	let mut columns = Vec::with_capacity(preserved_batch.num_columns());
 
 	for column in preserved_batch.columns() {
@@ -2720,22 +2724,14 @@ impl<'a> JoinMatchResidual<'a> {
 			return Ok(true);
 		};
 
-		let batch = join_match_pair_batch(
-			self.left_batch,
-			self.right_batch,
-			left_row,
-			right_row,
-			self.schema
-				.as_ref()
-				.expect("residual schema exists when program exists")
-				.clone(),
-		)?;
-
 		let owner = local::ledger(cancel);
 		let memory = local::memory::Memory(owner.as_ref());
+		// Declare leases first so a failed take or evaluation drops columns before their pins.
 		let mut leases = Vec::new();
+		let batch = self.join_match_pair_batch(left_row, right_row, cancel, memory, &mut leases)?;
 		let mut roots =
-			Executor::evaluate_join_pair(program, &batch, cancel, memory, &mut leases)?.into_iter();
+			Executor::evaluate_held_join_pair(program, &batch, cancel, memory, &mut leases)?
+				.into_iter();
 
 		let Some(root) = roots.next() else {
 			return Err(ExecutionError::InvalidExpression {
@@ -2758,34 +2754,38 @@ impl<'a> JoinMatchResidual<'a> {
 
 		Ok(bools.is_valid(0) && bools.value(0))
 	}
-}
 
-pub(super) fn join_match_pair_batch(
-	left_batch: &RecordBatch,
-
-	right_batch: &RecordBatch,
-
-	left_row: u32,
-
-	right_row: u32,
-
-	schema: SchemaRef,
-) -> Result<RecordBatch, ExecutionError> {
-	let left_index = UInt32Array::from(vec![left_row]);
-
-	let right_index = UInt32Array::from(vec![right_row]);
-
-	let mut columns = Vec::with_capacity(left_batch.num_columns() + right_batch.num_columns());
-
-	for column in left_batch.columns() {
-		columns.push(take(column, &left_index, None)?);
+	fn join_match_pair_batch(
+		&self,
+		left_row: u32,
+		right_row: u32,
+		cancel: Option<&local::LocalCancel>,
+		memory: Memory<'_>,
+		held: &mut local::memory::ColumnLeases,
+	) -> Result<RecordBatch, ExecutionError> {
+		let schema = self
+			.schema
+			.as_ref()
+			.expect("residual schema exists when program exists");
+		let mut columns = Vec::with_capacity(schema.fields().len());
+		for (side, row) in [(self.left_batch, left_row), (self.right_batch, right_row)] {
+			// One four-byte index, dropped before the other side (ADR 0780 D5).
+			let index = UInt32Array::from(vec![row]);
+			if cancel.is_none() {
+				for column in side.columns() {
+					columns.push(take(column, &index, None)?);
+				}
+				continue;
+			}
+			for column in side.columns() {
+				local::check(cancel)?;
+				let gathered = take(column, &index, None)?;
+				memory.keep(held, &gathered, "join predicate pair")?;
+				columns.push(gathered);
+			}
+		}
+		Ok(RecordBatch::try_new(schema.clone(), columns)?)
 	}
-
-	for column in right_batch.columns() {
-		columns.push(take(column, &right_index, None)?);
-	}
-
-	Ok(RecordBatch::try_new(schema, columns)?)
 }
 
 pub(super) fn append_unmatched_probe_row(

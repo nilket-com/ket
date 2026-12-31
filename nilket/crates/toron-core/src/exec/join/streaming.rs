@@ -29184,6 +29184,187 @@ mod tests {
 	}
 
 	#[test]
+	fn adr0780_preserved_take_uses_one_non_null_index() {
+		use crate::exec::expr::adr0778::*;
+		let source = input();
+		let rows = [63, 7, 13, 0, 13];
+		let expected = materialize_preserved_selection(
+			&source,
+			&rows,
+			&source.schema(),
+			u64::MAX,
+			None,
+			&mut vec![],
+		)
+		.unwrap();
+		assert_eq!(expected.column(3).null_count(), 3);
+		assert_ne!(
+			source.column(3).nulls().unwrap().buffer().data_ptr(),
+			expected.column(3).nulls().unwrap().buffer().data_ptr()
+		);
+		let indices = std::mem::size_of_val(&rows) as u64;
+		let other = 137;
+		let output = bytes(&[&expected]);
+		let peak = other + indices + output;
+		for limit in [other + indices - 1, peak - 1, peak] {
+			let mut execution = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&source])
+				.unwrap();
+			let ctx = execution.test_context();
+			let owner = ctx.memory().0.unwrap();
+			let _other = ctx
+				.memory()
+				.reserve::<u8>(other as usize, "other worker")
+				.unwrap();
+			let mut leases = vec![];
+			let result = materialize_preserved_selection(
+				&source,
+				&rows,
+				&source.schema(),
+				limit,
+				ctx.cancel(),
+				&mut leases,
+			);
+			if limit == peak {
+				let got = result.unwrap();
+				assert_eq!(got, expected);
+				assert_eq!(owner.snapshot().0, other + output);
+				assert_eq!(owner.snapshot().1, peak);
+			} else {
+				refusal(
+					result.unwrap_err(),
+					if limit == peak - 1 {
+						"join gather"
+					} else {
+						"join gather indices"
+					},
+					limit,
+				);
+			}
+			drop(leases);
+			assert_eq!(owner.snapshot().0, other);
+		}
+	}
+
+	#[test]
+	fn adr0780_residual_charges_each_take_before_the_next_and_through_predicate() {
+		use crate::exec::expr::adr0778::{bytes, refusal};
+		let wide = |name, text: &str| {
+			RecordBatch::try_from_iter([(
+				name,
+				Arc::new(StringArray::from(vec![Some(text), None])) as ArrayRef,
+			)])
+			.unwrap()
+		};
+		let left = wide("left", &"a".repeat(65537));
+		let right = wide("right", &"b".repeat(98305));
+		let program = binary_residual_program(
+			BoundBinaryOp::Neq,
+			ColumnOrdinal(0),
+			DataType::Utf8,
+			true,
+			ColumnOrdinal(1),
+			DataType::Utf8,
+			true,
+		);
+		let mut residual = JoinMatchResidual::new(Some(&program), &left, &right);
+		let take_one = |source: &RecordBatch| {
+			let index = arrow::array::UInt32Array::from(vec![0]);
+			RecordBatch::try_new(
+				source.schema(),
+				vec![arrow::compute::take(source.column(0), &index, None).unwrap()],
+			)
+			.unwrap()
+		};
+		let first = take_one(&left);
+		let second = take_one(&right);
+		let pair = RecordBatch::try_new(
+			residual.schema.as_ref().unwrap().clone(),
+			vec![first.column(0).clone(), second.column(0).clone()],
+		)
+		.unwrap();
+		let roots = Executor::evaluate_bound_program_without_storage(&program, &pair).unwrap();
+		let mask = RecordBatch::try_from_iter([("mask", roots[0].clone())]).unwrap();
+		let other = 137;
+		let first_end = other + bytes(&[&first]);
+		let second_end = other + bytes(&[&pair]);
+		let peak = other + bytes(&[&pair, &mask]);
+		assert!(first_end > 65536 && second_end > first_end + 65536 && peak > second_end);
+		for limit in [first_end - 1, second_end - 1, peak - 1, peak] {
+			let mut execution = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&left, &right])
+				.unwrap();
+			let ctx = execution.test_context();
+			let owner = ctx.memory().0.unwrap();
+			let _other = ctx
+				.memory()
+				.reserve::<u8>(other as usize, "other worker")
+				.unwrap();
+			let result = residual.matches(0, 0, ctx.cancel());
+			if limit == peak {
+				assert!(result.unwrap());
+				assert_eq!(owner.snapshot().1, peak);
+				assert!(!residual.matches(1, 0, ctx.cancel()).unwrap());
+				ctx.cancel().unwrap().cancel();
+				assert!(matches!(
+					residual.matches(0, 0, ctx.cancel()),
+					Err(ExecutionError::Storage(StorageError::Cancelled))
+				));
+			} else {
+				refusal(
+					result.unwrap_err(),
+					if limit == peak - 1 {
+						"expression column"
+					} else {
+						"join predicate pair"
+					},
+					limit,
+				);
+				assert_eq!(
+					owner.snapshot().1,
+					if limit < first_end {
+						other
+					} else if limit < second_end {
+						first_end
+					} else {
+						second_end
+					}
+				);
+			}
+			assert_eq!(owner.snapshot().0, other);
+		}
+	}
+	#[test]
+	fn adr0780_preserved_server_slice_matches_nullable_index() {
+		let source = crate::exec::expr::adr0778::input().slice(5, 23);
+		let rows = [2, 8, 9, 0, 2, 22];
+		let old =
+			arrow::array::UInt32Array::from(rows.iter().copied().map(Some).collect::<Vec<_>>());
+		let expected = RecordBatch::try_new(
+			source.schema(),
+			source
+				.columns()
+				.iter()
+				.map(|c| arrow::compute::take(c, &old, None).unwrap())
+				.collect(),
+		)
+		.unwrap();
+		assert_eq!(expected.column(3).null_count(), 3);
+		let mut leases = vec![];
+		let got = materialize_preserved_selection(
+			&source,
+			&rows,
+			&source.schema(),
+			u64::MAX,
+			None,
+			&mut leases,
+		)
+		.unwrap();
+		assert_eq!(got, expected);
+		assert!(leases.is_empty());
+	}
+
+	#[test]
 	fn adr0778_join_selection_holds_gather_and_copy_before_visiting() {
 		use crate::exec::expr::adr0778::*;
 		let source = input();
