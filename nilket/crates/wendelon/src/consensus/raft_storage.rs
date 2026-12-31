@@ -57,9 +57,9 @@ use crate::consensus::retention::{
 };
 use crate::consensus::{
 	AdvanceEpochRecord, CreateTenant, EpochConfig, MigratedRangeTombstone, MigrationComplete,
-	MigrationLedgerEntry, MigrationState, OwnerRef, RegisterIncarnation, RevokeActorKey,
-	RevokedActorKeyId, SeedMigration, SetTableRetentionPolicy, SlabRef, SlabRefusal,
-	StoreIncarnation, TableDropFinalizeRequest, TableDropLogicalFinalizeRequest,
+	MigrationLedgerEntry, MigrationState, ObsoleteRead, OwnerRef, RegisterIncarnation,
+	RevokeActorKey, RevokedActorKeyId, SeedMigration, SetTableRetentionPolicy, SlabRef,
+	SlabRefusal, StoreIncarnation, TableDropFinalizeRequest, TableDropLogicalFinalizeRequest,
 	TableDropPrepareRequest, TableDropSettlementRequest, TableReclaimCompletionRequest,
 	TenantFinalization, TenantLifecycleState, TenantRecord, TieredSlab, UpdateTenantQuota,
 	WendelonRequest, WendelonResponse, WendelonTypeConfig,
@@ -129,10 +129,9 @@ use crate::hash::blake3 as control_artifact_hash;
 #[cfg(feature = "fips")]
 use crate::hash::sha256 as control_artifact_hash;
 
-#[cfg(test)]
-mod append_limits;
 // Offline, read-only scan of a node's retained Control log over the same replay readers.
 mod read_only;
+mod replication_prefix;
 mod slab_op_apply;
 #[cfg(test)]
 pub(crate) use read_only::fixture as read_only_fixture;
@@ -441,6 +440,9 @@ struct LogStoreInner {
 	/// Cached vote. Written to `vote_file` on `save_vote`; surfaced
 	/// verbatim by `read_vote`.
 	vote: Option<Vote<u32>>,
+	/// DC-399 (ADR 0190): the latest committed vote saved in this lifetime, or found committed
+	/// at open. Set under the same guard as `vote` and never cleared by a later candidacy.
+	committed_vote: Option<Vote<u32>>,
 	/// ADR 0104 (wendelon): a ParentDecisions store's birth and identity,
 	/// written in the same page as its vote. `None` for Today and for the
 	/// in-memory store.
@@ -589,6 +591,9 @@ pub struct WendelonLogStore {
 	/// this across an append keeps the "await write → await
 	/// fsync → fire callback" sequence coherent.
 	wal_gate: Arc<Mutex<()>>,
+	/// DC-399 (ADR 0190): set only on a handle made by `get_log_reader`, the leader this node
+	/// had voted for when the handle was made. A replication stream reads through such a handle.
+	stream: Option<openraft::CommittedLeaderId<u32>>,
 	/// The node's Control retention guard; `None` is `Compacting`.
 	retention: Option<Arc<RetentionGuard>>,
 	/// Shared with the state machine: the durable snapshot that alone authorizes physical
@@ -599,6 +604,11 @@ pub struct WendelonLogStore {
 	recovered_artifact_hash: Option<([u8; 32], Option<LogId<u32>>)>,
 	#[cfg(test)]
 	backup_after_wal_read_hold:
+		Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>>,
+	/// Test-only (DC-401): a one-shot hold in `limited_get_log_entries`, after a read was judged
+	/// current and before its entries are read. Unarmed it does nothing.
+	#[cfg(test)]
+	limited_read_hold:
 		Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>>,
 	/// Test-only (ADR 0109): a one-shot hold in `recovered_state_machine` after its first
 	/// publication observation, so a control can move or fail the publication in between.
@@ -671,6 +681,28 @@ impl WendelonLogStore {
 		(entered, release)
 	}
 
+	/// Test-only (DC-401): arms the hold of the next limited read that is judged current. The
+	/// first semaphore gets a permit when the read has reached it; a permit on the second lets
+	/// it go on.
+	#[cfg(test)]
+	pub(crate) fn hold_limited_read_for_test(
+		&self,
+	) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+		let entered = Arc::new(tokio::sync::Semaphore::new(0));
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		*self.limited_read_hold.lock().unwrap() = Some((entered.clone(), release.clone()));
+		(entered, release)
+	}
+
+	#[cfg(test)]
+	async fn limited_read_held_for_test(&self) {
+		let hold = self.limited_read_hold.lock().unwrap().take();
+		if let Some((entered, release)) = hold {
+			entered.add_permits(1);
+			release.acquire().await.unwrap().forget();
+		}
+	}
+
 	#[cfg(test)]
 	pub(crate) fn pause_backup_after_wal_read_for_test(
 		&self,
@@ -692,6 +724,7 @@ impl WendelonLogStore {
 				last_log_id: None,
 				last_purged: None,
 				vote: None,
+				committed_vote: None,
 				page: None,
 				artifact_paths: None,
 				recovered_snapshot: None,
@@ -710,11 +743,14 @@ impl WendelonLogStore {
 				deferred_positions: BTreeMap::new(),
 			})),
 			wal_gate: Arc::new(Mutex::new(())),
+			stream: None,
 			retention: None,
 			publication: Arc::new(SnapshotPublication::new(PublishedSnapshot::NoArtifact)),
 			_directory_owner: None,
 			#[cfg(test)]
 			backup_after_wal_read_hold: Default::default(),
+			#[cfg(test)]
+			limited_read_hold: Default::default(),
 			#[cfg(test)]
 			rebuild_after_observation_hold: Default::default(),
 			#[cfg(test)]
@@ -1097,6 +1133,7 @@ impl WendelonLogStore {
 				last_log_id: replay.last_log_id,
 				last_purged: replay.last_purged,
 				vote,
+				committed_vote: vote.filter(Vote::is_committed),
 				page,
 				artifact_paths: Some(artifact_paths),
 				recovered_snapshot: snapshot,
@@ -1114,6 +1151,7 @@ impl WendelonLogStore {
 				deferred_positions: BTreeMap::new(),
 			})),
 			wal_gate: Arc::new(Mutex::new(())),
+			stream: None,
 			retention,
 			publication: Arc::new(SnapshotPublication::new(published)),
 			recovered_artifact_hash: owner
@@ -1122,6 +1160,8 @@ impl WendelonLogStore {
 			_directory_owner: owner,
 			#[cfg(test)]
 			backup_after_wal_read_hold: Default::default(),
+			#[cfg(test)]
+			limited_read_hold: Default::default(),
 			#[cfg(test)]
 			rebuild_after_observation_hold: Default::default(),
 			#[cfg(test)]
@@ -2133,6 +2173,53 @@ impl RaftLogReader<WendelonTypeConfig> for WendelonLogStore {
 			.collect();
 		Ok(out)
 	}
+
+	/// OpenRaft's replication is the only caller. DC-399 (ADR 0190): a stream created under an
+	/// earlier leader than the latest committed vote saved here is obsolete, whether its range
+	/// survived, was cut or was filled again, and it gets one [`ObsoleteRead`] in place of
+	/// entries. The comparison and the read are under one guard, so no vote and no cut come
+	/// between them. A live stream gets the longest run from `start` that keeps to the bounds
+	/// of [`replication_prefix`].
+	async fn limited_get_log_entries(
+		&mut self,
+		start: u64,
+		end: u64,
+	) -> Result<Vec<Entry<WendelonTypeConfig>>, StorageError<u32>> {
+		let guard = self.inner.read().await;
+		if start < end
+			&& let Some(created) = self.stream
+			&& let Some(obsolete) = guard
+				.committed_vote
+				.and_then(|observed| ObsoleteRead::new(observed, created))
+		{
+			return Ok(vec![Entry {
+				log_id: LogId::new(created, start),
+				payload: EntryPayload::Normal(WendelonRequest::ObsoleteRead(obsolete)),
+			}]);
+		}
+		#[cfg(test)]
+		self.limited_read_held_for_test().await;
+		if start >= end {
+			return Ok(Vec::new());
+		}
+		// A stream whose start has been purged and that knows of no later leader: its node no
+		// longer leads (a leader defers a purge across what it is sending), and nothing is left
+		// to read for it. Not an error of the store.
+		if let Some(created) = self.stream
+			&& guard
+				.last_purged
+				.is_some_and(|purged| start <= purged.index)
+		{
+			return Ok(vec![Entry {
+				log_id: LogId::new(created, start),
+				payload: EntryPayload::Normal(WendelonRequest::ObsoleteRead(ObsoleteRead::purged(
+					created,
+				))),
+			}]);
+		}
+		replication_prefix::select(start, guard.entries.range(start..end), clone_entry)
+			.map_err(|why| StorageIOError::read_logs(AnyError::error(why)).into())
+	}
 }
 
 impl RaftLogStorage<WendelonTypeConfig> for WendelonLogStore {
@@ -2147,13 +2234,18 @@ impl RaftLogStorage<WendelonTypeConfig> for WendelonLogStore {
 	}
 
 	async fn get_log_reader(&mut self) -> Self::LogReader {
-		self.clone()
+		let mut reader = self.clone();
+		reader.stream = self.inner.read().await.vote.map(|vote| vote.leader_id);
+		reader
 	}
 
 	async fn save_vote(&mut self, vote: &Vote<u32>) -> Result<(), StorageError<u32>> {
 		let (file_ops, vote_file, page) = {
 			let mut guard = self.inner.write().await;
 			guard.vote = Some(*vote);
+			if vote.is_committed() {
+				guard.committed_vote = Some(*vote);
+			}
 			(guard.file_ops.clone(), guard.vote_file.clone(), guard.page)
 		};
 
@@ -7048,6 +7140,7 @@ fn raft_audit_event_with_context(
 		WendelonRequest::RetiredTierSlab(never)
 		| WendelonRequest::RetiredRetireTieredSlab(never)
 		| WendelonRequest::RetiredCompactionCommit(never) => match *never {},
+		WendelonRequest::ObsoleteRead(_) => None,
 		WendelonRequest::CancelOp(_)
 		| WendelonRequest::AckOutcomes(_)
 		| WendelonRequest::SlabOp(_)
@@ -8098,6 +8191,11 @@ fn apply_request_at_log_index(
 		WendelonRequest::RetiredTierSlab(never)
 		| WendelonRequest::RetiredRetireTieredSlab(never)
 		| WendelonRequest::RetiredCompactionCommit(never) => match never {},
+		// DC-399: never a record. The WAL refuses it, so no log holds one.
+		WendelonRequest::ObsoleteRead(_) => (
+			WendelonResponse::Error("an obsolete replication read is not a record".to_string()),
+			None,
+		),
 		WendelonRequest::RegisterIncarnation(register) => {
 			// ADR 0699 S3a: under ParentDecisions the leader admits a registration
 			// only for the node authenticated on its connection
@@ -11803,6 +11901,13 @@ fn serialize_entry_page(entry: &Entry<WendelonTypeConfig>) -> Result<AlignedBuf,
 	serialize_entry_page_as(entry, WAL_FORMAT_VERSION)
 }
 
+fn obsolete_read_is_no_record() -> AnyError {
+	AnyError::new(&Error::new(
+		ErrorKind::InvalidInput,
+		"an obsolete replication read is not a record and cannot enter the WAL",
+	))
+}
+
 fn serialize_entry_page_as(
 	entry: &Entry<WendelonTypeConfig>,
 	format_version: u8,
@@ -11815,6 +11920,13 @@ fn serialize_entry_page_as(
 			ErrorKind::InvalidInput,
 			format!("WAL format {format_version} cannot carry a parent decision record"),
 		)));
+	}
+	// DC-399: never a record.
+	if matches!(
+		&entry.payload,
+		EntryPayload::Normal(WendelonRequest::ObsoleteRead(_))
+	) {
+		return Err(obsolete_read_is_no_record());
 	}
 	let payload_len =
 		postcard::experimental::serialized_size(entry).map_err(|e| AnyError::new(&e))?;
@@ -11844,6 +11956,9 @@ fn serialize_entry_page_as(
 			| WendelonRequest::RetiredRetireTieredSlab(never)
 			| WendelonRequest::RetiredCompactionCommit(never),
 		) => match *never {},
+		EntryPayload::Normal(WendelonRequest::ObsoleteRead(_)) => {
+			return Err(obsolete_read_is_no_record());
+		}
 		EntryPayload::Normal(WendelonRequest::RegisterIncarnation(_)) => (LogEntryKind::APPEND, 0),
 		EntryPayload::Normal(WendelonRequest::PromoteIncarnation(_)) => (LogEntryKind::APPEND, 0),
 		EntryPayload::Normal(WendelonRequest::SlabOp(_)) => (LogEntryKind::APPEND, 0),
@@ -12476,6 +12591,8 @@ fn _unused_request_type_witness(_r: WendelonRequest, _s: WendelonResponse) {}
 #[path = "raft_storage/decision_mode_tests.rs"]
 pub(crate) mod decision_mode_tests;
 
+#[cfg(test)]
+mod append_limits;
 #[cfg(test)]
 #[path = "raft_storage/owner_op_tests.rs"]
 mod owner_op_tests;

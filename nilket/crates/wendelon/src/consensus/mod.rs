@@ -9,6 +9,8 @@ pub mod decisions;
 pub(crate) mod drop_reclaim;
 pub mod hlc;
 pub mod monitor;
+mod obsolete_read;
+pub use obsolete_read::ObsoleteRead;
 pub mod owner_ops;
 pub mod raft_network;
 pub mod raft_server;

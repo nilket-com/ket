@@ -191,7 +191,8 @@ fn request_class(request: &WendelonRequest) -> (EntryClass2, Option<CarrierComma
 		| WendelonRequest::CtasSaga(_)
 		| WendelonRequest::ReplayLegacyCtasRowDispatched(_)
 		| WendelonRequest::TableDropLogicalFinalize(_)
-		| WendelonRequest::TableDropSettlement(_) => (EntryClass2::NonRoot2, None),
+		| WendelonRequest::TableDropSettlement(_)
+		| WendelonRequest::ObsoleteRead(_) => (EntryClass2::NonRoot2, None),
 	}
 }
 

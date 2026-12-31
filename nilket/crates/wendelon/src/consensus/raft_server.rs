@@ -207,6 +207,38 @@ fn admit_raft_sender(
 	Ok(())
 }
 
+/// DC-401 (ADR 0190, amendment): a leader sends, under its vote, entries of its own leadership
+/// and of earlier ones, and names such an entry as the one before them. A frame whose previous
+/// id or whose entry is of a later leader than its own vote is sent by no correct leader: it is
+/// what a replication task left over from an earlier leadership reads from a log that a later
+/// leader has filled. OpenRaft would take it, since it compares the vote and the one id before.
+/// Refused as the stream's error, like any other frame this server does not accept: the sender
+/// is told nothing about a vote, which this receiver may not have heard.
+fn no_later_leadership(req: &AppendEntriesRequest<WendelonTypeConfig>) -> std::io::Result<()> {
+	let sender = req.vote.leader_id;
+	let later = req
+		.prev_log_id
+		.iter()
+		.chain(req.entries.iter().map(|entry| &entry.log_id))
+		.find(|id| id.leader_id > sender);
+	let Some(later) = later else {
+		return Ok(());
+	};
+	tracing::warn!(
+		vote = %req.vote,
+		log_id = %later,
+		entries = req.entries.len(),
+		"AppendEntries refused: it holds a log id of a later leader than its own vote"
+	);
+	Err(Error::new(
+		ErrorKind::InvalidData,
+		format!(
+			"AppendEntries under {} holds {later}, a log id of a later leader",
+			req.vote
+		),
+	))
+}
+
 /// ADR 0104 (wendelon): a `ParentDecisions` request is admitted from the
 /// unscoped node of the slot it names (ADR 0103's rule, by slot), only when its
 /// route names the request's own candidate or leader instance, and is applied
@@ -304,6 +336,8 @@ impl RaftInternalServer for WendelonRaftInternalServer {
 					&frame.meta,
 					|req: &AppendEntriesRequest<WendelonTypeConfig>| req.vote.leader_id.node_id,
 				)?;
+				// Before the leader's contact is counted and before OpenRaft sees the frame.
+				no_later_leadership(&req)?;
 				// Admission checked the transport slot, route and claimed sender.
 				if let (Some(tracker), Some(sender)) = (&self.tracker, context.remote) {
 					tracker.record_receipt(sender);
@@ -394,6 +428,67 @@ impl RaftInternalServer for WendelonRaftInternalServer {
 			arrow_payload: None,
 			trailing: None,
 		}))
+	}
+}
+
+#[cfg(test)]
+mod later_leadership_tests {
+	use super::*;
+	use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Vote};
+
+	fn id(term: u64, node: u32, index: u64) -> LogId<u32> {
+		LogId::new(CommittedLeaderId::new(term, node), index)
+	}
+
+	fn frame(
+		vote: Vote<u32>,
+		prev: Option<LogId<u32>>,
+		entries: &[LogId<u32>],
+	) -> AppendEntriesRequest<WendelonTypeConfig> {
+		AppendEntriesRequest {
+			vote,
+			prev_log_id: prev,
+			leader_commit: None,
+			entries: entries
+				.iter()
+				.map(|&log_id| Entry {
+					log_id,
+					payload: EntryPayload::Blank,
+				})
+				.collect(),
+		}
+	}
+
+	#[test]
+	fn a_leaders_own_and_earlier_entries_pass() {
+		let vote = Vote::new_committed(4, 2);
+		for request in [
+			frame(vote, None, &[]),
+			frame(vote, Some(id(2, 2, 127)), &[]),
+			frame(vote, Some(id(2, 2, 127)), &[id(2, 2, 128), id(4, 2, 129)]),
+			frame(vote, Some(id(4, 2, 129)), &[id(4, 2, 130)]),
+			// The same term, a lower node: earlier as the pair orders them.
+			frame(vote, Some(id(4, 1, 7)), &[id(4, 2, 8)]),
+		] {
+			assert!(no_later_leadership(&request).is_ok(), "{request:?}");
+		}
+	}
+
+	#[test]
+	fn an_entry_or_a_previous_id_of_a_later_leader_is_refused() {
+		let vote = Vote::new_committed(4, 2);
+		for request in [
+			// DC-401's frame: the old tail before, the new leader's entry after.
+			frame(vote, Some(id(2, 2, 127)), &[id(5, 1, 128)]),
+			frame(vote, Some(id(2, 2, 127)), &[id(2, 2, 128), id(5, 1, 129)]),
+			frame(vote, Some(id(5, 1, 127)), &[]),
+			frame(vote, Some(id(5, 1, 127)), &[id(5, 1, 128)]),
+			// The same term, a higher node.
+			frame(vote, Some(id(2, 2, 127)), &[id(4, 3, 128)]),
+		] {
+			let refused = no_later_leadership(&request).unwrap_err();
+			assert_eq!(refused.kind(), ErrorKind::InvalidData, "{request:?}");
+		}
 	}
 }
 

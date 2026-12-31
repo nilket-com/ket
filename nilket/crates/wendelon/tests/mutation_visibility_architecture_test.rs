@@ -3956,9 +3956,15 @@ fn committed_prefix_check_is_pure_and_unwired() {
 					);
 					continue;
 				}
+				// A whole name: `replication_prefix::` (Wendelon ADR 0190) is another module.
+				let names = |name: &str| {
+					t.match_indices(name).any(|(at, _)| {
+						!t[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+					})
+				};
 				for name in ["check_committed_prefix2", "PrefixError2", "prefix::"] {
 					assert!(
-						!t.contains(name),
+						!names(name),
 						"production caller of {name} in {}",
 						p.display()
 					);
@@ -5913,9 +5919,10 @@ fn root2_carrier_is_bounded_private_held_and_response_mappings_are_explicit() {
 	// stay pinned; each list's last variant is the newest append (ADR 0699 S2;
 	// ADR 0725 appended the owner-signed slab operation to the requests, ADR
 	// 0726 the root check, Wendelon ADR 0105 the replacement's incarnation
-	// promotion; Wendelon ADR 0118 the response's drop hold refusal).
+	// promotion; Wendelon ADR 0118 the response's drop hold refusal; Wendelon ADR
+	// 0190 the obsolete read's marker, which no bytes decode to).
 	for (name, last) in [
-		("WendelonRequest", "PromoteIncarnation"),
+		("WendelonRequest", "ObsoleteRead"),
 		("WendelonResponse", "BackupHoldBlocksDrop"),
 	] {
 		let e = core
@@ -5937,6 +5944,11 @@ fn root2_carrier_is_bounded_private_held_and_response_mappings_are_explicit() {
 				.position(|variant| variant.ident == "Root2Command")
 				.unwrap();
 			assert_eq!(root2, 26, "Root2Command keeps its wire position");
+			assert_eq!(
+				e.variants[e.variants.len() - 2].ident.to_string(),
+				"PromoteIncarnation",
+				"the newest variant that is written; only the marker stands after it"
+			);
 		}
 	}
 	// ADR 0697: no frozen legacy decoder remains; every pre-v7 body is refused

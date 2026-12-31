@@ -806,6 +806,11 @@ pub enum WendelonRequest {
 	/// ADR 0105 (wendelon): a Done replacement's new store becomes its slot's
 	/// current incarnation. `ParentDecisions` only.
 	PromoteIncarnation(PromoteIncarnation),
+	/// DC-399 (ADR 0190): never a record and never encoded. The log store's answer to a
+	/// replication read that a later leader has superseded; the network client consumes it.
+	/// Last, and skipped by serde, so every other variant keeps its wire tag.
+	#[serde(skip)]
+	ObsoleteRead(crate::consensus::ObsoleteRead),
 }
 
 /// ADR 0701: at most [`crate::schema::MAX_LEASES_PER_BATCH`] leases. Decoding
@@ -1030,6 +1035,7 @@ impl WendelonRequest {
 			Self::InstallTenantKekVersion(_) => "install_tenant_kek_version",
 			Self::EstablishRootCheck(_) => "establish_root_check",
 			Self::PromoteIncarnation(_) => "promote_incarnation",
+			Self::ObsoleteRead(_) => "obsolete_read",
 			Self::RetireTenantKekVersion(_) => "retire_tenant_kek_version",
 			Self::RevokeActorKey(_) => "revoke_actor_key",
 			Self::SetTableRetentionPolicy(_) => "set_table_retention_policy",

@@ -434,12 +434,60 @@ impl WendelonRaftNetwork {
 	}
 }
 
+/// DC-399 (ADR 0190). `None` for a frame of entries. A frame that is exactly one
+/// [`crate::consensus::ObsoleteRead`], made for this frame's stream, is answered with the higher
+/// committed vote that this node's own store has saved: the task reports it and ends. Any other
+/// frame that holds one is refused here and is never sent.
+fn obsolete_read_answer(
+	rpc: &AppendEntriesRequest<WendelonTypeConfig>,
+) -> Option<Result<AppendEntriesResponse<u32>, RPCError<u32, BasicNode, RaftError<u32>>>> {
+	let marker = rpc.entries.iter().find_map(|entry| match &entry.payload {
+		openraft::EntryPayload::Normal(crate::consensus::WendelonRequest::ObsoleteRead(marker)) => {
+			Some(marker)
+		}
+		_ => None,
+	})?;
+	let answer = (rpc.entries.len() == 1)
+		.then(|| marker.answers(&rpc.vote))
+		.flatten();
+	Some(match answer {
+		Some(crate::consensus::obsolete_read::ObsoleteAnswer::HigherVote(observed)) => {
+			Ok(AppendEntriesResponse::HigherVote(observed))
+		}
+		Some(crate::consensus::obsolete_read::ObsoleteAnswer::Purged) => Err(RPCError::Network(
+			openraft::error::NetworkError::new(&Error::new(
+				ErrorKind::NotFound,
+				"the start of a replication read left over from an earlier leadership is purged",
+			)),
+		)),
+		None => {
+			tracing::error!(
+				vote = %rpc.vote,
+				entries = rpc.entries.len(),
+				?marker,
+				"an obsolete replication read does not belong to its frame; nothing is sent"
+			);
+			Err(RPCError::Network(openraft::error::NetworkError::new(
+				&Error::new(
+					ErrorKind::InvalidData,
+					"an obsolete replication read does not belong to its frame",
+				),
+			)))
+		}
+	})
+}
+
 impl RaftNetwork<WendelonTypeConfig> for WendelonRaftNetwork {
 	async fn append_entries(
 		&mut self,
 		rpc: AppendEntriesRequest<WendelonTypeConfig>,
 		_option: RPCOption,
 	) -> Result<AppendEntriesResponse<u32>, RPCError<u32, BasicNode, RaftError<u32>>> {
+		// DC-399: a read that a later leader has superseded ends here, before anything is traced
+		// as attempted, routed, encoded or sent.
+		if let Some(answer) = obsolete_read_answer(&rpc) {
+			return answer;
+		}
 		let target = self.target;
 		// Test-only (Codex 01a23a4d, 01a23a66): the vote this call attempts, observed before the
 		// stream opens, in whatever span makes it; its outcome follows.
