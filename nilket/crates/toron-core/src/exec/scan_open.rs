@@ -1394,6 +1394,26 @@ mod update_fence_tests {
 	}
 }
 
+#[cfg(test)]
+thread_local! {
+	pub(in crate::exec) static SCALAR_COPIES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+
+pub(super) fn scalar_text_charge(
+	array: &arrow::array::ArrayRef,
+	row: usize,
+	memory: Memory<'_>,
+	site: &'static str,
+) -> Result<local::memory::Charge, crate::error::ExecutionError> {
+	if memory.0.is_some()
+		&& !array.is_null(row)
+		&& let Some(a) = array.as_any().downcast_ref::<arrow::array::StringArray>()
+	{
+		return memory.reserve::<u8>(a.value(row).len(), site);
+	}
+	Ok(Default::default())
+}
+
 mod recursive {
 	use crate::exec::*;
 	/// ADR 255: convert a working table's batches to scalar rows that round-trip through
@@ -1421,7 +1441,7 @@ mod recursive {
 			"recursive cells",
 		)?;
 		let mut strings = memory.reserve::<u8>(0, "recursive strings")?;
-		let mut bytes = 0usize;
+
 		let mut rows: Vec<Vec<ScalarValue>> = (0..total)
 			.map(|_| Vec::with_capacity(schema.fields().len()))
 			.collect();
@@ -1434,11 +1454,13 @@ mod recursive {
 				for row in 0..batch.num_rows() {
 					local::check_row(cancel, row)?;
 
+					let mut held =
+						super::scalar_text_charge(array, row, memory, "recursive strings")?;
 					let value =
 						scalar_value_from_array(array, row, field.data_type(), field.name())?;
 					if let ScalarValue::Utf8(Some(s)) = &value {
-						bytes = bytes.saturating_add(s.capacity());
-						strings.resize(bytes, "recursive strings")?;
+						held.resize(s.capacity(), "recursive strings")?;
+						strings.merge(held);
 					}
 					rows[row_base + row].push(value);
 				}
@@ -1531,6 +1553,8 @@ mod recursive {
 				ScalarValue::Utf8(if is_null {
 					None
 				} else {
+					#[cfg(test)]
+					super::SCALAR_COPIES.set(super::SCALAR_COPIES.get() + 1);
 					Some(arr.value(row).to_string())
 				})
 			}

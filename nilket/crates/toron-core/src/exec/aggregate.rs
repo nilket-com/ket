@@ -587,18 +587,31 @@ impl PrimitiveInt64Groups {
 		let group_column = Arc::new(Int64Array::from(keys)) as ArrayRef;
 		let sum_column = match output_schema.field(1).data_type() {
 			DataType::Int64 => {
-				let conversion = charge
-					.memory()
-					.reserve::<i64>(totals.len(), "primitive sum conversion")?;
 				let old = totals.capacity() * size_of::<i128>();
-				let values = totals
-					.into_iter()
-					.map(|value| {
-						i64::try_from(value).map_err(|_| ExecutionError::Kernel {
-							message: "integer SUM result does not fit Int64".to_string(),
-						})
+				let convert = |value| {
+					i64::try_from(value).map_err(|_| ExecutionError::Kernel {
+						message: "integer SUM result does not fit Int64".to_string(),
 					})
-					.collect::<Result<Vec<_>, _>>()?;
+				};
+				let (values, conversion) = if charge.active() {
+					let (mut values, held) = window_buffer::<i64>(
+						charge.memory(),
+						totals.len(),
+						"primitive sum conversion",
+					)?;
+					for total in totals {
+						values.push(convert(total)?);
+					}
+					(values, held)
+				} else {
+					(
+						totals
+							.into_iter()
+							.map(convert)
+							.collect::<Result<Vec<_>, _>>()?,
+						Default::default(),
+					)
+				};
 				charge.release(old);
 				charge.merge(conversion);
 				Arc::new(Int64Array::from(values)) as ArrayRef
@@ -1575,13 +1588,8 @@ impl Executor {
 								message: "scalar subquery produced more than one row".to_string(),
 							});
 						}
-						let scalar = super::scalar_value_from_array(
-							&arr,
-							row,
-							arr.data_type(),
-							"scalar subquery value",
-						)?;
-						*payload = scalar_subquery_payload(&scalar, self.context.memory())?;
+						let (scalar, held) = subquery_cell(&arr, row, self.context.memory())?;
+						*payload = held;
 						*value = Some(scalar);
 					}
 				}
@@ -2150,9 +2158,18 @@ fn init_global_aggregate_state_for_executor(
 			detail: crate::error::BudgetExhaustedDetail::None,
 		});
 	}
-	let mut charge = context
-		.memory()
-		.reserve::<AggState>(aggr_expr.len(), "global states")?;
+	let boxed = if context.local.is_some() {
+		boxed_state_bytes(aggr_expr, false)
+	} else {
+		0
+	};
+	let mut charge = context.memory().reserve::<u8>(
+		aggr_expr
+			.len()
+			.saturating_mul(size_of::<AggState>())
+			.saturating_add(boxed),
+		"global states",
+	)?;
 	let quantiles = context.memory().reserve::<u8>(
 		declared_bytes as usize,
 		"APPROX_QUANTILE declared accumulator footprint",
@@ -2164,7 +2181,10 @@ fn init_global_aggregate_state_for_executor(
 	)?;
 	let states = init_bound_states_with_seed(aggr_expr, context.quantile_execution_seed, &[])?;
 	charge.resize(
-		states.capacity().saturating_mul(size_of::<AggState>()),
+		states
+			.capacity()
+			.saturating_mul(size_of::<AggState>())
+			.saturating_add(boxed),
 		"global states",
 	)?;
 	reservation.commit();
@@ -2262,8 +2282,19 @@ pub(in crate::exec) fn finalize_global_aggregate_state(
 					});
 				};
 				let output_type = output_schema.field(results_cols.len()).data_type().clone();
+				if memory.0.is_some() {
+					results_cols.push(local_string_column(
+						memory,
+						&mut leases,
+						1,
+						|_| Ok(state),
+						call_payload,
+						&output_type,
+					)?);
+					continue;
+				}
 				results_cols.push(string_agg_column(
-					vec![string_agg_finalize(state, call_payload.as_ref(), memory)?],
+					vec![string_agg_finalize(state, call_payload.as_ref())],
 					&output_type,
 				)?);
 			}
@@ -2411,7 +2442,7 @@ impl Executor {
 					groups.entry_or_init_single_utf8(
 						(!array.is_null(row)).then(|| array.value(row)),
 						aggr_expr.len(),
-						|| init_states(aggr_expr, &aggr_arrays),
+						|_| init_states(aggr_expr, &aggr_arrays),
 					)?
 				} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
 					key_refs.clear();
@@ -2519,7 +2550,12 @@ impl Executor {
 		for (idx, data_type) in group_types.iter().enumerate() {
 			self.context.check()?;
 
-			columns.push(group_column(&keys, idx, data_type)?);
+			columns.push(group_column(
+				&keys,
+				idx,
+				data_type,
+				&mut Default::default(),
+			)?);
 			fields.push(arrow::datatypes::Field::new(
 				format!("group_{idx}"),
 				data_type.clone(),
@@ -2568,19 +2604,34 @@ impl Executor {
 					let output_type = aggregate_output_types[agg_idx]
 						.clone()
 						.unwrap_or(DataType::Int64);
-					columns.push(sum_column_from_groups(&entries, agg_idx, &output_type)?);
+					columns.push(sum_column_from_groups(
+						&entries,
+						agg_idx,
+						&output_type,
+						&mut Default::default(),
+					)?);
 				}
 				AggregateFunction::Min | AggregateFunction::Max => {
 					let output_type = aggregate_output_types[agg_idx]
 						.clone()
 						.unwrap_or(DataType::Int64);
-					columns.push(min_max_column_from_groups(&entries, agg_idx, &output_type)?);
+					columns.push(min_max_column_from_groups(
+						&entries,
+						agg_idx,
+						&output_type,
+						&mut Default::default(),
+					)?);
 				}
 				AggregateFunction::Avg => {
 					let output_type = aggregate_output_types[agg_idx]
 						.clone()
 						.unwrap_or(DataType::Float64);
-					columns.push(avg_column_from_groups(&entries, agg_idx, &output_type)?);
+					columns.push(avg_column_from_groups(
+						&entries,
+						agg_idx,
+						&output_type,
+						&mut Default::default(),
+					)?);
 				}
 				AggregateFunction::VarPop
 				| AggregateFunction::VarSamp
@@ -2761,9 +2812,14 @@ impl Executor {
 		groups.attach(self.context.memory())?;
 		let (quantile_populations, quantile_bytes) =
 			quantile_populations_and_declared_bytes(aggr_expr)?;
+		let extra = if self.context.local.is_some() {
+			boxed_state_bytes(aggr_expr, true) as u64
+		} else {
+			0
+		};
 		groups.configure_quantile_admission(
 			quantile_populations,
-			quantile_bytes,
+			quantile_bytes.saturating_add(extra),
 			self.context.quantile_state_allowance,
 			self.context.quantile_states_admitted.clone(),
 		);
@@ -2868,7 +2924,9 @@ impl Executor {
 			.iter()
 			.map(group_array_reader)
 			.collect::<Result<Vec<_>, _>>()?;
-		let borrow_single_utf8_group_key = borrow_single_utf8_group_key_enabled();
+		let memory = self.context.memory();
+		let borrow_single_utf8_group_key =
+			memory.0.is_some() || borrow_single_utf8_group_key_enabled();
 		let quantile_seed = self.context.quantile_execution_seed;
 		if let Some(stage) = arg_stage {
 			node_attribution::close_stage(stage, &telemetry);
@@ -2879,13 +2937,16 @@ impl Executor {
 			node_attribution::open_substage(h, "fold", "row_lookup_update", &telemetry)
 		});
 		// ADR 609: the batch's lookup path, and the diagnostic counters when armed.
+		// Local ordered aggregates also probe multi-column UTF-8 keys by
+		// reference. The server keeps ADR 609's owned lookup for STRING_AGG.
 		let lookup_path = GroupKeyLookupPath::classify(
 			group_types,
 			borrow_single_utf8_group_key,
 			GROUP_KEY_LOOKUP,
-			aggr_expr
-				.iter()
-				.any(|call| matches!(call.function, AggregateFunction::StringAgg(_))),
+			memory.0.is_none()
+				&& aggr_expr
+					.iter()
+					.any(|call| matches!(call.function, AggregateFunction::StringAgg(_))),
 		);
 		let count_lookup_keys = groups.group_key_lookup_receipt_armed();
 		groups.note_group_key_lookup_batch(
@@ -2897,6 +2958,13 @@ impl Executor {
 		);
 		let mut key = Vec::with_capacity(group_arrays.len());
 		let mut key_refs = Vec::with_capacity(group_arrays.len());
+		let initialize = |key: &[GroupValue]| {
+			if quantile_populations == 0 {
+				return init_bound_states_with_seed(aggr_expr, quantile_seed, &[]);
+			}
+			let (identity, _identity) = group_identity_bytes(key, memory)?;
+			seeded_states(aggr_expr, quantile_seed, &identity, memory)
+		};
 		// ADR 610: typed kernels for every aggregate, or none; a state template names the
 		// variants, since initialization depends on the calls alone.
 		let receipt_armed = groups.fold_kernel_receipt_mut().is_some();
@@ -2965,23 +3033,14 @@ impl Executor {
 					groups.entry_index_or_init_single_utf8(
 						(!array.is_null(row)).then(|| array.value(row)),
 						aggr_expr.len(),
-						|| {
-							let identity = group_identity_bytes(&[match array.is_null(row) {
-								true => GroupValue::Null,
-								false => GroupValue::Utf8(array.value(row).to_owned()),
-							}]);
-							init_bound_states_with_seed(aggr_expr, quantile_seed, &identity)
-						},
+						initialize,
 					)?
 				} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
 					key_refs.clear();
 					for reader in group_readers.iter() {
 						key_refs.push(reader.value_ref(row));
 					}
-					groups.entry_index_or_init_borrowed(&key_refs, aggr_expr.len(), |owned| {
-						let identity = group_identity_bytes(owned);
-						init_bound_states_with_seed(aggr_expr, quantile_seed, &identity)
-					})?
+					groups.entry_index_or_init_borrowed(&key_refs, aggr_expr.len(), initialize)?
 				} else {
 					key.clear();
 					for reader in group_readers.iter() {
@@ -2990,10 +3049,7 @@ impl Executor {
 					if count_lookup_keys {
 						groups.count_owned_lookup_key(&key);
 					}
-					groups.entry_index_or_init(&key, aggr_expr.len(), || {
-						let identity = group_identity_bytes(&key);
-						init_bound_states_with_seed(aggr_expr, quantile_seed, &identity)
-					})?
+					groups.entry_index_or_init(&key, aggr_expr.len(), || initialize(&key))?
 				};
 				groups.push_group_id(entry)?;
 			}
@@ -3016,23 +3072,14 @@ impl Executor {
 					groups.entry_or_init_single_utf8(
 						(!array.is_null(row)).then(|| array.value(row)),
 						aggr_expr.len(),
-						|| {
-							let identity = group_identity_bytes(&[match array.is_null(row) {
-								true => GroupValue::Null,
-								false => GroupValue::Utf8(array.value(row).to_owned()),
-							}]);
-							init_bound_states_with_seed(aggr_expr, quantile_seed, &identity)
-						},
+						initialize,
 					)?
 				} else if lookup_path == GroupKeyLookupPath::BorrowedMulti {
 					key_refs.clear();
 					for reader in group_readers.iter() {
 						key_refs.push(reader.value_ref(row));
 					}
-					groups.entry_or_init_borrowed(&key_refs, aggr_expr.len(), |owned| {
-						let identity = group_identity_bytes(owned);
-						init_bound_states_with_seed(aggr_expr, quantile_seed, &identity)
-					})?
+					groups.entry_or_init_borrowed(&key_refs, aggr_expr.len(), initialize)?
 				} else {
 					key.clear();
 					for reader in group_readers.iter() {
@@ -3041,10 +3088,7 @@ impl Executor {
 					if count_lookup_keys {
 						groups.count_owned_lookup_key(&key);
 					}
-					groups.entry_or_init(&key, aggr_expr.len(), || {
-						let identity = group_identity_bytes(&key);
-						init_bound_states_with_seed(aggr_expr, quantile_seed, &identity)
-					})?
+					groups.entry_or_init(&key, aggr_expr.len(), || initialize(&key))?
 				};
 				for (agg_idx, ((state, input), reader)) in states
 					.iter_mut()
@@ -3081,13 +3125,9 @@ impl Executor {
 											.to_string(),
 									});
 								}
-								let scalar = super::scalar_value_from_array(
-									array,
-									row,
-									array.data_type(),
-									"scalar subquery value",
-								)?;
-								*payload = scalar_subquery_payload(&scalar, self.context.memory())?;
+								let (scalar, held) =
+									subquery_cell(&array, row, self.context.memory())?;
+								*payload = held;
 								*value = Some(scalar);
 							}
 							AggState::Count(total) => {
@@ -3182,13 +3222,14 @@ impl Executor {
 					.saturating_mul(size_of::<BoundGroupedAggregateEntry<'_>>()),
 				"group sort",
 			)?;
-			let _keys = memory.reserve::<&[GroupValue]>(entries.len(), "sorted keys")?;
-			let keys = entries.iter().map(|entry| entry.key).collect::<Vec<_>>();
+			let mut key_refs = memory.reserve::<u8>(0, "sorted keys")?;
+			let keys = entries.iter().map(|entry| entry.key).stage(&mut key_refs)?;
 			let mut columns = Vec::new();
 			for (idx, data_type) in group_types.iter().enumerate() {
 				self.context.check()?;
 
-				let col = group_column(&keys, idx, data_type)?;
+				let mut staging = memory.reserve::<u8>(0, "group key staging")?;
+				let col = group_column(&keys, idx, data_type, &mut staging)?;
 				memory.keep(&mut leases, &col, "group column")?;
 				columns.push(col);
 			}
@@ -3196,6 +3237,7 @@ impl Executor {
 			for (agg_idx, call) in aggr_expr.iter().enumerate() {
 				self.context.check()?;
 
+				let mut staging = memory.reserve::<u8>(0, "aggregate staging")?;
 				match call.function {
 					AggregateFunction::CountAll | AggregateFunction::Count => {
 						let values = entries
@@ -3222,26 +3264,46 @@ impl Executor {
 								| AggState::StringAgg(_)
 								| AggState::ScalarSubqueryValue { .. } => 0,
 							})
-							.collect::<Vec<_>>();
-						columns.push(Arc::new(Int64Array::from(values)) as ArrayRef);
+							.stage(&mut staging)?;
+						let counts = Int64Array::from(values);
+						if staging.active() {
+							leases.push(staging.into_array(&counts, "aggregate output")?);
+						}
+						columns.push(Arc::new(counts) as ArrayRef);
+						continue;
 					}
 					AggregateFunction::Sum => {
 						let output_type = output_schema.field(columns.len()).data_type().clone();
-						columns.push(sum_column_from_groups(&entries, agg_idx, &output_type)?);
+						columns.push(sum_column_from_groups(
+							&entries,
+							agg_idx,
+							&output_type,
+							&mut staging,
+						)?);
 					}
 					AggregateFunction::Min | AggregateFunction::Max => {
 						let output_type = output_schema.field(columns.len()).data_type().clone();
-						columns.push(min_max_column_from_groups(&entries, agg_idx, &output_type)?);
+						columns.push(min_max_column_from_groups(
+							&entries,
+							agg_idx,
+							&output_type,
+							&mut staging,
+						)?);
 					}
 					AggregateFunction::Avg => {
 						let output_type = output_schema.field(columns.len()).data_type().clone();
-						columns.push(avg_column_from_groups(&entries, agg_idx, &output_type)?);
+						columns.push(avg_column_from_groups(
+							&entries,
+							agg_idx,
+							&output_type,
+							&mut staging,
+						)?);
 					}
 					AggregateFunction::ApproxQuantile(_) => {
 						let values = entries
 							.iter()
 							.map(|entry| finalize_quantile_state(&entry.states[agg_idx]))
-							.collect::<Result<Vec<_>, _>>()?;
+							.try_stage(&mut staging)?;
 						columns.push(Arc::new(Float64Array::from(values)) as ArrayRef);
 					}
 					AggregateFunction::VarPop
@@ -3259,36 +3321,44 @@ impl Executor {
 										.to_string(),
 								}),
 							})
-							.collect::<Result<Vec<_>, ExecutionError>>()?;
+							.try_stage(&mut staging)?;
 						columns.push(Arc::new(Float64Array::from(values)) as ArrayRef);
 					}
 					AggregateFunction::StringAgg(ref payload) => {
 						let output_type = output_schema.field(columns.len()).data_type().clone();
-						let mut text =
-							memory.reserve::<Option<String>>(entries.len(), "group strings")?;
+						if memory.0.is_some() {
+							columns.push(local_string_column(
+								memory,
+								&mut leases,
+								entries.len(),
+								|i| match &entries[i].states[agg_idx] {
+									AggState::StringAgg(state) => Ok(state),
+									_ => Err(ExecutionError::InvalidExpression {
+										message: "STRING_AGG reached a non-string-agg accumulator"
+											.into(),
+									}),
+								},
+								payload,
+								&output_type,
+							)?);
+							continue;
+						}
 						let values = entries
 							.iter()
 							.map(|entry| match &entry.states[agg_idx] {
 								AggState::StringAgg(state) => {
-									let value =
-										string_agg_finalize(state, payload.as_ref(), memory)?;
-									if let Some(value) = &value {
-										text.add(value.capacity(), "group strings")?;
-									}
-									Ok(value)
+									Ok(string_agg_finalize(state, payload.as_ref()))
 								}
 								_ => Err(ExecutionError::InvalidExpression {
 									message: "STRING_AGG reached a non-string-agg accumulator"
 										.to_string(),
 								}),
 							})
-							.collect::<Result<Vec<_>, ExecutionError>>()?;
+							.try_stage(&mut staging)?;
 						columns.push(string_agg_column(values, &output_type)?);
 					}
 					AggregateFunction::ScalarSubqueryValue => {
 						let output_type = output_schema.field(columns.len()).data_type().clone();
-						let _slots =
-							memory.reserve::<ArrayRef>(entries.len(), "scalar group columns")?;
 						let mut held = Vec::new();
 						let arrays = entries
 							.iter()
@@ -3310,16 +3380,14 @@ impl Executor {
 								memory.keep(&mut held, &column, "scalar group column")?;
 								Ok(column)
 							})
-							.collect::<Result<Vec<_>, ExecutionError>>()?;
+							.try_stage(&mut staging)?;
 						if arrays.is_empty() {
 							columns.push(arrow::array::new_empty_array(&output_type));
 						} else {
-							let _refs = memory.reserve::<&dyn arrow::array::Array>(
-								arrays.len(),
-								"scalar group refs",
-							)?;
-							let refs: Vec<&dyn arrow::array::Array> =
-								arrays.iter().map(|array| array.as_ref()).collect();
+							let refs = arrays
+								.iter()
+								.map(|array| array.as_ref())
+								.stage(&mut staging)?;
 							columns.push(arrow::compute::concat(&refs)?);
 							memory.keep(
 								&mut leases,
@@ -3459,18 +3527,51 @@ pub(in crate::exec) fn spread_finalize(
 	}
 }
 
-fn scalar_subquery_payload(
-	value: &ScalarValue,
-	memory: local::memory::Memory<'_>,
-) -> Result<Option<Arc<local::memory::Charge>>, ExecutionError> {
-	if let ScalarValue::Utf8(Some(text)) = value
+// This allowance covers one fresh temporary only. Retention always pays
+// for the whole allocation, even below the threshold.
+pub(super) const TEMPORARY_COPY_LIMIT: usize = 65536;
+
+pub(super) fn temporary_copy(
+	memory: Memory<'_>,
+	bytes: usize,
+	site: &'static str,
+) -> Result<local::memory::Charge, ExecutionError> {
+	if bytes > TEMPORARY_COPY_LIMIT {
+		memory.reserve::<u8>(bytes, site)
+	} else {
+		Ok(Default::default())
+	}
+}
+
+fn boxed_state_bytes(calls: &[BoundAggregateCall], grouped: bool) -> usize {
+	calls
+		.iter()
+		.map(|c| match c.function {
+			AggregateFunction::StringAgg(_) => size_of::<Vec<(Vec<SortKeyValue>, String)>>(),
+			AggregateFunction::ApproxQuantile(_) if grouped => size_of::<QuantileState>(),
+			_ => 0,
+		})
+		.sum()
+}
+
+fn subquery_cell(
+	array: &ArrayRef,
+	row: usize,
+	memory: Memory<'_>,
+) -> Result<(ScalarValue, Option<Arc<local::memory::Charge>>), ExecutionError> {
+	let mut held =
+		super::scan_open::scalar_text_charge(array, row, memory, "scalar subquery text")?;
+	let value =
+		super::scalar_value_from_array(array, row, array.data_type(), "scalar subquery value")?;
+	let payload = if let ScalarValue::Utf8(Some(text)) = &value
 		&& memory.0.is_some()
 	{
-		return Ok(Some(Arc::new(
-			memory.reserve::<u8>(text.capacity(), "scalar subquery text")?,
-		)));
-	}
-	Ok(None)
+		held.resize(text.capacity(), "scalar subquery text")?;
+		Some(Arc::new(held))
+	} else {
+		None
+	};
+	Ok((value, payload))
 }
 
 #[derive(Debug)]
@@ -3657,6 +3758,15 @@ fn init_bound_states_with_seed(
 	seed: [u8; 32],
 	group_identity: &[u8],
 ) -> Result<Vec<AggState>, ExecutionError> {
+	seeded_states(aggr_expr, seed, group_identity, Memory::default())
+}
+
+fn seeded_states(
+	aggr_expr: &[BoundAggregateCall],
+	seed: [u8; 32],
+	group_identity: &[u8],
+	memory: Memory<'_>,
+) -> Result<Vec<AggState>, ExecutionError> {
 	let mut shared = HashMap::<Vec<u8>, Arc<Mutex<KllSketch>>>::new();
 	let mut states = Vec::with_capacity(aggr_expr.len());
 	for call in aggr_expr {
@@ -3666,12 +3776,9 @@ fn init_bound_states_with_seed(
 				postcard::to_stdvec(&call.args).map_err(|error| ExecutionError::Kernel {
 					message: format!("APPROX_QUANTILE expression identity failed: {error}"),
 				})?;
-			let mut population_key =
-				Vec::with_capacity(expression.len() + group_identity.len() + 8);
-			population_key.extend_from_slice(&(expression.len() as u64).to_be_bytes());
-			population_key.extend_from_slice(&expression);
-			population_key.extend_from_slice(group_identity);
-			let existing = shared.get(&population_key).cloned();
+			// All calls here share one group. Store the expression once and
+			// append the group only while hashing a new population.
+			let existing = shared.get(&expression).cloned();
 			let owner = existing.is_none();
 			let sketch = match existing {
 				Some(sketch) => sketch,
@@ -3679,7 +3786,18 @@ fn init_bound_states_with_seed(
 					if shared.len() == MAX_QUANTILE_STATES_PER_EXECUTION {
 						return Err(quantile_state_cap_error(shared.len() + 1));
 					}
-					let identity = *blake3::keyed_hash(&seed, &population_key).as_bytes();
+					let identity = {
+						let len = expression
+							.len()
+							.saturating_add(8)
+							.saturating_add(group_identity.len());
+						let (mut population_key, _held) =
+							temporary_bytes(memory, len, "quantile population")?;
+						population_key.extend_from_slice(&(expression.len() as u64).to_be_bytes());
+						population_key.extend_from_slice(&expression);
+						population_key.extend_from_slice(group_identity);
+						*blake3::keyed_hash(&seed, &population_key).as_bytes()
+					};
 					let sketch = Arc::new(Mutex::new(
 						KllSketch::new_with_randomness(
 							input_type.type_tag(),
@@ -3691,7 +3809,7 @@ fn init_bound_states_with_seed(
 							message: error.to_string(),
 						})?,
 					));
-					shared.insert(population_key, sketch.clone());
+					shared.insert(expression, sketch.clone());
 					sketch
 				}
 			};
@@ -3708,8 +3826,45 @@ fn init_bound_states_with_seed(
 	Ok(states)
 }
 
-fn group_identity_bytes(key: &[GroupValue]) -> Vec<u8> {
-	let mut bytes = Vec::new();
+pub(super) fn temporary_bytes(
+	memory: Memory<'_>,
+	len: usize,
+	site: &'static str,
+) -> Result<(Vec<u8>, local::memory::Charge), ExecutionError> {
+	let mut charge = temporary_copy(memory, len, site)?;
+	let mut data = Vec::new();
+	data.try_reserve_exact(len)
+		.map_err(|error| ExecutionError::Kernel {
+			message: error.to_string(),
+		})?;
+	if data.capacity() != len && data.capacity() > TEMPORARY_COPY_LIMIT {
+		if charge.active() {
+			charge.resize(data.capacity(), site)?;
+		} else {
+			charge = memory.reserve::<u8>(data.capacity(), site)?;
+		}
+	}
+	Ok((data, charge))
+}
+fn group_identity_bytes(
+	key: &[GroupValue],
+	memory: Memory<'_>,
+) -> Result<(Vec<u8>, local::memory::Charge), ExecutionError> {
+	let (mut bytes, held) = if memory.0.is_some() {
+		let len = key.iter().fold(0usize, |n, k| {
+			n.saturating_add(match k {
+				GroupValue::Null => 1,
+				GroupValue::Boolean(_) => 2,
+				GroupValue::Int32(_) | GroupValue::Float32(_) | GroupValue::Date32(_) => 5,
+				GroupValue::Int64(_) | GroupValue::Float64(_) | GroupValue::Timestamp(..) => 9,
+				GroupValue::Utf8(text) => 9 + text.len(),
+				GroupValue::Decimal128(..) => 17,
+			})
+		});
+		temporary_bytes(memory, len, "quantile group identity")?
+	} else {
+		(Vec::new(), Default::default())
+	};
 	for value in key {
 		match value {
 			GroupValue::Null => bytes.push(0),
@@ -3754,7 +3909,7 @@ fn group_identity_bytes(key: &[GroupValue]) -> Vec<u8> {
 			}
 		}
 	}
-	bytes
+	Ok((bytes, held))
 }
 
 fn init_bound_state_for_call(call: &BoundAggregateCall) -> Result<AggState, ExecutionError> {
@@ -4884,10 +5039,37 @@ fn sum_state_scalar(state: &AggState, data_type: &DataType) -> Result<ScalarValu
 	}
 }
 
+// The caller keeps the reservation until the completed Arrow array is
+// admitted. A moved buffer instead transfers its reservation to the array.
+trait StageColumn: ExactSizeIterator + Sized {
+	fn stage(self, held: &mut local::memory::Charge) -> Result<Vec<Self::Item>, ExecutionError> {
+		if !held.active() {
+			return Ok(self.collect());
+		}
+		self.map(Ok).try_stage(held)
+	}
+	fn try_stage<T>(self, held: &mut local::memory::Charge) -> Result<Vec<T>, ExecutionError>
+	where
+		Self: Iterator<Item = Result<T, ExecutionError>>,
+	{
+		if !held.active() {
+			return self.collect();
+		}
+		let (mut data, next) = window_buffer::<T>(held.memory(), self.len(), "aggregate staging")?;
+		for v in self {
+			data.push(v?);
+		}
+		held.merge(next);
+		Ok(data)
+	}
+}
+impl<I: ExactSizeIterator> StageColumn for I {}
+
 fn sum_column_from_groups(
 	groups: &[BoundGroupedAggregateEntry<'_>],
 	agg_idx: usize,
 	data_type: &DataType,
+	staging: &mut local::memory::Charge,
 ) -> Result<ArrayRef, ExecutionError> {
 	match data_type {
 		DataType::Int64 => {
@@ -4925,7 +5107,7 @@ fn sum_column_from_groups(
 					| AggState::StringAgg(_)
 					| AggState::ScalarSubqueryValue { .. } => Ok(None),
 				})
-				.collect::<Result<Vec<_>, _>>()?;
+				.try_stage(staging)?;
 			Ok(Arc::new(Int64Array::from(values)) as ArrayRef)
 		}
 		DataType::Float64 => {
@@ -4953,7 +5135,7 @@ fn sum_column_from_groups(
 					| AggState::StringAgg(_)
 					| AggState::ScalarSubqueryValue { .. } => None,
 				})
-				.collect::<Vec<_>>();
+				.stage(staging)?;
 			Ok(Arc::new(Float64Array::from(values)) as ArrayRef)
 		}
 		// ADR 263: grouped SUM(Decimal128) mirrors the global finalize — the per-group i128 `SumInt`
@@ -4984,7 +5166,7 @@ fn sum_column_from_groups(
 					| AggState::StringAgg(_)
 					| AggState::ScalarSubqueryValue { .. } => None,
 				})
-				.collect::<Vec<_>>();
+				.stage(staging)?;
 			Ok(Arc::new(
 				Decimal128Array::from(values)
 					.with_precision_and_scale(*precision, *scale)
@@ -5003,6 +5185,7 @@ fn min_max_column_from_groups(
 	groups: &[BoundGroupedAggregateEntry<'_>],
 	agg_idx: usize,
 	output_type: &DataType,
+	staging: &mut local::memory::Charge,
 ) -> Result<ArrayRef, ExecutionError> {
 	match output_type {
 		DataType::Int32 => {
@@ -5012,7 +5195,7 @@ fn min_max_column_from_groups(
 					AggState::MinInt32 { value } | AggState::MaxInt32 { value } => value,
 					_ => None,
 				})
-				.collect::<Vec<_>>();
+				.stage(staging)?;
 			Ok(Arc::new(Int32Array::from(values)) as ArrayRef)
 		}
 		DataType::Int64 => {
@@ -5022,7 +5205,7 @@ fn min_max_column_from_groups(
 					AggState::MinInt64 { value } | AggState::MaxInt64 { value } => value,
 					_ => None,
 				})
-				.collect::<Vec<_>>();
+				.stage(staging)?;
 			Ok(Arc::new(Int64Array::from(values)) as ArrayRef)
 		}
 		DataType::Float32 => {
@@ -5032,7 +5215,7 @@ fn min_max_column_from_groups(
 					AggState::MinFloat32 { value } | AggState::MaxFloat32 { value } => value,
 					_ => None,
 				})
-				.collect::<Vec<_>>();
+				.stage(staging)?;
 			Ok(Arc::new(Float32Array::from(values)) as ArrayRef)
 		}
 		DataType::Float64 => {
@@ -5042,7 +5225,7 @@ fn min_max_column_from_groups(
 					AggState::MinFloat64 { value } | AggState::MaxFloat64 { value } => value,
 					_ => None,
 				})
-				.collect::<Vec<_>>();
+				.stage(staging)?;
 			Ok(Arc::new(Float64Array::from(values)) as ArrayRef)
 		}
 		DataType::Decimal128(precision, scale) => {
@@ -5052,7 +5235,7 @@ fn min_max_column_from_groups(
 					AggState::MinDecimal128 { value } | AggState::MaxDecimal128 { value } => value,
 					_ => None,
 				})
-				.collect::<Vec<_>>();
+				.stage(staging)?;
 			Ok(Arc::new(
 				Decimal128Array::from(values)
 					.with_precision_and_scale(*precision, *scale)
@@ -5160,13 +5343,14 @@ fn avg_column_from_groups(
 	groups: &[BoundGroupedAggregateEntry<'_>],
 	agg_idx: usize,
 	output_type: &DataType,
+	staging: &mut local::memory::Charge,
 ) -> Result<ArrayRef, ExecutionError> {
 	match output_type {
 		DataType::Decimal128(precision, scale) => {
 			let values = groups
 				.iter()
 				.map(|entry| avg_decimal_finalize(&entry.states[agg_idx], *precision, *scale))
-				.collect::<Result<Vec<_>, _>>()?;
+				.try_stage(staging)?;
 			Ok(Arc::new(
 				Decimal128Array::from(values)
 					.with_precision_and_scale(*precision, *scale)
@@ -5179,7 +5363,7 @@ fn avg_column_from_groups(
 			let values = groups
 				.iter()
 				.map(|entry| avg_finalize(&entry.states[agg_idx]))
-				.collect::<Result<Vec<_>, _>>()?;
+				.try_stage(staging)?;
 			Ok(Arc::new(Float64Array::from(values)) as ArrayRef)
 		}
 	}
@@ -5351,6 +5535,7 @@ pub(in crate::exec) fn group_column(
 	keys: &[impl AsRef<[GroupValue]>],
 	idx: usize,
 	data_type: &arrow::datatypes::DataType,
+	staging: &mut local::memory::Charge,
 ) -> Result<ArrayRef, ExecutionError> {
 	match data_type {
 		arrow::datatypes::DataType::Boolean => Ok(Arc::new(BooleanArray::from(
@@ -5360,7 +5545,7 @@ pub(in crate::exec) fn group_column(
 					GroupValue::Boolean(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
 				})
-				.collect::<Result<Vec<_>, _>>()?,
+				.try_stage(staging)?,
 		))),
 		arrow::datatypes::DataType::Int32 => Ok(Arc::new(Int32Array::from(
 			keys.iter()
@@ -5369,7 +5554,7 @@ pub(in crate::exec) fn group_column(
 					GroupValue::Int32(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
 				})
-				.collect::<Result<Vec<_>, _>>()?,
+				.try_stage(staging)?,
 		))),
 		arrow::datatypes::DataType::Int64 => Ok(Arc::new(Int64Array::from(
 			keys.iter()
@@ -5378,7 +5563,7 @@ pub(in crate::exec) fn group_column(
 					GroupValue::Int64(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
 				})
-				.collect::<Result<Vec<_>, _>>()?,
+				.try_stage(staging)?,
 		))),
 		arrow::datatypes::DataType::Float32 => Ok(Arc::new(Float32Array::from(
 			keys.iter()
@@ -5387,7 +5572,7 @@ pub(in crate::exec) fn group_column(
 					GroupValue::Float32(value) => Ok(Some(f32::from_bits(*value))),
 					other => Err(group_type_error(data_type, other)),
 				})
-				.collect::<Result<Vec<_>, _>>()?,
+				.try_stage(staging)?,
 		))),
 		arrow::datatypes::DataType::Float64 => Ok(Arc::new(Float64Array::from(
 			keys.iter()
@@ -5396,7 +5581,7 @@ pub(in crate::exec) fn group_column(
 					GroupValue::Float64(value) => Ok(Some(f64::from_bits(*value))),
 					other => Err(group_type_error(data_type, other)),
 				})
-				.collect::<Result<Vec<_>, _>>()?,
+				.try_stage(staging)?,
 		))),
 		arrow::datatypes::DataType::Date32 => Ok(Arc::new(Date32Array::from(
 			keys.iter()
@@ -5405,7 +5590,7 @@ pub(in crate::exec) fn group_column(
 					GroupValue::Date32(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
 				})
-				.collect::<Result<Vec<_>, _>>()?,
+				.try_stage(staging)?,
 		))),
 		arrow::datatypes::DataType::Timestamp(TimeUnit::Millisecond, Some(timezone))
 			if timezone.as_ref() == "UTC" =>
@@ -5418,7 +5603,7 @@ pub(in crate::exec) fn group_column(
 							GroupValue::Timestamp(TimeUnit::Millisecond, value) => Ok(Some(*value)),
 							other => Err(group_type_error(data_type, other)),
 						})
-						.collect::<Result<Vec<_>, _>>()?,
+						.try_stage(staging)?,
 				)
 				.with_timezone("UTC"),
 			))
@@ -5434,7 +5619,7 @@ pub(in crate::exec) fn group_column(
 							GroupValue::Timestamp(TimeUnit::Microsecond, value) => Ok(Some(*value)),
 							other => Err(group_type_error(data_type, other)),
 						})
-						.collect::<Result<Vec<_>, _>>()?,
+						.try_stage(staging)?,
 				)
 				.with_timezone("UTC"),
 			))
@@ -5450,7 +5635,7 @@ pub(in crate::exec) fn group_column(
 							GroupValue::Timestamp(TimeUnit::Nanosecond, value) => Ok(Some(*value)),
 							other => Err(group_type_error(data_type, other)),
 						})
-						.collect::<Result<Vec<_>, _>>()?,
+						.try_stage(staging)?,
 				)
 				.with_timezone("UTC"),
 			))
@@ -5462,7 +5647,7 @@ pub(in crate::exec) fn group_column(
 					GroupValue::Utf8(value) => Ok(Some(value.as_str())),
 					other => Err(group_type_error(data_type, other)),
 				})
-				.collect::<Result<Vec<_>, _>>()?,
+				.try_stage(staging)?,
 		))),
 		// ADR 275: rebuild the Decimal128 group key, carrying the exact (precision, scale) from the column type.
 		arrow::datatypes::DataType::Decimal128(precision, scale) => {
@@ -5473,7 +5658,7 @@ pub(in crate::exec) fn group_column(
 					GroupValue::Decimal128(value) => Ok(Some(*value)),
 					other => Err(group_type_error(data_type, other)),
 				})
-				.collect::<Result<Vec<_>, _>>()?;
+				.try_stage(staging)?;
 			Ok(Arc::new(
 				Decimal128Array::from(values)
 					.with_precision_and_scale(*precision, *scale)
@@ -6225,7 +6410,8 @@ mod tests {
 	#[test]
 	fn adr0774_ordered_strings_keep_payload_in_spare_slots() {
 		let array = Arc::new(StringArray::from(vec!["cat", "dog"])) as ArrayRef;
-		let fixed = size_of::<StringAggState>() + 4 * size_of::<(Vec<SortKeyValue>, String)>();
+		// The caller owns the box. This test uses a stack accumulator.
+		let fixed = 4 * size_of::<(Vec<SortKeyValue>, String)>();
 		let row = size_of::<SortKeyValue>() + 6;
 		let bytes = (fixed + 2 * row) as u64;
 		for limit in [bytes - 1, bytes] {
@@ -6768,8 +6954,13 @@ mod tests {
 			vec![GroupValue::Decimal128(-67_800)],
 			vec![GroupValue::Null],
 		];
-		let column = group_column(&keys, 0, &arrow::datatypes::DataType::Decimal128(15, 2))
-			.expect("group column");
+		let column = group_column(
+			&keys,
+			0,
+			&arrow::datatypes::DataType::Decimal128(15, 2),
+			&mut Default::default(),
+		)
+		.expect("group column");
 		assert_eq!(
 			column.data_type(),
 			&arrow::datatypes::DataType::Decimal128(15, 2)
@@ -7033,6 +7224,19 @@ fn string_agg_key_value(array: &ArrayRef, row: usize) -> Result<SortKeyValue, Ex
 	})
 }
 
+fn string_cell_len(array: &ArrayRef, row: usize) -> usize {
+	if array.is_null(row) {
+		return 0;
+	}
+	if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
+		a.value(row).len()
+	} else if let Some(a) = array.as_any().downcast_ref::<LargeStringArray>() {
+		a.value(row).len()
+	} else {
+		0
+	}
+}
+
 fn string_agg_value(array: &ArrayRef, row: usize) -> Result<Option<String>, ExecutionError> {
 	if array.is_null(row) {
 		return Ok(None);
@@ -7061,72 +7265,198 @@ pub(in crate::exec) fn string_agg_accumulate_row(
 	row: usize,
 	memory: Memory<'_>,
 ) -> Result<(), ExecutionError> {
+	let local = memory.0.is_some();
+	let mut held = if local {
+		temporary_copy(
+			memory,
+			string_cell_len(value_array, row),
+			"string aggregate value",
+		)?
+	} else {
+		Default::default()
+	};
 	let Some(value) = string_agg_value(value_array, row)? else {
 		return Ok(());
 	};
+	let mut ordered = if local {
+		let key_bytes = key_arrays.iter().fold(
+			key_arrays.len().saturating_mul(size_of::<SortKeyValue>()),
+			|n, a| n.saturating_add(string_cell_len(a, row)),
+		);
+		temporary_copy(memory, key_bytes, "string aggregate keys")?
+	} else {
+		Default::default()
+	};
 	let mut keys = Vec::with_capacity(key_arrays.len());
-	for array in key_arrays {
-		keys.push(string_agg_key_value(array, row)?);
+	for a in key_arrays {
+		keys.push(string_agg_key_value(a, row)?);
 	}
-	if memory.0.is_some() {
-		if !state.payload.active() {
-			state.payload = memory.reserve::<StringAggState>(1, "string aggregate")?;
-		}
-		let bytes = keys.iter().fold(
-			value
-				.capacity()
-				.saturating_add(keys.capacity().saturating_mul(size_of::<SortKeyValue>())),
-			|total, key| match key {
-				SortKeyValue::Text(s) => total.saturating_add(s.capacity()),
-				_ => total,
+	if local {
+		let key_bytes = keys.iter().fold(
+			keys.capacity() * size_of::<SortKeyValue>(),
+			|n, k| match k {
+				SortKeyValue::Text(t) => n.saturating_add(t.capacity()),
+				_ => n,
 			},
 		);
+		if held.active() {
+			held.resize(value.capacity(), "string aggregate value")?;
+		}
+		if ordered.active() {
+			ordered.resize(key_bytes, "string aggregate keys")?;
+		}
 		memory.grow(
 			&mut state.rows,
 			&mut state.outer,
 			1,
 			"string aggregate rows",
 		)?;
+		let remaining = if held.active() { 0 } else { value.capacity() };
+		let bytes = if ordered.active() {
+			remaining
+		} else {
+			remaining.saturating_add(key_bytes)
+		};
+		if !state.payload.active() {
+			state.payload = memory.reserve::<u8>(0, "string aggregate payload")?;
+		}
 		state.payload.add(bytes, "string aggregate payload")?;
+		state.payload.merge(held);
+		state.payload.merge(ordered);
 	}
 	state.rows.push((keys, value));
 	Ok(())
 }
 
+// Price the complete local output before joining any pieces. The server
+// continues to use string_agg_finalize and its established Arrow conversion.
+fn local_string_column<'a>(
+	memory: Memory<'_>,
+	leases: &mut Vec<Option<Arc<local::memory::Lease>>>,
+	count: usize,
+	get: impl Fn(usize) -> Result<&'a StringAggState, ExecutionError>,
+	call: &crate::ir::StringAggCall,
+	output: &DataType,
+) -> Result<ArrayRef, ExecutionError> {
+	fn build<'a, O: arrow::array::OffsetSizeTrait>(
+		memory: Memory<'_>,
+		leases: &mut Vec<Option<Arc<local::memory::Lease>>>,
+		count: usize,
+		get: impl Fn(usize) -> Result<&'a StringAggState, ExecutionError>,
+		call: &crate::ir::StringAggCall,
+	) -> Result<ArrayRef, ExecutionError> {
+		use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
+		let overflow = || ExecutionError::Kernel {
+			message: "STRING_AGG result exceeds offset width".into(),
+		};
+		let (mut offsets, mut held) = window_buffer::<O>(
+			memory,
+			count.checked_add(1).ok_or_else(overflow)?,
+			"string aggregate offsets",
+		)?;
+		offsets.push(O::default());
+		let mut length = 0usize;
+		let mut validity = None;
+		for i in 0..count {
+			let state = get(i)?;
+			if state.rows.is_empty() {
+				if validity.is_none() {
+					validity = Some(window_validity(
+						memory,
+						count,
+						&mut held,
+						"string aggregate validity",
+					)?);
+				}
+				if let Some(bits) = &mut validity {
+					bits[i / 8] &= !(1 << (i % 8));
+				}
+			} else {
+				let separators = call
+					.separator
+					.len()
+					.checked_mul(state.rows.len() - 1)
+					.ok_or_else(overflow)?;
+				length = length.checked_add(separators).ok_or_else(overflow)?;
+				for (_, v) in &state.rows {
+					length = length.checked_add(v.len()).ok_or_else(overflow)?;
+				}
+			}
+			offsets.push(O::from_usize(length).ok_or_else(overflow)?);
+		}
+		let (mut data, payload) = window_buffer::<u8>(memory, length, "string aggregate bytes")?;
+		held.merge(payload);
+		for i in 0..count {
+			let rows = &get(i)?.rows;
+			if rows.is_empty() {
+				continue;
+			}
+			let (mut order, _charge) =
+				window_buffer::<usize>(memory, rows.len(), "string aggregate order")?;
+			order.extend(0..rows.len());
+			// Original positions break ties, so no unpriced stable-sort scratch.
+			order.sort_unstable_by(|&a, &b| {
+				string_order(&rows[a].0, &rows[b].0, call).then(a.cmp(&b))
+			});
+			for (j, index) in order.into_iter().enumerate() {
+				if j != 0 {
+					data.extend_from_slice(call.separator.as_bytes());
+				}
+				data.extend_from_slice(rows[index].1.as_bytes());
+			}
+		}
+		let nulls = validity.map(|bits| NullBuffer::new(BooleanBuffer::new(bits.into(), 0, count)));
+		let array = arrow::array::GenericStringArray::<O>::try_new(
+			OffsetBuffer::new(offsets.into()),
+			data.into(),
+			nulls,
+		)?;
+		leases.push(held.into_array(&array, "string aggregate output")?);
+		Ok(Arc::new(array))
+	}
+	match output {
+		DataType::Utf8 => build::<i32>(memory, leases, count, get, call),
+		DataType::LargeUtf8 => build::<i64>(memory, leases, count, get, call),
+		other => Err(ExecutionError::InvalidExpression {
+			message: format!("STRING_AGG output must be a string type, got {other:?}"),
+		}),
+	}
+}
+
+fn string_order(
+	left: &[SortKeyValue],
+	right: &[SortKeyValue],
+	call: &crate::ir::StringAggCall,
+) -> std::cmp::Ordering {
+	for (i, (a, b)) in left.iter().zip(right).enumerate() {
+		let order = a.compare(b);
+		if order != std::cmp::Ordering::Equal {
+			return if call.descending.get(i).copied().unwrap_or(false) {
+				order.reverse()
+			} else {
+				order
+			};
+		}
+	}
+	std::cmp::Ordering::Equal
+}
+
 /// Sorts by the keys with per-key directions and joins. `None` is the NULL
 /// answer for an empty or all-NULL group. The sort is stable, so tied keys
 /// keep arrival order — arrival is what the `Sensitive` classification admits.
-pub(in crate::exec) fn string_agg_finalize(
-	state: &StringAggState,
-	call: &crate::ir::StringAggCall,
-	memory: Memory<'_>,
-) -> Result<Option<String>, ExecutionError> {
+fn string_agg_finalize(state: &StringAggState, call: &crate::ir::StringAggCall) -> Option<String> {
 	if state.rows.is_empty() {
-		return Ok(None);
+		return None;
 	}
-	let _order = memory
-		.reserve::<&(Vec<SortKeyValue>, String)>(state.rows.len(), "string aggregate order")?;
-	let mut ordered: Vec<&(Vec<SortKeyValue>, String)> = state.rows.iter().collect();
-	ordered.sort_by(|left, right| {
-		for (index, (left_key, right_key)) in left.0.iter().zip(right.0.iter()).enumerate() {
-			let mut ordering = left_key.compare(right_key);
-			if call.descending.get(index).copied().unwrap_or(false) {
-				ordering = ordering.reverse();
-			}
-			if ordering != std::cmp::Ordering::Equal {
-				return ordering;
-			}
-		}
-		std::cmp::Ordering::Equal
-	});
-	let _pieces = memory.reserve::<&str>(ordered.len(), "string aggregate slices")?;
-	Ok(Some(
+	let mut ordered = state.rows.iter().collect::<Vec<_>>();
+	ordered.sort_by(|left, right| string_order(&left.0, &right.0, call));
+	Some(
 		ordered
 			.iter()
 			.map(|(_, value)| value.as_str())
 			.collect::<Vec<_>>()
 			.join(&call.separator),
-	))
+	)
 }
 
 /// Builds the output column at the schema's width, so a `LargeUtf8` value does
@@ -7199,14 +7529,12 @@ mod adr562_string_agg_tests {
 			descending: vec![false],
 		};
 		assert_eq!(
-			string_agg_finalize(&state, &call, Memory::default())
-				.unwrap()
-				.as_deref(),
+			string_agg_finalize(&state, &call).as_deref(),
 			Some("alpha-beta"),
 			"the NULL value row contributes neither element nor separator"
 		);
 		let column = string_agg_column(
-			vec![string_agg_finalize(&state, &call, Memory::default()).unwrap()],
+			vec![string_agg_finalize(&state, &call)],
 			&DataType::LargeUtf8,
 		)
 		.expect("LargeUtf8 output column");
@@ -7225,7 +7553,7 @@ mod adr610_fold_shape_tests {
 	use crate::storage::InMemoryStorageScan;
 	use arrow::datatypes::Field;
 
-	fn program(columns: &[(&str, usize, DataType, bool)]) -> BoundExprProgram {
+	pub(super) fn program(columns: &[(&str, usize, DataType, bool)]) -> BoundExprProgram {
 		let mut builder = BoundExprProgramBuilder::new();
 		for (name, ordinal, data_type, nullable) in columns {
 			let column = builder.append_column(ResolvedColumn {
@@ -7240,7 +7568,7 @@ mod adr610_fold_shape_tests {
 		builder.build()
 	}
 
-	fn call(
+	pub(super) fn call(
 		function: AggregateFunction,
 		column: Option<(&str, usize, DataType)>,
 	) -> BoundAggregateCall {
@@ -7338,7 +7666,7 @@ mod adr610_fold_shape_tests {
 		}
 	}
 
-	fn executor() -> Executor {
+	pub(super) fn executor() -> Executor {
 		Executor::new(Arc::new(InMemoryStorageScan {
 			table_data: RecordBatch::new_empty(Arc::new(Schema::empty())),
 		}))

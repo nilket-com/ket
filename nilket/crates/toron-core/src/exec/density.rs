@@ -26,6 +26,43 @@ struct DensityGroup {
 	non_finite: bool,
 }
 
+fn density_identity(
+	key: &Option<ScalarLiteralKey>,
+	memory: Memory<'_>,
+) -> Result<[u8; 32], ExecutionError> {
+	Ok({
+		let error = |error| ExecutionError::Kernel {
+			message: format!("KERNEL_DENSITY group identity failed: {error}"),
+		};
+		if memory.0.is_some() {
+			let len = postcard::experimental::serialized_size(key).map_err(error)?;
+			let (mut encoded, _held) = aggregate::temporary_bytes(memory, len, "density identity")?;
+			encoded.resize(len, 0);
+			*blake3::hash(postcard::to_slice(key, &mut encoded).map_err(error)?).as_bytes()
+		} else {
+			*blake3::hash(&postcard::to_stdvec(key).map_err(error)?).as_bytes()
+		}
+	})
+}
+
+#[test]
+fn adr0780_density_identity_matches_serialized_bytes() {
+	let key = Some(ScalarLiteralKey::Utf8("q".repeat(70003)));
+	let encoded = postcard::to_stdvec(&key).unwrap();
+	let size = encoded.len() as u64;
+	for limit in [size, size - 1] {
+		let owner = local::memory::QueryMemory::new(limit);
+		let result = density_identity(&key, Memory(Some(&owner)));
+		if limit == size {
+			assert_eq!(result.unwrap(), *blake3::hash(&encoded).as_bytes());
+			assert_eq!(owner.snapshot().1, size);
+		} else {
+			super::expr::adr0778::refusal(result.unwrap_err(), "density identity", limit);
+		}
+		assert_eq!(owner.snapshot().0, 0);
+	}
+}
+
 impl Executor {
 	pub(in crate::exec) fn execute_kernel_density(
 		&self,
@@ -77,7 +114,22 @@ impl Executor {
 			for row in 0..batch.num_rows() {
 				local::check_row(self.context.cancel(), row)?;
 
+				let width = if memory.0.is_some()
+					&& !group_array.is_null(row)
+					&& let Some(a) = group_array.as_any().downcast_ref::<StringArray>()
+				{
+					a.value(row).len()
+				} else {
+					0
+				};
+				let mut label_copy = aggregate::temporary_copy(memory, width, "density label")?;
 				let label = super::scalar_value_from_array(&group_array, row, group_type, "group")?;
+				let label_bytes = match &label {
+					ScalarValue::Utf8(Some(v)) => v.capacity(),
+					_ => 0,
+				};
+				label_copy.resize(label_bytes, "density label")?;
+				let mut key_copy = aggregate::temporary_copy(memory, width, "density key")?;
 				let key = match scalar_literal_key(&label) {
 					ScalarLiteralKeyClassification::Key(key) => Some(key),
 					ScalarLiteralKeyClassification::Null => None,
@@ -88,21 +140,29 @@ impl Executor {
 						});
 					}
 				};
+				let key_bytes = match &key {
+					Some(ScalarLiteralKey::Utf8(k)) => k.capacity(),
+					_ => 0,
+				};
+				key_copy.resize(key_bytes, "density key")?;
 				let entry = match groups.entry(key) {
-					std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+					std::collections::btree_map::Entry::Occupied(e) => {
+						drop((label, key_copy, label_copy));
+						e.into_mut()
+					}
 					std::collections::btree_map::Entry::Vacant(e) => {
-						let strings = match e.key() {
-							Some(ScalarLiteralKey::Utf8(k)) => k.capacity().saturating_add(k.len()),
-							_ => 0,
-						};
-						let bytes = size_of::<(Option<ScalarLiteralKey>, DensityGroup)>()
-							.saturating_sub(2 * size_of::<local::memory::Charge>())
-							.saturating_add(strings);
+						let bytes = (size_of::<(Option<ScalarLiteralKey>, DensityGroup)>()
+							- 2 * size_of::<local::memory::Charge>())
+						.saturating_add(if key_copy.active() { 0 } else { key_bytes })
+						.saturating_add(if label_copy.active() { 0 } else { label_bytes });
+						let mut stored = memory.reserve::<u8>(bytes, "density group")?;
+						stored.merge(label_copy);
+						stored.merge(key_copy);
 						e.insert(DensityGroup {
 							label,
 							values: Vec::new(),
 							non_finite: false,
-							_entry: memory.reserve::<u8>(bytes, "density group")?,
+							_entry: stored,
 							samples: local::memory::Charge::default(),
 						})
 					}
@@ -174,12 +234,7 @@ impl Executor {
 			let bandwidth = if group.non_finite {
 				f64::NAN
 			} else {
-				let identity = *blake3::hash(&postcard::to_stdvec(&key).map_err(|error| {
-					ExecutionError::Kernel {
-						message: format!("KERNEL_DENSITY group identity failed: {error}"),
-					}
-				})?)
-				.as_bytes();
+				let identity = density_identity(&key, memory)?;
 				let _sketch =
 					memory.reserve::<u8>(QUANTILE_BYTES_PER_GROUP as usize, "density sketch")?;
 				let (first_quartile, third_quartile, p10, p90) =
@@ -314,6 +369,86 @@ fn approximate_spans(
 		})
 	};
 	Ok((query(0.25)?, query(0.75)?, query(0.10)?, query(0.90)?))
+}
+
+#[test]
+fn adr0780_density_duplicate_label_and_key_have_separate_bounds() {
+	use crate::ir::{BoundExprProgramBuilder, ColumnName, ResolvedColumn};
+	use arrow::datatypes::Field;
+	let program = |ordinal, data_type| {
+		let mut builder = BoundExprProgramBuilder::new();
+		let column = builder.append_column(ResolvedColumn {
+			name: ColumnName("k".into()),
+			ordinal: ColumnOrdinal(ordinal),
+			data_type,
+			nullable: true,
+			pbc_eligible: false,
+		});
+		builder.push_root(column);
+		builder.build()
+	};
+	let schema = Arc::new(Schema::new(vec![
+		Field::new("k", DataType::Utf8, false),
+		Field::new("x", DataType::Float64, false),
+		Field::new("d", DataType::Float64, false),
+	]));
+	let fixed = size_of::<(Option<ScalarLiteralKey>, DensityGroup)>()
+		- 2 * size_of::<local::memory::Charge>();
+	for n in [65535, 65536, 65537] {
+		let key = "k".repeat(n);
+		let input = RecordBatch::try_from_iter([
+			(
+				"k",
+				Arc::new(StringArray::from(vec![key.as_str(); 2])) as ArrayRef,
+			),
+			(
+				"v",
+				Arc::new(Int64Array::from(vec![None::<i64>; 2])) as ArrayRef,
+			),
+		])
+		.unwrap();
+		// Both label and key remain in the map. The duplicate incurs two
+		// fresh copies only above the threshold. NULL values avoid samples.
+		let retained = fixed + 2 * n;
+		let peak = (retained + 2 * n) as u64;
+		for limit in [peak, peak - 1] {
+			let mut ex = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&input])
+				.unwrap();
+			let e = Executor::with_context(
+				Arc::new(crate::storage::InMemoryStorageScan {
+					table_data: input.clone(),
+				}),
+				ex.test_context().clone(),
+			);
+			let owner = e.context.memory().0.unwrap();
+			let result = e.execute_kernel_density(
+				std::slice::from_ref(&input),
+				&program(0, DataType::Utf8),
+				&program(1, DataType::Int64),
+				3,
+				&schema,
+			);
+			if n > 65536 && limit < peak {
+				super::expr::adr0778::refusal(
+					result.err().expect("wide duplicate admitted"),
+					"density key",
+					limit,
+				);
+			} else {
+				let output = result.unwrap();
+				assert_eq!(output[0].num_rows(), 0);
+				let high = owner.snapshot().1;
+				if n > 65536 {
+					assert_eq!(high, peak);
+				} else {
+					assert!(high >= retained as u64 && high < (retained + n) as u64);
+				}
+			}
+			let (used, _, refs) = owner.snapshot();
+			assert_eq!((used, refs), (0, 0));
+		}
+	}
 }
 
 #[test]

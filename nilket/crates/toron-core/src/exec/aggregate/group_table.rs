@@ -295,7 +295,7 @@ struct BoundGroupedAggregateGroupState {
 	maximum_projected_growth_peak_bytes: u64,
 	maximum_finalize_sort_scratch_bytes: u64,
 	quantile_populations_per_group: usize,
-	quantile_declared_bytes_per_group: u64,
+	extra_bytes_per_group: u64,
 	quantile_states_admitted: usize,
 	quantile_state_limit: usize,
 	quantile_execution_admission: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -654,7 +654,7 @@ impl BoundGroupedAggregateGroups {
 			maximum_projected_growth_peak_bytes: 0,
 			maximum_finalize_sort_scratch_bytes: 0,
 			quantile_populations_per_group: 0,
-			quantile_declared_bytes_per_group: 0,
+			extra_bytes_per_group: 0,
 			quantile_states_admitted: 0,
 			quantile_state_limit: MAX_QUANTILE_STATES_PER_EXECUTION,
 			quantile_execution_admission: None,
@@ -724,7 +724,7 @@ impl BoundGroupedAggregateGroups {
 		execution_admission: Arc<std::sync::atomic::AtomicUsize>,
 	) {
 		self.state.quantile_populations_per_group = populations_per_group;
-		self.state.quantile_declared_bytes_per_group = declared_bytes_per_group;
+		self.state.extra_bytes_per_group = declared_bytes_per_group;
 		self.state.quantile_state_limit = state_limit.min(MAX_QUANTILE_STATES_PER_EXECUTION);
 		self.state.quantile_execution_admission = Some(execution_admission);
 	}
@@ -827,12 +827,12 @@ impl BoundGroupedAggregateGroups {
 				.current_resident_bytes()
 				.saturating_add(key_bytes)
 				.saturating_add(requested_state_bytes)
-				.saturating_add(self.state.quantile_declared_bytes_per_group),
+				.saturating_add(self.state.extra_bytes_per_group),
 		)?;
 		let mut pending = self.state.charge.memory().reserve::<u8>(
 			key_bytes
 				.saturating_add(requested_state_bytes)
-				.saturating_add(self.state.quantile_declared_bytes_per_group) as usize,
+				.saturating_add(self.state.extra_bytes_per_group) as usize,
 			GROUPED_FOLD_PRODUCER,
 		)?;
 		let reservation = match (
@@ -853,12 +853,12 @@ impl BoundGroupedAggregateGroups {
 				.current_resident_bytes()
 				.saturating_add(key_bytes)
 				.saturating_add(actual_state_bytes)
-				.saturating_add(self.state.quantile_declared_bytes_per_group),
+				.saturating_add(self.state.extra_bytes_per_group),
 		)?;
 		pending.set(
 			key_bytes
 				.saturating_add(actual_state_bytes)
-				.saturating_add(self.state.quantile_declared_bytes_per_group),
+				.saturating_add(self.state.extra_bytes_per_group),
 			GROUPED_FOLD_PRODUCER,
 		)?;
 		let entry = u32::try_from(self.state.keys.len()).map_err(|_| {
@@ -882,7 +882,7 @@ impl BoundGroupedAggregateGroups {
 			.current_resident_bytes
 			.saturating_add(key_bytes)
 			.saturating_add(actual_state_bytes)
-			.saturating_add(self.state.quantile_declared_bytes_per_group);
+			.saturating_add(self.state.extra_bytes_per_group);
 		self.state.charge.merge(pending);
 		self.state.quantile_states_admitted = requested_quantile_states;
 		if let Some(reservation) = reservation {
@@ -920,7 +920,7 @@ impl BoundGroupedAggregateGroups {
 		&mut self,
 		value: Option<&str>,
 		state_count: usize,
-		init: impl FnOnce() -> Result<Vec<AggState>, ExecutionError>,
+		init: impl FnOnce(&[GroupValue]) -> Result<Vec<AggState>, ExecutionError>,
 	) -> Result<usize, ExecutionError> {
 		let lookup = self.state.lookup_single_utf8(value)?;
 		if let Some(entry) = lookup.entry {
@@ -936,6 +936,11 @@ impl BoundGroupedAggregateGroups {
 			return Ok(entry);
 		}
 
+		let _temporary = super::temporary_copy(
+			self.state.charge.memory(),
+			value.map_or(0, str::len),
+			"group text lookup",
+		)?;
 		let owned = [match value {
 			Some(value) => GroupValue::Utf8(value.to_owned()),
 			None => GroupValue::Null,
@@ -943,14 +948,14 @@ impl BoundGroupedAggregateGroups {
 		if let Some(receipt) = self.state.lookup_receipt.as_mut() {
 			receipt.count_built(1, usize::from(value.is_some()));
 		}
-		self.entry_index_or_init(&owned, state_count, init)
+		self.entry_index_or_init(&owned, state_count, || init(&owned))
 	}
 
 	pub(in crate::exec) fn entry_or_init_single_utf8(
 		&mut self,
 		value: Option<&str>,
 		state_count: usize,
-		init: impl FnOnce() -> Result<Vec<AggState>, ExecutionError>,
+		init: impl FnOnce(&[GroupValue]) -> Result<Vec<AggState>, ExecutionError>,
 	) -> Result<&mut Vec<AggState>, ExecutionError> {
 		let entry = self.entry_index_or_init_single_utf8(value, state_count, init)?;
 		self.states_at_mut(entry)
@@ -980,6 +985,19 @@ impl BoundGroupedAggregateGroups {
 			return Ok(entry);
 		}
 
+		let memory = self.state.charge.memory();
+		let _temporary = if memory.0.is_some() {
+			let bytes = key.iter().fold(
+				key.len().saturating_mul(size_of::<GroupValue>()),
+				|n, k| match k {
+					GroupKeyRef::Utf8(s) => n.saturating_add(s.len()),
+					_ => n,
+				},
+			);
+			super::temporary_copy(memory, bytes, "group composite lookup")?
+		} else {
+			Default::default()
+		};
 		let owned = key
 			.iter()
 			.map(|value| value.to_owned_value())
@@ -1107,7 +1125,7 @@ impl BoundGroupedAggregateGroups {
 			.iter()
 			.map(|states| {
 				capacity_bytes::<AggState>(states.capacity())
-					.saturating_add(self.state.quantile_declared_bytes_per_group)
+					.saturating_add(self.state.extra_bytes_per_group)
 			})
 			.fold(0u64, u64::saturating_add);
 		outer.saturating_add(keys).saturating_add(states)
@@ -2151,17 +2169,17 @@ mod tests {
 		);
 
 		groups
-			.entry_or_init_single_utf8(Some("R"), 1, || Ok(count_state(1)))
+			.entry_or_init_single_utf8(Some("R"), 1, |_| Ok(count_state(1)))
 			.expect("insert UTF-8 group");
 		let resident_after_insert = groups.current_resident_bytes();
 		let states = groups
-			.entry_or_init_single_utf8(Some("R"), 1, || panic!("hit must not initialize"))
+			.entry_or_init_single_utf8(Some("R"), 1, |_| panic!("hit must not initialize"))
 			.expect("probe UTF-8 group");
 		assert!(matches!(states.as_slice(), [AggState::Count(1)]));
 		assert_eq!(groups.current_resident_bytes(), resident_after_insert);
 
 		groups
-			.entry_or_init_single_utf8(None, 1, || Ok(count_state(2)))
+			.entry_or_init_single_utf8(None, 1, |_| Ok(count_state(2)))
 			.expect("insert null group");
 		let entries = groups.finalize_sorted().expect("sorted UTF-8 groups");
 		assert!(matches!(entries[0].key, [GroupValue::Null]));
@@ -2904,17 +2922,17 @@ mod tests {
 		}
 		let mut groups = BoundGroupedAggregateGroups::with_test_profile_lookup(2, |_| None);
 		let first = groups
-			.entry_index_or_init_single_utf8(Some("R"), 1, || Ok(count_state(7)))
+			.entry_index_or_init_single_utf8(Some("R"), 1, |_| Ok(count_state(7)))
 			.expect("utf8 insert");
 		for index in 0..100 {
 			groups
-				.entry_index_or_init_single_utf8(Some(&format!("x{index}")), 1, || {
+				.entry_index_or_init_single_utf8(Some(&format!("x{index}")), 1, |_| {
 					Ok(count_state(0))
 				})
 				.expect("growth");
 		}
 		let again = groups
-			.entry_index_or_init_single_utf8(Some("R"), 1, || panic!("hit"))
+			.entry_index_or_init_single_utf8(Some("R"), 1, |_| panic!("hit"))
 			.expect("utf8 hit");
 		assert_eq!(first, again);
 		assert!(matches!(
@@ -2958,5 +2976,932 @@ mod tests {
 			groups.prepare_group_ids(capacity + 1),
 			Err(ExecutionError::BudgetExhausted { .. })
 		));
+	}
+}
+
+#[cfg(test)]
+mod adr0780 {
+	use super::super::adr610_fold_shape_tests::{call, executor, program};
+	use super::super::*;
+	use arrow::datatypes::Field;
+	fn adr0780_strings(separator: &str) -> BoundAggregateCall {
+		BoundAggregateCall {
+			function: AggregateFunction::StringAgg(Box::new(crate::ir::StringAggCall {
+				separator: separator.into(),
+				descending: vec![false],
+			})),
+			args: program(&[
+				("text", 1, DataType::Utf8, true),
+				("rank", 2, DataType::Int64, false),
+			]),
+		}
+	}
+
+	#[test]
+	fn adr0780_global_empty_string_box_before_first_row() {
+		let calls = [adr0780_strings(",")];
+		let bytes = (size_of::<AggState>() + size_of::<Vec<(Vec<SortKeyValue>, String)>>()) as u64;
+		for limit in [bytes - 1, bytes] {
+			let mut execution = local::LocalExecution::test_limit(limit);
+			let ctx = execution.test_context();
+			let owner = ctx.memory().0.unwrap();
+			match init_global_aggregate_state(ctx, &calls) {
+				Ok(states) => {
+					assert_eq!(
+						limit, bytes,
+						"empty STRING_AGG admitted below its box footprint"
+					);
+					assert_eq!(owner.snapshot().0, bytes);
+					drop(states);
+				}
+				Err(ExecutionError::BudgetExhausted {
+					dimension: BudgetDimension::Memory,
+					producer: "global states",
+					requested,
+					available,
+					..
+				}) => assert_eq!(
+					(limit, requested.get(), available.get()),
+					(bytes - 1, bytes, bytes - 1)
+				),
+				Err(other) => panic!("{other:?}"),
+			}
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	fn adr0780_null_groups(calls: &[BoundAggregateCall], populations: usize) -> u64 {
+		let mut execution = local::LocalExecution::test_limit(1 << 24);
+		let mut e = executor();
+		e.context = execution.test_context().clone();
+		let owner = e.context.memory().0.unwrap();
+		let schema = Arc::new(Schema::new(vec![
+			Field::new("k", DataType::Int64, false),
+			Field::new("text", DataType::Utf8, true),
+			Field::new("rank", DataType::Int64, false),
+		]));
+		let input = RecordBatch::try_new(
+			schema,
+			vec![
+				Arc::new(Int64Array::from(vec![1, 2, 3, 1, 2, 3, 4, 5])),
+				Arc::new(StringArray::from(vec![None::<&str>; 8])),
+				Arc::new(Int64Array::from_iter_values(0..8)),
+			],
+		)
+		.unwrap();
+		let mut groups = BoundGroupedAggregateGroups::new();
+		let group = program(&[("k", 0, DataType::Int64, false)]);
+		e.fold_bound_grouped_aggregate_batch(&mut groups, &mut Vec::new(), &group, calls, &input)
+			.unwrap();
+		assert_eq!(groups.len(), 5);
+		assert_eq!(
+			e.context
+				.quantile_states_admitted
+				.load(std::sync::atomic::Ordering::SeqCst),
+			populations
+		);
+		let live = owner.snapshot().0;
+		drop(groups);
+		let (used, _, leases) = owner.snapshot();
+		assert_eq!((used, leases), (0, 0));
+		live
+	}
+
+	#[test]
+	fn adr0780_all_null_string_groups_each_pay_for_one_box() {
+		let inline = adr0780_null_groups(
+			&[call(
+				AggregateFunction::Min,
+				Some(("rank", 2, DataType::Int64)),
+			)],
+			0,
+		);
+		let strings = adr0780_null_groups(&[adr0780_strings(",")], 0);
+		let boxed_payload = size_of::<Vec<(Vec<SortKeyValue>, String)>>() as u64;
+		assert_eq!(strings, inline + 5 * boxed_payload);
+	}
+
+	#[test]
+	fn adr0780_shared_population_does_not_share_call_boxes() {
+		let inline = adr0780_null_groups(
+			&[
+				call(AggregateFunction::Min, Some(("rank", 2, DataType::Int64))),
+				call(AggregateFunction::Min, Some(("rank", 2, DataType::Int64))),
+			],
+			0,
+		);
+		let calls = [0.25, 0.75].map(|q| {
+			call(
+				AggregateFunction::ApproxQuantile(q),
+				Some(("rank", 2, DataType::Int64)),
+			)
+		});
+		let live = adr0780_null_groups(&calls, 5);
+		let sketch = 5601 * 8 + 512;
+		assert_eq!(
+			live,
+			inline + 5 * (sketch + 2 * size_of::<QuantileState>() as u64)
+		);
+	}
+
+	fn adr0780_finalize(grouped: bool, strings: bool) {
+		use crate::exec::expr::adr0778::{bytes, refusal};
+		let sep = "§".repeat(65537);
+		let input = RecordBatch::try_from_iter([
+			(
+				"k",
+				Arc::new(Int64Array::from(vec![1, 1, 1, 2, 3, 4, 5])) as ArrayRef,
+			),
+			(
+				"text",
+				Arc::new(StringArray::from(vec![
+					Some("z"),
+					Some("a"),
+					Some("b"),
+					None,
+					None,
+					None,
+					None,
+				])) as ArrayRef,
+			),
+			(
+				"rank",
+				Arc::new(Int64Array::from(vec![2, 1, 1, 3, 4, 5, 6])) as ArrayRef,
+			),
+		])
+		.unwrap();
+		let calls = [if strings {
+			adr0780_strings(&sep)
+		} else {
+			call(AggregateFunction::Sum, Some(("rank", 2, DataType::Int64)))
+		}];
+		let group = program(&[("k", 0, DataType::Int64, false)]);
+		let mut fields = Vec::new();
+		if grouped {
+			fields.push(Field::new("k", DataType::Int64, false));
+		}
+		fields.push(Field::new(
+			"v",
+			if strings {
+				DataType::Utf8
+			} else {
+				DataType::Int64
+			},
+			true,
+		));
+		let schema = Arc::new(Schema::new(fields));
+		let mut e = executor();
+		let run =
+			|e: &Executor, pressure: Option<(usize, usize)>| -> Result<Batches, ExecutionError> {
+				let mut groups = BoundGroupedAggregateGroups::new();
+				let mut states = None;
+				let mut types = Vec::new();
+				if grouped {
+					e.fold_bound_grouped_aggregate_batch(
+						&mut groups,
+						&mut types,
+						&group,
+						&calls,
+						&input,
+					)?;
+				} else {
+					let mut s = init_global_aggregate_state(&e.context, &calls)?;
+					e.fold_global_aggregate_state(&mut s, &calls, &input)?;
+					states = Some(s);
+				}
+				let memory = e.context.memory();
+				let _held = if let Some((limit, needed)) = pressure {
+					let live = memory.0.unwrap().snapshot().0 as usize;
+					Some(memory.reserve::<u8>(limit - live - needed, "competitor")?)
+				} else {
+					None
+				};
+				if let Some(s) = states {
+					finalize_global_aggregate_state(&s, &calls, &schema)
+				} else {
+					e.finalize_bound_grouped_aggregate(&mut groups, &types, &calls, &schema)
+				}
+			};
+		let reference = run(&e, None).unwrap();
+		let mut output = bytes(&[&reference[0]]);
+		let n = if grouped { 5 } else { 1 };
+		let sorted = if grouped {
+			n * (size_of::<BoundGroupedAggregateEntry>() + size_of::<&[GroupValue]>())
+		} else {
+			0
+		};
+		let staging = if strings {
+			let joined = format!("a{sep}b{sep}z");
+			let a = reference[0]
+				.column(usize::from(grouped))
+				.as_any()
+				.downcast_ref::<StringArray>()
+				.unwrap();
+			assert_eq!(a.value(0), joined);
+			assert_eq!(a.null_count(), n - 1);
+			// Direct append has one validity byte for five groups and
+			// keeps only the three sort indices alongside the final data.
+			output = (joined.len()
+				+ (n + 1) * size_of::<i32>()
+				+ if grouped { 1 + n * size_of::<i64>() } else { 0 }) as u64;
+			3 * size_of::<usize>()
+		} else {
+			assert_eq!(
+				reference[0]
+					.column(1)
+					.as_any()
+					.downcast_ref::<Int64Array>()
+					.unwrap()
+					.values()
+					.as_ref(),
+				&[4, 3, 4, 5, 6]
+			);
+			n * size_of::<Option<i64>>()
+		};
+		let peak = sorted + staging + output as usize;
+		for short in [0, 1] {
+			let limit = 1 << 22;
+			let mut ex = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&input])
+				.unwrap();
+			e.context = ex.test_context().clone();
+			let owner = e.context.memory().0.unwrap();
+			let result = run(&e, Some((limit as usize, peak - short)));
+			if short == 0 {
+				let out = result.unwrap();
+				assert_eq!(out[0], reference[0]);
+				if strings {
+					let a = out[0].column(usize::from(grouped)).to_data();
+					let b = reference[0].column(usize::from(grouped)).to_data();
+					assert_eq!(a.buffers(), b.buffers());
+					assert_eq!(
+						a.nulls().map(|n| n.validity()),
+						b.nulls().map(|n| n.validity())
+					);
+				}
+				assert_eq!(owner.snapshot().0, output);
+				assert_eq!(owner.snapshot().1, limit, "missing staging overlap");
+			} else {
+				refusal(
+					result.err().expect("admitted without staging"),
+					if strings {
+						"string aggregate order"
+					} else if grouped {
+						"aggregate output"
+					} else {
+						"global output"
+					},
+					limit,
+				);
+			}
+			let (used, _, refs) = owner.snapshot();
+			assert_eq!((used, refs), (0, 0));
+		}
+	}
+	#[test]
+	fn adr0780_global_ordered_text_direct_append() {
+		adr0780_finalize(false, true)
+	}
+	#[test]
+	fn adr0780_grouped_ordered_text_direct_append() {
+		adr0780_finalize(true, true)
+	}
+	#[test]
+	fn adr0780_grouped_sum_staging_overlaps_arrow() {
+		adr0780_finalize(true, false)
+	}
+
+	#[test]
+	fn adr0780_primitive_conversion_holds_old_totals() {
+		use crate::exec::expr::adr0778::{bytes, refusal};
+		let schema = Arc::new(Schema::new(vec![
+			Field::new("k", DataType::Int64, false),
+			Field::new("sum", DataType::Int64, false),
+		]));
+		let n = 13;
+		let old = n * (size_of::<i64>() + size_of::<i128>());
+		let peak = (old + n * size_of::<i64>()) as u64;
+		for limit in [peak, peak - 1] {
+			let owner = local::memory::QueryMemory::new(limit);
+			let mut groups = PrimitiveInt64Groups::new();
+			groups.keys = (0..n as i64).collect();
+			groups.totals = vec![7; n];
+			groups.charge = Memory(Some(&owner))
+				.reserve::<u8>(old, "primitive")
+				.unwrap();
+			let result = groups.finish(&schema, limit);
+			if limit == peak {
+				let out = result.unwrap();
+				assert_eq!(out[0].num_rows(), n);
+				assert_eq!(owner.snapshot(), (bytes(&[&out[0]]), peak, 2));
+				let converted = bytes(&[&out[0]]) - (n * size_of::<i64>()) as u64;
+				assert_eq!(owner.snapshot().1, old as u64 + converted);
+			} else {
+				refusal(
+					result.err().expect("conversion admitted"),
+					"primitive sum conversion",
+					limit,
+				);
+			}
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn adr0780_quantile_group_identity_and_population_overlap() {
+		let n = 70001;
+		let text = "a".repeat(n);
+		let input = RecordBatch::try_from_iter([
+			(
+				"g",
+				Arc::new(StringArray::from(vec![text.as_str(); 3])) as ArrayRef,
+			),
+			("v", Arc::new(Int64Array::from(vec![3, 5, 7])) as ArrayRef),
+		])
+		.unwrap();
+		let calls = [0.25, 0.75].map(|q| {
+			call(
+				AggregateFunction::ApproxQuantile(q),
+				Some(("v", 1, DataType::Int64)),
+			)
+		});
+		let expr = postcard::to_stdvec(&calls[0].args).unwrap().len();
+		let identity = 1 + 8 + n;
+		let population = 8 + expr + identity;
+		let group = program(&[("g", 0, DataType::Utf8, false)]);
+		let empty = BoundGroupedAggregateGroups::new().current_resident_bytes() as usize;
+		let outer = 1024
+			* (2 * size_of::<u32>() + size_of::<Vec<GroupValue>>() + size_of::<Vec<AggState>>());
+		let live = empty
+			+ outer
+			+ n
+			+ size_of::<GroupValue>()
+			+ 2 * (size_of::<AggState>() + size_of::<QuantileState>())
+			+ 5601 * 8
+			+ 512;
+		// On a single UTF-8 miss the owned lookup text overlaps the paid
+		// insertion, the serialized group and one population encoding.
+		let peak = (live + n + identity + population) as u64;
+		for limit in [peak, peak - 1] {
+			let mut ex = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&input])
+				.unwrap();
+			let mut e = executor();
+			e.context = ex.test_context().clone();
+			let owner = e.context.memory().0.unwrap();
+			let mut groups = BoundGroupedAggregateGroups::new();
+			let result = e.fold_bound_grouped_aggregate_batch(
+				&mut groups,
+				&mut Vec::new(),
+				&group,
+				&calls,
+				&input,
+			);
+			if limit == peak {
+				result.unwrap();
+				assert_eq!(groups.len(), 1);
+				assert_eq!(owner.snapshot(), (live as u64, peak, 0));
+			} else {
+				crate::exec::expr::adr0778::refusal(
+					result.unwrap_err(),
+					"quantile population",
+					limit,
+				);
+				assert_eq!(groups.len(), 0);
+				assert_eq!(
+					e.context
+						.quantile_states_admitted
+						.load(std::sync::atomic::Ordering::SeqCst),
+					0
+				);
+			}
+			drop(groups);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn adr0780_composite_order_key_paid_before_row_growth() {
+		let slots = 2 * size_of::<SortKeyValue>();
+		for n in [65535, 65536, 65537] {
+			let text = "x".repeat(n - slots - 32000);
+			let first = "y".repeat(32000);
+			let array = |s: &str| Arc::new(StringArray::from(vec![s])) as ArrayRef;
+			let keys = [array(&first), array(&text)];
+			let value = array("v");
+			// No boxed state in this direct accumulator test. A very small
+			// limit distinguishes the first reservation from later retention.
+			let owner = local::memory::QueryMemory::new(1);
+			let mut state = StringAggState::default();
+			state.payload = Memory(Some(&owner))
+				.reserve::<u8>(0, "string aggregate payload")
+				.unwrap();
+			let result =
+				string_agg_accumulate_row(&mut state, &value, &keys, 0, Memory(Some(&owner)));
+			let (site, amount) = if n > 65536 {
+				("string aggregate keys", n)
+			} else {
+				(
+					"string aggregate rows",
+					4 * size_of::<(Vec<SortKeyValue>, String)>(),
+				)
+			};
+			match result.unwrap_err() {
+				ExecutionError::BudgetExhausted {
+					producer,
+					dimension: BudgetDimension::Memory,
+					requested,
+					available,
+					..
+				} => {
+					assert_eq!(
+						(producer, requested.get(), available.get()),
+						(site, amount as u64, 1)
+					);
+				}
+				other => panic!("{other:?}"),
+			}
+			assert!(state.rows.is_empty());
+			drop(state);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn adr0780_global_first_row_pays_box_once() {
+		let calls = [adr0780_strings(",")];
+		let input = RecordBatch::try_from_iter([
+			("k", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+			("text", Arc::new(StringArray::from(vec!["cat"])) as ArrayRef),
+			("rank", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
+		])
+		.unwrap();
+		let mut ex = local::LocalExecution::test_limit(4096)
+			.with_registered_batches([&input])
+			.unwrap();
+		let mut e = executor();
+		e.context = ex.test_context().clone();
+		let owner = e.context.memory().0.unwrap();
+		let mut states = init_global_aggregate_state(&e.context, &calls).unwrap();
+		let init = owner.snapshot().0;
+		e.fold_global_aggregate_state(&mut states, &calls, &input)
+			.unwrap();
+		let slot = size_of::<(Vec<SortKeyValue>, String)>();
+		let fixed = size_of::<AggState>() + size_of::<Vec<(Vec<SortKeyValue>, String)>>();
+		assert_eq!(
+			(init, owner.snapshot().0),
+			(
+				fixed as u64,
+				(fixed + 4 * slot + size_of::<SortKeyValue>() + 3) as u64
+			)
+		);
+		drop(states);
+		assert_eq!(owner.snapshot().0, 0);
+	}
+
+	#[test]
+	fn adr0780_value_alone_precedes_row_growth() {
+		for n in [65535, 65536, 65537] {
+			let value = Arc::new(StringArray::from(vec!["x".repeat(n)])) as ArrayRef;
+			let owner = local::memory::QueryMemory::new(1);
+			let mut state = StringAggState::default();
+			state.payload = Memory(Some(&owner))
+				.reserve::<u8>(0, "string aggregate payload")
+				.unwrap();
+			let err = string_agg_accumulate_row(&mut state, &value, &[], 0, Memory(Some(&owner)))
+				.unwrap_err();
+			let (site, amount) = if n > 65536 {
+				("string aggregate value", n)
+			} else {
+				(
+					"string aggregate rows",
+					4 * size_of::<(Vec<SortKeyValue>, String)>(),
+				)
+			};
+			match err {
+				ExecutionError::BudgetExhausted {
+					producer,
+					dimension: BudgetDimension::Memory,
+					requested,
+					available,
+					..
+				} => {
+					assert_eq!(
+						(producer, requested.get(), available.get()),
+						(site, amount as u64, 1)
+					);
+				}
+				other => panic!("{other:?}"),
+			}
+			assert!(state.rows.is_empty());
+			drop(state);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	fn adr0780_copy_order(route: &str) {
+		use crate::exec::scan_open::{SCALAR_COPIES, batches_to_scalar_rows};
+		let n = 65537;
+		let input = RecordBatch::try_from_iter([
+			(
+				"v",
+				Arc::new(StringArray::from(vec!["x".repeat(n)])) as ArrayRef,
+			),
+			("k", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+		])
+		.unwrap();
+		let calls = [call(
+			AggregateFunction::ScalarSubqueryValue,
+			Some(("v", 0, DataType::Utf8)),
+		)];
+		let group = program(&[("k", 1, DataType::Int64, false)]);
+		let run = |limit| {
+			let mut ex = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&input])
+				.unwrap();
+			let mut e = executor();
+			e.context = ex.test_context().clone();
+			let owner = e.context.memory().0.unwrap();
+			SCALAR_COPIES.set(0);
+			let result = (|| -> Result<(), ExecutionError> {
+				match route {
+					"recursive" => {
+						let _rows = batches_to_scalar_rows(
+							std::slice::from_ref(&input),
+							&input.schema(),
+							e.context.cancel(),
+							e.context.memory(),
+						)?;
+					}
+					"global" => {
+						let mut states = init_global_aggregate_state(&e.context, &calls)?;
+						e.fold_global_aggregate_state(&mut states, &calls, &input)?;
+					}
+					"grouped" => {
+						let mut groups = BoundGroupedAggregateGroups::new();
+						e.fold_bound_grouped_aggregate_batch(
+							&mut groups,
+							&mut Vec::new(),
+							&group,
+							&calls,
+							&input,
+						)?;
+					}
+					_ => unreachable!(),
+				}
+				Ok(())
+			})();
+			let (used, peak, refs) = owner.snapshot();
+			assert_eq!((used, refs), (0, 0));
+			(result, peak, SCALAR_COPIES.get())
+		};
+		let (ok, peak, count) = run(1 << 22);
+		ok.unwrap();
+		assert_eq!(count, 1);
+		let (ok, _, count) = run(peak);
+		ok.unwrap();
+		assert_eq!(count, 1);
+		let (err, _, count) = run(peak - 1);
+		assert_eq!(count, 0, "copied UTF-8 before refusing its storage");
+		crate::exec::expr::adr0778::refusal(
+			err.unwrap_err(),
+			if route == "recursive" {
+				"recursive strings"
+			} else {
+				"scalar subquery text"
+			},
+			peak - 1,
+		);
+	}
+	#[test]
+	fn adr0780_recursive_copy_order() {
+		adr0780_copy_order("recursive")
+	}
+	#[test]
+	fn adr0780_global_copy_order() {
+		adr0780_copy_order("global")
+	}
+	#[test]
+	fn adr0780_grouped_copy_order() {
+		adr0780_copy_order("grouped")
+	}
+
+	#[test]
+	fn adr0780_small_quantile_hits_share_one_population() {
+		let calls = [0.25, 0.75].map(|q| {
+			call(
+				AggregateFunction::ApproxQuantile(q),
+				Some(("v", 1, DataType::Int64)),
+			)
+		});
+		let group = program(&[("g", 0, DataType::Utf8, false)]);
+		let run = |n| {
+			let input = RecordBatch::try_from_iter([
+				("g", Arc::new(StringArray::from(vec!["key"; n])) as ArrayRef),
+				("v", Arc::new(Int64Array::from(vec![3; n])) as ArrayRef),
+			])
+			.unwrap();
+			let mut ex = local::LocalExecution::test_limit(1 << 23)
+				.with_registered_batches([&input])
+				.unwrap();
+			let mut e = executor();
+			e.context = ex.test_context().clone();
+			let owner = e.context.memory().0.unwrap();
+			let mut groups = BoundGroupedAggregateGroups::new();
+			e.fold_bound_grouped_aggregate_batch(
+				&mut groups,
+				&mut Vec::new(),
+				&group,
+				&calls,
+				&input,
+			)
+			.unwrap();
+			assert_eq!(groups.len(), 1);
+			assert_eq!(
+				e.context
+					.quantile_states_admitted
+					.load(std::sync::atomic::Ordering::SeqCst),
+				1
+			);
+			let counts = owner.snapshot();
+			drop(groups);
+			assert_eq!(owner.snapshot().0, 0);
+			counts
+		};
+		assert_eq!(run(1), run(4097));
+	}
+
+	#[test]
+	fn adr0780_composite_lookup_sums_slot_and_both_text_capacities() {
+		for bytes in [65535usize, 65536, 65537] {
+			let first = "a".repeat(32768);
+			let second = "b".repeat(bytes - first.len() - 2 * size_of::<GroupValue>());
+			let keys = [GroupKeyRef::Utf8(&first), GroupKeyRef::Utf8(&second)];
+			let mut groups = BoundGroupedAggregateGroups::new();
+			let retained = groups.current_resident_bytes()
+				+ 1024
+					* (2 * size_of::<u32>()
+						+ size_of::<Vec<GroupValue>>()
+						+ size_of::<Vec<AggState>>()) as u64
+				+ bytes as u64;
+			let total = if bytes > 65536 {
+				retained + bytes as u64
+			} else {
+				retained
+			};
+			let owner = local::memory::QueryMemory::new(total);
+			groups.attach(Memory(Some(&owner))).unwrap();
+			let first = groups
+				.entry_index_or_init_borrowed(&keys, 0, |_| Ok(Vec::new()))
+				.unwrap();
+			assert_eq!(owner.snapshot(), (retained, total, 0));
+			assert_eq!(
+				groups
+					.entry_index_or_init_borrowed(&keys, 0, |_| panic!("duplicate"))
+					.unwrap(),
+				first
+			);
+			drop(groups);
+			assert_eq!(owner.snapshot().0, 0);
+			let mut groups = BoundGroupedAggregateGroups::new();
+			let owner = local::memory::QueryMemory::new(total - 1);
+			groups.attach(Memory(Some(&owner))).unwrap();
+			let failure = groups
+				.entry_index_or_init_borrowed(&keys, 0, |_| Ok(Vec::new()))
+				.unwrap_err();
+			crate::exec::expr::adr0778::refusal(
+				failure,
+				"generic bound grouped-fold hash table",
+				total - 1,
+			);
+			assert_eq!(groups.len(), 0);
+			drop(groups);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn adr0780_group_keys_count_transfer_and_scalar_slots() {
+		use crate::exec::expr::adr0778::{bytes, refusal};
+		let n = 5;
+		let input = RecordBatch::try_from_iter([(
+			"k",
+			Arc::new(Int64Array::from_iter_values(0..n as i64)) as ArrayRef,
+		)])
+		.unwrap();
+		let key = program(&[("k", 0, DataType::Int64, false)]);
+		let scalar = call(
+			AggregateFunction::ScalarSubqueryValue,
+			Some(("k", 0, DataType::Int64)),
+		);
+		let count = call(AggregateFunction::CountAll, None);
+		let refs = n * (size_of::<BoundGroupedAggregateEntry>() + size_of::<&[GroupValue]>());
+		for (calls, grouped) in [(vec![], true), (vec![count], false), (vec![scalar], false)] {
+			let scalar = matches!(
+				calls.first().map(|c| &c.function),
+				Some(AggregateFunction::ScalarSubqueryValue)
+			);
+			let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+			let single = crate::exec::expr::literal_array(&ScalarValue::Int64(Some(3)), 1).unwrap();
+			let input_bytes = single.to_data().buffers()[0].capacity();
+			let concatenated = arrow::compute::concat(&vec![single.as_ref(); n]).unwrap();
+			let out = if scalar {
+				concatenated.to_data().buffers()[0].capacity()
+			} else {
+				n * size_of::<i64>()
+			};
+			let stage = if grouped {
+				n * size_of::<Option<i64>>()
+			} else if scalar {
+				n * (size_of::<ArrayRef>() + size_of::<&dyn Array>() + input_bytes)
+			} else {
+				0
+			};
+			for short in [0, 1] {
+				let limit = 1 << 20;
+				let mut ex = local::LocalExecution::test_limit(limit)
+					.with_registered_batches([&input])
+					.unwrap();
+				let mut e = executor();
+				e.context = ex.test_context().clone();
+				let memory = e.context.memory();
+				let owner = memory.0.unwrap();
+				let mut groups = BoundGroupedAggregateGroups::new();
+				let mut types = vec![];
+				e.fold_bound_grouped_aggregate_batch(&mut groups, &mut types, &key, &calls, &input)
+					.unwrap();
+				let live = owner.snapshot().0;
+				let other = memory
+					.reserve::<u8>(
+						(limit - live) as usize + short - refs - stage - out,
+						"competitor",
+					)
+					.unwrap();
+				let result = e.finalize_bound_grouped_aggregate(
+					&mut groups,
+					if grouped { &types } else { &[] },
+					&calls,
+					&schema,
+				);
+				if short == 0 {
+					let batch = result.unwrap();
+					assert_eq!(batch[0].num_rows(), n);
+					assert_eq!(bytes(&[&batch[0]]), out as u64);
+					assert_eq!(owner.snapshot().1, limit);
+				} else {
+					let site = if grouped {
+						"group column"
+					} else if scalar {
+						"aggregate output"
+					} else {
+						"aggregate staging"
+					};
+					refusal(result.err().expect("unpaid finalization"), site, limit);
+				}
+				drop(other);
+				assert_eq!(owner.snapshot().0, live);
+				drop(groups);
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
+
+	#[test]
+	fn adr0780_large_utf8_direct_append_empty_and_descending() {
+		let mut state = StringAggState::default();
+		let input = Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef;
+		let key = Arc::new(Int64Array::from(vec![1, 2, 2])) as ArrayRef;
+		for i in 0..3 {
+			string_agg_accumulate_row(
+				&mut state,
+				&input,
+				std::slice::from_ref(&key),
+				i,
+				Memory::default(),
+			)
+			.unwrap();
+		}
+		let call = crate::ir::StringAggCall {
+			separator: "::".into(),
+			descending: vec![true],
+		};
+		let empty = StringAggState::default();
+		let server = string_agg_column(
+			vec![None, string_agg_finalize(&state, &call)],
+			&DataType::LargeUtf8,
+		)
+		.unwrap();
+		let owner = local::memory::QueryMemory::new(3 * 8 + 1 + 7 + 3 * 8);
+		let mut leases = vec![];
+		let local = local_string_column(
+			Memory(Some(&owner)),
+			&mut leases,
+			2,
+			|i| Ok(if i == 0 { &empty } else { &state }),
+			&call,
+			&DataType::LargeUtf8,
+		)
+		.unwrap();
+		assert_eq!(local.to_data(), server.to_data());
+		assert_eq!(local.to_data().buffers(), server.to_data().buffers());
+		assert_eq!(
+			local.nulls().unwrap().validity(),
+			server.nulls().unwrap().validity()
+		);
+		assert_eq!(
+			local
+				.as_any()
+				.downcast_ref::<LargeStringArray>()
+				.unwrap()
+				.value(1),
+			"b::c::a"
+		);
+		assert_eq!(owner.snapshot().0, 32);
+		drop((local, leases));
+		assert_eq!(owner.snapshot().0, 0);
+	}
+	#[test]
+	fn adr0780_borrowed_text_groups_match_server_with_nulls_and_ties() {
+		let text = |values: Vec<Option<&str>>| Arc::new(StringArray::from(values)) as ArrayRef;
+		let input = RecordBatch::try_from_iter([
+			(
+				"a",
+				text(vec![
+					Some("b"),
+					None,
+					Some("b"),
+					None,
+					Some("a"),
+					None,
+					Some("b"),
+				]),
+			),
+			(
+				"text",
+				text(vec![
+					Some("last"),
+					Some("z"),
+					Some("x"),
+					Some("v"),
+					None,
+					Some("a"),
+					Some("y"),
+				]),
+			),
+			(
+				"rank",
+				Arc::new(Int64Array::from(vec![2, 2, 1, 4, 1, 1, 1])) as ArrayRef,
+			),
+			(
+				"b",
+				text(vec![
+					None,
+					Some("a"),
+					None,
+					None,
+					Some("b"),
+					Some("a"),
+					None,
+				]),
+			),
+		])
+		.unwrap();
+		let key = program(&[
+			("a", 0, DataType::Utf8, true),
+			("b", 3, DataType::Utf8, true),
+		]);
+		let calls = [adr0780_strings("|")];
+		let schema = Arc::new(Schema::new(vec![
+			Field::new("a", DataType::Utf8, true),
+			Field::new("b", DataType::Utf8, true),
+			Field::new("joined", DataType::Utf8, true),
+		]));
+		let run = |e: &Executor| {
+			e.bound_grouped_aggregate(std::slice::from_ref(&input), &key, &calls, &schema)
+				.unwrap()
+		};
+		let server = run(&executor());
+		let mut ex = local::LocalExecution::test_limit(1 << 22)
+			.with_registered_batches([&input])
+			.unwrap();
+		let mut e = executor();
+		e.context = ex.test_context().clone();
+		let owner = e.context.memory().0.unwrap();
+		let local = run(&e);
+		assert_eq!(local[0], server[0]);
+		let values = |i| {
+			local[0]
+				.column(i)
+				.as_any()
+				.downcast_ref::<StringArray>()
+				.unwrap()
+				.iter()
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(values(0), [None, None, Some("a"), Some("b")]);
+		assert_eq!(values(1), [None, Some("a"), Some("b"), None]);
+		assert_eq!(values(2), [Some("v"), Some("a|z"), None, Some("x|y|last")]);
+		drop(local);
+		assert_eq!(owner.snapshot().0, 0);
 	}
 }
