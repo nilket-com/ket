@@ -6551,7 +6551,7 @@ where
 					continue;
 				};
 
-				for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate() {
+				for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 
 					matches.push(SpilledInnerJoinMatch {
@@ -6788,8 +6788,7 @@ where
 						continue;
 					};
 
-					for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate()
-					{
+					for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
 						local::check_row(cancel, checked_rows)?;
 
 						matches.push(SpilledInnerJoinMatch {
@@ -6960,10 +6959,9 @@ fn materialize_projected_streamed_spilled_inner_matches(
 			continue;
 		}
 
-		let column = default_array_for_unused_column(field.data_type(), matches.len())?;
+		let column = leased_spill_default(field.data_type(), matches.len(), memory)?;
 
-		default_column_bytes = default_column_bytes
-			.saturating_add(u64::try_from(column.get_array_memory_size()).unwrap_or(u64::MAX));
+		default_column_bytes = default_column_bytes.saturating_add(column.bytes());
 
 		default_columns.insert(column_index, column);
 	}
@@ -7026,14 +7024,16 @@ fn materialize_projected_streamed_spilled_inner_matches(
 			memory.keep(held, &column, "spill gather column")?;
 			columns.push(column);
 		} else {
-			columns.push(default_columns.remove(&column_index).ok_or_else(|| {
-				ExecutionError::Kernel {
-					message: format!(
-						"projected streamed inner join missing default column {}",
-						column_index
-					),
-				}
-			})?);
+			let column =
+				default_columns
+					.remove(&column_index)
+					.ok_or_else(|| ExecutionError::Kernel {
+						message: format!(
+							"projected streamed inner join missing default column {}",
+							column_index
+						),
+					})?;
+			columns.push(column.transfer(held));
 		}
 	}
 
@@ -7779,10 +7779,9 @@ fn materialize_loaded_projected_streamed_spilled_inner_matches(
 			continue;
 		}
 
-		let column = default_array_for_unused_column(field.data_type(), matches.len())?;
+		let column = leased_spill_default(field.data_type(), matches.len(), memory)?;
 
-		default_column_bytes = default_column_bytes
-			.saturating_add(u64::try_from(column.get_array_memory_size()).unwrap_or(u64::MAX));
+		default_column_bytes = default_column_bytes.saturating_add(column.bytes());
 
 		default_columns.insert(column_index, column);
 	}
@@ -7845,14 +7844,16 @@ fn materialize_loaded_projected_streamed_spilled_inner_matches(
 			memory.keep(held, &column, "spill gather column")?;
 			columns.push(column);
 		} else {
-			columns.push(default_columns.remove(&column_index).ok_or_else(|| {
-				ExecutionError::Kernel {
-					message: format!(
-						"parallel projected streamed inner join missing default column {}",
-						column_index
-					),
-				}
-			})?);
+			let column =
+				default_columns
+					.remove(&column_index)
+					.ok_or_else(|| ExecutionError::Kernel {
+						message: format!(
+							"parallel projected streamed inner join missing default column {}",
+							column_index
+						),
+					})?;
+			columns.push(column.transfer(held));
 		}
 	}
 
@@ -8091,10 +8092,9 @@ async fn materialize_projected_streamed_spilled_left_outer_matches(
 			continue;
 		}
 
-		let column = default_array_for_unused_column(field.data_type(), matches.len())?;
+		let column = leased_spill_default(field.data_type(), matches.len(), memory)?;
 
-		default_column_bytes = default_column_bytes
-			.saturating_add(u64::try_from(column.get_array_memory_size()).unwrap_or(u64::MAX));
+		default_column_bytes = default_column_bytes.saturating_add(column.bytes());
 
 		default_columns.insert(column_index, column);
 	}
@@ -8157,14 +8157,16 @@ async fn materialize_projected_streamed_spilled_left_outer_matches(
 			memory.keep(held, &column, "spill gather column")?;
 			columns.push(column);
 		} else {
-			columns.push(default_columns.remove(&column_index).ok_or_else(|| {
-				ExecutionError::Kernel {
-					message: format!(
-						"projected spilled left outer missing default column {}",
-						column_index
-					),
-				}
-			})?);
+			let column =
+				default_columns
+					.remove(&column_index)
+					.ok_or_else(|| ExecutionError::Kernel {
+						message: format!(
+							"projected spilled left outer missing default column {}",
+							column_index
+						),
+					})?;
+			columns.push(column.transfer(held));
 		}
 	}
 
@@ -8264,10 +8266,9 @@ async fn materialize_projected_streamed_spilled_left_outer_unmatched(
 			continue;
 		}
 
-		let column = default_array_for_unused_column(field.data_type(), refs.len())?;
+		let column = leased_spill_default(field.data_type(), refs.len(), memory)?;
 
-		default_column_bytes = default_column_bytes
-			.saturating_add(u64::try_from(column.get_array_memory_size()).unwrap_or(u64::MAX));
+		default_column_bytes = default_column_bytes.saturating_add(column.bytes());
 
 		default_columns.insert(column_index, column);
 	}
@@ -8322,21 +8323,23 @@ async fn materialize_projected_streamed_spilled_left_outer_unmatched(
 			memory.keep(held, &column, "spill gather column")?;
 			columns.push(column);
 		} else {
-			columns.push(default_columns.remove(&column_index).ok_or_else(|| {
-				ExecutionError::Kernel {
-					message: format!(
-						"projected spilled left outer missing unmatched default column {}",
-						column_index
-					),
-				}
-			})?);
+			let column =
+				default_columns
+					.remove(&column_index)
+					.ok_or_else(|| ExecutionError::Kernel {
+						message: format!(
+							"projected spilled left outer missing unmatched default column {}",
+							column_index
+						),
+					})?;
+			columns.push(column.transfer(held));
 		}
 	}
 
 	for field in right_schema.fields() {
 		local::check(cancel)?;
 
-		columns.push(arrow::array::new_null_array(field.data_type(), refs.len()));
+		columns.push(leased_spill_null(field.data_type(), refs.len(), memory)?.transfer(held));
 	}
 
 	let output = RecordBatch::try_new(output_schema.clone(), columns)?;
@@ -12516,8 +12519,9 @@ impl Executor {
 				for (_, partitioned, _partition_lease) in partitioned {
 					self.context.check()?;
 
+					let selected;
 					let partitioned = if let Some(join_partition) = join_partition {
-						select_join_partition_batch(
+						selected = select_join_partition_batch(
 							&partitioned,
 							join_partition.keys,
 							join_partition.partition_count,
@@ -12525,9 +12529,10 @@ impl Executor {
 							join_partition.null_safe_keys,
 							false,
 							self.context.cancel(),
-						)?
+						)?;
+						&*selected
 					} else {
-						partitioned
+						&partitioned
 					};
 
 					if partitioned.num_rows() == 0 {
@@ -12536,7 +12541,7 @@ impl Executor {
 
 					self.write_streaming_scan_inner_build_batch(
 						spilled,
-						&partitioned,
+						partitioned,
 						retained_columns,
 						key_plan,
 						build_keys,
@@ -12547,8 +12552,9 @@ impl Executor {
 					.await?;
 				}
 			} else {
+				let selected;
 				let batch = if let Some(join_partition) = join_partition {
-					select_join_partition_batch(
+					selected = select_join_partition_batch(
 						&batch,
 						join_partition.keys,
 						join_partition.partition_count,
@@ -12556,9 +12562,10 @@ impl Executor {
 						join_partition.null_safe_keys,
 						false,
 						self.context.cancel(),
-					)?
+					)?;
+					&*selected
 				} else {
-					batch
+					&batch
 				};
 
 				if batch.num_rows() == 0 {
@@ -12567,7 +12574,7 @@ impl Executor {
 
 				self.write_streaming_scan_inner_build_batch(
 					spilled,
-					&batch,
+					batch,
 					retained_columns,
 					key_plan,
 					build_keys,
@@ -13142,8 +13149,16 @@ impl Executor {
 
 				if estimated > memory_cap {
 					resident = None;
-				} else if let Some(resident) = resident.as_mut() {
-					resident.push(batch, self.context.memory(), "streaming scan build")?;
+				} else if let Some(prefix) = resident.as_mut() {
+					let memory = self.context.memory();
+					// Only the resident copy is optional. Finish the estimate
+					// so the existing route can rescan for spill before output.
+					if memory
+						.try_local(prefix.push(batch, memory, "streaming scan build"))?
+						.is_none()
+					{
+						resident = None;
+					}
 				}
 			}
 		}
@@ -16142,7 +16157,7 @@ impl Executor {
 					continue;
 				};
 
-				for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate() {
+				for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
 					local::check_row(self.context.cancel(), checked_rows)?;
 
 					spilled.mark_page_row_matched(matched_build_rows, build);
@@ -18151,8 +18166,7 @@ impl Executor {
 						continue;
 					};
 
-					for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate()
-					{
+					for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
 						local::check_row(self.context.cancel(), checked_rows)?;
 
 						let rows = tree.tree_value(
@@ -29454,6 +29468,475 @@ mod tests {
 	static NEXT_CHAIN_SEMI_TEST_DIR: std::sync::atomic::AtomicU64 =
 		std::sync::atomic::AtomicU64::new(1);
 
+	#[tokio::test]
+	async fn adr0777_optional_build_rescans_for_spill_or_declines_once() {
+		// Two tiny views each retain a distinct 1 MiB allocation. Both fit
+		// the estimate cap, but the second misses the live budget by one.
+		let slice = |key: i64| {
+			RecordBatch::try_from_iter([(
+				"k",
+				Arc::new(Int64Array::from(vec![key; 1 << 17]).slice(0, 1)) as ArrayRef,
+			)])
+			.unwrap()
+		};
+		let first = slice(1);
+		let second = slice(2);
+		let probe = RecordBatch::try_from_iter([(
+			"probe",
+			Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+		)])
+		.unwrap();
+		let build_plan = test_scan_plan_with_first_field_key(TableId(1), first.schema(), 1);
+		let probe_plan = test_scan_plan_with_first_field_key(TableId(2), probe.schema(), 2);
+		let output = concat_test_schema(&first.schema(), &probe.schema());
+		let root = std::env::temp_dir().join(format!(
+			"adr0777_rescan_{}_{}",
+			std::process::id(),
+			NEXT_CHAIN_SEMI_TEST_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+		));
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new());
+		spill_io::prepare(execution.test_context()).await.unwrap();
+		let requested = Arc::new(Mutex::new(Vec::new()));
+		let executor = Executor::with_context(
+			Arc::new(RecordingMultiBatchTableStorageScan {
+				batches: HashMap::from([
+					(TableId(1), vec![first, second]),
+					(TableId(2), vec![probe]),
+				]),
+				requested_tables: requested.clone(),
+			}),
+			execution.test_context().clone(),
+		);
+		let memory = executor.context.memory();
+		let limit = executor.context.task_budget.memory.get();
+		let free = (2 << 20) - 1;
+		let pressure = memory
+			.reserve::<u8>((limit - free) as usize, "live input")
+			.unwrap();
+		let keys = [ColumnOrdinal(0)];
+		for residual in [None, Some(less_than_filter_program(ColumnOrdinal(0), 9))] {
+			requested.lock().unwrap().clear();
+			let mut emitted = Vec::new();
+			let route = executor
+				.try_visit_streaming_inner_join_scan_probe_chunks(
+					&build_plan,
+					&probe_plan,
+					None,
+					&keys,
+					&keys,
+					residual.as_ref(),
+					false,
+					JoinReplayId(0),
+					JoinStrategy::HashPartitioned,
+					&output,
+					None,
+					false,
+					None,
+					None,
+					None,
+					CoalescedPageIndexMode::RebuildAfterWrite,
+					&mut |batch| {
+						for row in 0..batch.num_rows() {
+							let value = |index| {
+								batch
+									.column(index)
+									.as_any()
+									.downcast_ref::<Int64Array>()
+									.unwrap()
+									.value(row)
+							};
+							emitted.push((value(0), value(1)));
+						}
+						Ok(())
+					},
+				)
+				.await
+				.unwrap();
+			if residual.is_none() {
+				assert!(matches!(route, Some(Join0ChunkRoute::SpilledScanBuild)));
+				assert_eq!(emitted, [(2, 2)]);
+				assert_eq!(
+					*requested.lock().unwrap(),
+					[TableId(1), TableId(1), TableId(2)]
+				);
+			} else {
+				assert!(route.is_none());
+				assert!(emitted.is_empty());
+				assert_eq!(*requested.lock().unwrap(), [TableId(1)]);
+				let mut ordinary = inner_join_plan(
+					build_plan.clone(),
+					probe_plan.clone(),
+					keys.to_vec(),
+					keys.to_vec(),
+					output.clone(),
+				);
+				let ExecutionPlan::Join { match_filter, .. } = &mut ordinary else {
+					unreachable!()
+				};
+				*match_filter = residual;
+				assert!(matches!(executor.execute_bound_node(&ordinary, None).await,
+					Err(ExecutionError::BudgetExhausted {
+						dimension: BudgetDimension::Memory, producer: "scan output accumulator",
+						requested, available, ..
+					}) if requested.get() == limit + 1 && available.get() == limit));
+				assert_eq!(*requested.lock().unwrap(), [TableId(1); 2]);
+			}
+			assert_eq!(memory.remaining(0), free);
+		}
+		drop(pressure);
+		assert_eq!(memory.remaining(0), limit);
+		assert!(
+			std::fs::read_dir(&executor.context.join_spill_dir)
+				.unwrap()
+				.next()
+				.is_none()
+		);
+		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	#[tokio::test]
+	async fn adr0777_optional_resident_build_releases_prefix_and_finishes_estimate() {
+		let mut execution = local::LocalExecution::test_limit(1 << 20);
+		let ctx = execution.test_context().clone();
+		let batches = (1..=3)
+			.map(|n| {
+				RecordBatch::try_from_iter([(
+					"k",
+					Arc::new(Int64Array::from(vec![1; n])) as ArrayRef,
+				)])
+				.unwrap()
+			})
+			.collect::<Vec<_>>();
+		let keys = [ColumnOrdinal(0)];
+		let expected = batches
+			.iter()
+			.map(|batch| {
+				estimate_streaming_scan_build_batch_bytes(batch, None, &keys, false).unwrap()
+			})
+			.sum::<u64>();
+		let plan = test_scan_plan_with_first_field_key(TableId(1), batches[0].schema(), 1);
+		let requested_tables = Arc::new(Mutex::new(Vec::new()));
+		let executor = Executor::with_context(
+			Arc::new(RecordingMultiBatchTableStorageScan {
+				batches: HashMap::from([(TableId(1), batches)]),
+				requested_tables: requested_tables.clone(),
+			}),
+			ctx.clone(),
+		);
+		let memory = ctx.memory();
+		let limit = ctx.task_budget.memory.get();
+		for short in [0, 1] {
+			let free = 6 * size_of::<i64>() - short;
+			let pressure = memory
+				.reserve::<u8>(limit as usize - free, "other live input")
+				.unwrap();
+			let (estimate, resident) = executor
+				.load_or_estimate_streaming_scan_inner_build(
+					decompose_streaming_scan_probe_input(&plan).unwrap(),
+					None,
+					&keys,
+					false,
+					None,
+					limit,
+				)
+				.await
+				.unwrap();
+			assert_eq!(estimate, expected);
+			assert_eq!(
+				resident.as_ref().map(|v| v.len()),
+				(short == 0).then_some(3)
+			);
+			assert_eq!(
+				memory.remaining(0),
+				if short == 0 { 0 } else { free as u64 }
+			);
+			drop((pressure, resident));
+			assert_eq!(memory.remaining(0), limit);
+		}
+		assert_eq!(*requested_tables.lock().unwrap(), [TableId(1); 2]);
+		let missing = test_scan_plan_with_first_field_key(
+			TableId(3),
+			Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
+			3,
+		);
+		assert!(matches!(
+			executor
+				.load_or_estimate_streaming_scan_inner_build(
+					decompose_streaming_scan_probe_input(&missing).unwrap(),
+					None,
+					&keys,
+					false,
+					None,
+					limit,
+				)
+				.await,
+			Err(ExecutionError::Storage(StorageError::TableNotFound { .. }))
+		));
+		ctx.cancel().unwrap().cancel();
+		assert!(matches!(
+			executor
+				.load_or_estimate_streaming_scan_inner_build(
+					decompose_streaming_scan_probe_input(&plan).unwrap(),
+					None,
+					&keys,
+					false,
+					None,
+					limit,
+				)
+				.await,
+			Err(ExecutionError::Storage(StorageError::Cancelled))
+		));
+		assert_eq!(memory.remaining(0), limit);
+	}
+
+	#[tokio::test]
+	async fn adr0777_exchange_and_reselection_keep_both_outputs() {
+		let mut execution = local::LocalExecution::test_limit(4096);
+		let ctx = execution.test_context();
+		let executor = Executor::with_context(
+			Arc::new(RecordingMultiBatchTableStorageScan {
+				batches: HashMap::new(),
+				requested_tables: Arc::new(Mutex::new(Vec::new())),
+			}),
+			ctx.clone(),
+		);
+		let memory = ctx.memory();
+		let owner = memory.0.unwrap();
+		let batch =
+			RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef)])
+				.unwrap();
+		let key = bound_column_root("k", ColumnOrdinal(0), DataType::Int64, false);
+		let partitioned = executor
+			.repartition_exchange_batch(&batch, 1, &key)
+			.unwrap();
+		let source = &partitioned[0].1;
+		let bytes = source.column(0).to_data().buffers()[0].capacity();
+		assert_eq!(owner.snapshot().0, bytes as u64);
+		let selected = select_join_partition_batch(
+			source,
+			&[ColumnOrdinal(0)],
+			1,
+			0,
+			false,
+			false,
+			ctx.cancel(),
+		)
+		.unwrap();
+		let total = bytes + selected.column(0).to_data().buffers()[0].capacity();
+		let pressure = memory.reserve::<u8>(4096 - total, "live writer").unwrap();
+		tokio::task::yield_now().await;
+		assert!(
+			matches!(memory.reserve::<u8>(1, "probe"), Err(ExecutionError::BudgetExhausted {
+			dimension: BudgetDimension::Memory, producer: "probe", requested, available, ..
+		}) if requested.get() == 4097 && available.get() == 4096)
+		);
+		ctx.cancel().unwrap().cancel();
+		assert!(matches!(
+			ctx.check(),
+			Err(ExecutionError::Storage(StorageError::Cancelled))
+		));
+		drop((pressure, selected));
+		assert_eq!(owner.snapshot().0, bytes as u64);
+		drop(partitioned);
+		assert_eq!(owner.snapshot().0, 0);
+		assert_eq!(owner.snapshot().1, 4096);
+	}
+
+	#[tokio::test]
+	async fn adr0777_projected_gathers_hold_every_default_and_unmatched_null() {
+		let root = std::env::temp_dir().join(format!(
+			"adr0777_projected_{}_{}",
+			std::process::id(),
+			NEXT_CHAIN_SEMI_TEST_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+		));
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new());
+		let ctx = execution.test_context();
+		spill_io::prepare(ctx).await.unwrap();
+		let budget = ctx.task_budget;
+		let cap = budget.memory.get();
+		let memory = ctx.memory();
+		let owner = memory.0.unwrap();
+		let mut spilled = SpilledInnerJoinBuild::create(
+			budget,
+			ctx.join_spill_file_ops.clone(),
+			ctx.join_spill_dir.clone(),
+		)
+		.await
+		.unwrap();
+		let page =
+			RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef)])
+				.unwrap();
+		let probe =
+			RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![3, 4])) as ArrayRef)])
+				.unwrap();
+		let full = Arc::new(Schema::new(vec![
+			Field::new("k", DataType::Int64, false),
+			Field::new("wide", DataType::Decimal128(30, 2), true),
+			Field::new("other", DataType::Int64, true),
+		]));
+		let right = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+		let output = concat_test_schema(&full, &right);
+		let retained = [ColumnOrdinal(0)];
+		let refs = [1, 0].map(|row| SpilledBatchRowRef { page_index: 0, row });
+		let matches = refs.map(|build| SpilledInnerJoinMatch {
+			build,
+			probe: build.row,
+		});
+		let pages = BTreeMap::from([(0, page.clone())]);
+		let loaded = LoadedSpilledInnerBuild::new(
+			memory.single(page.clone(), "loaded test page").unwrap(),
+			JoinKeyPlan::Int64,
+			&retained,
+			false,
+			cap,
+			0,
+			ctx.cancel(),
+		)
+		.unwrap();
+		spilled
+			.write_batch_chunks(&page, JoinKeyPlan::Int64, &retained, false, budget)
+			.await
+			.unwrap();
+		spilled.finish(budget).await.unwrap();
+		spilled.disable_page_cache();
+		let mut missing = Vec::new();
+		for route in ["serial", "loaded", "outer", "unmatched", "preserved"] {
+			let base = owner.snapshot().0;
+			let mut held = Vec::new();
+			let cancel = ctx.cancel();
+			let result = match route {
+				"serial" => materialize_projected_streamed_spilled_inner_matches(
+					&pages, &probe, &matches, &full, &retained, &output, cap, cancel, &mut held,
+				),
+				"loaded" => materialize_loaded_projected_streamed_spilled_inner_matches(
+					&loaded, &probe, &matches, &full, &retained, &output, cap, cancel, &mut held,
+				),
+				"outer" => {
+					materialize_projected_streamed_spilled_left_outer_matches(
+						&mut spilled,
+						&probe,
+						&matches,
+						&full,
+						&retained,
+						&output,
+						cap,
+						cancel,
+						&mut held,
+					)
+					.await
+				}
+				"unmatched" => {
+					materialize_projected_streamed_spilled_left_outer_unmatched(
+						&mut spilled,
+						&refs,
+						&full,
+						&retained,
+						&right,
+						&output,
+						cap,
+						cancel,
+						&mut held,
+					)
+					.await
+				}
+				_ => {
+					materialize_projected_streamed_spilled_build_rows(
+						&mut spilled,
+						&refs,
+						&full,
+						&retained,
+						cap,
+						cancel,
+						&mut held,
+					)
+					.await
+				}
+			}
+			.unwrap();
+			assert_eq!(result.num_rows(), 2);
+			assert_eq!(
+				result
+					.column(0)
+					.as_any()
+					.downcast_ref::<Int64Array>()
+					.unwrap()
+					.values()
+					.as_ref(),
+				&[2, 1]
+			);
+			if route == "unmatched" {
+				assert_eq!(result.column(3).null_count(), 2);
+			}
+			// Each fixed-width output here is independent (reverse gather or freshly filled).
+			let bytes = result
+				.columns()
+				.iter()
+				.map(|a| {
+					a.to_data()
+						.buffers()
+						.iter()
+						.map(|b| b.capacity())
+						.sum::<usize>()
+						+ a.nulls().map_or(0, |n| n.buffer().capacity())
+				})
+				.sum::<usize>() as u64;
+			tokio::task::yield_now().await;
+			let free = (cap - base - bytes) as usize;
+			let competing = memory.reserve::<u8>(free, "other live output").unwrap();
+			if !matches!(memory.reserve::<u8>(1, "next output"), Err(ExecutionError::BudgetExhausted {
+				dimension: BudgetDimension::Memory, producer: "next output", requested, available, ..
+			}) if requested.get() == cap + 1 && available.get() == cap)
+			{
+				missing.push(route);
+			}
+			drop((competing, result, held));
+			assert_eq!(owner.snapshot().0, base, "{route}");
+		}
+		// The loaded page already has a lease. Both defaults must coexist
+		// in the map before any gather indices can be admitted.
+		let base = owner.snapshot().0;
+		let wide = Decimal128Array::from(vec![Some(0); matches.len()]);
+		let default_bytes = wide.values().inner().capacity()
+			+ wide.nulls().map_or(0, |n| n.buffer().capacity())
+			+ matches.len() * size_of::<i64>();
+		let sources = size_of::<(usize, usize)>() + size_of::<usize>();
+		let free = sources + default_bytes - 1;
+		let pressure = memory
+			.reserve::<u8>((cap - base) as usize - free, "live input")
+			.unwrap();
+		let mut held = Vec::new();
+		let refused = materialize_loaded_projected_streamed_spilled_inner_matches(
+			&loaded,
+			&probe,
+			&matches,
+			&full,
+			&retained,
+			&output,
+			cap,
+			ctx.cancel(),
+			&mut held,
+		);
+		drop(pressure);
+		assert!(held.is_empty());
+		assert_eq!(owner.snapshot().0, base);
+		drop(loaded);
+		spilled.cleanup().await;
+		assert!(
+			std::fs::read_dir(&ctx.join_spill_dir)
+				.unwrap()
+				.next()
+				.is_none()
+		);
+		std::fs::remove_dir_all(root).unwrap();
+		assert_eq!(owner.snapshot().0, 0);
+		assert!(missing.is_empty(), "unpaid columns on {missing:?}");
+		assert!(matches!(refused, Err(ExecutionError::BudgetExhausted {
+			dimension: BudgetDimension::Memory, producer: "spill default column", requested, available, ..
+		}) if requested.get() == cap + 1 && available.get() == cap));
+	}
+
 	#[test]
 	fn adr0777_spill_probe_keys_match_row_encoding() {
 		let small = Arc::new(Int32Array::from(vec![Some(8), Some(-1), None, Some(-1)])) as ArrayRef;
@@ -38821,7 +39304,6 @@ mod tests {
 	) -> Vec<String> {
 		let matches = spilled
 			.lookup(key)
-			.await
 			.expect("lookup")
 			.into_iter()
 			.map(|build| SpilledInnerJoinMatch { build, probe: 0 })
@@ -39596,8 +40078,8 @@ mod tests {
 			assert!(keys.len() > 17_000, "{label}");
 			let mut repeated = 0usize;
 			for key in &keys {
-				let expected = incremental.lookup(key).await.expect("lookup");
-				let actual = finish_built.lookup(key).await.expect("lookup");
+				let expected = incremental.lookup(key).expect("lookup");
+				let actual = finish_built.lookup(key).expect("lookup");
 				assert!(!expected.is_empty(), "{label}: {key:?}");
 				assert_eq!(expected, actual, "{label}: {key:?} refs and their order");
 				if expected.len() > 1 {
@@ -39606,13 +40088,7 @@ mod tests {
 			}
 			assert!(repeated >= 50, "{label}: {repeated} repeated keys compared");
 			let absent = adr600_absent_key(&key_type, false);
-			assert!(
-				finish_built
-					.lookup(&absent)
-					.await
-					.expect("lookup")
-					.is_empty()
-			);
+			assert!(finish_built.lookup(&absent).expect("lookup").is_empty());
 			assert_eq!(
 				finish_ledger.index_entries,
 				rows - 36,
@@ -39677,7 +40153,7 @@ mod tests {
 			let plan = JoinKeyPlan::Generic;
 			let keys = adr597_distinct_keys(&batches, plan, null_safe_keys);
 			assert!(
-				!build.lookup(&keys[0]).await.expect("lookup").is_empty(),
+				!build.lookup(&keys[0]).expect("lookup").is_empty(),
 				"{label}"
 			);
 			build.cleanup().await;
@@ -39770,7 +40246,6 @@ mod tests {
 			assert_eq!(
 				heavy_build
 					.lookup(&JoinKey::Int64(key))
-					.await
 					.expect("lookup")
 					.len(),
 				600
@@ -39801,7 +40276,6 @@ mod tests {
 		assert!(
 			null_build
 				.lookup(&JoinKey::Int64(1))
-				.await
 				.expect("lookup")
 				.is_empty()
 		);
@@ -39914,7 +40388,7 @@ mod tests {
 			assert_eq!(ledger.index_build, Some("finish"), "{label}");
 			let stats = ledger.finish_index.expect("finalized");
 			let accounted = build.resident_index_bytes();
-			let lookup_before = build.lookup(&JoinKey::Int64(1)).await.expect("lookup");
+			let lookup_before = build.lookup(&JoinKey::Int64(1)).expect("lookup");
 			// The keyed write, the empty write, and the projected write are all refused at
 			// the boundary, before the page writer.
 			for (what, batch) in [
@@ -39964,7 +40438,7 @@ mod tests {
 			assert_eq!(build.finish_index_stats(), Some(stats), "{label}");
 			assert_eq!(build.resident_index_bytes(), accounted, "{label}");
 			assert_eq!(
-				build.lookup(&JoinKey::Int64(1)).await.expect("lookup"),
+				build.lookup(&JoinKey::Int64(1)).expect("lookup"),
 				lookup_before,
 				"{label}"
 			);
@@ -40003,7 +40477,6 @@ mod tests {
 		assert_eq!(spilled.index_build_name(), "finish");
 		let lookup = spilled
 			.lookup(&JoinKey::Int64(1))
-			.await
 			.expect_err("a lookup while collecting");
 		assert!(lookup.to_string().contains("still collecting"), "{lookup}");
 		let finish = spilled
@@ -40026,7 +40499,6 @@ mod tests {
 		assert!(
 			spilled
 				.lookup(&JoinKey::Int64(1))
-				.await
 				.expect("lookup")
 				.is_empty()
 		);

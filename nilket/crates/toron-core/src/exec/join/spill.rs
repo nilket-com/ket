@@ -371,11 +371,11 @@ enum JoinSpillPageLocatorStorage {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum JoinSpillLocatorLookup {
+enum JoinSpillLocatorLookup<'a> {
 	None,
 	Row(u32),
 	Page(usize),
-	Pages(Vec<usize>),
+	Pages(&'a [usize]),
 }
 
 struct JoinSpillPageLocator {
@@ -466,12 +466,12 @@ impl JoinSpillPageLocator {
 		}
 	}
 
-	fn lookup(&self, encoded_key: &[u8]) -> Result<JoinSpillLocatorLookup, ExecutionError> {
+	fn lookup(&self, encoded_key: &[u8]) -> Result<JoinSpillLocatorLookup<'_>, ExecutionError> {
 		match &self.storage {
 			JoinSpillPageLocatorStorage::Encoded(index) => Ok(match index.get(encoded_key) {
 				None => JoinSpillLocatorLookup::None,
 				Some(pages) if pages.len() == 1 => JoinSpillLocatorLookup::Page(pages[0]),
-				Some(pages) => JoinSpillLocatorLookup::Pages(pages.clone()),
+				Some(pages) => JoinSpillLocatorLookup::Pages(pages),
 			}),
 			JoinSpillPageLocatorStorage::Int32Pages(index) => Ok(index
 				.lookup(decode_join_spill_int32_key(encoded_key)?)
@@ -569,50 +569,68 @@ pub(in crate::exec) struct SpilledJoinBuild {
 	page_read_count: u64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::exec) enum JoinSpillRows {
-	NoMatch,
-	OneRow(u32),
-	Rows(Vec<u32>),
+use local::memory::RetainedVec;
+
+// Keep the allocation and its charge together even if a consumer
+// yields, stops early, or asks for the exact number of remaining hits.
+pub(in crate::exec) enum LookupIter<T> {
+	One(Option<T>),
+	Many(RetainedVec<T>, usize),
 }
 
-pub(in crate::exec) enum JoinSpillRowsIntoIter {
-	NoMatch,
-	OneRow(std::option::IntoIter<u32>),
-	Rows(std::vec::IntoIter<u32>),
-}
+impl<T: Copy> Iterator for LookupIter<T> {
+	type Item = T;
 
-impl Iterator for JoinSpillRowsIntoIter {
-	type Item = u32;
-
-	fn next(&mut self) -> Option<Self::Item> {
+	fn next(&mut self) -> Option<T> {
 		match self {
-			Self::NoMatch => None,
-			Self::OneRow(row) => row.next(),
-			Self::Rows(rows) => rows.next(),
+			Self::One(row) => row.take(),
+			Self::Many(rows, pos) => {
+				let row = *rows.get(*pos)?;
+				*pos += 1;
+				Some(row)
+			}
 		}
 	}
 
 	fn size_hint(&self) -> (usize, Option<usize>) {
-		match self {
-			Self::NoMatch => (0, Some(0)),
-			Self::OneRow(row) => row.size_hint(),
-			Self::Rows(rows) => rows.size_hint(),
-		}
+		let len = match self {
+			Self::One(row) => usize::from(row.is_some()),
+			Self::Many(rows, pos) => rows.len() - *pos,
+		};
+		(len, Some(len))
 	}
 }
 
-impl ExactSizeIterator for JoinSpillRowsIntoIter {}
+impl<T: Copy> ExactSizeIterator for LookupIter<T> {}
+impl<T: Copy> std::iter::FusedIterator for LookupIter<T> {}
+
+fn lookup_copy<T: Copy>(
+	rows: &[T],
+	cancel: Option<&local::LocalCancel>,
+	site: &'static str,
+) -> Result<RetainedVec<T>, ExecutionError> {
+	let mut result = RetainedVec::with_capacity(rows.len(), cancel, site)?;
+	result.extend_checked(rows.iter().copied(), cancel)?;
+	Ok(result)
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+pub(in crate::exec) enum JoinSpillRows {
+	NoMatch,
+	OneRow(u32),
+	Rows(RetainedVec<u32>),
+}
 
 impl IntoIterator for JoinSpillRows {
 	type Item = u32;
-	type IntoIter = JoinSpillRowsIntoIter;
+	type IntoIter = LookupIter<u32>;
 
 	fn into_iter(self) -> Self::IntoIter {
 		match self {
-			Self::NoMatch => JoinSpillRowsIntoIter::NoMatch,
-			Self::OneRow(row) => JoinSpillRowsIntoIter::OneRow(Some(row).into_iter()),
-			Self::Rows(rows) => JoinSpillRowsIntoIter::Rows(rows.into_iter()),
+			Self::NoMatch => LookupIter::One(None),
+			Self::OneRow(row) => LookupIter::One(Some(row)),
+			Self::Rows(rows) => LookupIter::Many(rows, 0),
 		}
 	}
 }
@@ -881,21 +899,19 @@ impl SpilledJoinBuild {
 			JoinSpillLocatorLookup::Row(row) => Ok(JoinSpillRows::OneRow(row)),
 			JoinSpillLocatorLookup::Page(page_index) => {
 				let page = self.read_page(page_index).await?;
-				Ok(JoinSpillRows::Rows(decode_join_spill_page_for_key(
-					self.file_ops.local_cancel(),
-					&page,
-					join_key,
-				)?))
+				let cancel = self.file_ops.local_cancel();
+				let mut rows = RetainedVec::new(cancel, "decoded spill rows");
+				decode_join_spill_page_for_key(cancel, &page, join_key, &mut rows)?;
+				Ok(JoinSpillRows::Rows(rows))
 			}
 			JoinSpillLocatorLookup::Pages(page_indices) => {
-				let mut rows = Vec::new();
-				for page_index in page_indices {
+				let token = self.file_ops.local_cancel().cloned();
+				let cancel = token.as_ref();
+				let pages = lookup_copy(page_indices, cancel, "spill lookup pages")?;
+				let mut rows = RetainedVec::new(cancel, "decoded spill rows");
+				for &page_index in &pages {
 					let page = self.read_page(page_index).await?;
-					rows.extend(decode_join_spill_page_for_key(
-						self.file_ops.local_cancel(),
-						&page,
-						join_key,
-					)?);
+					decode_join_spill_page_for_key(cancel, &page, join_key, &mut rows)?;
 				}
 				Ok(JoinSpillRows::Rows(rows))
 			}
@@ -1021,22 +1037,63 @@ impl SpilledLookupForm {
 	}
 }
 
+// Charge the header before allocation. Its reservation ends when the
+// box's contents drop, just before the box storage is freed.
+#[derive(Debug)]
+pub(in crate::exec) struct LocalLookup {
+	rows: RetainedVec<SpilledBatchRowRef>,
+	pos: usize,
+	_header: local::memory::Charge,
+}
+
+#[cfg(test)]
+impl PartialEq for LocalLookup {
+	fn eq(&self, other: &Self) -> bool {
+		self.pos == other.pos && self.rows == other.rows
+	}
+}
+
 /// ADR 602: a lookup's refs, owned, so a caller may use the build again while it consumes
 /// them. Refs keep insertion order in every shape.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(in crate::exec) enum SpilledLookupMatches {
 	Miss,
 	One(SpilledBatchRowRef),
 	Many(Vec<SpilledBatchRowRef>),
+	Retained(Box<LocalLookup>),
 }
 
 impl SpilledLookupMatches {
-	fn from_vec(refs: Vec<SpilledBatchRowRef>) -> Self {
-		if refs.is_empty() {
-			Self::Miss
-		} else {
-			Self::Many(refs)
+	fn retained(
+		rows: RetainedVec<SpilledBatchRowRef>,
+		cancel: Option<&local::LocalCancel>,
+	) -> Result<Self, ExecutionError> {
+		let header = local::memory::Memory(local::ledger(cancel).as_ref())
+			.reserve::<LocalLookup>(1, "spill lookup rows")?;
+		Ok(Self::Retained(Box::new(LocalLookup {
+			rows,
+			pos: 0,
+			_header: header,
+		})))
+	}
+
+	fn from_hash(
+		rows: Option<&Vec<SpilledBatchRowRef>>,
+		cancel: Option<&local::LocalCancel>,
+	) -> Result<Self, ExecutionError> {
+		match rows {
+			Some(rows) if !rows.is_empty() && cancel.is_none() => Ok(Self::Many(rows.clone())),
+			Some(rows) if !rows.is_empty() => {
+				Self::retained(lookup_copy(rows, cancel, "spill lookup rows")?, cancel)
+			}
+			_ => Ok(Self::Miss),
 		}
+	}
+
+	#[cfg(test)]
+	fn from_vec(refs: Vec<SpilledBatchRowRef>) -> Self {
+		Self::from_hash(Some(&refs), None).unwrap()
 	}
 
 	pub(in crate::exec) fn len(&self) -> usize {
@@ -1044,6 +1101,7 @@ impl SpilledLookupMatches {
 			Self::Miss => 0,
 			Self::One(_) => 1,
 			Self::Many(refs) => refs.len(),
+			Self::Retained(refs) => refs.rows.len(),
 		}
 	}
 
@@ -1053,22 +1111,31 @@ impl SpilledLookupMatches {
 	}
 }
 
+// The server iterator has a single spare pointer value. Group the other
+// two shapes together so it can retain the original two-way layout.
+pub(in crate::exec) enum SingleOrLocal {
+	One(Option<SpilledBatchRowRef>),
+	Local(Box<LocalLookup>),
+}
+
+pub(in crate::exec) enum SpilledLookupMatchesIter {
+	Server(std::vec::IntoIter<SpilledBatchRowRef>),
+	Other(SingleOrLocal),
+}
+
 impl IntoIterator for SpilledLookupMatches {
 	type Item = SpilledBatchRowRef;
 	type IntoIter = SpilledLookupMatchesIter;
 
 	fn into_iter(self) -> Self::IntoIter {
-		match self {
-			Self::Miss => SpilledLookupMatchesIter::One(None),
-			Self::One(row_ref) => SpilledLookupMatchesIter::One(Some(row_ref)),
-			Self::Many(refs) => SpilledLookupMatchesIter::Many(refs.into_iter()),
-		}
+		let other = match self {
+			Self::Miss => SingleOrLocal::One(None),
+			Self::One(row) => SingleOrLocal::One(Some(row)),
+			Self::Many(rows) => return SpilledLookupMatchesIter::Server(rows.into_iter()),
+			Self::Retained(held) => SingleOrLocal::Local(held),
+		};
+		SpilledLookupMatchesIter::Other(other)
 	}
-}
-
-pub(in crate::exec) enum SpilledLookupMatchesIter {
-	One(Option<SpilledBatchRowRef>),
-	Many(std::vec::IntoIter<SpilledBatchRowRef>),
 }
 
 impl Iterator for SpilledLookupMatchesIter {
@@ -1076,24 +1143,27 @@ impl Iterator for SpilledLookupMatchesIter {
 
 	fn next(&mut self) -> Option<Self::Item> {
 		match self {
-			Self::One(row_ref) => row_ref.take(),
-			Self::Many(refs) => refs.next(),
+			Self::Server(rows) => rows.next(),
+			Self::Other(SingleOrLocal::One(row)) => row.take(),
+			Self::Other(SingleOrLocal::Local(held)) => {
+				let row = *held.rows.get(held.pos)?;
+				held.pos += 1;
+				Some(row)
+			}
 		}
 	}
 
 	fn size_hint(&self) -> (usize, Option<usize>) {
-		match self {
-			Self::One(row_ref) => {
-				let len = usize::from(row_ref.is_some());
-				(len, Some(len))
-			}
-			Self::Many(refs) => refs.size_hint(),
-		}
+		let len = match self {
+			Self::Server(rows) => rows.len(),
+			Self::Other(SingleOrLocal::One(row)) => usize::from(row.is_some()),
+			Self::Other(SingleOrLocal::Local(held)) => held.rows.len() - held.pos,
+		};
+		(len, Some(len))
 	}
 }
 
 impl ExactSizeIterator for SpilledLookupMatchesIter {}
-
 impl std::iter::FusedIterator for SpilledLookupMatchesIter {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1184,24 +1254,29 @@ impl SpilledBatchRefList {
 		}
 	}
 
-	fn refs(&self) -> Vec<SpilledBatchRowRef> {
-		let overflow_len = self.overflow.as_ref().map_or(0, |rows| rows.len());
-		let mut refs = Vec::with_capacity(1usize.saturating_add(overflow_len));
-		refs.push(self.first.unpack());
-		if let Some(rows) = &self.overflow {
-			refs.extend(rows.iter().map(|row| row.unpack()));
-		}
-		refs
-	}
-
-	/// ADR 602: the refs as a lookup returns them — a lone ref inline under `Inline`, else the
-	/// collected `Vec` as `refs` builds it.
-	fn matches(&self, form: SpilledLookupForm) -> SpilledLookupMatches {
+	fn matches(
+		&self,
+		form: SpilledLookupForm,
+		cancel: Option<&local::LocalCancel>,
+	) -> Result<SpilledLookupMatches, ExecutionError> {
 		if form == SpilledLookupForm::Inline && self.overflow.is_none() {
-			SpilledLookupMatches::One(self.first.unpack())
-		} else {
-			SpilledLookupMatches::Many(self.refs())
+			return Ok(SpilledLookupMatches::One(self.first.unpack()));
 		}
+		// Preserve the server's exact-size expansion and consuming Vec iterator.
+		if cancel.is_none() {
+			let mut refs = Vec::with_capacity(self.len());
+			refs.push(self.first.unpack());
+			if let Some(rows) = &self.overflow {
+				refs.extend(rows.iter().map(|row| row.unpack()));
+			}
+			return Ok(SpilledLookupMatches::Many(refs));
+		}
+		let mut refs = RetainedVec::with_capacity(self.len(), cancel, "spill lookup rows")?;
+		refs.push(self.first.unpack())?;
+		if let Some(rows) = &self.overflow {
+			refs.extend_checked(rows.iter().map(|row| row.unpack()), cancel)?;
+		}
+		SpilledLookupMatches::retained(refs, cancel)
 	}
 
 	fn len(&self) -> usize {
@@ -1405,17 +1480,6 @@ impl SpilledBatchIndex {
 			(Self::Int64(_), key) => Err(ExecutionError::Kernel {
 				message: format!("non-Int64 key inserted into compact Int64 spill index: {key:?}"),
 			}),
-		}
-	}
-
-	fn lookup(&self, join_key: &JoinKey, form: SpilledLookupForm) -> SpilledLookupMatches {
-		match (self, join_key) {
-			(Self::Int32(index), JoinKey::Int32(key)) => index.lookup(*key, form),
-			(Self::Int64(index), JoinKey::Int64(key)) => index.lookup(*key, form),
-			(Self::Hash(index, _), key) => {
-				SpilledLookupMatches::from_vec(index.get(key).cloned().unwrap_or_default())
-			}
-			(Self::Int32(_) | Self::Int64(_), _) => SpilledLookupMatches::Miss,
 		}
 	}
 
@@ -1799,14 +1863,12 @@ where
 		Ok(())
 	}
 
-	fn lookup(&self, key: K, form: SpilledLookupForm) -> SpilledLookupMatches {
-		let bucket = self.find_bucket(key);
-		let entry_index = self.buckets[bucket];
-		if entry_index == EMPTY_SPILLED_BATCH_BUCKET {
-			SpilledLookupMatches::Miss
-		} else {
-			self.entries[entry_index as usize].refs.matches(form)
-		}
+	// Finding a slot is infallible. Return a borrow so misses and
+	// singletons never move a row vector or a reservation through the index.
+	#[inline]
+	fn lookup(&self, key: K) -> Option<&SpilledBatchRefList> {
+		let entry = self.buckets[self.find_bucket(key)];
+		(entry != EMPTY_SPILLED_BATCH_BUCKET).then(|| &self.entries[entry as usize].refs)
 	}
 
 	fn accounted_bytes(&self) -> u64 {
@@ -2369,6 +2431,8 @@ pub(in crate::exec) struct SpilledInnerJoinBuild {
 	/// ADR 602: how a compact-index hit returns its refs, and, under counting, how many hits
 	/// came back as `One`.
 	lookup_form: SpilledLookupForm,
+	// The spill store owns the same cancellation token throughout the build.
+	lookup_cancel: Option<local::LocalCancel>,
 	lookup_inline_hits: u64,
 	resident_baseline_bytes: u64,
 	throughput_profile: Option<Box<StreamedSpilledLeftOuterProfile>>,
@@ -2482,6 +2546,7 @@ impl SpilledInnerJoinBuild {
 		Ok(Self {
 			spill_id,
 			path,
+			lookup_cancel: file_ops.local_cancel().cloned(),
 			file_ops,
 			file,
 			key,
@@ -4250,20 +4315,37 @@ impl SpilledInnerJoinBuild {
 		}
 	}
 
-	pub(in crate::exec) async fn lookup(
+	// The batch index is resident even when the payload pages spill.
+	#[inline]
+	pub(in crate::exec) fn lookup(
 		&mut self,
 		join_key: &JoinKey,
 	) -> Result<SpilledLookupMatches, ExecutionError> {
-		let matches = if let Some(index) = &self.compact_index {
-			if index.is_collecting() {
+		let cancel = self.lookup_cancel.as_ref();
+		let matches = match (&self.compact_index, join_key) {
+			(Some(index), _) if index.is_collecting() => {
 				return Err(ExecutionError::Kernel {
 					message: "lookup on a finish-built spill index that is still collecting"
 						.to_string(),
 				});
 			}
-			index.lookup(join_key, self.lookup_form)
-		} else {
-			SpilledLookupMatches::from_vec(self.index.get(join_key).cloned().unwrap_or_default())
+			(Some(SpilledBatchIndex::Int32(index)), JoinKey::Int32(key)) => {
+				match index.lookup(*key) {
+					Some(refs) => refs.matches(self.lookup_form, cancel)?,
+					None => SpilledLookupMatches::Miss,
+				}
+			}
+			(Some(SpilledBatchIndex::Int64(index)), JoinKey::Int64(key)) => {
+				match index.lookup(*key) {
+					Some(refs) => refs.matches(self.lookup_form, cancel)?,
+					None => SpilledLookupMatches::Miss,
+				}
+			}
+			(Some(SpilledBatchIndex::Hash(index, _)), key) => {
+				SpilledLookupMatches::from_hash(index.get(key), cancel)?
+			}
+			(Some(_), _) => SpilledLookupMatches::Miss,
+			(None, key) => SpilledLookupMatches::from_hash(self.index.get(key), cancel)?,
 		};
 		if let Some(profile) = &mut self.throughput_profile {
 			profile.record_lookup(matches.len());
@@ -4277,7 +4359,7 @@ impl SpilledInnerJoinBuild {
 					self.lookup_hits = self.lookup_hits.saturating_add(1);
 					self.lookup_inline_hits = self.lookup_inline_hits.saturating_add(1);
 				}
-				SpilledLookupMatches::Many(_) => {
+				SpilledLookupMatches::Many(_) | SpilledLookupMatches::Retained(_) => {
 					self.lookup_hits = self.lookup_hits.saturating_add(1);
 				}
 			}
@@ -5422,44 +5504,55 @@ impl SpilledSemiAntiExistenceBuild {
 			return Ok(matched);
 		}
 
-		let mut page_work: BTreeMap<usize, Vec<(Vec<u32>, Vec<u32>)>> = BTreeMap::new();
-		for (checked_rows, (key, preserved_rows)) in preserved_by_key.into_iter().enumerate() {
+		type Group<'a> = (&'a [u32], Vec<u32>);
+		let owner = local::ledger(cancel);
+		let memory = local::memory::Memory(owner.as_ref());
+		let mut work = memory.reserve::<u8>(0, "existence page work")?;
+		let mut page_work = BTreeMap::<usize, Vec<Group<'_>>>::new();
+		for (checked_rows, (key, preserved_rows)) in preserved_by_key.iter().enumerate() {
 			local::check_row(cancel, checked_rows)?;
 			let Some(row_refs) = self.index.get(key) else {
 				continue;
 			};
-			let mut rows_by_page: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-			for (checked_rows, row_ref) in row_refs.into_iter().enumerate() {
+			let mut tree = memory.reserve::<u8>(0, "existence page groups")?;
+			let mut rows_by_page = BTreeMap::new();
+			for (checked_rows, row_ref) in row_refs.iter().enumerate() {
 				local::check_row(cancel, checked_rows)?;
-				rows_by_page
-					.entry(row_ref.page_index)
-					.or_default()
-					.push(row_ref.row);
+				let rows = tree.tree_value(
+					&mut rows_by_page,
+					row_ref.page_index,
+					Vec::new,
+					"existence page groups",
+				)?;
+				// The row buffers move into page_work, so charge them there.
+				memory.grow_shared(rows, &mut work, "existence rows")?;
+				rows.push(row_ref.row);
 			}
-			for (checked_rows, (page_index, existence_rows)) in rows_by_page.into_iter().enumerate()
-			{
+			for (checked_rows, (page_index, rows)) in rows_by_page.into_iter().enumerate() {
 				local::check_row(cancel, checked_rows)?;
-				page_work
-					.entry(page_index)
-					.or_default()
-					.push((preserved_rows.clone(), existence_rows));
+				let groups =
+					work.tree_value(&mut page_work, page_index, Vec::new, "existence page work")?;
+				memory.grow_shared(groups, &mut work, "existence groups")?;
+				groups.push((preserved_rows, rows));
+				tree.release(size_of::<(usize, Vec<u32>)>());
 			}
 		}
 
 		let mut matched = vec![false; preserved_batch.num_rows()];
 		for (checked_rows, (page_index, groups)) in page_work.into_iter().enumerate() {
 			local::check_row(cancel, checked_rows)?;
-			let existence_batch = self.read_batch_page(page_index).await?;
-			let existence_batch = if match_filter.is_some() {
-				self.restore_projected_batch(existence_batch)?
-			} else {
-				existence_batch
-			};
+			let batch = self.read_batch_page(page_index).await?;
+			// Restoring only borrows decoded columns and fills missing ones.
+			// Keep both sets of buffers until the residual is finished.
+			let _decoded = memory.batch(&batch, "existence decoded page")?;
+			let mut defaults = Vec::new();
+			let existence_batch = self.restore_projected_batch(batch, &mut defaults)?;
+			let group_bytes = groups.capacity() * size_of::<Group<'_>>();
 			let mut residual =
 				JoinMatchResidual::new(match_filter, preserved_batch, &existence_batch);
 			for (checked_rows, (preserved_rows, existence_rows)) in groups.into_iter().enumerate() {
 				local::check_row(cancel, checked_rows)?;
-				for (checked_rows, preserved_row) in preserved_rows.into_iter().enumerate() {
+				for (checked_rows, &preserved_row) in preserved_rows.iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 					if matched[preserved_row as usize] {
 						continue;
@@ -5472,18 +5565,28 @@ impl SpilledSemiAntiExistenceBuild {
 						}
 					}
 				}
+				let bytes = existence_rows.capacity() * size_of::<u32>();
+				drop(existence_rows);
+				work.release(bytes);
 			}
+			work.release(group_bytes + size_of::<(usize, Vec<Group<'_>>)>());
 		}
 		Ok(matched)
 	}
 
-	fn restore_projected_batch(&self, batch: RecordBatch) -> Result<RecordBatch, ExecutionError> {
+	fn restore_projected_batch(
+		&self,
+		batch: RecordBatch,
+		held: &mut local::memory::ColumnLeases,
+	) -> Result<RecordBatch, ExecutionError> {
 		let token = self.file_ops.local_cancel().cloned();
 		let cancel = token.as_ref();
 		local::check(cancel)?;
 		let Some(projection) = &self.projection else {
 			return Ok(batch);
 		};
+		let owner = local::ledger(cancel);
+		let memory = local::memory::Memory(owner.as_ref());
 		let retained_positions = projection
 			.retained_columns
 			.iter()
@@ -5506,10 +5609,8 @@ impl SpilledSemiAntiExistenceBuild {
 					})?;
 				columns.push(column);
 			} else {
-				columns.push(default_array_for_unused_column(
-					field.data_type(),
-					batch.num_rows(),
-				)?);
+				let column = leased_spill_default(field.data_type(), batch.num_rows(), memory)?;
+				columns.push(column.transfer(held));
 			}
 		}
 		Ok(RecordBatch::try_new(
@@ -5827,11 +5928,11 @@ fn decode_join_spill_page_for_key(
 	cancel: Option<&local::LocalCancel>,
 	page: &[u8],
 	lookup_key: &[u8],
-) -> Result<Vec<u32>, ExecutionError> {
+	rows: &mut RetainedVec<u32>,
+) -> Result<(), ExecutionError> {
 	local::check(cancel)?;
 	let mut cursor = 0usize;
 	let entries = read_u32_le(page, &mut cursor)? as usize;
-	let mut rows = Vec::new();
 	for (checked_rows, _) in (0..entries).enumerate() {
 		local::check_row(cancel, checked_rows)?;
 		let key_len = read_u32_le(page, &mut cursor)? as usize;
@@ -5847,11 +5948,11 @@ fn decode_join_spill_page_for_key(
 			local::check_row(cancel, checked_rows)?;
 			let row = read_u32_le(page, &mut cursor)?;
 			if key == lookup_key {
-				rows.push(row);
+				rows.push(row)?;
 			}
 		}
 	}
-	Ok(rows)
+	Ok(())
 }
 
 fn encode_record_batch_ipc(batch: &RecordBatch) -> Result<Vec<u8>, ExecutionError> {
@@ -6047,6 +6148,283 @@ mod tests {
 	use std::path::Path;
 	use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+	// Block unrelated bytes so fixture construction cannot hide the lookup peak.
+	fn adr0777_pressure(memory: local::memory::Memory<'_>, free: usize) -> local::memory::Charge {
+		memory
+			.reserve::<u8>(memory.remaining(0) as usize - free, "other live input")
+			.unwrap()
+	}
+
+	fn adr0777_refused<T>(result: Result<T, ExecutionError>, site: &str, cap: u64) {
+		match result {
+			Err(ExecutionError::BudgetExhausted {
+				dimension: BudgetDimension::Memory,
+				producer,
+				requested,
+				available,
+				..
+			}) => {
+				assert_eq!(producer, site);
+				assert_eq!(available.get(), cap);
+				assert_eq!(requested.get(), cap + 1);
+			}
+			Err(err) => panic!("unexpected error at {site}: {err:?}"),
+			Ok(_) => panic!("admitted {site} over the limit"),
+		}
+	}
+
+	#[tokio::test]
+	async fn adr0777_duplicate_lookup_stays_paid_until_iterator_drop() {
+		for (compact, null_safe) in [(false, false), (true, true), (true, false)] {
+			let root = test_spill_dir("adr0777_duplicates");
+			let mut execution =
+				local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new());
+			let ctx = execution.test_context();
+			spill_io::prepare(ctx).await.unwrap();
+			let budget = ctx.task_budget;
+			let memory = ctx.memory();
+			let owner = memory.0.unwrap();
+			let mut build = SpilledInnerJoinBuild::create(
+				budget,
+				ctx.join_spill_file_ops.clone(),
+				ctx.join_spill_dir.clone(),
+			)
+			.await
+			.unwrap();
+			if compact {
+				build.use_compact_resident_index();
+				build.use_lookup_form(SpilledLookupForm::Inline).unwrap();
+			}
+			let input = batch_with_keys(&[4, 7, 4, 4]);
+			let keys = [ColumnOrdinal(0)];
+			let arrays = key_arrays(&input, &keys).unwrap();
+			let key = join_key_at(JoinKeyPlan::Int64, &arrays, 0, null_safe)
+				.unwrap()
+				.unwrap();
+			build
+				.write_batch_chunks(&input, JoinKeyPlan::Int64, &keys, null_safe, budget)
+				.await
+				.unwrap();
+			build.finish(budget).await.unwrap();
+			let base = owner.snapshot().0;
+			let bytes = 3 * size_of::<SpilledBatchRowRef>() + size_of::<LocalLookup>();
+			let pressure = adr0777_pressure(memory, bytes);
+			let mut rows = build.lookup(&key).unwrap().into_iter();
+			assert_eq!(rows.len(), 3);
+			assert_eq!(rows.next(), Some(adr602_ref(0, 0)));
+			assert_eq!(rows.len(), 2);
+			tokio::task::yield_now().await;
+			let competing = memory.reserve::<u8>(1, "other worker").is_err();
+			let remaining = rows.collect::<Vec<_>>();
+			assert_eq!(remaining, [adr602_ref(0, 2), adr602_ref(0, 3)]);
+			drop(pressure);
+			assert_eq!(owner.snapshot().0, base);
+			let pressure = adr0777_pressure(memory, bytes - 1);
+			let refused = build.lookup(&key);
+			drop(pressure);
+			let pressure = adr0777_pressure(memory, bytes);
+			let mut partial = build.lookup(&key).unwrap().into_iter();
+			partial.next();
+			let remaining = memory.remaining(0);
+			drop(partial);
+			let free = memory.remaining(0);
+			drop(pressure);
+			if compact && !null_safe {
+				let pressure = adr0777_pressure(memory, 0);
+				assert_eq!(build.lookup(&JoinKey::Int64(7)).unwrap().len(), 1);
+				assert_eq!(build.lookup(&JoinKey::Int64(8)).unwrap().len(), 0);
+				drop(pressure);
+			}
+			let path = build.path.clone();
+			build.cleanup().await;
+			assert!(!path.try_exists().unwrap());
+			std::fs::remove_dir_all(root).unwrap();
+			adr0777_refused(refused, "spill lookup rows", budget.memory.get());
+			assert!(competing);
+			assert_eq!((remaining, free), (0, bytes as u64));
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[tokio::test]
+	async fn adr0777_encoded_lookup_pays_page_list_and_decoded_rows() {
+		for multi in [false, true] {
+			let root = test_spill_dir("adr0777_encoded");
+			let mut execution =
+				local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new());
+			let ctx = execution.test_context();
+			spill_io::prepare(ctx).await.unwrap();
+			let budget = ctx.task_budget;
+			let memory = ctx.memory();
+			let owner = memory.0.unwrap();
+			let key = b"abc".to_vec();
+			let mut build = SpilledJoinBuild::write(
+				HashMap::from([(key.clone(), vec![2, 3])]),
+				JoinKeyPlan::Generic,
+				budget,
+				ctx.join_spill_file_ops.clone(),
+				ctx.join_spill_dir.clone(),
+			)
+			.await
+			.unwrap();
+			build.cache_cap = 0;
+			// Synthetic multi-page locator: revisit the same valid encoded page.
+			let page_bytes = if multi {
+				let JoinSpillPageLocatorStorage::Encoded(map) = &mut build.index.storage else {
+					unreachable!()
+				};
+				map.get_mut(&key).unwrap().push(0);
+				2 * size_of::<usize>()
+			} else {
+				0
+			};
+			let rows_bytes = 4 * size_of::<u32>();
+			let pressure = adr0777_pressure(memory, page_bytes + rows_bytes);
+			let mut rows = build.lookup(&key).await.unwrap().into_iter();
+			let held = memory.remaining(0);
+			assert_eq!(rows.next(), Some(2));
+			assert_eq!(rows.len(), if multi { 3 } else { 1 });
+			let partial = memory.remaining(0);
+			drop(rows);
+			assert_eq!(memory.remaining(0), (page_bytes + rows_bytes) as u64);
+			drop(pressure);
+			let pressure = adr0777_pressure(memory, page_bytes + rows_bytes - 1);
+			let refused = build.lookup(&key).await;
+			drop(pressure);
+			let locator = multi.then(|| adr0777_pressure(memory, page_bytes - 1));
+			let pages = if multi {
+				Some(build.lookup(&key).await)
+			} else {
+				None
+			};
+			drop(locator);
+			// Fail after one valid row has entered the accumulator.
+			let mut page = build.read_page(0).await.unwrap();
+			page.pop();
+			build.cache_cap = 4096;
+			build.insert_cache_entry(0, page).unwrap();
+			let cached = owner.snapshot().0;
+			assert!(matches!(
+				build.lookup(&key).await,
+				Err(ExecutionError::Kernel { .. })
+			));
+			assert_eq!(owner.snapshot().0, cached);
+			ctx.cancel().unwrap().cancel();
+			assert!(matches!(
+				build.lookup(&key).await,
+				Err(ExecutionError::Storage(
+					crate::error::StorageError::Cancelled
+				))
+			));
+			assert_eq!(owner.snapshot().0, cached);
+			let path = build.path.clone();
+			build.cleanup().await;
+			assert!(!path.try_exists().unwrap());
+			std::fs::remove_dir_all(root).unwrap();
+			adr0777_refused(refused, "decoded spill rows", budget.memory.get());
+			if let Some(pages) = pages {
+				adr0777_refused(pages, "spill lookup pages", budget.memory.get());
+			}
+			assert_eq!((held, partial), (page_bytes as u64, page_bytes as u64));
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[tokio::test]
+	async fn adr0777_residual_existence_groups_and_restores_projected_page() {
+		let root = test_spill_dir("adr0777_existence");
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new());
+		let ctx = execution.test_context();
+		spill_io::prepare(ctx).await.unwrap();
+		let budget = ctx.task_budget;
+		let memory = ctx.memory();
+		let owner = memory.0.unwrap();
+		let mut build = SpilledSemiAntiExistenceBuild::create(
+			budget,
+			ctx.join_spill_file_ops.clone(),
+			ctx.join_spill_dir.clone(),
+		)
+		.await
+		.unwrap();
+		let batch = batch_with_keys(&[1, 1, 1]);
+		let keys = [ColumnOrdinal(0)];
+		build
+			.set_projection(batch.schema(), vec![ColumnOrdinal(0), ColumnOrdinal(1)])
+			.unwrap();
+		build
+			.write_projected_batch_chunks(&batch, JoinKeyPlan::Int64, &keys, budget)
+			.await
+			.unwrap();
+		build.finish(budget).await.unwrap();
+		build.cache_cap = 0;
+		let preserved = HashMap::from([(JoinKey::Int64(1), vec![0, 1, 2])]);
+		let residual = less_than_join_residual(ColumnOrdinal(1), ColumnOrdinal(4));
+		let base = owner.snapshot().0;
+		// Compute each overlap separately. Decode the fixture once for its
+		// physical capacities. Several IPC columns can share one allocation.
+		let page = build.read_batch_page(0).await.unwrap();
+		let mut buffers = HashMap::new();
+		for col in page.columns() {
+			for buf in col.to_data().buffers() {
+				buffers.insert(buf.data_ptr(), buf.capacity());
+			}
+			if let Some(nulls) = col.nulls() {
+				let buf = nulls.buffer();
+				buffers.insert(buf.data_ptr(), buf.capacity());
+			}
+		}
+		let decoded = buffers.values().sum::<usize>();
+		drop((buffers, page));
+		let tree = size_of::<(usize, Vec<u32>)>();
+		let rows = 4 * size_of::<u32>();
+		let work = rows + size_of::<(usize, Vec<(&[u32], Vec<u32>)>)>();
+		let grouped = work + 4 * size_of::<(&[u32], Vec<u32>)>();
+		let restored = grouped + decoded + 3 * size_of::<i64>();
+		// Visit the page but isolate its peak from the later pair kernels.
+		let empty = HashMap::from([(JoinKey::Int64(1), Vec::new())]);
+		let mut results = Vec::new();
+		for (peak, site) in [
+			(tree, "existence page groups"),
+			(tree + rows, "existence rows"),
+			(tree + work, "existence page work"),
+			(tree + grouped, "existence groups"),
+			(grouped + decoded, "existence decoded page"),
+			(restored, "spill default column"),
+		] {
+			let pressure = adr0777_pressure(memory, peak - 1);
+			let result = build
+				.matching_preserved_rows(&batch, &empty, Some(&residual))
+				.await;
+			drop(pressure);
+			assert_eq!(owner.snapshot().0, base);
+			results.push((result, site));
+		}
+		let pressure = adr0777_pressure(memory, restored);
+		assert_eq!(
+			build
+				.matching_preserved_rows(&batch, &empty, Some(&residual))
+				.await
+				.unwrap(),
+			[false; 3]
+		);
+		drop(pressure);
+		let matched = build
+			.matching_preserved_rows(&batch, &preserved, Some(&residual))
+			.await
+			.unwrap();
+		assert_eq!(matched, [true, true, false]);
+		assert_eq!(owner.snapshot().0, base);
+		let path = build.path.clone();
+		build.cleanup().await;
+		assert!(!path.try_exists().unwrap());
+		std::fs::remove_dir_all(root).unwrap();
+		for (result, site) in results {
+			adr0777_refused(result, site, budget.memory.get());
+		}
+		assert_eq!(owner.snapshot().0, 0);
+	}
+
 	// -----------------------------------------------------------------------------------------
 	// ADR 601: the finish-built primitive index — its states, its pass, and its arithmetic.
 	// -----------------------------------------------------------------------------------------
@@ -6057,8 +6435,9 @@ mod tests {
 
 	fn adr601_refs(index: &PrimitiveSpilledBatchIndex<i64>, key: i64) -> Vec<(usize, u32)> {
 		index
-			.lookup(key, SpilledLookupForm::Collected)
+			.lookup(key)
 			.into_iter()
+			.flat_map(|refs| refs.matches(SpilledLookupForm::Collected, None).unwrap())
 			.map(|row_ref| (row_ref.page_index, row_ref.row))
 			.collect()
 	}
@@ -6647,11 +7026,9 @@ mod tests {
 			assert_eq!(
 				control
 					.lookup(&JoinKey::Int64(key))
-					.await
 					.expect("control lookup"),
 				candidate
 					.lookup(&JoinKey::Int64(key))
-					.await
 					.expect("candidate lookup"),
 				"lookup multiset differs for key {key}"
 			);
@@ -6712,11 +7089,9 @@ mod tests {
 			assert_eq!(
 				control
 					.lookup(&JoinKey::Int64(key))
-					.await
 					.expect("control crossing lookup"),
 				candidate
 					.lookup(&JoinKey::Int64(key))
-					.await
 					.expect("candidate crossing lookup")
 			);
 		}
@@ -6745,7 +7120,6 @@ mod tests {
 		assert_eq!(
 			int32
 				.lookup(&JoinKey::Int32(3))
-				.await
 				.expect("Int32 lookup")
 				.len(),
 			2
@@ -6796,11 +7170,9 @@ mod tests {
 			assert_eq!(
 				control
 					.lookup(&JoinKey::Int64(key))
-					.await
 					.expect("control projected lookup"),
 				candidate
 					.lookup(&JoinKey::Int64(key))
-					.await
 					.expect("candidate projected lookup")
 			);
 		}
@@ -6934,7 +7306,6 @@ mod tests {
 		assert_eq!(
 			builds[0]
 				.lookup(&JoinKey::Int64(7))
-				.await
 				.expect("partition zero lookup")
 				.len(),
 			2
@@ -6942,7 +7313,6 @@ mod tests {
 		assert_eq!(
 			builds[1]
 				.lookup(&JoinKey::Int64(11))
-				.await
 				.expect("partition one lookup")
 				.len(),
 			2
@@ -7234,7 +7604,7 @@ mod tests {
 			vec![17]
 		);
 		assert_eq!(
-			JoinSpillRows::Rows(vec![3, 5])
+			JoinSpillRows::Rows(lookup_copy(&[3, 5], None, "test rows").unwrap())
 				.into_iter()
 				.collect::<Vec<_>>(),
 			vec![3, 5]
@@ -8150,11 +8520,8 @@ mod tests {
 		assert_record_batch_equal(&decoded_first, &first);
 		assert_record_batch_equal(&decoded_second, &second);
 		assert_eq!(
-			build
-				.lookup(&JoinKey::Int64(2))
-				.await
-				.expect("lookup key 2"),
-			SpilledLookupMatches::Many(vec![
+			build.lookup(&JoinKey::Int64(2)).expect("lookup key 2"),
+			SpilledLookupMatches::from_vec(vec![
 				SpilledBatchRowRef {
 					page_index: 0,
 					row: 1
@@ -8166,11 +8533,8 @@ mod tests {
 			])
 		);
 		assert_eq!(
-			build
-				.lookup(&JoinKey::Int64(5))
-				.await
-				.expect("lookup key 5"),
-			SpilledLookupMatches::Many(vec![SpilledBatchRowRef {
+			build.lookup(&JoinKey::Int64(5)).expect("lookup key 5"),
+			SpilledLookupMatches::from_vec(vec![SpilledBatchRowRef {
 				page_index: 1,
 				row: 1
 			}])
@@ -8244,7 +8608,7 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(stats.rows, 10);
-		assert_eq!(build.lookup(&JoinKey::Int64(2)).await.unwrap().len(), 8);
+		assert_eq!(build.lookup(&JoinKey::Int64(2)).unwrap().len(), 8);
 		assert_eq!(
 			owner.snapshot().0,
 			empty
@@ -8308,7 +8672,6 @@ mod tests {
 		assert_eq!(
 			build
 				.lookup(&JoinKey::Int64(values[values.len() - 1]))
-				.await
 				.expect("lookup pinned key")
 				.len(),
 			1
@@ -8625,9 +8988,8 @@ mod tests {
 		assert_eq!(
 			build
 				.lookup(&JoinKey::Int64(1))
-				.await
 				.expect("lookup duplicate key"),
-			SpilledLookupMatches::Many(vec![
+			SpilledLookupMatches::from_vec(vec![
 				SpilledBatchRowRef {
 					page_index: 0,
 					row: 0
@@ -8655,9 +9017,8 @@ mod tests {
 		assert_eq!(
 			build
 				.lookup(&JoinKey::Int64(3))
-				.await
 				.expect("lookup duplicate key"),
-			SpilledLookupMatches::Many(vec![
+			SpilledLookupMatches::from_vec(vec![
 				SpilledBatchRowRef {
 					page_index: 2,
 					row: 1
@@ -8727,11 +9088,11 @@ mod tests {
 				assert!(!build.uses_hash_index(), "{label}");
 
 				// A unique key: `One` under `Inline`, the one-element `Vec` under `Collected`.
-				let unique = build.lookup(&adr602_key(plan, 1)).await.expect("lookup");
+				let unique = build.lookup(&adr602_key(plan, 1)).expect("lookup");
 				let expected_unique = match form {
 					SpilledLookupForm::Inline => SpilledLookupMatches::One(adr602_ref(0, 0)),
 					SpilledLookupForm::Collected => {
-						SpilledLookupMatches::Many(vec![adr602_ref(0, 0)])
+						SpilledLookupMatches::from_vec(vec![adr602_ref(0, 0)])
 					}
 				};
 				assert_eq!(unique, expected_unique, "{label}: unique key's shape");
@@ -8744,15 +9105,15 @@ mod tests {
 				);
 
 				// A repeated key across pages: `Many` in insertion order under either form.
-				let repeated = build.lookup(&adr602_key(plan, 2)).await.expect("lookup");
+				let repeated = build.lookup(&adr602_key(plan, 2)).expect("lookup");
 				assert_eq!(
 					repeated,
-					SpilledLookupMatches::Many(vec![adr602_ref(0, 1), adr602_ref(1, 0)]),
+					SpilledLookupMatches::from_vec(vec![adr602_ref(0, 1), adr602_ref(1, 0)]),
 					"{label}: repeated key's refs and their order"
 				);
 				assert_eq!(repeated.len(), 2, "{label}");
 
-				let last = build.lookup(&adr602_key(plan, 3)).await.expect("lookup");
+				let last = build.lookup(&adr602_key(plan, 3)).expect("lookup");
 				assert_eq!(
 					last.into_iter().collect::<Vec<_>>(),
 					vec![adr602_ref(1, 1)],
@@ -8760,7 +9121,7 @@ mod tests {
 				);
 
 				// An absent key, and a key of the other primitive variant: `Miss`.
-				let absent = build.lookup(&adr602_key(plan, 9)).await.expect("lookup");
+				let absent = build.lookup(&adr602_key(plan, 9)).expect("lookup");
 				assert_eq!(absent, SpilledLookupMatches::Miss, "{label}: absent key");
 				assert!(absent.is_empty(), "{label}");
 				let mismatched = match plan {
@@ -8768,7 +9129,7 @@ mod tests {
 					_ => JoinKey::Int32(1),
 				};
 				assert_eq!(
-					build.lookup(&mismatched).await.expect("lookup"),
+					build.lookup(&mismatched).expect("lookup"),
 					SpilledLookupMatches::Miss,
 					"{label}: mismatched variant"
 				);
@@ -8814,15 +9175,15 @@ mod tests {
 			.expect("write keys");
 		assert!(legacy.uses_hash_index());
 		assert_eq!(
-			legacy.lookup(&JoinKey::Int64(1)).await.expect("lookup"),
-			SpilledLookupMatches::Many(vec![adr602_ref(0, 0)])
+			legacy.lookup(&JoinKey::Int64(1)).expect("lookup"),
+			SpilledLookupMatches::from_vec(vec![adr602_ref(0, 0)])
 		);
 		assert_eq!(
-			legacy.lookup(&JoinKey::Int64(2)).await.expect("lookup"),
-			SpilledLookupMatches::Many(vec![adr602_ref(0, 1), adr602_ref(0, 2)])
+			legacy.lookup(&JoinKey::Int64(2)).expect("lookup"),
+			SpilledLookupMatches::from_vec(vec![adr602_ref(0, 1), adr602_ref(0, 2)])
 		);
 		assert_eq!(
-			legacy.lookup(&JoinKey::Int64(9)).await.expect("lookup"),
+			legacy.lookup(&JoinKey::Int64(9)).expect("lookup"),
 			SpilledLookupMatches::Miss
 		);
 		assert_eq!(legacy.lookup_counts(), Some((2, 1)));
@@ -8857,8 +9218,8 @@ mod tests {
 			.expect("encode null-safe key")
 			.expect("non-null key");
 		assert_eq!(
-			hashed.lookup(&key).await.expect("lookup"),
-			SpilledLookupMatches::Many(vec![adr602_ref(0, 0)])
+			hashed.lookup(&key).expect("lookup"),
+			SpilledLookupMatches::from_vec(vec![adr602_ref(0, 0)])
 		);
 		assert_eq!(hashed.lookup_counts(), Some((1, 0)));
 		assert_eq!(hashed.lookup_inline_hits(), Some(0));
@@ -8875,7 +9236,7 @@ mod tests {
 				vec![adr602_ref(4, 7)],
 			),
 			(
-				SpilledLookupMatches::Many(vec![adr602_ref(0, 1), adr602_ref(2, 3)]),
+				SpilledLookupMatches::from_vec(vec![adr602_ref(0, 1), adr602_ref(2, 3)]),
 				vec![adr602_ref(0, 1), adr602_ref(2, 3)],
 			),
 		];
@@ -8948,12 +9309,8 @@ mod tests {
 				assert_eq!(
 					primitive
 						.lookup(&JoinKey::Int64(key))
-						.await
 						.expect("primitive lookup"),
-					legacy
-						.lookup(&JoinKey::Int64(key))
-						.await
-						.expect("legacy lookup")
+					legacy.lookup(&JoinKey::Int64(key)).expect("legacy lookup")
 				);
 			}
 
@@ -9042,8 +9399,8 @@ mod tests {
 			.expect("encode null-safe null")
 			.expect("null-safe null key");
 		assert_eq!(
-			null_safe.lookup(&null_key).await.expect("lookup null key"),
-			SpilledLookupMatches::Many(vec![SpilledBatchRowRef {
+			null_safe.lookup(&null_key).expect("lookup null key"),
+			SpilledLookupMatches::from_vec(vec![SpilledBatchRowRef {
 				page_index: 0,
 				row: 1,
 			}])
@@ -9125,9 +9482,8 @@ mod tests {
 		assert_eq!(
 			build
 				.lookup(&JoinKey::Int64(2))
-				.await
 				.expect("lookup duplicate key"),
-			SpilledLookupMatches::Many(vec![
+			SpilledLookupMatches::from_vec(vec![
 				SpilledBatchRowRef {
 					page_index: 0,
 					row: 1

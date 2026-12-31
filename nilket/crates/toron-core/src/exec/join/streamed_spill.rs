@@ -226,7 +226,7 @@ pub(in crate::exec) async fn probe_streamed_spilled_left_semi_join(
 					continue;
 				};
 
-				for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate() {
+				for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 
 					let rows = tree.tree_value(
@@ -438,8 +438,6 @@ pub(in crate::exec) async fn try_execute_partitioned_spilled_left_outer_join(
 
 				let partitioned =
 					select_join_partition_batch_with_buckets(batch, buckets, partition, cancel)?;
-				let _partition = local::memory::Memory(local::ledger(cancel).as_ref())
-					.batch(&partitioned, "spill partition")?;
 
 				spilled
 					.write_preserved_batch_chunks(
@@ -595,6 +593,58 @@ pub(in crate::exec) fn streamed_spill_partition_count(
 	})
 }
 
+// A pending default may outlive several gathers before transfer.
+pub(super) struct LeasedSpillColumn {
+	array: ArrayRef,
+	lease: Option<Arc<local::memory::Lease>>,
+}
+
+impl LeasedSpillColumn {
+	pub(super) fn bytes(&self) -> u64 {
+		u64::try_from(self.array.get_array_memory_size()).unwrap_or(u64::MAX)
+	}
+
+	pub(super) fn transfer(self, held: &mut local::memory::ColumnLeases) -> ArrayRef {
+		if self.lease.is_some() {
+			held.push(self.lease);
+		}
+		self.array
+	}
+}
+
+pub(super) fn leased_spill_default(
+	data_type: &DataType,
+	rows: usize,
+	memory: local::memory::Memory<'_>,
+) -> Result<LeasedSpillColumn, ExecutionError> {
+	let array = default_array_for_unused_column(data_type, rows)?;
+	let lease = memory.array(array.as_ref(), "spill default column")?;
+	Ok(LeasedSpillColumn { array, lease })
+}
+
+pub(super) fn leased_spill_null(
+	data_type: &DataType,
+	rows: usize,
+	memory: local::memory::Memory<'_>,
+) -> Result<LeasedSpillColumn, ExecutionError> {
+	let array = arrow::array::new_null_array(data_type, rows);
+	let lease = memory.array(array.as_ref(), "spill null column")?;
+	Ok(LeasedSpillColumn { array, lease })
+}
+
+pub(in crate::exec) struct SelectedPartition {
+	batch: RecordBatch,
+	_columns: local::memory::ColumnLeases,
+}
+
+impl std::ops::Deref for SelectedPartition {
+	type Target = RecordBatch;
+
+	fn deref(&self) -> &Self::Target {
+		&self.batch
+	}
+}
+
 pub(in crate::exec) fn select_join_partition_batch(
 	batch: &RecordBatch,
 
@@ -608,7 +658,7 @@ pub(in crate::exec) fn select_join_partition_batch(
 
 	retain_unkeyed_rows: bool,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<RecordBatch, ExecutionError> {
+) -> Result<SelectedPartition, ExecutionError> {
 	local::check(cancel)?;
 	let key_arrays = key_arrays(batch, keys)?;
 
@@ -651,23 +701,7 @@ pub(in crate::exec) fn select_join_partition_batch(
 		}
 	}
 
-	if indices.is_empty() {
-		return Ok(RecordBatch::new_empty(batch.schema()));
-	}
-
-	let indices = UInt32Array::from(indices);
-
-	let _indices = memory.array(&indices, "partition take")?;
-	drop(charge);
-	let mut leases = Vec::new();
-	let mut columns = Vec::with_capacity(batch.num_columns());
-	for source in batch.columns() {
-		let col = take(source, &indices, None)?;
-		memory.keep(&mut leases, &col, "partition output")?;
-		columns.push(col);
-	}
-
-	Ok(RecordBatch::try_new(batch.schema(), columns)?)
+	finish_partition(batch, indices, charge, memory, cancel)
 }
 
 pub(in crate::exec) fn precompute_join_partition_buckets(
@@ -727,7 +761,7 @@ pub(in crate::exec) fn select_join_partition_batch_with_buckets(
 
 	partition: u32,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<RecordBatch, ExecutionError> {
+) -> Result<SelectedPartition, ExecutionError> {
 	local::check(cancel)?;
 	if buckets.len() != batch.num_rows() {
 		return Err(ExecutionError::InvalidExpression {
@@ -753,23 +787,42 @@ pub(in crate::exec) fn select_join_partition_batch_with_buckets(
 		}
 	}
 
+	finish_partition(batch, indices, charge, memory, cancel)
+}
+
+fn finish_partition(
+	batch: &RecordBatch,
+	indices: Vec<Option<u32>>,
+	charge: local::memory::Charge,
+	memory: local::memory::Memory<'_>,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<SelectedPartition, ExecutionError> {
+	let mut leases = Vec::new();
 	if indices.is_empty() {
-		return Ok(RecordBatch::new_empty(batch.schema()));
+		// try_new cannot infer the row count for a zero-column schema.
+		let batch = RecordBatch::new_empty(batch.schema());
+		if let Some(lease) = memory.batch(&batch, "partition output")? {
+			leases.push(Some(lease));
+		}
+		return Ok(SelectedPartition {
+			batch,
+			_columns: leases,
+		});
 	}
-
+	let mut columns = Vec::with_capacity(batch.num_columns());
 	let indices = UInt32Array::from(indices);
-
 	let _indices = memory.array(&indices, "partition take")?;
 	drop(charge);
-	let mut leases = Vec::new();
-	let mut columns = Vec::with_capacity(batch.num_columns());
-	for source in batch.columns() {
+	for (index, source) in batch.columns().iter().enumerate() {
+		local::check_row(cancel, index)?;
 		let col = take(source, &indices, None)?;
 		memory.keep(&mut leases, &col, "partition output")?;
 		columns.push(col);
 	}
-
-	Ok(RecordBatch::try_new(batch.schema(), columns)?)
+	Ok(SelectedPartition {
+		batch: RecordBatch::try_new(batch.schema(), columns)?,
+		_columns: leases,
+	})
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -824,8 +877,6 @@ where
 
 		let partitioned =
 			select_join_partition_batch_with_buckets(batch, buckets, partition, cancel)?;
-		let _partition = local::memory::Memory(local::ledger(cancel).as_ref())
-			.batch(&partitioned, "spill partition")?;
 
 		if partitioned.num_rows() == 0 {
 			continue;
@@ -854,7 +905,7 @@ where
 					continue;
 				};
 
-				for (checked_rows, build) in spilled.lookup(&key).await?.into_iter().enumerate() {
+				for (checked_rows, build) in spilled.lookup(&key)?.into_iter().enumerate() {
 					local::check_row(cancel, checked_rows)?;
 
 					spilled.mark_page_row_matched(&mut matched, build);
@@ -1546,10 +1597,8 @@ pub(in crate::exec) async fn materialize_projected_streamed_spilled_build_rows(
 			memory.keep(held, &column, "spill gather column")?;
 			columns.push(column);
 		} else {
-			columns.push(default_array_for_unused_column(
-				field.data_type(),
-				refs.len(),
-			)?);
+			columns
+				.push(leased_spill_default(field.data_type(), refs.len(), memory)?.transfer(held));
 		}
 	}
 
@@ -1805,9 +1854,7 @@ pub(in crate::exec) async fn materialize_streamed_spilled_left_outer_unmatched(
 	for field in right_schema.fields() {
 		local::check(cancel)?;
 
-		let nulls = arrow::array::new_null_array(field.data_type(), refs.len());
-		memory.keep(held, &nulls, "spill null column")?;
-		columns.push(nulls);
+		columns.push(leased_spill_null(field.data_type(), refs.len(), memory)?.transfer(held));
 	}
 
 	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
@@ -1955,4 +2002,109 @@ pub(in crate::exec) fn materialize_streamed_spilled_inner_matches(
 	}
 
 	Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
+}
+
+#[cfg(test)]
+mod adr0777_tests {
+	use super::*;
+
+	#[test]
+	fn adr0777_empty_selection_preserves_a_zero_column_schema() {
+		let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+		let selected = select_join_partition_batch_with_buckets(&batch, &[], 0, None).unwrap();
+		assert_eq!(selected.schema(), batch.schema());
+		assert_eq!(selected.num_rows(), 0);
+	}
+
+	#[tokio::test]
+	async fn adr0777_partition_holds_taken_columns_across_consumer_await() {
+		let source = RecordBatch::try_from_iter([
+			("k", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+			("v", Arc::new(StringArray::from(vec!["a"; 2])) as ArrayRef),
+		])
+		.unwrap();
+		let indices = UInt32Array::from(vec![0, 1]);
+		let bytes: usize = source
+			.columns()
+			.iter()
+			.map(|col| {
+				take(col, &indices, None)
+					.unwrap()
+					.to_data()
+					.buffers()
+					.iter()
+					.map(|b| b.capacity())
+					.sum::<usize>()
+			})
+			.sum();
+		for precomputed in [true, false] {
+			for short in [0, 1] {
+				let limit = (bytes + 4096 - short) as u64;
+				let mut local = local::LocalExecution::test_limit(limit);
+				let ctx = local.test_context();
+				let memory = ctx.memory();
+				let owner = memory.0.unwrap();
+				let selected = if precomputed {
+					select_join_partition_batch_with_buckets(
+						&source,
+						&[Some(0); 2],
+						0,
+						ctx.cancel(),
+					)
+				} else {
+					select_join_partition_batch(
+						&source,
+						&[ColumnOrdinal(0)],
+						1,
+						0,
+						false,
+						false,
+						ctx.cancel(),
+					)
+				}
+				.unwrap();
+				tokio::task::yield_now().await;
+				let consumer = memory.reserve::<u8>(4096, "partition consumer");
+				if short == 1 {
+					assert!(matches!(consumer, Err(ExecutionError::BudgetExhausted {
+						dimension: BudgetDimension::Memory, producer: "partition consumer",
+						requested, available, ..
+					}) if requested.get() == limit + 1 && available.get() == limit));
+				} else {
+					let live = consumer.unwrap();
+					assert_eq!(owner.snapshot().0, limit);
+					drop(live);
+				}
+				assert_eq!(selected.columns(), source.columns());
+				assert_eq!(owner.snapshot().0, bytes as u64);
+				drop(selected);
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
+
+	#[test]
+	fn adr0777_default_and_null_kernels_are_private_to_the_leased_constructors() {
+		let own = include_str!("streamed_spill.rs")
+			.split("#[cfg(test)]")
+			.next()
+			.unwrap();
+		for (name, needle) in [
+			("leased_spill_default", "default_array_for_unused_column("),
+			("leased_spill_null", "new_null_array("),
+		] {
+			let sites = own.match_indices(needle).collect::<Vec<_>>();
+			assert_eq!(sites.len(), 1, "{needle}");
+			assert!(
+				own[..sites[0].0]
+					.rsplit_once("fn ")
+					.unwrap()
+					.1
+					.starts_with(name)
+			);
+			for file in [include_str!("streaming.rs"), include_str!("spill.rs")] {
+				assert!(!file.contains(needle), "{needle}");
+			}
+		}
+	}
 }
