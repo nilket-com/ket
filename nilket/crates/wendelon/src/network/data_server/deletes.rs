@@ -18,12 +18,12 @@
 //! at K, not that no other statement deleted the same rows (ADR 0699).
 
 use super::*;
-use crate::consensus::decisions::DecisionResult;
 use crate::consensus::decisions::{
 	ChildClaim, Claim, DeleteOutcome, DeleteRequest, DeleteSelection, LineageRef, Lookup,
 	MAX_DELETE_ROWS, NoopBody, Operation, ParentKey, ParentNamespace, ParentStatus, Signer,
 	TombstoneTarget, delete_request_digest, delete_row_locality, delete_row_position,
 };
+use crate::consensus::decisions::{DecisionRefusal, DecisionResult};
 use crate::network::decision_proposals::{
 	CutResponse, ForwardedDecision, LookupRequest, LookupResponse, ProposalOutcome,
 	ProposalResponse,
@@ -597,6 +597,14 @@ impl WendelonDataServer {
 							if let Some(cause) = WriteRefusal::placement(why) {
 								return DeleteSettled::KnownNotCommitted(cause);
 							}
+							// Final, as for a write: the table is dropped.
+							if why == DecisionRefusal::TableUnavailable {
+								return DeleteSettled::Refused(
+									WriteStatus::INTERNAL_ERROR,
+									PbcRejectCode::NONE,
+								);
+							}
+							self.decisions.malformed.note_refusal(key, why);
 							proposed = true;
 						}
 						// Other answers are decided by the record.

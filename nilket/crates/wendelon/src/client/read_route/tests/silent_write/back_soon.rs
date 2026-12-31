@@ -37,6 +37,23 @@ async fn a_write_whose_holder_is_back_after_a_second_commits_there() {
 	assert!(near(took, 0), "after {took} ms");
 }
 
+/// The node is back already when the client finds an old exchange with it silent. Until it is
+/// asked, the others name it, and that spends nothing.
+#[tokio::test(start_paused = true)]
+async fn a_write_just_after_its_holder_was_listed_commits_there() {
+	let names_it = || vec![Read::Says(ms(0), Say::SendsTo(1)); 1_000];
+	let fixture = start(Setup {
+		reads: vec![(2, names_it()), (3, names_it())],
+		parent_decisions: true,
+		..Setup::default()
+	});
+	fixture.lists(1);
+	let (result, took) = fixture.write(1).await;
+	assert_eq!(result.response.write.status, WriteStatus::OK);
+	assert_eq!(fixture.wrote(1).last(), Some(&1));
+	assert!((50..=400).contains(&took), "after {took} ms");
+}
+
 /// A node that fails each ask at once is asked again after a quarter of its absence: 100 ms at
 /// least, a second at most.
 #[tokio::test(start_paused = true)]

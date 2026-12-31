@@ -39,6 +39,7 @@
 //! can re-target requests after leadership changes or stale views
 //! without forcing callers to hand-roll redirect logic.
 
+use crate::client::full_nodes::FullNodes;
 use crate::client::read_route::{
 	ABANDON_CANCEL_WAIT, Asked, AttemptError, ReadCall, ReadRange, StatusProbes,
 };
@@ -211,8 +212,9 @@ pub(super) async fn bounded<T>(
 pub(super) struct MutationRoute {
 	/// The node the last answer hinted, unless it has not answered in this call.
 	pub(super) hint: Option<NodeId>,
-	/// Nodes that gave this call no stream, or no answer, however each was chosen.
-	/// None is asked again by it, for an attempt or for a refresh.
+	/// Nodes that gave this call no stream, or no answer, however each was chosen, and that
+	/// have not answered it since. None is asked for a refresh. A mutation that asks in rounds
+	/// does not follow a redirect there, but tries it in its turn; another asks it no more.
 	avoided: Vec<NodeId>,
 	/// Why the last such node gave no stream: the call's error when no node is
 	/// left to ask.
@@ -228,11 +230,39 @@ pub(super) struct MutationRoute {
 	/// An attempt was left at a silent node: from here only the record says that
 	/// the write did not commit.
 	pub(super) unanswered: bool,
+	/// The last answer refused the request at the node's door.
+	pub(super) refused_at_the_door: bool,
 }
 
 impl MutationRoute {
 	pub(super) fn avoids(&self, node: NodeId) -> bool {
 		self.avoided.iter().any(|avoided| avoided.id == node.id)
+	}
+
+	/// `stop`, for a call that ends while it has no ask out. When its last answer was a refusal
+	/// at the door and none of its attempts is open, it knows what it knew when that refusal
+	/// was the last of its attempts: they did not commit.
+	pub(super) fn between_asks(&self, stop: WriteResponseMeta) -> WriteResponseMeta {
+		if !self.refused_at_the_door || self.unresolved {
+			return stop;
+		}
+		stop.with_mutation_outcome(exhausted_knowledge(false), stop.mutation_stop_reason())
+	}
+
+	/// `node` answered this call.
+	pub(super) fn answered(&mut self, node: NodeId) {
+		self.avoided.retain(|avoided| avoided.id != node.id);
+	}
+
+	/// No refresh of this call asks `node`.
+	pub(super) fn skip_in_refresh(&mut self, node: NodeId) {
+		if !self
+			.refresh_unanswered
+			.iter()
+			.any(|known| known.id == node.id)
+		{
+			self.refresh_unanswered.push(node);
+		}
 	}
 
 	pub(super) fn avoid(&mut self, node: NodeId) {
@@ -417,6 +447,8 @@ pub struct WendelonClient {
 	pub(super) status_probes: Arc<StatusProbes>,
 	/// The nodes that gave no answer. Mutations pass over them.
 	pub(super) silent_nodes: SilentNodes,
+	/// The calls that wait for a slot at a full node.
+	pub(super) full_nodes: FullNodes,
 	/// Test-only negative control: skip the attempt-horizon check made just
 	/// before a counter add is sent, keeping only the check at the top of the
 	/// retry loop (before connection setup).
@@ -467,6 +499,7 @@ impl WendelonClient {
 			epoch: RwLock::new(epoch),
 			status_probes: Arc::default(),
 			silent_nodes: SilentNodes::default(),
+			full_nodes: FullNodes::default(),
 			#[cfg(test)]
 			skip_counter_send_recheck: std::sync::atomic::AtomicBool::new(false),
 			#[cfg(test)]
@@ -522,6 +555,14 @@ impl WendelonClient {
 	/// against a leaderful snapshot.
 	pub fn leader(&self) -> Option<NodeId> {
 		*self.leader.read().unwrap()
+	}
+
+	/// `node` is not the leader to ask first any longer, if it was.
+	pub(super) fn forget_leader(&self, node: NodeId) {
+		let mut leader = self.leader.write().unwrap();
+		if leader.is_some_and(|leader| leader.id == node.id) {
+			*leader = None;
+		}
 	}
 
 	pub(super) fn remember_leader(&self, leader: NodeId) {
@@ -2303,13 +2344,7 @@ impl WendelonClient {
 			// A node that did not answer the refresh is not asked for one
 			// again. It may still take the mutation.
 			for node in unanswered {
-				if !route
-					.refresh_unanswered
-					.iter()
-					.any(|known| known.id == node.id)
-				{
-					route.refresh_unanswered.push(node);
-				}
+				route.skip_in_refresh(node);
 			}
 			match snapshot {
 				Ok(snapshot) => self.apply_snapshot(&snapshot),

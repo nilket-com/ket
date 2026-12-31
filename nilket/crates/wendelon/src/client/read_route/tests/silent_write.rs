@@ -2,6 +2,7 @@
 //! of the reads. A cached connection to a killed node behaves so for 300 s.
 
 use super::*;
+use crate::client::DATA_RETRY_BUDGET;
 use crate::client::core::{TableWriteRequest, TableWriteResult};
 use crate::client::read_route::STATUS_AGAIN;
 use crate::consensus::decisions::RefusalCause;
@@ -12,6 +13,7 @@ use crate::schema::{
 };
 use arrow::array::{Int64Array, RecordBatch};
 
+mod asks_on;
 mod back_soon;
 
 /// The caller's deadline of every write here.
@@ -31,9 +33,14 @@ fn write_id(sequence_no: u64) -> ClientWriteId {
 /// An answer to a write that a script names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Say {
+	/// A stall that does not say what it knows.
 	Stalled,
+	/// "Not decided here", as a node that decides one identity once says it.
+	Undecided,
 	Backpressured,
 	NotLeader(u32),
+	/// The same from a coordinator that has sent something: it says that nothing is decided.
+	SendsTo(u32),
 	/// A refusal out of the operation's record.
 	Recorded,
 	/// A refusal of this attempt alone.
@@ -41,6 +48,7 @@ pub(super) enum Say {
 	Conflict,
 	/// An error that says "not committed" without a record.
 	Internal,
+	TooLarge,
 	/// Refused for its schema.
 	Rejected,
 }
@@ -56,7 +64,21 @@ impl Say {
 		let write = &mut answer.write;
 		match self {
 			Self::Stalled => write.status = WriteStatus::WRITE_STALLED,
+			Self::Undecided => {
+				write.status = WriteStatus::WRITE_STALLED;
+				*write = write.with_mutation_outcome(
+					MutationCommitKnowledge::INDETERMINATE,
+					MutationStopReason::NONE,
+				);
+			}
 			Self::Backpressured => write.status = WriteStatus::BACKPRESSURED,
+			Self::SendsTo(hint) => {
+				Self::NotLeader(hint).put(answer);
+				answer.write = answer.write.with_mutation_outcome(
+					MutationCommitKnowledge::INDETERMINATE,
+					MutationStopReason::NONE,
+				);
+			}
 			Self::NotLeader(hint) => {
 				write.status = WriteStatus::NOT_LEADER;
 				write.leader_hint = node(hint);
@@ -76,6 +98,10 @@ impl Say {
 			}
 			Self::Internal => {
 				write.status = WriteStatus::INTERNAL_ERROR;
+				*write = not_committed(*write);
+			}
+			Self::TooLarge => {
+				write.status = WriteStatus::PAYLOAD_TOO_LARGE;
 				*write = not_committed(*write);
 			}
 			Self::Rejected => {
@@ -402,6 +428,16 @@ const NOT_SETTLING: [Say; 8] = [
 	Say::Internal,
 	Say::Rejected,
 ];
+/// Those that spend an attempt when node 1 was left with the write. A redirect to it does not,
+/// and neither does a full node.
+const SPENDING: [Say; 6] = [
+	Say::Stalled,
+	Say::NotLeader(0),
+	Say::Unrecorded,
+	Say::Conflict,
+	Say::Internal,
+	Say::Rejected,
+];
 
 fn knowledge(result: &TableWriteResult) -> MutationCommitKnowledge {
 	result.response.write.mutation_commit_knowledge()
@@ -452,7 +488,7 @@ async fn an_answer_of_the_left_node_that_settles_nothing_is_passed_over() {
 /// T10, from the nodes asked later: the node that was left still settles the write.
 #[tokio::test(start_paused = true)]
 async fn an_answer_of_a_later_node_that_settles_nothing_leaves_the_first_its_answer() {
-	for say in NOT_SETTLING {
+	for say in SPENDING {
 		let fixture = start(writes(
 			vec![Read::AnswerAfter(ms(4_000))],
 			vec![Read::Says(ms(0), say); 3],
@@ -475,7 +511,7 @@ async fn an_answer_of_a_later_node_that_settles_nothing_leaves_the_first_its_ans
 #[tokio::test(start_paused = true)]
 async fn a_dead_first_node_does_not_hold_the_call_to_its_deadline() {
 	let again = STATUS_AGAIN.as_millis() as u64;
-	let mut steps = NOT_SETTLING.map(|say| Read::Says(ms(0), say)).to_vec();
+	let mut steps = SPENDING.map(|say| Read::Says(ms(0), say)).to_vec();
 	steps.push(Read::Cut);
 	for step in steps {
 		let fixture = start(writes(vec![Read::Silence; 3], vec![step; 3]));
@@ -496,11 +532,11 @@ async fn a_dead_first_node_does_not_hold_the_call_to_its_deadline() {
 			1,
 			"{step:?}: {nodes:?}"
 		);
-		assert!(nodes.len() <= 3, "{step:?}: {nodes:?}");
+		assert!(nodes.len() <= 1 + DATA_RETRY_BUDGET, "{step:?}: {nodes:?}");
 	}
 }
 
-/// T11: every node is dead. Three attempts, and then the same end.
+/// T11: every node is dead. Each gets the write once, and then the same end.
 #[tokio::test(start_paused = true)]
 async fn with_every_node_silent_the_call_ends_unknown() {
 	let fixture = start(Setup {

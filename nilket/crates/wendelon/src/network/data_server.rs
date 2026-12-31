@@ -227,6 +227,7 @@ use tenant_policy::TenantPolicyCacheState;
 pub(crate) mod child_writes;
 pub(crate) mod coordinator;
 pub(crate) mod lease_evidence;
+mod malformed_claims;
 mod observation;
 pub(crate) mod proof;
 // Wendelon ADR 0149: a pause in a dense write's row work, numbered with a lease apply.

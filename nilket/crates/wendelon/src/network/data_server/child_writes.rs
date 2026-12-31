@@ -2338,6 +2338,8 @@ async fn refuse_recorded_intents_after_result_guard(
 /// store's signer. One field in the bounded root.
 #[derive(Clone)]
 pub(crate) struct DecisionPeer {
+	/// Counts the claims that are refused as malformed again and again.
+	pub(super) malformed: Arc<super::malformed_claims::MalformedClaims>,
 	pub(super) outstanding: Arc<replication::Outstanding>,
 	pub(crate) locks: Arc<ParentLocks>,
 	pub(crate) signer: Option<Arc<DecisionSigner>>,
@@ -2741,6 +2743,7 @@ impl DecisionPeer {
 impl Default for DecisionPeer {
 	fn default() -> Self {
 		Self {
+			malformed: Default::default(),
 			outstanding: Default::default(),
 			locks: Arc::new(ParentLocks::new()),
 			signer: None,

@@ -19,7 +19,7 @@ use crate::network::transport::{
 use crate::network::update_fence::WriteRefusal;
 use crate::schema::{ClientWriteId, Identity, NodeId, WriteResponseMeta, table_row_identities};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -27,7 +27,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 const TIER: TransportTier = TransportTier::QuicIoUring;
 /// Quiet, STATUS, and the listening after the last attempt, with room for a loaded machine.
 const ENDS_WITHIN: Duration = Duration::from_secs(30);
-const CALLER: Duration = Duration::from_secs(120);
+pub(super) const CALLER: Duration = Duration::from_secs(120);
+/// Enough for the quiet time and some rounds at the others.
+const SHORT_CALLER: Duration = Duration::from_secs(6);
+/// So often the others are asked before the silent node goes on.
+const ASKED_ON: usize = 6;
 
 /// The client's way to the cluster. While a node is mute, every new stream to it takes what is
 /// sent and answers nothing; the streams that were open go on.
@@ -38,6 +42,20 @@ pub(super) struct Mute {
 	elsewhere: AtomicUsize,
 	/// Every node a stream was opened to, in order.
 	pub(super) asked: std::sync::Mutex<Vec<u32>>,
+	/// The connections to each node, and whether they are cut.
+	connections: std::sync::Mutex<Vec<(u32, Arc<AtomicBool>)>>,
+}
+
+impl Mute {
+	/// Nothing is heard any longer on the connections to `node`, without a word. The node works
+	/// on, and a new connection is a good one.
+	fn cut(&self, node: u32) -> usize {
+		let connections = self.connections.lock().unwrap();
+		let to_node = connections.iter().filter(|(to, _)| *to == node);
+		to_node
+			.map(|(_, cut)| cut.store(true, Ordering::SeqCst))
+			.count()
+	}
 }
 
 struct MuteProvider {
@@ -61,10 +79,15 @@ impl TransportProvider for MuteProvider {
 		target: NodeId,
 		address: &str,
 	) -> std::io::Result<Arc<dyn TransportConnection>> {
+		let inner = self.inner.connect(target, address).await?;
+		let cut = Arc::new(AtomicBool::new(false));
+		let connection = (target.id, cut.clone());
+		self.mute.connections.lock().unwrap().push(connection);
 		Ok(Arc::new(MuteConnection {
-			inner: self.inner.connect(target, address).await?,
+			inner,
 			target: target.id,
 			mute: self.mute.clone(),
+			cut,
 		}))
 	}
 }
@@ -73,6 +96,7 @@ struct MuteConnection {
 	inner: Arc<dyn TransportConnection>,
 	target: u32,
 	mute: Arc<Mute>,
+	cut: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -86,7 +110,13 @@ impl TransportConnection for MuteConnection {
 		if mute != 0 {
 			self.mute.elsewhere.fetch_add(1, Ordering::SeqCst);
 		}
-		self.inner.open_bi().await
+		if self.cut.load(Ordering::SeqCst) {
+			return Ok(Box::new(MuteStream));
+		}
+		Ok(Box::new(CutStream {
+			inner: self.inner.open_bi().await?,
+			cut: self.cut.clone(),
+		}))
 	}
 
 	async fn accept_bi(&self) -> std::io::Result<Box<dyn TransportStream>> {
@@ -107,6 +137,61 @@ impl TransportConnection for MuteConnection {
 
 	fn is_closed(&self) -> bool {
 		self.inner.is_closed()
+	}
+}
+
+/// A stream of a connection that can be cut: from then on it is as a [`MuteStream`].
+struct CutStream {
+	inner: Box<dyn TransportStream>,
+	cut: Arc<AtomicBool>,
+}
+
+impl AsyncRead for CutStream {
+	fn poll_read(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &mut ReadBuf<'_>,
+	) -> Poll<std::io::Result<()>> {
+		if self.cut.load(Ordering::SeqCst) {
+			return Poll::Pending;
+		}
+		Pin::new(&mut *self.inner).poll_read(cx, buf)
+	}
+}
+
+impl AsyncWrite for CutStream {
+	fn poll_write(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<std::io::Result<usize>> {
+		if self.cut.load(Ordering::SeqCst) {
+			return Poll::Ready(Ok(buf.len()));
+		}
+		Pin::new(&mut *self.inner).poll_write(cx, buf)
+	}
+
+	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		Pin::new(&mut *self.inner).poll_flush(cx)
+	}
+
+	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		Pin::new(&mut *self.inner).poll_shutdown(cx)
+	}
+}
+
+#[async_trait::async_trait]
+impl TransportStream for CutStream {
+	fn stream_id(&self) -> u64 {
+		self.inner.stream_id()
+	}
+
+	async fn finish(&mut self) -> std::io::Result<()> {
+		self.inner.finish().await
+	}
+
+	async fn reject(&mut self) -> std::io::Result<()> {
+		self.inner.reject().await
 	}
 }
 
@@ -201,7 +286,7 @@ pub(super) fn client_at(cluster: &Cluster, first: u32) -> (Arc<WendelonClient>, 
 /// The four mutations of one row that a client sends by itself. A CTAS chunk takes the way of a
 /// table write; what its chain does in between is in `ctas`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
 	Insert,
 	Append,
 	Update,
@@ -220,7 +305,7 @@ enum Had {
 
 /// The node that holds the range of a one-row append, in `asked`'s applied state. The row's
 /// place in the ring comes from its write's identity, not from its values.
-async fn holder_of_append(
+pub(super) async fn holder_of_append(
 	cluster: &Cluster,
 	asked: u32,
 	descriptor: &TableSchemaDescriptor,
@@ -237,17 +322,19 @@ async fn holder_of_append(
 }
 
 /// One operation of a kind on one row.
-struct Operation {
-	kind: Kind,
-	descriptor: TableSchemaDescriptor,
-	row: i64,
-	id: ClientWriteId,
-	fence: Option<UpdateFence>,
+pub(super) struct Operation {
+	pub(super) kind: Kind,
+	pub(super) descriptor: TableSchemaDescriptor,
+	pub(super) row: i64,
+	pub(super) id: ClientWriteId,
+	pub(super) fence: Option<UpdateFence>,
+	/// The caller's deadline, from each send.
+	pub(super) within: Duration,
 }
 
 impl Operation {
 	/// The row before the operation, where the kind needs one.
-	async fn prepared(
+	pub(super) async fn prepared(
 		kind: Kind,
 		cluster: &Cluster,
 		client: &WendelonClient,
@@ -290,6 +377,7 @@ impl Operation {
 			row,
 			id,
 			fence,
+			within: CALLER,
 		}
 	}
 
@@ -300,7 +388,7 @@ impl Operation {
 			meta,
 			descriptor: self.descriptor.clone(),
 			payload: named_rows(&self.descriptor, &[(self.row, "new")]),
-			deadline: Some(Instant::now() + CALLER),
+			deadline: Some(Instant::now() + self.within),
 		}
 	}
 
@@ -314,12 +402,12 @@ impl Operation {
 			meta,
 			descriptor: self.descriptor.clone(),
 			row_key_ids: ids,
-			deadline: Some(Instant::now() + CALLER),
+			deadline: Some(Instant::now() + self.within),
 		}
 	}
 
 	/// The operation by the public call of its kind.
-	async fn send(&self, client: &WendelonClient) -> WriteResponseMeta {
+	pub(super) async fn send(&self, client: &WendelonClient) -> WriteResponseMeta {
 		match self.kind {
 			Kind::Delete => {
 				let answer = client.table_delete(self.delete_request()).await;
@@ -338,7 +426,7 @@ impl Operation {
 	}
 
 	/// Its record at the leader.
-	async fn record(&self, cluster: &Cluster) -> Option<ParentRecord> {
+	pub(super) async fn record(&self, cluster: &Cluster) -> Option<ParentRecord> {
 		let uuid = self.id.client_uuid;
 		cluster
 			.node(cluster.leader().await)
@@ -380,8 +468,9 @@ fn known_not_committed(answer: &WriteResponseMeta) -> bool {
 	answer.mutation_commit_knowledge() == MutationCommitKnowledge::KNOWN_NOT_COMMITTED
 }
 
-/// One kind in one state: the first node falls silent there. Unless it had decided, it is
-/// released only after the call has ended, and finishes what it had begun.
+/// One kind in one state: the first node falls silent there. Unless it had decided, it goes on
+/// only after the call has asked the others over and over, and finishes what it had begun. It
+/// stays silent to its caller, who learns the end from another node.
 async fn one_identity_is_decided_once(
 	cluster: &Cluster,
 	leader: u32,
@@ -431,15 +520,20 @@ async fn one_identity_is_decided_once(
 				held = tokio::time::timeout(BOUND, reached.notified()) => held.expect("held"),
 			}
 			mute.node.store(holder, Ordering::SeqCst);
-			sending.await
+			let asked_on = async {
+				while mute.elsewhere.load(Ordering::SeqCst) < ASKED_ON {
+					tokio::time::sleep(Duration::from_millis(10)).await;
+				}
+				release.notify_one();
+			};
+			tokio::join!(sending, asked_on).0
 		};
 		assert!(
 			began.elapsed() < ENDS_WITHIN,
 			"{what}: {:?}",
 			began.elapsed()
 		);
-		assert!(!known_not_committed(&answer), "{what}: {answer:?}");
-		release.notify_one();
+		assert_eq!(answer.status, WriteStatus::OK, "{what}: {answer:?}");
 		answer
 	};
 	assert!(
@@ -447,9 +541,7 @@ async fn one_identity_is_decided_once(
 		"{what}: premise: another node was asked"
 	);
 	let record = operation.accepted(cluster).await;
-	if answer.status == WriteStatus::OK {
-		assert_eq!(answer.commit_hlc, record.claim.commit_hlc, "{what}");
-	}
+	assert_eq!(answer.commit_hlc, record.claim.commit_hlc, "{what}");
 	(row, (kind != Kind::Delete).then_some("new"))
 }
 
@@ -490,6 +582,220 @@ async fn an_append_only_row_whose_node_falls_silent_is_there_once() {
 				.await;
 		expected.push((row, "new"));
 		let what = format!("append {had:?}");
+		super::ctas::read_multiset_everywhere(&cluster, &descriptor, &expected, &what).await;
+	}
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(Duration::from_secs(30), node.shutdown()).await;
+	}
+}
+
+/// The first node goes on only after the caller's deadline has ended the call. A write that it
+/// had reserved it still commits. What it had not, it never writes, and a DELETE that it had
+/// reserved it leaves to be settled later. The caller was told neither.
+async fn a_call_ends_before_its_node_goes_on(
+	cluster: &Cluster,
+	leader: u32,
+	descriptor: &TableSchemaDescriptor,
+	kind: Kind,
+	had: Had,
+	from: i64,
+) -> (i64, bool) {
+	let what = format!("{kind:?}, ended while the first node had {had:?}");
+	let (row, holder) = if kind == Kind::Append {
+		(from, leader)
+	} else {
+		row_off_the_leader(cluster, leader, descriptor, from).await
+	};
+	let (client, mute) = client_at(cluster, holder);
+	let mut operation = Operation::prepared(kind, cluster, &client, descriptor, row, holder).await;
+	operation.within = SHORT_CALLER;
+	let stage = match (had, kind) {
+		(Had::Reserved, Kind::Delete) => PauseStage::BeforeFinalize,
+		(Had::Reserved, _) => PauseStage::AfterReserve,
+		(_, Kind::Delete) => PauseStage::DeleteAfterAbsent,
+		_ => PauseStage::AfterAbsent,
+	};
+	let server = cluster.node(holder).data_server.clone();
+	let (reached, release) = server.pause_coordinator_for_test(stage);
+	let answer = {
+		let sending = operation.send(&client);
+		tokio::pin!(sending);
+		tokio::select! {
+			early = &mut sending => panic!("{what}: answered before its hold: {early:?}"),
+			held = tokio::time::timeout(BOUND, reached.notified()) => held.expect("held"),
+		}
+		mute.node.store(holder, Ordering::SeqCst);
+		sending.await
+	};
+	assert!(
+		mute.elsewhere.load(Ordering::SeqCst) > 0,
+		"{what}: premise: another node was asked"
+	);
+	let recorded = operation.record(cluster).await.map(|record| record.status);
+	release.notify_one();
+	assert_eq!(
+		answer.mutation_commit_knowledge(),
+		MutationCommitKnowledge::INDETERMINATE,
+		"{what}: {answer:?}"
+	);
+	if had == Had::Reserved {
+		assert_eq!(recorded, Some(ParentStatus::Reserved), "{what}: premise");
+		if kind == Kind::Delete {
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			let record = operation.record(cluster).await.unwrap();
+			assert_eq!(record.status, ParentStatus::Reserved, "{what}");
+			return (row, false);
+		}
+		operation.accepted(cluster).await;
+		return (row, true);
+	}
+	assert_eq!(recorded, None, "{what}: premise");
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert!(operation.record(cluster).await.is_none(), "{what}");
+	(row, false)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_call_that_ends_before_its_silent_node_goes_on_says_unknown() {
+	let (cluster, leader, descriptor) = ready().await;
+	let mut expected = Expected::new();
+	let mut from = 1;
+	for kind in [Kind::Insert, Kind::Update, Kind::Delete] {
+		for had in [Had::Reserved, Had::Nothing] {
+			let (row, wrote) =
+				a_call_ends_before_its_node_goes_on(&cluster, leader, &descriptor, kind, had, from)
+					.await;
+			from = row + 1;
+			let there = match kind {
+				Kind::Delete => (!wrote).then_some("old"),
+				Kind::Update => Some(if wrote { "new" } else { "old" }),
+				_ => wrote.then_some("new"),
+			};
+			expected.extend(there.map(|value| (row, value.to_owned())));
+			let what = format!("{kind:?} {had:?}, after the call");
+			expect_everywhere(&cluster, &descriptor, &expected, &what).await;
+		}
+	}
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(Duration::from_secs(30), node.shutdown()).await;
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_append_that_ends_before_its_silent_node_goes_on_says_unknown() {
+	let (cluster, leader, descriptor) = super::append_only::append_only_cluster().await;
+	let mut expected = Vec::new();
+	for (from, had) in [(1, Had::Reserved), (2, Had::Nothing)] {
+		let kind = Kind::Append;
+		let (row, wrote) =
+			a_call_ends_before_its_node_goes_on(&cluster, leader, &descriptor, kind, had, from)
+				.await;
+		expected.extend(wrote.then_some((row, "new")));
+		let what = format!("append {had:?}, after the call");
+		super::ctas::read_multiset_everywhere(&cluster, &descriptor, &expected, &what).await;
+	}
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(Duration::from_secs(30), node.shutdown()).await;
+	}
+}
+
+/// The connection of the first ask is cut while its node works on. The node answers on a new one,
+/// so it is asked again there, and that ask settles the call while the first is still held. When
+/// the first goes on it finds the operation decided.
+async fn a_node_is_asked_again_when_its_connection_is_cut(
+	cluster: &Cluster,
+	leader: u32,
+	descriptor: &TableSchemaDescriptor,
+	kind: Kind,
+	had: Had,
+	from: i64,
+) -> i64 {
+	let what = format!("{kind:?}, cut off while the node had {had:?}");
+	let (row, holder) = if kind == Kind::Append {
+		(from, leader)
+	} else {
+		row_off_the_leader(cluster, leader, descriptor, from).await
+	};
+	let (client, way) = client_at(cluster, holder);
+	let operation = Operation::prepared(kind, cluster, &client, descriptor, row, holder).await;
+	let stage = match (had, kind) {
+		(Had::Reserved, Kind::Delete) => PauseStage::BeforeFinalize,
+		(Had::Reserved, _) => PauseStage::AfterReserve,
+		(_, Kind::Delete) => PauseStage::DeleteAfterAbsent,
+		_ => PauseStage::AfterAbsent,
+	};
+	let server = cluster.node(holder).data_server.clone();
+	let (reached, release) = server.pause_coordinator_for_test(stage);
+	let sending = operation.send(&client);
+	tokio::pin!(sending);
+	tokio::select! {
+		early = &mut sending => panic!("{what}: answered before its hold: {early:?}"),
+		held = tokio::time::timeout(BOUND, reached.notified()) => held.expect("held"),
+	}
+	assert!(way.cut(holder) > 0, "{what}: premise");
+	let began = Instant::now();
+	let answer = tokio::time::timeout(ENDS_WITHIN, &mut sending)
+		.await
+		.unwrap_or_else(|_| panic!("{what}: asked {:?}", way.asked.lock().unwrap()));
+	eprintln!(
+		"cut: {what}: {:?} after {:?}",
+		answer.status,
+		began.elapsed()
+	);
+	assert_eq!(answer.status, WriteStatus::OK, "{what}: {answer:?}");
+	let record = operation.accepted(cluster).await;
+	assert_eq!(answer.commit_hlc, record.claim.commit_hlc, "{what}");
+	release.notify_one();
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	let after = operation.accepted(cluster).await;
+	assert_eq!(after.claim.commit_hlc, record.claim.commit_hlc, "{what}");
+	row
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_mutation_whose_connection_is_cut_is_decided_once() {
+	let (cluster, leader, descriptor) = ready().await;
+	let mut expected = Expected::new();
+	let mut from = 1;
+	for kind in [Kind::Insert, Kind::Update, Kind::Delete] {
+		for had in [Had::Reserved, Had::Nothing] {
+			let row = a_node_is_asked_again_when_its_connection_is_cut(
+				&cluster,
+				leader,
+				&descriptor,
+				kind,
+				had,
+				from,
+			)
+			.await;
+			from = row + 1;
+			expected.extend((kind != Kind::Delete).then(|| (row, "new".to_owned())));
+			let what = format!("{kind:?} {had:?}, its connection cut");
+			expect_everywhere(&cluster, &descriptor, &expected, &what).await;
+		}
+	}
+	for node in cluster.nodes {
+		let _ = tokio::time::timeout(Duration::from_secs(30), node.shutdown()).await;
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_append_whose_connection_is_cut_is_there_once() {
+	let (cluster, leader, descriptor) = super::append_only::append_only_cluster().await;
+	let mut expected = Vec::new();
+	for (from, had) in [(1, Had::Reserved), (2, Had::Nothing)] {
+		let kind = Kind::Append;
+		let row = a_node_is_asked_again_when_its_connection_is_cut(
+			&cluster,
+			leader,
+			&descriptor,
+			kind,
+			had,
+			from,
+		)
+		.await;
+		expected.push((row, "new"));
+		let what = format!("append {had:?}, its connection cut");
 		super::ctas::read_multiset_everywhere(&cluster, &descriptor, &expected, &what).await;
 	}
 	for node in cluster.nodes {

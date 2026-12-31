@@ -1916,7 +1916,9 @@ impl DecisionProposals {
 	/// stream, writing, finishing and reading the answer. The deadline is set
 	/// once, before the first of them, and never renewed. On expiry the
 	/// attempt ends with [`ErrorKind::TimedOut`] and drops only its own
-	/// stream; the shared connection stays usable. A timed-out attempt is an
+	/// stream; the shared connection stays usable. The attempt ends the same way,
+	/// with [`ErrorKind::NotConnected`], once this node knows another leader: a
+	/// leader that is gone without a word gives no answer. Either is an
 	/// unknown outcome: the leader may still have admitted the request and
 	/// may commit it later.
 	async fn round_trip<Q: Serialize, R: serde::de::DeserializeOwned>(
@@ -1964,7 +1966,20 @@ impl DecisionProposals {
 			let frame = read_frame(&mut *stream, &self.pool).await?;
 			decode_response(&frame, response_type, version)
 		};
-		tokio::time::timeout_at(deadline, attempt)
+		let answered = async {
+			tokio::select! {
+				biased;
+				answer = attempt => answer,
+				() = self.replaced_as_leader(leader) => Err(Error::new(
+					ErrorKind::NotConnected,
+					format!(
+						"decision request 0x{:02x} was dropped: {leader} does not lead any longer",
+						request_type.0
+					),
+				)),
+			}
+		};
+		tokio::time::timeout_at(deadline, answered)
 			.await
 			.unwrap_or_else(|_| {
 				Err(Error::new(
@@ -1975,6 +1990,25 @@ impl DecisionProposals {
 					),
 				))
 			})
+	}
+
+	/// Waits until this node knows another leader than `leader`. No leader is not another one:
+	/// an answer may still come.
+	async fn replaced_as_leader(&self, leader: u32) {
+		let mut metrics = self.raft.metrics();
+		let mut known = None;
+		loop {
+			let current = metrics.borrow_and_update().current_leader;
+			if current.is_some() && current != known {
+				if self.leader_slot().await.is_some_and(|slot| slot != leader) {
+					return;
+				}
+				known = current;
+			}
+			if metrics.changed().await.is_err() {
+				std::future::pending::<()>().await;
+			}
+		}
 	}
 }
 

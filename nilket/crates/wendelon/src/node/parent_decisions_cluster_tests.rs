@@ -9193,6 +9193,10 @@ mod stored_check_reads;
 #[path = "parent_decisions_cluster_tests/silent_holder.rs"]
 mod silent_holder;
 
+#[path = "parent_decisions_cluster_tests/decided_across_leaders.rs"]
+mod decided_across_leaders;
+#[path = "parent_decisions_cluster_tests/ends_while_asked_on.rs"]
+mod ends_while_asked_on;
 #[path = "parent_decisions_cluster_tests/writes_ask_on.rs"]
 mod writes_ask_on;
 

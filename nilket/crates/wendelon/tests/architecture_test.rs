@@ -9830,6 +9830,8 @@ fn adr077_data_server_source_concatenates_submodules() {
 			"lease_evidence.rs",
 			// ADR 0734: one renewal pass, its budget and its continuation.
 			"lease_pass.rs",
+			// Wendelon ADR 0194: logs an operation whose claims are refused as malformed each time.
+			"malformed_claims.rs",
 			// ADR 542's durable outcome/replay wire is one named protocol seam;
 			// keep its framing and resolution state out of the bounded root.
 			"mutation_protocol.rs",

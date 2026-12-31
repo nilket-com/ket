@@ -277,6 +277,54 @@ fn a_built_claim_is_one_the_reducer_reserves_and_its_rows_reassemble() {
 	);
 }
 
+/// The bound is the reducer's own: a claim at it fits, and one byte more does not.
+#[test]
+fn a_claim_fits_up_to_the_bound_at_which_reserve_refuses_it() {
+	let most = crate::consensus::decisions::MAX_CLAIM_BYTES as usize;
+	let signer = Signer {
+		node: 1,
+		incarnation: crate::storage::index::StoreIncarnation::from_raw(1),
+	};
+	let sized = |rows: usize, first_row_position: u64| Claim {
+		read_cut: None,
+		key: key(&descriptor(true)),
+		request_digest: [1; 32],
+		commit_hlc: HybridTimestamp {
+			physical_ms: fixture::T0,
+			logical: 0,
+			node_id: 1,
+		},
+		coordinator: 0,
+		first_row_position,
+		children: vec![ChildClaim {
+			buckets: Default::default(),
+			range_start: 0,
+			range_end: 1,
+			lineage: LineageRef {
+				range_start: 0,
+				generation: 1,
+			},
+			holder: signer,
+			plan: vec![signer; rows],
+			rows: 1,
+			content: [0; 32],
+		}],
+		operation: crate::consensus::decisions::Operation::Write,
+	};
+	let bytes = |claim: &Claim| postcard::to_stdvec(claim).unwrap().len();
+	// A position's varint takes 1 to 10 bytes and closes what whole plan members leave.
+	let member = bytes(&sized(20_001, 0)) - bytes(&sized(20_000, 0));
+	let members = 20_000 + (most - bytes(&sized(20_000, 0))) / member;
+	let exact = |size: usize| {
+		(0..10)
+			.map(|sevens| sized(members, (1u64 << (7 * sevens)) - 1 + u64::from(sevens > 0)))
+			.find(|claim| bytes(claim) == size)
+			.unwrap_or_else(|| panic!("no claim of {size} bytes"))
+	};
+	assert!(super::claim_fits(&exact(most)));
+	assert!(!super::claim_fits(&exact(most + 1)));
+}
+
 /// ADR 0729: a redirect is for the request's own range. A holder with several
 /// ranges is hinted for the one whose lease is live and not for the one whose
 /// lease lapsed or is gone; a lease of another holder over the range, or of

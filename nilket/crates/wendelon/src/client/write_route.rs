@@ -6,13 +6,13 @@
 //! silent node until it answers something.
 
 use super::core::{
-	DATA_RETRY_BUDGET, MUTATION_CANDIDATE_BUDGET, MutationRoute, WendelonClient,
-	attempt_unresolved, bounded, deadline_passed, exhausted_knowledge, local_mutation_stop,
-	retry_write_response,
+	MUTATION_CANDIDATE_BUDGET, MutationRoute, WendelonClient, attempt_unresolved, bounded,
+	deadline_passed, exhausted_knowledge, local_mutation_stop, retry_write_response,
 };
 use super::read_route::{
 	FIRST_ANSWER_QUIET, STATUS_AGAIN, STATUS_WAIT, StatusProbes, answers_over,
 };
+use super::rounds::{Next, Rounds, is_stall, says_enough};
 use crate::network::factory::TransportProviderFactory;
 use crate::network::pool::BufPool;
 use crate::network::quic_transport::stream_refused_by_peer;
@@ -275,14 +275,61 @@ struct Left<'a, R> {
 	node: NodeId,
 	motion: Arc<Motion>,
 	exchange: Boxed<'a, Ended<R>>,
+	/// Whether the node, which answers again, answers on the connection of the exchange too.
+	heard: Option<Boxed<'a, bool>>,
+	/// When it did last.
+	heard_at: Option<tokio::time::Instant>,
+	/// The node answers, but not on the connection of the exchange: it was started again, or the
+	/// connection is dead, or only late. The node can be asked again, and an answer that still
+	/// comes here counts.
+	unheard: bool,
 }
 
-/// The first of `left` to end, taken out with its node. Pending for ever when there is none.
-async fn first_left<R>(left: &mut Vec<Left<'_, R>>) -> (NodeId, Ended<R>) {
+/// The nodes that cannot be asked, for their exchanges can still be heard.
+fn open_at<R>(left: &[Left<'_, R>]) -> Vec<NodeId> {
+	let open = left.iter().filter(|left| !left.unheard);
+	open.map(|left| left.node).collect()
+}
+
+/// Notes that the exchange `at` is not heard. A node keeps one such exchange, the last.
+fn not_heard<R>(left: &mut Vec<Left<'_, R>>, at: usize) -> NodeId {
+	let node = left[at].node;
+	left[at].heard = None;
+	left[at].unheard = true;
+	let mut place = 0;
+	left.retain(|left| {
+		let former = place != at && left.unheard && left.node.id == node.id;
+		place += 1;
+		!former
+	});
+	node
+}
+
+/// Why an exchange does not keep its node from being asked any longer.
+enum Over<R> {
+	/// It is taken out.
+	Ended(Ended<R>),
+	/// It stays, `unheard`.
+	Unheard,
+}
+
+/// The first of `left` that is over, with its node. Pending for ever when there is none.
+async fn first_left<R>(left: &mut Vec<Left<'_, R>>) -> (NodeId, Over<R>) {
 	std::future::poll_fn(|cx| {
 		for at in 0..left.len() {
 			if let Poll::Ready(ended) = left[at].exchange.as_mut().poll(cx) {
-				return Poll::Ready((left.swap_remove(at).node, ended));
+				return Poll::Ready((left.swap_remove(at).node, Over::Ended(ended)));
+			}
+			let heard = left[at].heard.as_mut().map(|heard| heard.as_mut().poll(cx));
+			match heard {
+				Some(Poll::Ready(false)) => {
+					return Poll::Ready((not_heard(left, at), Over::Unheard));
+				}
+				Some(Poll::Ready(true)) => {
+					left[at].heard = None;
+					left[at].heard_at = Some(tokio::time::Instant::now());
+				}
+				Some(Poll::Pending) | None => {}
 			}
 		}
 		Poll::Pending
@@ -351,20 +398,60 @@ impl WendelonClient {
 		} = mutation;
 		let send = &send;
 		let mut route = MutationRoute::default();
+		let mut rounds = Rounds::default();
 		// The exchanges left at a silent node. They are listened to and hold nothing up.
 		let mut left: Vec<Left<'_, R>> = Vec::new();
-		for attempt in 0..DATA_RETRY_BUDGET {
-			let last = attempt + 1 == DATA_RETRY_BUDGET;
+		while rounds.attempts_left() > 0 {
 			if deadline_passed(deadline) {
-				return Ok(R::stopped(route.deadline_stop(write_id, false)));
+				let stop = route.deadline_stop(write_id, false);
+				return Ok(R::stopped(route.between_asks(stop)));
 			}
-			let target = match self.mutation_target(locality, &mut route) {
-				Ok(target) => target,
+			// Elsewhere a second send could be decided a second time.
+			let asks_on = self.decides_an_identity_once();
+			let open = open_at(&left);
+			let next = if asks_on {
+				if deadline.is_none() && rounds.limit_reached() {
+					break;
+				}
+				self.next_in_round(locality, &mut route, &rounds, &open)
+			} else {
+				open.iter().for_each(|node| route.avoid(*node));
+				self.mutation_target(locality, &mut route).map(Next::Ask)
+			};
+			let target = match next {
+				Ok(Next::Ask(target)) => target,
+				Ok(Next::Pause) => {
+					self.ask_those_that_are_back(&mut left);
+					let waits = rounds.waits_at();
+					let pause = rounds.end();
+					tokio::select! {
+						biased;
+						result = self.settled_beside(&mut left) => return Ok(result),
+						() = until(deadline) => {
+							let stop = route.deadline_stop(write_id, false);
+							return Ok(R::stopped(route.between_asks(stop)));
+						}
+						() = self.full_nodes.slot(waits) => {}
+						() = tokio::time::sleep(pause) => {}
+					}
+					continue;
+				}
+				Ok(Next::Listen) => {
+					if let Some(result) = self.listen(&mut left, deadline, true).await {
+						return Ok(result);
+					}
+					// One that is over leaves a node that can be asked.
+					if open_at(&left).len() < open.len() {
+						continue;
+					}
+					// Nobody is alive, or the time is over: they have been listened to.
+					left.clear();
+					break;
+				}
 				Err(_) if route.unanswered => break,
 				Err(error) => return Err(error),
 			};
-			let remaining =
-				u8::try_from(DATA_RETRY_BUDGET - attempt).expect("the retry budget fits u8");
+			let remaining = u8::try_from(rounds.attempts_left()).expect("the retry budget fits u8");
 			let motion = Arc::new(Motion::default());
 			let noted = motion.clone();
 			let mut exchange: Boxed<'_, Ended<R>> = Box::pin(async move {
@@ -385,49 +472,55 @@ impl WendelonClient {
 					tokio::select! {
 						biased;
 						ended = &mut exchange => break Some(ended),
-						(node, ended) = first_left(&mut left) => {
-							if let Some(result) = self.settled_at(node, ended) {
-								return Ok(result);
-							}
-						}
+						result = self.settled_beside(&mut left) => return Ok(result),
 						() = until(deadline) => {
 							return Ok(R::stopped(route.deadline_stop(write_id, true)));
 						}
 						() = &mut silence, if watched => {
 							watched = false;
 							self.found_silent(target, motion.over());
-							// Elsewhere a second send could be decided a second time.
-							if self.decides_an_identity_once() {
+							if asks_on {
 								break None;
 							}
 						}
 					}
 				}
 			};
+			rounds.asked(target, matches!(ended, Some(Ended::Answered(_))));
 			let mut result = match ended {
 				None => {
 					tracing::info!(
 						silent = target.id,
 						"a mutation goes on beside a node that gave neither an answer nor a status"
 					);
-					route.avoid(target);
+					route.skip_in_refresh(target);
 					route.unresolved = true;
 					route.unanswered = true;
+					rounds.may_be_recorded = true;
+					rounds.again();
 					left.push(Left {
 						node: target,
 						motion,
 						exchange,
+						heard: None,
+						heard_at: None,
+						unheard: false,
 					});
 					continue;
 				}
-				// Nothing of this attempt was sent. The attempt is spent; the next asks where
-				// the call would go without this node.
+				// Nothing of this attempt was sent. The next asks where the call would go
+				// without this node.
 				Some(Ended::NoStream(error)) => {
 					if !stream_refused_by_peer(&error) {
 						self.found_silent(target, motion.over());
 					}
 					route.avoid(target);
 					route.unreachable = Some(error);
+					if asks_on {
+						rounds.again();
+					} else {
+						rounds.spend(false);
+					}
 					continue;
 				}
 				Some(Ended::Broken(error)) => {
@@ -435,11 +528,31 @@ impl WendelonClient {
 						return Err(error);
 					}
 					route.avoid(target);
+					rounds.spend(false);
 					continue;
 				}
 				Some(Ended::Answered(result)) => result,
 			};
 			self.silent_nodes.heard(target);
+			route.answered(target);
+			route.refused_at_the_door =
+				!result.rejected() && result.write().status == WriteStatus::BACKPRESSURED;
+			if asks_on && route.refused_at_the_door {
+				// Nothing of the request began. It is asked again there, later.
+				rounds.is_full(target, || self.full_nodes.turn());
+				route.hint = Some(target);
+				continue;
+			}
+			self.full_nodes.answered(target);
+			if asks_on && !result.rejected() && is_stall(result.write()) {
+				// Its hint is the node itself, which does not know better a moment later.
+				if !rounds.is_named(target) {
+					self.forget_leader(target);
+				}
+				route.unresolved = true;
+				rounds.stalled(target);
+				continue;
+			}
 			self.observe_write_response(result.write());
 			if settles(&result) {
 				return Ok(result);
@@ -453,12 +566,21 @@ impl WendelonClient {
 			} else {
 				// A refusal before Reserve only rules out this attempt. If a previous one may
 				// have reached storage, resolve the id first.
-				if route.unresolved
+				let unrecorded = route.unresolved
 					&& result
 						.write()
 						.write_refusal()?
-						.is_some_and(WriteRefusal::unrecorded)
-				{
+						.is_some_and(WriteRefusal::unrecorded);
+				let says_too_little = asks_on
+					&& rounds.may_be_recorded
+					&& retry.is_none()
+					&& (result.rejected() || !says_enough(result.write()));
+				if unrecorded || says_too_little {
+					tracing::info!(
+						node = target.id,
+						status = ?result.write().status,
+						"a mutation was refused after an attempt that may be on record"
+					);
 					return Ok(R::stopped(local_mutation_stop(
 						write_id,
 						WriteStatus::WRITE_STALLED,
@@ -469,9 +591,28 @@ impl WendelonClient {
 					return Ok(result);
 				}
 			}
-			let retry = retry.expect("checked above");
+			let mut retry = retry.expect("checked above");
 			route.unresolved |= attempt_unresolved(result.write());
-			if last {
+			// A redirect to a node that cannot be asked now, or that has just stalled, says no more
+			// than "try again".
+			let nowhere = asks_on
+				&& result.write().status == WriteStatus::NOT_LEADER
+				&& retry.preferred_target.is_some_and(|node| {
+					rounds.has_stalled(node) || !self.can_be_asked(node, &route, &open)
+				});
+			let named = retry.preferred_target.filter(|node| {
+				asks_on && node.id != target.id && self.can_be_asked(*node, &route, &open)
+			});
+			if let Some(named) = named {
+				rounds.named(named);
+			}
+			if nowhere {
+				retry.preferred_target = None;
+				rounds.again();
+			} else {
+				rounds.spend(asks_on && retry.preferred_target.is_some());
+			}
+			if rounds.attempts_left() == 0 {
 				if route.unanswered {
 					break;
 				}
@@ -486,47 +627,79 @@ impl WendelonClient {
 			let prepared = {
 				let prepare =
 					self.prepare_mutation_retry(Some(locality), retry, deadline, &mut route);
-				tokio::pin!(prepare);
-				loop {
-					tokio::select! {
-						biased;
-						(node, ended) = first_left(&mut left) => {
-							if let Some(result) = self.settled_at(node, ended) {
-								return Ok(result);
-							}
-						}
-						prepared = &mut prepare => break prepared,
-					}
+				tokio::select! {
+					biased;
+					result = self.settled_beside(&mut left) => return Ok(result),
+					prepared = prepare => prepared,
 				}
 			};
+			// The refresh names the leader of the control ring, which need not have the range.
+			if let Some(named) = named {
+				self.remember_leader(named);
+			}
 			match prepared {
 				Ok(true) => {}
 				Ok(false) => return Ok(R::stopped(route.deadline_stop(write_id, false))),
+				// The call asks on with what it knows.
+				Err(_) if nowhere => {}
 				Err(_) if unanswered => break,
 				Err(error) => return Err(error),
 			}
 		}
 		// Nothing more to try: only a silent node may still know.
-		if let Some(result) = self.listen(&mut left, deadline).await {
+		if let Some(result) = self.listen(&mut left, deadline, false).await {
 			return Ok(result);
 		}
 		Ok(R::stopped(if deadline_passed(deadline) {
 			route.deadline_stop(write_id, true)
 		} else {
-			route.exhausted_stop(write_id)
+			route.between_asks(route.exhausted_stop(write_id))
 		}))
 	}
 
+	/// Waits for an exchange in `left` that settles the operation, and drops those that are over
+	/// without that. Pending for ever when none is left.
+	async fn settled_beside<R: MutationResult>(&self, left: &mut Vec<Left<'_, R>>) -> R {
+		loop {
+			let (node, over) = first_left(left).await;
+			if let Some(result) = self.settled_by(node, over) {
+				return result;
+			}
+		}
+	}
+
+	/// Asks the nodes of `left` that answer again whether they still have their exchange: each at
+	/// once when it is back, and then every [`STATUS_AGAIN`].
+	fn ask_those_that_are_back<'a, R>(&'a self, left: &mut [Left<'a, R>]) {
+		for left in left {
+			let lately = left.heard_at.is_some_and(|at| at.elapsed() < STATUS_AGAIN);
+			let asked = left.heard.is_some() || left.unheard;
+			if asked || lately || self.silent_nodes.holds(left.node) {
+				continue;
+			}
+			let (node, motion) = (left.node, left.motion.clone());
+			left.heard = Some(Box::pin(
+				async move { self.answers_beside(node, &motion).await },
+			));
+		}
+	}
+
 	/// Listens to the exchanges left at silent nodes for [`STATUS_AGAIN`], and on for as long as
-	/// the node of one that has not ended answers a STATUS before it is over.
+	/// the node of one that has not ended answers a STATUS before it is over. A call that is
+	/// still `asking` listens only until a node can be asked again.
 	async fn listen<R: MutationResult>(
 		&self,
 		left: &mut Vec<Left<'_, R>>,
 		deadline: Option<Instant>,
+		asking: bool,
 	) -> Option<R> {
+		// The nodes are asked here.
+		left.iter_mut().for_each(|left| left.heard = None);
+		let open = open_at(left).len();
 		while !left.is_empty() {
 			let nodes = left
 				.iter()
+				.filter(|left| !(asking && left.unheard))
 				.map(|left| (left.node, left.motion.clone()))
 				.collect();
 			let alive = {
@@ -535,11 +708,12 @@ impl WendelonClient {
 				loop {
 					tokio::select! {
 						biased;
-						(node, ended) = first_left(left) => {
-							if let Some(result) = self.settled_at(node, ended) {
+						(node, over) = first_left(left) => {
+							if let Some(result) = self.settled_by(node, over) {
 								return Some(result);
 							}
-							if left.is_empty() {
+							let free = asking && open_at(left).len() < open;
+							if free || left.is_empty() {
 								return None;
 							}
 						}
@@ -548,6 +722,17 @@ impl WendelonClient {
 					}
 				}
 			};
+			if asking {
+				while let Some(at) = left.iter().position(|left| {
+					let heard = alive.contains(&left.node.id);
+					!left.unheard && !heard && !self.silent_nodes.holds(left.node)
+				}) {
+					not_heard(left, at);
+				}
+				if open_at(left).len() < open {
+					return None;
+				}
+			}
 			if !left.iter().any(|left| alive.contains(&left.node.id)) {
 				return None;
 			}
@@ -574,9 +759,17 @@ impl WendelonClient {
 	}
 
 	/// The result of an exchange that was left at `node`, if it settles the operation.
-	fn settled_at<R: MutationResult>(&self, node: NodeId, ended: Ended<R>) -> Option<R> {
-		let Ended::Answered(result) = ended else {
-			return None;
+	fn settled_by<R: MutationResult>(&self, node: NodeId, over: Over<R>) -> Option<R> {
+		let result = match over {
+			Over::Ended(Ended::Answered(result)) => result,
+			Over::Ended(Ended::NoStream(_) | Ended::Broken(_)) => return None,
+			Over::Unheard => {
+				tracing::info!(
+					node = node.id,
+					"a node answers again, but not on the connection of a mutation left there"
+				);
+				return None;
+			}
 		};
 		self.silent_nodes.heard(node);
 		settles(&result).then(|| {

@@ -299,6 +299,12 @@ pub(super) fn claim_facts(
 			.ok_or(stalled(Check::Segment))?;
 		groups.entry(segment.start).or_default().push(row as u32);
 	}
+	// Each group is a child. No later attempt has fewer while the ring stands.
+	if groups.len() > crate::consensus::decisions::MAX_CHILDREN {
+		return Err(ClaimStop::Settled(Settled::Refused(
+			WriteStatus::PAYLOAD_TOO_LARGE,
+		)));
+	}
 	let mut passed = Vec::with_capacity(groups.len());
 	let mut stop = None;
 	for (segment_start, rows) in groups {
@@ -1176,6 +1182,9 @@ impl WendelonDataServer {
 					if !child_sections_fit(&built, &descriptor, batch, positions) {
 						return Settled::Refused(WriteStatus::PAYLOAD_TOO_LARGE);
 					}
+					if !claim_fits(&built) {
+						return Settled::Refused(WriteStatus::PAYLOAD_TOO_LARGE);
+					}
 					let claim = crate::consensus::decisions::evidence::sign(
 						&signer.key,
 						built,
@@ -1223,6 +1232,15 @@ impl WendelonDataServer {
 								)),
 							..
 						} => return Settled::KnownNotCommitted(WriteRefusal::placement(why)),
+						// Final: a drop's fence goes only with the table. A write that was
+						// decided before the drop is answered from its record, not here.
+						ProposalResponse::Applied {
+							outcome:
+								ProposalOutcome::Decision(DecisionResult::Refused(
+									DecisionRefusal::TableUnavailable,
+								)),
+							..
+						} => return Settled::Refused(WriteStatus::INTERNAL_ERROR),
 						ProposalResponse::Applied {
 							outcome: ProposalOutcome::Decision(DecisionResult::Refused(why)),
 							..
@@ -1276,6 +1294,7 @@ impl WendelonDataServer {
 						}
 						other => {
 							diag!("reserve: {other:?}");
+							self.decisions.malformed.note(key, &other);
 							return attempt
 								.stall(Site::Reserve, || StallAnswer::of_proposal(&other));
 						}
@@ -1708,6 +1727,12 @@ impl WendelonDataServer {
 #[cfg(test)]
 #[path = "coordinator/tests.rs"]
 mod tests;
+
+/// Whether the encoded `claim` is within the bound at which Reserve refuses it as malformed.
+fn claim_fits(claim: &Claim) -> bool {
+	postcard::to_stdvec(claim)
+		.is_ok_and(|bytes| bytes.len() as u64 <= crate::consensus::decisions::MAX_CLAIM_BYTES)
+}
 
 /// Wendelon ADR 0119 D5: whether every child of an append-only write fits the
 /// frame's per-section bound ([`crate::network::core::MAX_SECTION_BYTES`]), on
