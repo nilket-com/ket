@@ -7889,6 +7889,8 @@ mod settlement;
 mod stopping_reads;
 #[path = "parent_decisions_cluster_tests/survivor_proofs_tests.rs"]
 mod survivor_proofs;
+#[path = "parent_decisions_cluster_tests/table_asked_of_a_new_leader.rs"]
+mod table_asked_of_a_new_leader;
 #[path = "parent_decisions_cluster_tests/table_just_made.rs"]
 mod table_just_made;
 #[path = "parent_decisions_cluster_tests/verifier_frames_tests.rs"]

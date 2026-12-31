@@ -13,7 +13,7 @@ use crate::client::TableWriteRequest;
 use crate::network::data_server::child_writes::MutationCutFault;
 
 /// A second table of `first`'s shape; nobody has made it.
-fn unmade_table(first: &TableSchemaDescriptor) -> TableSchemaDescriptor {
+pub(super) fn unmade_table(first: &TableSchemaDescriptor) -> TableSchemaDescriptor {
 	TableSchemaDescriptor::new_with_layout(
 		TableObjectId::new([0x44; 16]),
 		first.schema_generation,
