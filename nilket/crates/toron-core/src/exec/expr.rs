@@ -60,7 +60,94 @@ const F64_I32_UPPER: f64 = 2147483648.0;
 const F64_I64_LOWER: f64 = i64::MIN as f64;
 const F64_I64_UPPER: f64 = 9223372036854775808.0;
 
+// A filtered batch owns its lease even when the last operation only
+// produced a view. Keep the lease beside the batch at consuming APIs.
+pub(in crate::exec) struct FilteredBatch {
+	batch: RecordBatch,
+	lease: Option<Arc<local::memory::Lease>>,
+}
+
+impl std::ops::Deref for FilteredBatch {
+	type Target = RecordBatch;
+	fn deref(&self) -> &RecordBatch {
+		&self.batch
+	}
+}
+
+impl From<RecordBatch> for FilteredBatch {
+	// Unfiltered input is still covered by its caller or the reader.
+	fn from(batch: RecordBatch) -> Self {
+		Self { batch, lease: None }
+	}
+}
+
+impl FilteredBatch {
+	// Move a retained input and its existing lease together. A later filter
+	// can then release this input immediately after admitting its result.
+	pub(in crate::exec) fn consume(batches: Batches) -> impl Iterator<Item = Self> {
+		batches
+			.consume()
+			.map(|(batch, lease)| Self { batch, lease })
+	}
+
+	fn hold(
+		batch: RecordBatch,
+		memory: Memory<'_>,
+		site: &'static str,
+	) -> Result<Self, ExecutionError> {
+		let lease = memory.batch(&batch, site)?;
+		Ok(Self { batch, lease })
+	}
+
+	pub(in crate::exec) fn into_filter_parts(
+		self,
+	) -> (RecordBatch, Option<Arc<local::memory::Lease>>) {
+		(self.batch, self.lease)
+	}
+
+	pub(in crate::exec) fn push_into(
+		self,
+		batches: &mut Batches,
+		memory: Memory<'_>,
+		site: &'static str,
+	) -> Result<(), ExecutionError> {
+		let (batch, _held) = self.into_filter_parts();
+		batches.push(batch, memory, site)
+	}
+}
+
 impl Executor {
+	pub(in crate::exec) fn project_filter_input(
+		&self,
+		batch: impl Into<FilteredBatch>,
+		exprs: &BoundExprProgram,
+		schema: &SchemaRef,
+	) -> Result<FilteredBatch, ExecutionError> {
+		let batch = batch.into();
+		let mut projected = Vec::new();
+		let memory = self.context.memory();
+		let columns = Self::evaluate_program(
+			exprs,
+			&batch,
+			(self.context.cancel(), memory, &mut projected),
+		)?;
+		FilteredBatch::hold(
+			RecordBatch::try_new(schema.clone(), columns)?,
+			memory,
+			"projection",
+		)
+	}
+
+	pub(in crate::exec) fn filter_with_mask(
+		&self,
+		batch: &RecordBatch,
+		mask: &BooleanArray,
+	) -> Result<FilteredBatch, ExecutionError> {
+		let filtered = filter_record_batch(batch, mask)?;
+		self.context.check()?;
+		FilteredBatch::hold(filtered, self.context.memory(), "filter")
+	}
+
 	pub(super) fn filter_retained(
 		&self,
 		predicate: &BoundExprProgram,
@@ -115,12 +202,13 @@ impl Executor {
 		Ok(output)
 	}
 
-	pub(in crate::exec) fn filter_batch_with_bound_predicate(
+	pub(in crate::exec) fn filter_bound_batch(
 		&self,
 		predicate: &BoundExprProgram,
-		batch: RecordBatch,
+		batch: impl Into<FilteredBatch>,
 		context: &'static str,
-	) -> Result<RecordBatch, ExecutionError> {
+	) -> Result<FilteredBatch, ExecutionError> {
+		let batch = batch.into();
 		let mut retained = Vec::new();
 		let mask = self.evaluate_bound_single_root(predicate, &batch, context, &mut retained)?;
 		let mask_bool = mask
@@ -130,9 +218,7 @@ impl Executor {
 				message: format!("{context} must return boolean"),
 			})?;
 		self.context.check()?;
-		let filtered = filter_record_batch(&batch, mask_bool)?;
-		self.context.check()?;
-		Ok(filtered)
+		self.filter_with_mask(&batch, mask_bool)
 	}
 
 	#[cfg(test)]
@@ -5630,4 +5716,224 @@ fn adr0774_predicate_holds_large_pair_and_computed_result_until_consumed() {
 	let exact = evaluate(u64::MAX, true);
 	assert_eq!(evaluate(exact, true), exact);
 	assert!(evaluate(exact - 1, false) < exact);
+}
+
+#[cfg(test)]
+pub(super) mod adr0778 {
+	use super::*;
+	use crate::ir::{BoundExprProgramBuilder, ColumnName, ResolvedColumn};
+	use crate::storage::InMemoryStorageScan;
+
+	// The unused payload forces real values, offsets and validity allocations.
+	// Comparing two columns avoids a temporary literal array in the peak.
+	pub fn input() -> RecordBatch {
+		input_with_width(2048)
+	}
+
+	pub fn input_with_width(width: usize) -> RecordBatch {
+		let text = "w".repeat(width);
+		let ints = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+		RecordBatch::try_from_iter([
+			("k", ints((0..64).collect())),
+			(
+				"first",
+				ints((0..64).map(|k| k + i64::from(k % 2 == 0)).collect()),
+			),
+			(
+				"second",
+				ints((0..64).map(|k| k + i64::from(k % 4 == 0)).collect()),
+			),
+			(
+				"wide",
+				Arc::new(StringArray::from_iter(
+					(0..64).map(|k| (k % 7 != 0).then_some(text.as_str())),
+				)) as ArrayRef,
+			),
+		])
+		.unwrap()
+	}
+
+	pub fn predicate(right: u32) -> BoundExprProgram {
+		let mut b = BoundExprProgramBuilder::new();
+		let mut column = |index| {
+			b.append_column(ResolvedColumn {
+				name: ColumnName(["k", "first", "second"][index as usize].into()),
+				ordinal: ColumnOrdinal(index),
+				data_type: DataType::Int64,
+				nullable: false,
+				pbc_eligible: false,
+			})
+		};
+		let k = column(0);
+		let rhs = column(right);
+		let root = b.append_binary(
+			if right == 0 {
+				BoundBinaryOp::Eq
+			} else {
+				BoundBinaryOp::Lt
+			},
+			k,
+			rhs,
+			DataType::Boolean,
+		);
+		b.push_root(root);
+		b.build()
+	}
+
+	// Count unique backing allocations independently of the query ledger.
+	// These fixtures have flat columns, including sliced and shared buffers.
+	pub fn bytes(batches: &[&RecordBatch]) -> u64 {
+		let mut seen = std::collections::HashSet::new();
+		for col in batches.iter().flat_map(|b| b.columns()) {
+			let data = col.to_data();
+			for buf in data.buffers().iter().chain(col.nulls().map(|n| n.buffer())) {
+				seen.insert((buf.data_ptr(), buf.capacity()));
+			}
+		}
+		seen.into_iter().map(|(_, n)| n as u64).sum()
+	}
+
+	pub fn reference(batch: &RecordBatch, predicate: &BoundExprProgram) -> (RecordBatch, u64) {
+		let roots = Executor::evaluate_bound_program_without_storage(predicate, batch).unwrap();
+		let mask = roots[0].to_data().buffers()[0].capacity() as u64;
+		let server = Executor::new(Arc::new(InMemoryStorageScan {
+			table_data: batch.clone(),
+		}));
+		let filtered = server
+			.filter_batches_with_bound_predicate(predicate, vec![batch.clone()], "filter predicate")
+			.unwrap()
+			.pop()
+			.unwrap();
+		(filtered, mask)
+	}
+
+	pub fn refusal(error: ExecutionError, producer: &str, limit: u64) {
+		match error {
+			ExecutionError::BudgetExhausted {
+				dimension: BudgetDimension::Memory,
+				producer: actual,
+				requested,
+				available,
+				..
+			} => {
+				assert_eq!(actual, producer);
+				assert_eq!((requested.get(), available.get()), (limit + 1, limit));
+			}
+			other => panic!("unexpected filter error {other:?}"),
+		}
+	}
+
+	#[test]
+	fn no_bare_filter_calls_in_exec() {
+		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/exec");
+		let mut dirs = vec![root.clone()];
+		let mut violations = Vec::new();
+		let old = concat!("filter_batch_with_", "bound_predicate");
+		let arrow = concat!("filter_record_", "batch");
+		let handoff = concat!("into_filter_", "parts");
+		let mut transfers = std::collections::BTreeMap::new();
+		let expected: &[(&str, &str, usize)] = &[
+			("expr.rs", "push_into", 1),
+			(
+				"join/spilled_hash.rs",
+				"visit_join_selection_filtered_chunks",
+				1,
+			),
+			(
+				"join/streamed_spill.rs",
+				"visit_streamed_spilled_inner_join_filtered_chunks",
+				1,
+			),
+			(
+				"join/streaming.rs",
+				"load_or_estimate_streaming_scan_inner_build",
+				1,
+			),
+			(
+				"join/streaming.rs",
+				"try_visit_reoriented_adaptive_derived_last_stage_to_sink",
+				1,
+			),
+			(
+				"join/streaming.rs",
+				"visit_reoriented_inner_selection_filtered_chunks",
+				1,
+			),
+			(
+				"join/streaming.rs",
+				"visit_streaming_spilled_inner_probe_batch",
+				1,
+			),
+			(
+				"join/streaming.rs",
+				"write_streaming_recognized_neq_existence_summary",
+				1,
+			),
+		];
+		let mut allowed = Vec::new();
+		while let Some(dir) = dirs.pop() {
+			for item in std::fs::read_dir(dir).unwrap() {
+				let path = item.unwrap().path();
+				if path.is_dir() {
+					dirs.push(path);
+					continue;
+				}
+				if !path.extension().is_some_and(|x| x == "rs") {
+					continue;
+				}
+				let src = std::fs::read_to_string(&path).unwrap();
+				let mut function = "";
+				for (n, line) in src.lines().enumerate() {
+					if let Some((_, rest)) = line.split_once("fn ") {
+						function = rest.split(['(', '<']).next().unwrap().trim();
+					}
+					if function != handoff {
+						let uses = line.matches(handoff).count();
+						if uses > 0 {
+							let file = path
+								.strip_prefix(&root)
+								.unwrap()
+								.to_string_lossy()
+								.replace('\\', "/");
+							*transfers
+								.entry((file, function.to_owned()))
+								.or_insert(0usize) += uses;
+						}
+					}
+					if line.contains(old) || line.contains(arrow) {
+						if path == root.join("expr.rs")
+							&& !line.contains(old)
+							&& matches!(
+								function,
+								"filter_retained"
+									| "filter_batches_with_bound_predicate"
+									| "filter_with_mask"
+							) {
+							allowed.push(function.to_owned());
+						} else {
+							violations.push((path.strip_prefix(&root).unwrap().to_owned(), n + 1));
+						}
+					}
+				}
+			}
+		}
+		assert!(violations.is_empty(), "unowned filter sites {violations:?}");
+		assert_eq!(
+			transfers,
+			expected
+				.iter()
+				.map(|&(file, func, n)| ((file.to_owned(), func.to_owned()), n))
+				.collect(),
+			"review every consuming transfer"
+		);
+		allowed.sort();
+		assert_eq!(
+			allowed,
+			[
+				"filter_batches_with_bound_predicate",
+				"filter_retained",
+				"filter_with_mask"
+			]
+		);
+	}
 }

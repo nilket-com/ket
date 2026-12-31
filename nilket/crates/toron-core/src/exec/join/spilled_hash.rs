@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::expr::FilteredBatch;
 
 #[allow(clippy::too_many_arguments)]
 
@@ -911,9 +912,11 @@ pub(in crate::exec) fn fold_join_selection_chunks_into_global_aggregate(
 		)?;
 
 		let batch = if let Some(predicate) = filter_predicate {
-			executor.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?
+			let filtered = executor.filter_bound_batch(predicate, batch, "filter predicate")?;
+			gathered.clear();
+			filtered
 		} else {
-			batch
+			FilteredBatch::from(batch)
 		};
 
 		executor.fold_global_aggregate_state(aggregate_state, aggr_expr, &batch)?;
@@ -965,12 +968,15 @@ where
 		)?;
 
 		let batch = if let Some(predicate) = filter_predicate {
-			executor.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?
+			let filtered = executor.filter_bound_batch(predicate, batch, "filter predicate")?;
+			gathered.clear();
+			filtered
 		} else {
-			batch
+			FilteredBatch::from(batch)
 		};
 
 		if batch.num_rows() > 0 {
+			let (batch, _filtered) = batch.into_filter_parts();
 			visit_filtered_batch(batch)?;
 		}
 	}

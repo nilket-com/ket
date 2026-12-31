@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::expr::FilteredBatch;
 use ahash::RandomState;
 
 mod fold_kernel;
@@ -858,7 +859,7 @@ impl Executor {
 				break;
 			};
 			let batch = batch?;
-			let mut batch = if let Some(limit) = row_limit {
+			let batch = if let Some(limit) = row_limit {
 				let remaining = limit - rows;
 				if batch.num_rows() > remaining {
 					batch.slice(0, remaining)
@@ -870,7 +871,7 @@ impl Executor {
 			};
 			rows = rows.saturating_add(batch.num_rows());
 
-			batch = self.apply_streaming_scan_input_ops(&streaming_input, batch)?;
+			let batch = self.apply_streaming_scan_input_ops(&streaming_input, batch)?;
 
 			self.accumulate_aggregate_batch(|| {
 				self.fold_global_aggregate_state(&mut state, aggr_expr, &batch)
@@ -1412,26 +1413,17 @@ impl Executor {
 	fn apply_streaming_scan_input_ops(
 		&self,
 		streaming_input: &StreamingScanGlobalInput<'_>,
-		mut batch: RecordBatch,
-	) -> Result<RecordBatch, ExecutionError> {
+		batch: RecordBatch,
+	) -> Result<FilteredBatch, ExecutionError> {
+		let mut batch = FilteredBatch::from(batch);
 		if let Some(predicate) = streaming_input.scan_filter_predicate {
-			batch = self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?;
+			batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 		}
 		if let Some((exprs, schema)) = streaming_input.project {
-			let mut projected_leases = Vec::new();
-			let cols = Self::evaluate_program(
-				exprs,
-				&batch,
-				(
-					self.context.cancel(),
-					self.context.memory(),
-					&mut projected_leases,
-				),
-			)?;
-			batch = RecordBatch::try_new(schema.clone(), cols)?;
+			batch = self.project_filter_input(batch, exprs, schema)?;
 		}
 		if let Some(predicate) = streaming_input.project_filter_predicate {
-			batch = self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?;
+			batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 		}
 		Ok(batch)
 	}
@@ -1440,7 +1432,7 @@ impl Executor {
 	fn fold_streaming_grouped_scan_batch(
 		&self,
 		streaming_input: &StreamingScanGroupedInput<'_>,
-		batch: RecordBatch,
+		batch: FilteredBatch,
 		group_expr: &BoundExprProgram,
 		aggr_expr: &[BoundAggregateCall],
 		groups: &mut BoundGroupedAggregateGroups,
@@ -1449,7 +1441,7 @@ impl Executor {
 		mut receipt: Option<&mut GroupedFoldReceipt>,
 		mut exchange_receipt: Option<&mut LocalGroupedExchangeReceipt>,
 	) -> Result<(), ExecutionError> {
-		let mut fold_batch = |batch: RecordBatch| {
+		let mut fold_batch = |batch: &RecordBatch| {
 			let rows = batch.num_rows();
 			let started = receipt.as_ref().map(|_| Instant::now());
 			self.fold_bound_grouped_aggregate_batch(
@@ -1457,7 +1449,7 @@ impl Executor {
 				group_types,
 				group_expr,
 				aggr_expr,
-				&batch,
+				batch,
 			)?;
 			if let (Some(receipt), Some(started)) = (receipt.as_deref_mut(), started) {
 				receipt.record_fold_batch(rows, started.elapsed());
@@ -1466,26 +1458,27 @@ impl Executor {
 		};
 		if batch.num_rows() == 0 {
 			if !*folded_input {
-				fold_batch(batch)?;
+				fold_batch(&batch)?;
 				*folded_input = true;
 			}
 			return Ok(());
 		}
 		if let Some((partition_count, exchange_key)) = streaming_input.exchange {
-			for (_partition, partitioned, _partition_lease) in self
-				.repartition_exchange_batch_profiled(
-					&batch,
-					partition_count,
-					exchange_key,
-					exchange_receipt.as_deref_mut(),
-				)? {
+			let partitions = self.repartition_exchange_batch_profiled(
+				&batch,
+				partition_count,
+				exchange_key,
+				exchange_receipt.as_deref_mut(),
+			)?;
+			drop(batch);
+			for (_partition, partitioned, _partition_lease) in partitions {
 				self.context.check()?;
 
-				fold_batch(partitioned)?;
+				fold_batch(&partitioned)?;
 				*folded_input = true;
 			}
 		} else {
-			fold_batch(batch)?;
+			fold_batch(&batch)?;
 			*folded_input = true;
 		}
 		Ok(())
@@ -5297,6 +5290,277 @@ mod tests {
 	use crate::ir::{BoundExprProgramBuilder, ColumnName, ResolvedColumn};
 	use crate::storage::InMemoryStorageScan;
 	use arrow::datatypes::Field;
+
+	#[tokio::test]
+	async fn adr0778_chained_scan_filters_keep_both_copies_until_transfer() {
+		use crate::exec::expr::adr0778::*;
+		let source = input();
+		let scan = ExecutionPlan::EmptyRelation {
+			schema: source.schema(),
+		};
+		let first = predicate(1);
+		let second = predicate(2);
+		let pipeline = StreamingScanGlobalInput {
+			scan: &scan,
+			scan_filter_predicate: Some(&first),
+			project: None,
+			project_filter_predicate: Some(&second),
+		};
+		let (intermediate, _) = reference(&source, &first);
+		let (expected, mask) = reference(&intermediate, &second);
+		assert_eq!((intermediate.num_rows(), expected.num_rows()), (32, 16));
+		assert!(expected.column(3).null_count() > 0);
+		let peak = bytes(&[&intermediate, &expected]) + mask;
+		for limit in [peak - 1, peak] {
+			let mut execution = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&source])
+				.unwrap();
+			let ctx = execution.test_context();
+			let executor = Executor::with_context(
+				Arc::new(InMemoryStorageScan {
+					table_data: source.clone(),
+				}),
+				ctx.clone(),
+			);
+			let memory = ctx.memory();
+			let ledger = memory.0.unwrap();
+			let result = executor.apply_streaming_scan_input_ops(&pipeline, source.clone());
+			match result {
+				Ok(batch) => {
+					assert_eq!(limit, peak, "second copy escaped admission");
+					assert_eq!(batch.columns(), expected.columns());
+					tokio::task::yield_now().await;
+					let live = bytes(&[&expected]);
+					assert_eq!(ledger.snapshot().0, live);
+					let fold = memory
+						.reserve::<u8>((limit - live) as usize, "fold")
+						.unwrap();
+					refusal(memory.reserve::<u8>(1, "fold").unwrap_err(), "fold", limit);
+					ctx.cancel().unwrap().cancel();
+					assert!(matches!(
+						ctx.check(),
+						Err(ExecutionError::Storage(
+							crate::error::StorageError::Cancelled
+						))
+					));
+					drop((fold, batch));
+				}
+				Err(error) => {
+					assert_eq!(limit, peak - 1);
+					refusal(error, "filter", limit);
+				}
+			}
+			assert_eq!(ledger.snapshot().0, 0);
+			assert!(ledger.snapshot().1 <= limit);
+		}
+	}
+
+	#[test]
+	fn adr0778_projection_only_carries_computed_column_into_fold() {
+		use crate::exec::expr::adr0778::*;
+		let source = input();
+		let scan = ExecutionPlan::EmptyRelation {
+			schema: source.schema(),
+		};
+		let expr = predicate(1);
+		let schema = Arc::new(Schema::new(vec![Field::new(
+			"keep",
+			DataType::Boolean,
+			false,
+		)]));
+		let pipeline = StreamingScanGlobalInput {
+			scan: &scan,
+			scan_filter_predicate: None,
+			project: Some((&expr, &schema)),
+			project_filter_predicate: None,
+		};
+		let (_, mask) = reference(&source, &expr);
+		for limit in [mask, mask + 1] {
+			let mut execution = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&source])
+				.unwrap();
+			let ctx = execution.test_context();
+			let executor = Executor::with_context(
+				Arc::new(InMemoryStorageScan {
+					table_data: source.clone(),
+				}),
+				ctx.clone(),
+			);
+			let memory = ctx.memory();
+			let batch = executor
+				.apply_streaming_scan_input_ops(&pipeline, source.clone())
+				.unwrap();
+			assert_eq!(batch.num_rows(), 64);
+			let fold = memory.reserve::<u8>(1, "fold");
+			if limit == mask {
+				let Err(error) = fold else {
+					panic!("projection storage released before fold")
+				};
+				refusal(error, "fold", limit);
+			} else {
+				drop(fold.unwrap())
+			}
+			drop(batch);
+			assert_eq!(memory.0.unwrap().snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn adr0778_registered_all_rows_alias_through_both_folds() {
+		all_rows_alias_through_both_folds(true);
+	}
+
+	#[test]
+	fn adr0778_paid_all_rows_alias_through_both_folds() {
+		all_rows_alias_through_both_folds(false);
+	}
+
+	fn all_rows_alias_through_both_folds(registered: bool) {
+		use crate::exec::expr::adr0778::*;
+		let source = input();
+		let source = RecordBatch::try_from_iter([
+			("k", source.column(0).clone()),
+			("wide", source.column(3).clone()),
+			(
+				"amount",
+				Arc::new(
+					Decimal128Array::from(vec![125i128; 64])
+						.with_precision_and_scale(15, 2)
+						.unwrap(),
+				) as ArrayRef,
+			),
+		])
+		.unwrap();
+		let scan = ExecutionPlan::EmptyRelation {
+			schema: source.schema(),
+		};
+		let pred = predicate(0);
+		let (expected, mask) = reference(&source, &pred);
+		let storage = bytes(&[&source]);
+		assert_eq!(bytes(&[&source, &expected]), storage);
+		let pipeline = StreamingScanGlobalInput {
+			scan: &scan,
+			scan_filter_predicate: Some(&pred),
+			project: None,
+			project_filter_predicate: None,
+		};
+		let calls = [BoundAggregateCall {
+			function: AggregateFunction::Sum,
+			args: column_program(
+				"amount",
+				ColumnOrdinal(2),
+				DataType::Decimal128(15, 2),
+				false,
+			),
+		}];
+		let output = Arc::new(Schema::new(vec![Field::new(
+			"sum",
+			DataType::Decimal128(25, 2),
+			true,
+		)]));
+		let states = size_of::<AggState>() as u64;
+
+		let paid = if registered { 0 } else { storage };
+		let limit = states + paid + mask + 4096;
+		let mut execution = local::LocalExecution::test_limit(limit);
+		if registered {
+			execution = execution.with_registered_batches([&source]).unwrap();
+		}
+		let ctx = execution.test_context();
+		let memory = ctx.memory();
+		let ledger = memory.0.unwrap();
+		let executor = Executor::with_context(
+			Arc::new(InMemoryStorageScan {
+				table_data: source.clone(),
+			}),
+			ctx.clone(),
+		);
+		for profiled in [false, true] {
+			let mut state = init_global_aggregate_state(ctx, &calls).unwrap();
+			let input = memory.batch(&source, "paid input").unwrap();
+			let batch = executor
+				.apply_streaming_scan_input_ops(&pipeline, source.clone())
+				.unwrap();
+			drop(input);
+			assert_eq!(batch.columns(), source.columns());
+			assert_eq!(ledger.snapshot().0, states + paid);
+			let other = memory
+				.reserve::<u8>(mask as usize + 4096, "other input")
+				.unwrap();
+			let Err(error) = memory.reserve::<u8>(1, "other input") else {
+				panic!("all-true alias lost its input charge")
+			};
+			refusal(error, "other input", limit);
+			if profiled {
+				let profile = super::join::GlobalFoldJoinFilterProfile::at_test_directory(
+					std::env::temp_dir().join(format!("adr0778_fold_{}", std::process::id())),
+					&pred,
+				)
+				.unwrap();
+				let root = profile.begin_root().unwrap();
+				executor
+					.fold_global_decimal_sum_state_profiled(&mut state, &calls, &batch, &profile)
+					.unwrap();
+				profile.finish_root(root).unwrap();
+			} else {
+				executor
+					.fold_global_aggregate_state(&mut state, &calls, &batch)
+					.unwrap();
+			}
+			drop((batch, other));
+			assert_eq!(ledger.snapshot().0, states);
+			let result = finalize_global_aggregate_state(&state, &calls, &output).unwrap();
+			assert_eq!(
+				result[0]
+					.column(0)
+					.as_any()
+					.downcast_ref::<Decimal128Array>()
+					.unwrap()
+					.value(0),
+				8000
+			);
+			drop((state, result));
+			assert_eq!(ledger.snapshot(), (0, limit, 0));
+		}
+	}
+
+	#[test]
+	fn adr0778_empty_filter_and_unfiltered_reader_do_not_retain_input() {
+		use crate::exec::expr::adr0778::*;
+		let source = input();
+		let scan = ExecutionPlan::EmptyRelation {
+			schema: source.schema(),
+		};
+		let mut b = BoundExprProgramBuilder::new();
+		let never = b.append_literal(ScalarValue::Boolean(Some(false)));
+		b.push_root(never);
+		let never = b.build();
+		let mut execution = local::LocalExecution::test_limit(1024);
+		let ctx = execution.test_context();
+		let executor = Executor::with_context(
+			Arc::new(InMemoryStorageScan {
+				table_data: source.clone(),
+			}),
+			ctx.clone(),
+		);
+		for filter in [None, Some(&never)] {
+			let pipeline = StreamingScanGlobalInput {
+				scan: &scan,
+				scan_filter_predicate: filter,
+				project: None,
+				project_filter_predicate: None,
+			};
+			let batch = executor
+				.apply_streaming_scan_input_ops(&pipeline, source.clone())
+				.unwrap();
+			assert_eq!(batch.num_rows(), if filter.is_some() { 0 } else { 64 });
+			if filter.is_none() {
+				assert_eq!(ctx.memory().0.unwrap().snapshot().0, 0);
+			}
+			drop(batch);
+			assert_eq!(ctx.memory().0.unwrap().snapshot().0, 0);
+		}
+	}
 
 	fn column_program(
 		name: &str,

@@ -12,7 +12,7 @@ use super::stage_attribution;
 
 use super::*;
 
-use crate::exec::node_attribution;
+use crate::exec::{expr::FilteredBatch, node_attribution};
 
 use crate::exec::runtime_filter::{
 	build_cancellable_fragment, descriptor_from_fragment, runtime_filter_key_type,
@@ -6512,7 +6512,7 @@ async fn visit_projected_streamed_spilled_inner_join_chunks<F>(
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
-	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
+	F: FnMut(RecordBatch, &mut local::memory::ColumnLeases) -> Result<(), ExecutionError>,
 {
 	local::check(cancel)?;
 	let mut probe_rows = 0u64;
@@ -6600,7 +6600,7 @@ where
 
 				output_rows = output_rows.saturating_add(batch.num_rows() as u64);
 
-				visit_batch(batch)?;
+				visit_batch(batch, &mut gathered)?;
 			}
 		}
 	}
@@ -6686,7 +6686,7 @@ pub(super) async fn visit_streamed_spilled_inner_join_chunks<F>(
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
-	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
+	F: FnMut(RecordBatch, &mut local::memory::ColumnLeases) -> Result<(), ExecutionError>,
 {
 	local::check(cancel)?;
 	visit_streamed_spilled_inner_join_chunks_profiled(
@@ -6730,7 +6730,7 @@ pub(super) async fn visit_streamed_spilled_inner_join_chunks_profiled<F>(
 	cancel: Option<&local::LocalCancel>,
 ) -> Result<(u64, u64), ExecutionError>
 where
-	F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
+	F: FnMut(RecordBatch, &mut local::memory::ColumnLeases) -> Result<(), ExecutionError>,
 {
 	local::check(cancel)?;
 	let mut probe_rows = 0u64;
@@ -6865,7 +6865,7 @@ where
 
 				output_rows = output_rows.saturating_add(batch.num_rows() as u64);
 
-				visit_batch(batch)?;
+				visit_batch(batch, &mut gathered)?;
 			}
 		}
 	}
@@ -9854,11 +9854,9 @@ impl Executor {
 						node_attribution::open_stage(h, "recombine_filter", &attribution_telemetry)
 					});
 
-					let filtered = self.filter_batch_with_bound_predicate(
-						recombine_filter,
-						recombined,
-						"filter predicate",
-					)?;
+					let filtered =
+						self.filter_bound_batch(recombine_filter, recombined, "filter predicate")?;
+					drop(_held);
 
 					if let Some(stage) = filter_stage {
 						node_attribution::close_stage(stage, &attribution_telemetry);
@@ -10145,28 +10143,21 @@ impl Executor {
 						{
 							self.context.check()?;
 
-							let filtered = self.filter_batch_with_bound_predicate(
+							let filtered = self.filter_bound_batch(
 								recombine_filter,
 								recombined,
 								"filter predicate",
 							)?;
+							drop(_held);
 
 							if filtered.num_rows() == 0 {
 								continue;
 							}
 
-							let mut projected_leases = Vec::new();
-							let projected = RecordBatch::try_new(
-								project_output_schema.clone(),
-								Self::evaluate_program(
-									project_exprs,
-									&filtered,
-									(
-										self.context.cancel(),
-										self.context.memory(),
-										&mut projected_leases,
-									),
-								)?,
+							let projected = self.project_filter_input(
+								filtered,
+								project_exprs,
+								project_output_schema,
 							)?;
 
 							if self.context.local.is_none() {
@@ -10176,7 +10167,11 @@ impl Executor {
 									accumulator_cap,
 								)?;
 							}
-							survivors.push(projected, self.context.memory(), "sort survivors")?;
+							projected.push_into(
+								&mut survivors,
+								self.context.memory(),
+								"sort survivors",
+							)?;
 						}
 					}
 
@@ -12472,7 +12467,7 @@ impl Executor {
 				ledger.rows_read = ledger.rows_read.saturating_add(batch.num_rows() as u64);
 			}
 
-			let Some(mut batch) = limit_streaming_scan_batch(batch, &mut remaining) else {
+			let Some(batch) = limit_streaming_scan_batch(batch, &mut remaining) else {
 				if let Some(ledger) = ledger.as_deref_mut() {
 					ledger.termination = Some(BuildWriteTermination::RowLimit);
 
@@ -12482,12 +12477,12 @@ impl Executor {
 
 				break;
 			};
+			let mut batch = FilteredBatch::from(batch);
 
 			if let Some(predicate) = scan_input.filter_predicate {
 				let filter_started = BuildWriteLedger::begin(&ledger);
 
-				batch =
-					self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?;
+				batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 
 				BuildWriteLedger::finish(&mut ledger, BuildWriteChild::Filter, filter_started);
 
@@ -12504,11 +12499,8 @@ impl Executor {
 			if let Some(exchange) = split_exchange {
 				let repartition_started = BuildWriteLedger::begin(&ledger);
 
-				let partitioned = self.repartition_exchange_batch(
-					&batch,
-					exchange.partition_count,
-					exchange.key,
-				)?;
+				let partitioned =
+					self.repartition_filtered(batch, exchange.partition_count, exchange.key)?;
 
 				BuildWriteLedger::finish(
 					&mut ledger,
@@ -12530,6 +12522,7 @@ impl Executor {
 							false,
 							self.context.cancel(),
 						)?;
+						drop((partitioned, _partition_lease));
 						&*selected
 					} else {
 						&partitioned
@@ -12563,9 +12556,10 @@ impl Executor {
 						false,
 						self.context.cancel(),
 					)?;
+					drop(batch);
 					&*selected
 				} else {
-					&batch
+					&*batch
 				};
 
 				if batch.num_rows() == 0 {
@@ -12690,16 +12684,13 @@ impl Executor {
 					break;
 				};
 
-				let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+				let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
+				let mut batch = FilteredBatch::from(batch);
 
 				if let Some(predicate) = scan_input.filter_predicate {
-					batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						batch,
-						"filter predicate",
-					)?;
+					batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 
 					if batch.num_rows() == 0 {
 						continue;
@@ -12725,14 +12716,14 @@ impl Executor {
 					})
 					.transpose()?;
 
-				let exchange_batches = self.repartition_exchange_batch(
-					&batch,
-					exchange.partition_count,
-					exchange.key,
-				)?;
+				let rows = batch.num_rows() as u64;
+				let write_timer =
+					write_timer.map(|timer| (timer, record_batch_memory_bytes(&batch)));
+				let exchange_batches =
+					self.repartition_filtered(batch, exchange.partition_count, exchange.key)?;
 
 				if let Some(timer) = exchange_timer {
-					timer.finish_with(batch.num_rows() as u64, 0, 0)?;
+					timer.finish_with(rows, 0, 0)?;
 				}
 
 				for (_, partitioned, _partition_lease) in exchange_batches {
@@ -12767,9 +12758,8 @@ impl Executor {
 					}
 				}
 
-				if let Some(timer) = write_timer {
-					timer
-						.finish_with(batch.num_rows() as u64, record_batch_memory_bytes(&batch))?;
+				if let Some((timer, bytes)) = write_timer {
+					timer.finish_with(rows, bytes)?;
 				}
 			}
 		} else {
@@ -12827,16 +12817,13 @@ impl Executor {
 					break;
 				};
 
-				let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+				let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
+				let mut batch = FilteredBatch::from(batch);
 
 				if let Some(predicate) = scan_input.filter_predicate {
-					batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						batch,
-						"filter predicate",
-					)?;
+					batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 
 					if batch.num_rows() == 0 {
 						continue;
@@ -13115,13 +13102,13 @@ impl Executor {
 		while let Some(batch) = stream.next().await {
 			self.context.check()?;
 
-			let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+			let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
+			let mut batch = FilteredBatch::from(batch);
 
 			if let Some(predicate) = scan_input.filter_predicate {
-				batch =
-					self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?;
+				batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 
 				if batch.num_rows() == 0 {
 					continue;
@@ -13129,12 +13116,12 @@ impl Executor {
 			}
 
 			let batches = if let Some(exchange) = scan_input.exchange {
-				self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key)?
+				self.repartition_filtered(batch, exchange.partition_count, exchange.key)?
 					.into_iter()
 					.map(|(_, partitioned, lease)| (partitioned, lease))
 					.collect::<Vec<_>>()
 			} else {
-				vec![(batch, None)]
+				vec![batch.into_filter_parts()]
 			};
 
 			for (batch, _lease) in batches {
@@ -13238,13 +13225,13 @@ impl Executor {
 		while let Some(batch) = stream.next().await {
 			self.context.check()?;
 
-			let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+			let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
+			let mut batch = FilteredBatch::from(batch);
 
 			if let Some(predicate) = scan_input.filter_predicate {
-				batch =
-					self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?;
+				batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 
 				if batch.num_rows() == 0 {
 					continue;
@@ -13284,7 +13271,7 @@ impl Executor {
 
 			if let Some(exchange) = scan_input.exchange {
 				for (_, partitioned, _partition_lease) in
-					self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key)?
+					self.repartition_filtered(batch, exchange.partition_count, exchange.key)?
 				{
 					self.context.check()?;
 
@@ -13346,13 +13333,13 @@ impl Executor {
 		while let Some(batch) = stream.next().await {
 			self.context.check()?;
 
-			let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+			let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
+			let mut batch = FilteredBatch::from(batch);
 
 			if let Some(predicate) = scan_input.filter_predicate {
-				batch =
-					self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?;
+				batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 
 				if batch.num_rows() == 0 {
 					continue;
@@ -13361,7 +13348,7 @@ impl Executor {
 
 			if let Some(exchange) = scan_input.exchange {
 				for (_, partitioned, _partition_lease) in
-					self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key)?
+					self.repartition_filtered(batch, exchange.partition_count, exchange.key)?
 				{
 					self.context.check()?;
 
@@ -13522,13 +13509,13 @@ impl Executor {
 		while let Some(batch) = stream.next().await {
 			self.context.check()?;
 
-			let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+			let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
+			let mut batch = FilteredBatch::from(batch);
 
 			if let Some(predicate) = scan_input.filter_predicate {
-				batch =
-					self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?;
+				batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 
 				if batch.num_rows() == 0 {
 					continue;
@@ -13537,7 +13524,11 @@ impl Executor {
 
 			estimated = estimated.saturating_add(batch.get_array_memory_size() as u64);
 
-			batches.push(batch, self.context.memory(), "scan output accumulator")?;
+			batch.push_into(
+				&mut batches,
+				self.context.memory(),
+				"scan output accumulator",
+			)?;
 		}
 
 		Ok((estimated, batches))
@@ -13932,16 +13923,13 @@ impl Executor {
 					.transpose()?;
 
 				let prepared = (|| {
-					let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+					let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 						return Ok(None);
 					};
+					let mut batch = FilteredBatch::from(batch);
 
 					if let Some(predicate) = scan_input.filter_predicate {
-						batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							batch,
-							"filter predicate",
-						)?;
+						batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 					}
 
 					if batch.num_rows() == 0 {
@@ -13949,14 +13937,11 @@ impl Executor {
 					}
 
 					if let Some(predicate) = probe_prefilter_predicate {
-						batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							batch,
-							"probe filter predicate",
-						)?;
+						batch =
+							self.filter_bound_batch(predicate, batch, "probe filter predicate")?;
 					}
 
-					Ok::<Option<RecordBatch>, ExecutionError>(
+					Ok::<Option<FilteredBatch>, ExecutionError>(
 						(batch.num_rows() > 0).then_some(batch),
 					)
 				})();
@@ -13978,7 +13963,7 @@ impl Executor {
 					.transpose()?;
 
 				let partitioned =
-					self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key);
+					self.repartition_filtered(batch, exchange.partition_count, exchange.key);
 
 				if let Some(timer) = partition_timer {
 					timer.finish()?;
@@ -14025,16 +14010,13 @@ impl Executor {
 			while let Some(batch) = stream.next().await {
 				self.context.check()?;
 
-				let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+				let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
+				let mut batch = FilteredBatch::from(batch);
 
 				if let Some(predicate) = scan_input.filter_predicate {
-					batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						batch,
-						"filter predicate",
-					)?;
+					batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 
 					if batch.num_rows() == 0 {
 						continue;
@@ -14042,11 +14024,7 @@ impl Executor {
 				}
 
 				if let Some(predicate) = probe_prefilter_predicate {
-					batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						batch,
-						"probe filter predicate",
-					)?;
+					batch = self.filter_bound_batch(predicate, batch, "probe filter predicate")?;
 
 					if batch.num_rows() == 0 {
 						continue;
@@ -14162,16 +14140,13 @@ impl Executor {
 					.transpose()?;
 
 				let prepared = (|| {
-					let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+					let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 						return Ok(None);
 					};
+					let mut batch = FilteredBatch::from(batch);
 
 					if let Some(predicate) = scan_input.filter_predicate {
-						batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							batch,
-							"filter predicate",
-						)?;
+						batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 					}
 
 					if batch.num_rows() == 0 {
@@ -14179,14 +14154,11 @@ impl Executor {
 					}
 
 					if let Some(predicate) = probe_prefilter_predicate {
-						batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							batch,
-							"probe filter predicate",
-						)?;
+						batch =
+							self.filter_bound_batch(predicate, batch, "probe filter predicate")?;
 					}
 
-					Ok::<Option<RecordBatch>, ExecutionError>(
+					Ok::<Option<FilteredBatch>, ExecutionError>(
 						(batch.num_rows() > 0).then_some(batch),
 					)
 				})();
@@ -14208,7 +14180,7 @@ impl Executor {
 					.transpose()?;
 
 				let partitioned =
-					self.repartition_exchange_batch(&batch, exchange.partition_count, exchange.key);
+					self.repartition_filtered(batch, exchange.partition_count, exchange.key);
 
 				if let Some(timer) = partition_timer {
 					timer.finish()?;
@@ -14276,16 +14248,13 @@ impl Executor {
 					.transpose()?;
 
 				let prepared = (|| {
-					let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+					let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 						return Ok(None);
 					};
+					let mut batch = FilteredBatch::from(batch);
 
 					if let Some(predicate) = scan_input.filter_predicate {
-						batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							batch,
-							"filter predicate",
-						)?;
+						batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 					}
 
 					if batch.num_rows() == 0 {
@@ -14293,14 +14262,11 @@ impl Executor {
 					}
 
 					if let Some(predicate) = probe_prefilter_predicate {
-						batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							batch,
-							"probe filter predicate",
-						)?;
+						batch =
+							self.filter_bound_batch(predicate, batch, "probe filter predicate")?;
 					}
 
-					Ok::<Option<RecordBatch>, ExecutionError>(
+					Ok::<Option<FilteredBatch>, ExecutionError>(
 						(batch.num_rows() > 0).then_some(batch),
 					)
 				})();
@@ -14498,7 +14464,9 @@ impl Executor {
 	where
 		F: FnMut(RecordBatch) -> Result<(), ExecutionError>,
 	{
-		let mut visit_output = |batch: RecordBatch| -> Result<(), ExecutionError> {
+		let mut visit_output = |batch: RecordBatch,
+		                        gathered: &mut local::memory::ColumnLeases|
+		 -> Result<(), ExecutionError> {
 			let grouped_materialize_timer = grouped_chain_observer
 				.map(|observer| observer.begin(GroupedChainSubLeaf::ReadMaterialization))
 				.transpose()?;
@@ -14539,9 +14507,9 @@ impl Executor {
 				.transpose()?;
 
 			let filtered = if let Some(predicate) = filter_predicate {
-				self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")
+				self.filter_bound_batch(predicate, batch, "filter predicate")
 			} else {
-				Ok(batch)
+				Ok(FilteredBatch::from(batch))
 			};
 
 			if let Some(timer) = predicate_timer {
@@ -14549,12 +14517,16 @@ impl Executor {
 			}
 
 			let batch = filtered?;
+			if filter_predicate.is_some() {
+				gathered.clear();
+			}
 
 			if let Some(profile) = profile {
 				profile.record_predicate_rows(predicate_input_rows, batch.num_rows())?;
 			}
 
 			if batch.num_rows() > 0 {
+				let (batch, _filtered) = batch.into_filter_parts();
 				visit_batch(batch)?;
 			}
 
@@ -14650,12 +14622,12 @@ impl Executor {
 
 		let mut output_rows = 0u64;
 
-		let mut process_probe_batch = |right_batch: RecordBatch| -> Result<(), ExecutionError> {
+		let mut process_probe_batch = |right_batch: &RecordBatch| -> Result<(), ExecutionError> {
 			probe_rows = probe_rows.saturating_add(right_batch.num_rows() as u64);
 
 			let key_started = local_join_phase_enabled().then(Instant::now);
 
-			let right_key_arrays = key_arrays(&right_batch, probe_keys)?;
+			let right_key_arrays = key_arrays(right_batch, probe_keys)?;
 
 			let selection = probe_in_memory_join_rows_with_cancel(
 				JoinKind::Inner,
@@ -14666,7 +14638,7 @@ impl Executor {
 				right_batch.num_rows(),
 				match_filter,
 				build_batch,
-				&right_batch,
+				right_batch,
 				null_safe_keys,
 				self.context.cancel(),
 			)?;
@@ -14686,7 +14658,7 @@ impl Executor {
 
 			self.visit_reoriented_inner_selection_filtered_chunks(
 				build_batch,
-				&right_batch,
+				right_batch,
 				&selection,
 				output_schema,
 				filter_predicate,
@@ -14721,17 +14693,14 @@ impl Executor {
 					break;
 				};
 
-				let Some(mut right_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
-				else {
+				let Some(right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
+				let mut right_batch = FilteredBatch::from(right_batch);
 
 				if let Some(predicate) = scan_input.filter_predicate {
-					right_batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						right_batch,
-						"filter predicate",
-					)?;
+					right_batch =
+						self.filter_bound_batch(predicate, right_batch, "filter predicate")?;
 
 					if right_batch.num_rows() == 0 {
 						continue;
@@ -14739,11 +14708,8 @@ impl Executor {
 				}
 
 				if let Some(predicate) = probe_prefilter_predicate {
-					right_batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						right_batch,
-						"probe filter predicate",
-					)?;
+					right_batch =
+						self.filter_bound_batch(predicate, right_batch, "probe filter predicate")?;
 
 					if right_batch.num_rows() == 0 {
 						continue;
@@ -14761,14 +14727,12 @@ impl Executor {
 					);
 				}
 
-				for (_, partitioned, _partition_lease) in self.repartition_exchange_batch(
-					&right_batch,
-					exchange.partition_count,
-					exchange.key,
-				)? {
+				for (_, partitioned, _partition_lease) in
+					self.repartition_filtered(right_batch, exchange.partition_count, exchange.key)?
+				{
 					self.context.check()?;
 
-					process_probe_batch(partitioned)?;
+					process_probe_batch(&partitioned)?;
 				}
 			}
 		} else {
@@ -14795,17 +14759,14 @@ impl Executor {
 					break;
 				};
 
-				let Some(mut right_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
-				else {
+				let Some(right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
+				let mut right_batch = FilteredBatch::from(right_batch);
 
 				if let Some(predicate) = scan_input.filter_predicate {
-					right_batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						right_batch,
-						"filter predicate",
-					)?;
+					right_batch =
+						self.filter_bound_batch(predicate, right_batch, "filter predicate")?;
 
 					if right_batch.num_rows() == 0 {
 						continue;
@@ -14813,11 +14774,8 @@ impl Executor {
 				}
 
 				if let Some(predicate) = probe_prefilter_predicate {
-					right_batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						right_batch,
-						"probe filter predicate",
-					)?;
+					right_batch =
+						self.filter_bound_batch(predicate, right_batch, "probe filter predicate")?;
 
 					if right_batch.num_rows() == 0 {
 						continue;
@@ -14835,11 +14793,37 @@ impl Executor {
 					);
 				}
 
-				process_probe_batch(right_batch)?;
+				process_probe_batch(&right_batch)?;
 			}
 		}
 
 		Ok((probe_rows, output_rows))
+	}
+
+	fn filter_suffix(
+		&self,
+		batches: crate::exec::Batches,
+		predicate: &BoundExprProgram,
+	) -> Result<crate::exec::Batches, ExecutionError> {
+		let mut filtered = crate::exec::Batches::default();
+		for batch in FilteredBatch::consume(batches) {
+			self.context.check()?;
+			let batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
+			if batch.num_rows() > 0 {
+				batch.push_into(&mut filtered, self.context.memory(), "suffix filter")?;
+			}
+		}
+		Ok(filtered)
+	}
+
+	// Each exchange partition takes its own lease before the input is released.
+	fn repartition_filtered(
+		&self,
+		batch: FilteredBatch,
+		partition_count: u32,
+		key: &BoundExprProgram,
+	) -> Result<Vec<JoinPartition>, ExecutionError> {
+		self.repartition_exchange_batch(&batch, partition_count, key)
 	}
 
 	fn visit_reoriented_inner_selection_filtered_chunks<F>(
@@ -14880,9 +14864,11 @@ impl Executor {
 			)?;
 
 			let batch = if let Some(predicate) = filter_predicate {
-				self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?
+				let filtered = self.filter_bound_batch(predicate, batch, "filter predicate")?;
+				gathered.clear();
+				filtered
 			} else {
-				batch
+				FilteredBatch::from(batch)
 			};
 
 			if let Some(started) = materialize_started {
@@ -14905,6 +14891,7 @@ impl Executor {
 
 				let fold_rows = batch.num_rows() as u64;
 
+				let (batch, _filtered) = batch.into_filter_parts();
 				visit_batch(batch)?;
 
 				if let Some(started) = fold_started {
@@ -15255,7 +15242,7 @@ impl Executor {
 					*null_safe_keys,
 					output_schema,
 					self.context.task_budget.memory.get(),
-					&mut visit_batch,
+					|batch, _| visit_batch(batch),
 					self.context.cancel(),
 				)
 				.await
@@ -16019,16 +16006,14 @@ impl Executor {
 		while let Some(batch) = stream.next().await {
 			self.context.check()?;
 
-			let Some(mut right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+			let Some(right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
+			let mut right_batch = FilteredBatch::from(right_batch);
 
 			if let Some(predicate) = scan_input.filter_predicate {
-				right_batch = self.filter_batch_with_bound_predicate(
-					predicate,
-					right_batch,
-					"filter predicate",
-				)?;
+				right_batch =
+					self.filter_bound_batch(predicate, right_batch, "filter predicate")?;
 
 				if right_batch.num_rows() == 0 {
 					continue;
@@ -16036,8 +16021,8 @@ impl Executor {
 			}
 
 			if let Some(scan_exchange) = scan_input.exchange {
-				for (_partition, partitioned, _partition_lease) in self.repartition_exchange_batch(
-					&right_batch,
+				for (_partition, partitioned, _partition_lease) in self.repartition_filtered(
+					right_batch,
 					scan_exchange.partition_count,
 					scan_exchange.key,
 				)? {
@@ -16447,16 +16432,14 @@ impl Executor {
 		while let Some(batch) = stream.next().await {
 			self.context.check()?;
 
-			let Some(mut right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+			let Some(right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 				break;
 			};
+			let mut right_batch = FilteredBatch::from(right_batch);
 
 			if let Some(predicate) = scan_input.filter_predicate {
-				right_batch = self.filter_batch_with_bound_predicate(
-					predicate,
-					right_batch,
-					"filter predicate",
-				)?;
+				right_batch =
+					self.filter_bound_batch(predicate, right_batch, "filter predicate")?;
 
 				if right_batch.num_rows() == 0 {
 					continue;
@@ -16464,8 +16447,8 @@ impl Executor {
 			}
 
 			if let Some(scan_exchange) = scan_input.exchange {
-				for (_partition, partitioned, _partition_lease) in self.repartition_exchange_batch(
-					&right_batch,
+				for (_partition, partitioned, _partition_lease) in self.repartition_filtered(
+					right_batch,
 					scan_exchange.partition_count,
 					scan_exchange.key,
 				)? {
@@ -17035,24 +17018,13 @@ impl Executor {
 			coalesced_page_index_mode()?,
 			|batch| {
 				let batch = if let Some((exprs, project_schema)) = project {
-					let mut projected_leases = Vec::new();
-					let cols = Self::evaluate_program(
-						exprs,
-						&batch,
-						(
-							self.context.cancel(),
-							self.context.memory(),
-							&mut projected_leases,
-						),
-					)?;
-
-					RecordBatch::try_new(project_schema.clone(), cols)?
+					self.project_filter_input(batch, exprs, project_schema)?
 				} else {
-					batch
+					FilteredBatch::from(batch)
 				};
 
 				let batch = if let Some(predicate) = project_filter_predicate {
-					self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?
+					self.filter_bound_batch(predicate, batch, "filter predicate")?
 				} else {
 					batch
 				};
@@ -17257,30 +17229,27 @@ impl Executor {
 			while let Some(batch) = stream.next().await {
 				self.context.check()?;
 
-				let Some(mut batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
+				let Some(batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
+				let mut batch = FilteredBatch::from(batch);
 
 				if let Some(predicate) = scan_input.filter_predicate {
-					batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						batch,
-						"filter predicate",
-					)?;
+					batch = self.filter_bound_batch(predicate, batch, "filter predicate")?;
 
 					if batch.num_rows() == 0 {
 						continue;
 					}
 				}
 
-				batch =
-					self.filter_batch_with_bound_predicate(post_filter, batch, "filter predicate")?;
+				batch = self.filter_bound_batch(post_filter, batch, "filter predicate")?;
 
 				if batch.num_rows() == 0 {
 					continue;
 				}
 
 				let semi_batches = self.probe_streaming_semi_anti(&mut runtime, &batch).await?;
+				drop(batch);
 
 				for (batch, _held) in semi_batches.consume() {
 					self.context.check()?;
@@ -18309,8 +18278,9 @@ impl Executor {
 
 		sink: &mut ReorientedChainOutputSink<'_>,
 
-		batch: RecordBatch,
+		batch: impl Into<FilteredBatch>,
 	) -> Result<(), ExecutionError> {
+		let batch = batch.into();
 		match sink {
 			ReorientedChainOutputSink::GroupedFold {
 				groups,
@@ -18384,7 +18354,8 @@ impl Executor {
 
 				profile,
 			} => {
-				**input_rows = input_rows.saturating_add(batch.num_rows() as u64);
+				let rows = batch.num_rows();
+				**input_rows = input_rows.saturating_add(rows as u64);
 
 				let presence_timer = profile
 					.map(|profile| {
@@ -18429,16 +18400,17 @@ impl Executor {
 				let _mask = self.context.memory().array(&mask, "membership bitmap")?;
 				drop(_matches);
 
-				let filtered = filter_record_batch(&batch, &mask)?;
+				let filtered = self.filter_with_mask(&batch, &mask)?;
+				drop((batch, _mask, mask));
 
 				**output_rows = output_rows.saturating_add(filtered.num_rows() as u64);
 
 				if let Some(profile) = *profile {
-					profile.record_sink_rows(batch.num_rows(), filtered.num_rows())?;
+					profile.record_sink_rows(rows, filtered.num_rows())?;
 				}
 
 				if let Some(timer) = presence_timer {
-					timer.finish_with(batch.num_rows() as u64, 0)?;
+					timer.finish_with(rows as u64, 0)?;
 				}
 
 				if filtered.num_rows() == 0 {
@@ -18454,11 +18426,12 @@ impl Executor {
 					})
 					.transpose()?;
 
+				let filtered_rows = filtered.num_rows() as u64;
 				let partitioned_batches =
-					self.repartition_exchange_batch(&filtered, *partition_count, exchange_key)?;
+					self.repartition_filtered(filtered, *partition_count, exchange_key)?;
 
 				if let Some(timer) = exchange_timer {
-					timer.finish_with(filtered.num_rows() as u64, 0)?;
+					timer.finish_with(filtered_rows, 0)?;
 				}
 
 				for (_partition, partitioned, _partition_lease) in partitioned_batches {
@@ -19486,20 +19459,6 @@ impl Executor {
 		let mut probe_scope =
 			OperatorTransition::open(self.context.scan_meter.phases(), PhaseOperatorKind::Probe);
 
-		let mut visit_output = |batch: RecordBatch| -> Result<(), ExecutionError> {
-			let batch = if let Some(predicate) = post_filter {
-				self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?
-			} else {
-				batch
-			};
-
-			if batch.num_rows() > 0 {
-				visit_batch(batch)?;
-			}
-
-			Ok(())
-		};
-
 		let probe_result = if let Some(scan_probe_batches) = scan_probe_batches {
 			self.visit_reoriented_adaptive_derived_probe_batches(
 				&derived_batch,
@@ -19508,8 +19467,9 @@ impl Executor {
 				scan_input,
 				&scan_probe_keys,
 				&output_schema,
+				post_filter,
 				!original_probe_columns_first,
-				&mut visit_output,
+				visit_batch,
 				scan_probe_batches,
 			)
 		} else {
@@ -19523,10 +19483,10 @@ impl Executor {
 				false,
 				&output_schema,
 				None,
-				None,
+				post_filter,
 				!original_probe_columns_first,
 				morsel,
-				&mut visit_output,
+				visit_batch,
 			)
 			.await
 		};
@@ -19756,17 +19716,15 @@ impl Executor {
 				while let Some(batch) = stream.next().await {
 					self.context.check()?;
 
-					let Some(mut probe_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
+					let Some(probe_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
 					else {
 						break;
 					};
+					let mut probe_batch = FilteredBatch::from(probe_batch);
 
 					if let Some(predicate) = scan_input.filter_predicate {
-						probe_batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							probe_batch,
-							"filter predicate",
-						)?;
+						probe_batch =
+							self.filter_bound_batch(predicate, probe_batch, "filter predicate")?;
 
 						if probe_batch.num_rows() == 0 {
 							continue;
@@ -19774,8 +19732,8 @@ impl Executor {
 					}
 
 					let probe_batches = if let Some(exchange) = scan_input.exchange {
-						self.repartition_exchange_batch(
-							&probe_batch,
+						self.repartition_filtered(
+							probe_batch,
 							exchange.partition_count,
 							exchange.key,
 						)?
@@ -19783,7 +19741,7 @@ impl Executor {
 						.map(|(_, batch, lease)| (batch, lease))
 						.collect::<Vec<_>>()
 					} else {
-						vec![(probe_batch, None)]
+						vec![probe_batch.into_filter_parts()]
 					};
 
 					for (probe_batch, _lease) in probe_batches {
@@ -19888,9 +19846,11 @@ impl Executor {
 			)?;
 
 			let batch = if let Some(predicate) = post_filter {
-				self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?
+				let filtered = self.filter_bound_batch(predicate, batch, "filter predicate")?;
+				gathered.clear();
+				filtered
 			} else {
-				batch
+				FilteredBatch::from(batch)
 			};
 
 			if batch.num_rows() > 0 {
@@ -19918,6 +19878,7 @@ impl Executor {
 
 		output_schema: &arrow::datatypes::SchemaRef,
 
+		post_filter: Option<&BoundExprProgram>,
 		probe_columns_first: bool,
 
 		visit_batch: &mut F,
@@ -19950,6 +19911,7 @@ impl Executor {
 							&partitioned,
 							probe_keys,
 							output_schema,
+							post_filter,
 							probe_columns_first,
 							&mut *visit_batch,
 						)?;
@@ -19967,6 +19929,7 @@ impl Executor {
 						&probe_batch,
 						probe_keys,
 						output_schema,
+						post_filter,
 						probe_columns_first,
 						&mut *visit_batch,
 					)?;
@@ -19997,6 +19960,7 @@ impl Executor {
 
 		output_schema: &arrow::datatypes::SchemaRef,
 
+		post_filter: Option<&BoundExprProgram>,
 		probe_columns_first: bool,
 
 		visit_batch: &mut F,
@@ -20031,7 +19995,7 @@ impl Executor {
 			probe_batch,
 			&selection,
 			output_schema,
-			None,
+			post_filter,
 			probe_columns_first,
 			visit_batch,
 		)?;
@@ -20394,21 +20358,18 @@ impl Executor {
 					break;
 				};
 
-				let Some(mut right_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
-				else {
+				let Some(right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
+				let mut right_batch = FilteredBatch::from(right_batch);
 
 				if let Some(predicate) = scan_input.filter_predicate {
 					let filter_stage = stage_handle.and_then(|h| {
 						node_attribution::open_stage(h, "base_scan_filter", &telemetry)
 					});
 
-					right_batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						right_batch,
-						"filter predicate",
-					)?;
+					right_batch =
+						self.filter_bound_batch(predicate, right_batch, "filter predicate")?;
 
 					if let Some(stage) = filter_stage {
 						node_attribution::close_stage(stage, &telemetry);
@@ -20475,11 +20436,9 @@ impl Executor {
 							node_attribution::open_stage(h, "join0_filter", &telemetry)
 						});
 
-						let batch = self.filter_batch_with_bound_predicate(
-							join0_filter,
-							batch,
-							"filter predicate",
-						)?;
+						let batch =
+							self.filter_bound_batch(join0_filter, batch, "filter predicate")?;
+						gathered.clear();
 
 						if let Some(stage) = filter_stage {
 							node_attribution::close_stage(stage, &telemetry);
@@ -20487,7 +20446,7 @@ impl Executor {
 
 						batch
 					} else {
-						batch
+						FilteredBatch::from(batch)
 					};
 
 					if batch.num_rows() == 0 {
@@ -20497,11 +20456,9 @@ impl Executor {
 					let repartition_stage = stage_handle
 						.and_then(|h| node_attribution::open_stage(h, "repartition", &telemetry));
 
-					let partitioned_batches = self.repartition_exchange_batch(
-						&batch,
-						*partition_count,
-						base_exchange_key,
-					)?;
+					let partitioned_batches =
+						self.repartition_filtered(batch, *partition_count, base_exchange_key)?;
+					drop(gathered);
 
 					if let Some(stage) = repartition_stage {
 						node_attribution::close_stage(stage, &telemetry);
@@ -20574,27 +20531,7 @@ impl Executor {
 									)
 								});
 
-								let mut filtered = crate::exec::Batches::default();
-
-								for (batch, _held) in batches.consume() {
-									self.context.check()?;
-
-									let batch = self.filter_batch_with_bound_predicate(
-										predicate,
-										batch,
-										"filter predicate",
-									)?;
-
-									if batch.num_rows() > 0 {
-										filtered.push(
-											batch,
-											self.context.memory(),
-											"suffix filter",
-										)?;
-									}
-								}
-
-								batches = filtered;
+								batches = self.filter_suffix(batches, predicate)?;
 
 								if let Some(stage) = filter_stage {
 									node_attribution::close_stage(stage, &telemetry);
@@ -20971,17 +20908,15 @@ impl Executor {
 				while let Some(batch) = stream.next().await {
 					self.context.check()?;
 
-					let Some(mut probe_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
+					let Some(probe_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
 					else {
 						break;
 					};
+					let mut probe_batch = FilteredBatch::from(probe_batch);
 
 					if let Some(predicate) = base_probe_scan_input.filter_predicate {
-						probe_batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							probe_batch,
-							"filter predicate",
-						)?;
+						probe_batch =
+							self.filter_bound_batch(predicate, probe_batch, "filter predicate")?;
 
 						if probe_batch.num_rows() == 0 {
 							continue;
@@ -20991,25 +20926,10 @@ impl Executor {
 					let mut base_output = self
 						.probe_reoriented_inner_join_streaming(&mut base_runtime, &probe_batch)
 						.await?;
+					drop(probe_batch);
 
 					if let Some(predicate) = base_post_filter {
-						let mut filtered = crate::exec::Batches::default();
-
-						for (batch, _held) in base_output.consume() {
-							self.context.check()?;
-
-							let batch = self.filter_batch_with_bound_predicate(
-								predicate,
-								batch,
-								"filter predicate",
-							)?;
-
-							if batch.num_rows() > 0 {
-								filtered.push(batch, self.context.memory(), "suffix filter")?;
-							}
-						}
-
-						base_output = filtered;
+						base_output = self.filter_suffix(base_output, predicate)?;
 					}
 
 					for (base_batch, _held) in base_output.consume() {
@@ -21028,30 +20948,10 @@ impl Executor {
 								.await?;
 
 							if let Some(predicate) = terminal_post_filter {
-								let mut filtered = crate::exec::Batches::default();
-
-								for (batch, _held) in output.consume() {
-									self.context.check()?;
-
-									let batch = self.filter_batch_with_bound_predicate(
-										predicate,
-										batch,
-										"filter predicate",
-									)?;
-
-									if batch.num_rows() > 0 {
-										filtered.push(
-											batch,
-											self.context.memory(),
-											"suffix filter",
-										)?;
-									}
-								}
-
-								output = filtered;
+								output = self.filter_suffix(output, predicate)?;
 							}
 
-							for (batch, _held) in output.consume() {
+							for batch in FilteredBatch::consume(output) {
 								self.context.check()?;
 
 								self.emit_reoriented_chain_output(sink, batch).await?;
@@ -21477,17 +21377,14 @@ impl Executor {
 					break;
 				};
 
-				let Some(mut right_batch) = limit_streaming_scan_batch(batch?, &mut remaining)
-				else {
+				let Some(right_batch) = limit_streaming_scan_batch(batch?, &mut remaining) else {
 					break;
 				};
+				let mut right_batch = FilteredBatch::from(right_batch);
 
 				if let Some(predicate) = base_probe_scan_input.filter_predicate {
-					right_batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						right_batch,
-						"filter predicate",
-					)?;
+					right_batch =
+						self.filter_bound_batch(predicate, right_batch, "filter predicate")?;
 
 					if right_batch.num_rows() == 0 {
 						continue;
@@ -21512,12 +21409,21 @@ impl Executor {
 					self.context.cancel(),
 				)?;
 
-				for (partition, batch, _lease) in partition_streaming_join_batch_with_buckets(
+				let partitions = partition_streaming_join_batch_with_buckets(
 					&right_batch,
 					&buckets,
 					base_build_partition_count,
 					self.context.cancel(),
-				)? {
+				)?;
+				let write_timer = write_timer.map(|timer| {
+					(
+						timer,
+						right_batch.num_rows() as u64,
+						record_batch_memory_bytes(&right_batch),
+					)
+				});
+				drop((right_batch, buckets));
+				for (partition, batch, _lease) in partitions {
 					self.context.check()?;
 
 					let Some(spilled) = base_probe_partitions
@@ -21542,11 +21448,8 @@ impl Executor {
 						.await?;
 				}
 
-				if let Some(timer) = write_timer {
-					timer.finish_with(
-						right_batch.num_rows() as u64,
-						record_batch_memory_bytes(&right_batch),
-					)?;
+				if let Some((timer, rows, bytes)) = write_timer {
+					timer.finish_with(rows, bytes)?;
 				}
 			}
 
@@ -21666,23 +21569,7 @@ impl Executor {
 				base_output_rows = base_output_rows.saturating_add(output_rows);
 
 				if let Some(predicate) = base_post_filter {
-					let mut filtered = crate::exec::Batches::default();
-
-					for (batch, _held) in base_output.consume() {
-						self.context.check()?;
-
-						let batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							batch,
-							"filter predicate",
-						)?;
-
-						if batch.num_rows() > 0 {
-							filtered.push(batch, self.context.memory(), "suffix filter")?;
-						}
-					}
-
-					base_output = filtered;
+					base_output = self.filter_suffix(base_output, predicate)?;
 				}
 
 				for (base_batch, _held) in base_output.consume() {
@@ -22101,26 +21988,10 @@ impl Executor {
 						terminal_output_rows = terminal_output_rows.saturating_add(output_rows);
 
 						if let Some(predicate) = post_filter {
-							let mut filtered = crate::exec::Batches::default();
-
-							for (batch, _held) in output.consume() {
-								self.context.check()?;
-
-								let batch = self.filter_batch_with_bound_predicate(
-									predicate,
-									batch,
-									"filter predicate",
-								)?;
-
-								if batch.num_rows() > 0 {
-									filtered.push(batch, self.context.memory(), "suffix filter")?;
-								}
-							}
-
-							output = filtered;
+							output = self.filter_suffix(output, predicate)?;
 						}
 
-						for (batch, _held) in output.consume() {
+						for batch in FilteredBatch::consume(output) {
 							self.context.check()?;
 
 							self.emit_reoriented_chain_output(sink, batch).await?;
@@ -22452,23 +22323,7 @@ impl Executor {
 			}
 
 			if let Some(predicate) = runtime.post_filter {
-				let mut filtered = crate::exec::Batches::default();
-
-				for (batch, _held) in batches.consume() {
-					self.context.check()?;
-
-					let batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						batch,
-						"filter predicate",
-					)?;
-
-					if batch.num_rows() > 0 {
-						filtered.push(batch, self.context.memory(), "suffix filter")?;
-					}
-				}
-
-				batches = filtered;
+				batches = self.filter_suffix(batches, predicate)?;
 			}
 
 			if let Some(timer) = suffix_timer {
@@ -22476,7 +22331,7 @@ impl Executor {
 			}
 		}
 
-		for (batch, _held) in batches.consume() {
+		for batch in FilteredBatch::consume(batches) {
 			self.context.check()?;
 
 			let fold_rows = batch.num_rows() as u64;
@@ -22792,23 +22647,7 @@ impl Executor {
 			total_output_rows = total_output_rows.saturating_add(output_rows);
 
 			if let Some(predicate) = post_filter {
-				let mut filtered = crate::exec::Batches::default();
-
-				for (batch, _held) in output.consume() {
-					self.context.check()?;
-
-					let batch = self.filter_batch_with_bound_predicate(
-						predicate,
-						batch,
-						"filter predicate",
-					)?;
-
-					if batch.num_rows() > 0 {
-						filtered.push(batch, self.context.memory(), "suffix filter")?;
-					}
-				}
-
-				output = filtered;
+				output = self.filter_suffix(output, predicate)?;
 			}
 
 			if let Some(timer) = reservoir_probe_timer {
@@ -22913,34 +22752,22 @@ impl Executor {
 
 		aggr_expr: &[BoundAggregateCall],
 
-		batch: RecordBatch,
+		batch: impl Into<FilteredBatch>,
 
 		grouped_chain_profile: Option<&GroupedChainProfile>,
 	) -> Result<(), ExecutionError> {
 		let filtered = if let Some(predicate) = outer_predicate {
-			self.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?
+			self.filter_bound_batch(predicate, batch, "filter predicate")?
 		} else {
-			batch
+			batch.into()
 		};
 
 		if filtered.num_rows() == 0 {
 			return Ok(());
 		}
 
-		let mut projected_leases = Vec::new();
 		let aggregate_input = match (project_exprs, project_output_schema) {
-			(Some(project_exprs), Some(project_output_schema)) => RecordBatch::try_new(
-				project_output_schema.clone(),
-				Self::evaluate_program(
-					project_exprs,
-					&filtered,
-					(
-						self.context.cancel(),
-						self.context.memory(),
-						&mut projected_leases,
-					),
-				)?,
-			)?,
+			(Some(exprs), Some(schema)) => self.project_filter_input(filtered, exprs, schema)?,
 
 			(None, None) => filtered,
 
@@ -23423,22 +23250,22 @@ impl Executor {
 					)?;
 
 					let batch = if let Some(join0_filter) = join0_filter {
-						self.filter_batch_with_bound_predicate(
-							join0_filter,
-							batch,
-							"filter predicate",
-						)?
+						let filtered =
+							self.filter_bound_batch(join0_filter, batch, "filter predicate")?;
+						gathered.clear();
+						filtered
 					} else {
-						batch
+						FilteredBatch::from(batch)
 					};
 
 					if batch.num_rows() == 0 {
 						continue;
 					}
 
-					for (_partition, partitioned, _partition_lease) in self
-						.repartition_exchange_batch(&batch, *partition_count, base_exchange_key)?
-					{
+					let partitions =
+						self.repartition_filtered(batch, *partition_count, base_exchange_key)?;
+					drop(gathered);
+					for (_partition, partitioned, _partition_lease) in partitions {
 						self.context.check()?;
 
 						if partitioned.num_rows() == 0 {
@@ -23463,27 +23290,7 @@ impl Executor {
 							batches = next;
 
 							if let Some(predicate) = runtime.post_filter {
-								let mut filtered = crate::exec::Batches::default();
-
-								for (batch, _held) in batches.consume() {
-									self.context.check()?;
-
-									let batch = self.filter_batch_with_bound_predicate(
-										predicate,
-										batch,
-										"filter predicate",
-									)?;
-
-									if batch.num_rows() > 0 {
-										filtered.push(
-											batch,
-											self.context.memory(),
-											"suffix filter",
-										)?;
-									}
-								}
-
-								batches = filtered;
+								batches = self.filter_suffix(batches, predicate)?;
 							}
 
 							if batches.is_empty() {
@@ -24104,23 +23911,7 @@ impl Executor {
 					total_output_rows = total_output_rows.saturating_add(output_rows);
 
 					if let Some(predicate) = spec.post_filter {
-						let mut filtered = crate::exec::Batches::default();
-
-						for (batch, _held) in batches.consume() {
-							self.context.check()?;
-
-							let batch = self.filter_batch_with_bound_predicate(
-								predicate,
-								batch,
-								"filter predicate",
-							)?;
-
-							if batch.num_rows() > 0 {
-								filtered.push(batch, self.context.memory(), "suffix filter")?;
-							}
-						}
-
-						batches = filtered;
+						batches = self.filter_suffix(batches, predicate)?;
 					}
 
 					if let (Some(profile), Some(started)) = (stage_profile.as_mut(), replay_started)
@@ -24201,23 +23992,7 @@ impl Executor {
 						batches = next;
 
 						if let Some(predicate) = suffix_runtime.post_filter {
-							let mut filtered = crate::exec::Batches::default();
-
-							for (batch, _held) in batches.consume() {
-								self.context.check()?;
-
-								let batch = self.filter_batch_with_bound_predicate(
-									predicate,
-									batch,
-									"filter predicate",
-								)?;
-
-								if batch.num_rows() > 0 {
-									filtered.push(batch, self.context.memory(), "suffix filter")?;
-								}
-							}
-
-							batches = filtered;
+							batches = self.filter_suffix(batches, predicate)?;
 						}
 
 						if let (Some(profile), Some(stage), Some(started)) =
@@ -24816,23 +24591,20 @@ impl Executor {
 					break;
 				};
 
-				let base_result: Result<Option<(u64, RecordBatch)>, ExecutionError> = (|| {
+				let base_result: Result<Option<(u64, FilteredBatch)>, ExecutionError> = (|| {
 					let raw_batch = batch?;
 
 					let raw_rows = raw_batch.num_rows() as u64;
 
-					let Some(mut right_batch) =
-						limit_streaming_scan_batch(raw_batch, &mut remaining)
+					let Some(right_batch) = limit_streaming_scan_batch(raw_batch, &mut remaining)
 					else {
 						return Ok(None);
 					};
+					let mut right_batch = FilteredBatch::from(right_batch);
 
 					if let Some(predicate) = scan_input.filter_predicate {
-						right_batch = self.filter_batch_with_bound_predicate(
-							predicate,
-							right_batch,
-							"filter predicate",
-						)?;
+						right_batch =
+							self.filter_bound_batch(predicate, right_batch, "filter predicate")?;
 					}
 
 					Ok(Some((raw_rows, right_batch)))
@@ -24939,23 +24711,18 @@ impl Executor {
 						)?;
 
 						let batch = if let Some(join0_filter) = join0_filter {
-							self.filter_batch_with_bound_predicate(
-								join0_filter,
-								batch,
-								"filter predicate",
-							)?
+							let filtered =
+								self.filter_bound_batch(join0_filter, batch, "filter predicate")?;
+							gathered.clear();
+							filtered
 						} else {
-							batch
+							FilteredBatch::from(batch)
 						};
 
 						if batch.num_rows() == 0 {
 							Ok(Vec::new())
 						} else {
-							self.repartition_exchange_batch(
-								&batch,
-								*partition_count,
-								base_exchange_key,
-							)
+							self.repartition_filtered(batch, *partition_count, base_exchange_key)
 						}
 					})();
 
@@ -25160,30 +24927,7 @@ impl Executor {
 									.filter(|_| stage_profile.is_some())
 									.map(|_| Instant::now());
 
-								let filter_result: Result<_, ExecutionError> = (|| {
-									let mut filtered = crate::exec::Batches::default();
-
-									for (batch, _held) in batches.consume() {
-										self.context.check()?;
-
-										let batch = self.filter_batch_with_bound_predicate(
-											predicate,
-											batch,
-											"filter predicate",
-										)?;
-
-										if batch.num_rows() > 0 {
-											filtered.push(
-												batch,
-												self.context.memory(),
-												"suffix filter",
-											)?;
-										}
-									}
-
-									Ok(filtered)
-								})(
-								);
+								let filter_result = self.filter_suffix(batches, predicate);
 
 								if let (Some(profile), Some(stage), Some(started)) =
 									(stage_profile.as_mut(), stage, started)
@@ -26729,14 +26473,12 @@ impl Executor {
 
 					match op {
 						StreamingExistenceOp::Filter(predicate) => {
-							let batch = self.filter_batch_with_bound_predicate(
-								predicate,
-								batch,
-								"filter predicate",
-							)?;
+							let batch =
+								self.filter_bound_batch(predicate, batch, "filter predicate")?;
+							drop(_held);
 
 							if batch.num_rows() > 0 {
-								let lease = memory.batch(&batch, "summary filter")?;
+								let (batch, lease) = batch.into_filter_parts();
 								next.push((partition, batch, lease));
 							}
 						}
@@ -26993,14 +26735,12 @@ impl Executor {
 
 					match op {
 						StreamingExistenceOp::Filter(predicate) => {
-							let batch = self.filter_batch_with_bound_predicate(
-								predicate,
-								batch,
-								"filter predicate",
-							)?;
+							let batch =
+								self.filter_bound_batch(predicate, batch, "filter predicate")?;
+							drop(_held);
 
 							if batch.num_rows() > 0 {
-								next.push(batch, memory, "membership filter")?;
+								batch.push_into(&mut next, memory, "membership filter")?;
 							}
 						}
 
@@ -29467,6 +29207,559 @@ mod tests {
 
 	static NEXT_CHAIN_SEMI_TEST_DIR: std::sync::atomic::AtomicU64 =
 		std::sync::atomic::AtomicU64::new(1);
+
+	fn adr0778_reader(batch: &RecordBatch, ctx: &ExecutionContext) -> Executor {
+		Executor::with_context(
+			Arc::new(RecordingMultiBatchTableStorageScan {
+				batches: HashMap::from([(TableId(1), vec![batch.clone()])]),
+				requested_tables: Arc::new(Mutex::new(Vec::new())),
+			}),
+			ctx.clone(),
+		)
+	}
+
+	#[test]
+	fn adr0778_join_selection_holds_gather_and_copy_before_visiting() {
+		use crate::exec::expr::adr0778::*;
+		let source = input();
+		let selection = (0..64)
+			.rev()
+			.map(|left| JoinOutputRow::LeftPreserved { left })
+			.collect::<Vec<_>>();
+		let gather = crate::exec::join::materialize_join_selection(
+			JoinKind::LeftSemi,
+			&source,
+			&source,
+			&selection,
+			&source.schema(),
+			u64::MAX,
+			crate::exec::join::SideTakeTiming::AccountedElsewhere,
+		)
+		.unwrap();
+		let pred = predicate(1);
+		let (expected, mask) = reference(&gather, &pred);
+		let peak = bytes(&[&gather, &expected]) + mask;
+		assert_eq!(expected.num_rows(), 32);
+		assert!(peak > bytes(&[&gather]) + 32768);
+		for limit in [peak - 1, peak] {
+			let mut execution = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&source])
+				.unwrap();
+			let ctx = execution.test_context();
+			let executor = adr0778_reader(&source, ctx);
+			let ledger = ctx.memory().0.unwrap();
+			let mut visits = 0;
+			let result = visit_join_selection_filtered_chunks(
+				&executor,
+				JoinKind::LeftSemi,
+				&source,
+				&source,
+				&selection,
+				&source.schema(),
+				Some(&pred),
+				limit,
+				&mut |batch| {
+					visits += 1;
+					assert_eq!(batch, expected);
+					assert_eq!(
+						ledger.snapshot().0,
+						bytes(&[&expected]),
+						"release obsolete gather but keep the output"
+					);
+					Ok(())
+				},
+				ctx.cancel(),
+			);
+			if limit == peak {
+				result.unwrap();
+				assert_eq!(visits, 1);
+				assert_eq!(ledger.snapshot().1, peak);
+			} else {
+				assert_eq!(visits, 0, "published before admission");
+				refusal(result.unwrap_err(), "filter", limit);
+			}
+			assert_eq!(ledger.snapshot().0, 0);
+			assert!(ledger.snapshot().1 <= limit);
+		}
+	}
+
+	#[tokio::test]
+	async fn adr0778_scan_accumulator_admits_result_beside_mask() {
+		use crate::exec::expr::adr0778::*;
+		let source = input();
+		let plan = test_scan_plan_with_first_field_key(TableId(1), source.schema(), 1);
+		for right in [1, 0] {
+			let predicate = predicate(right);
+			let (expected, mask) = reference(&source, &predicate);
+			if right == 0 {
+				assert_eq!(bytes(&[&source, &expected]), bytes(&[&source]));
+			} else {
+				assert_ne!(
+					source.column(3).nulls().unwrap().buffer().data_ptr(),
+					expected.column(3).nulls().unwrap().buffer().data_ptr()
+				);
+			}
+			// Decoded input is reader-owned. The retained copy (or whole
+			// reader batch on a full selection) overlaps the computed mask.
+			let output = bytes(&[&expected]);
+			let peak = output + mask;
+			for limit in [peak - 1, peak] {
+				let mut execution = local::LocalExecution::test_limit(limit);
+				let ctx = execution.test_context();
+				let executor = adr0778_reader(&source, ctx);
+				let memory = ctx.memory();
+				let ledger = memory.0.unwrap();
+				let mut scan = decompose_streaming_scan_probe_input(&plan).unwrap();
+				scan.filter_predicate = Some(&predicate);
+				let result = executor
+					.materialize_streaming_scan_output_for_cap(scan, None)
+					.await;
+				match result {
+					Ok((_, batches)) => {
+						assert_eq!(limit, peak, "accumulator missed mask overlap");
+						assert_eq!(batches.len(), 1);
+						assert_eq!(batches[0], expected);
+						assert_eq!(ledger.snapshot().0, output);
+						assert_eq!(ledger.snapshot().1, peak);
+						let other = memory.reserve::<u8>(mask as usize, "live probe").unwrap();
+						tokio::task::yield_now().await;
+						refusal(
+							memory.reserve::<u8>(1, "probe").unwrap_err(),
+							"probe",
+							limit,
+						);
+						drop((other, batches));
+					}
+					Err(error) => {
+						assert_eq!(limit, peak - 1);
+						refusal(error, "filter", limit);
+					}
+				}
+				assert_eq!(ledger.snapshot().0, 0);
+				assert!(ledger.snapshot().1 <= limit);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn adr0778_scan_filter_refusal_precedes_exchange_and_optional_push() {
+		use crate::exec::expr::adr0778::*;
+		let source = input();
+		let plan = test_scan_plan_with_first_field_key(TableId(1), source.schema(), 1);
+		let pred = predicate(1);
+		let (expected, mask) = reference(&source, &pred);
+		let limit = bytes(&[&expected]) + mask - 1;
+		let key = bound_column_root("k", ColumnOrdinal(0), DataType::Int64, false);
+		for exchange in [
+			None,
+			Some(StreamingScanProbeExchange {
+				partition_count: 2,
+				key: &key,
+			}),
+		] {
+			let mut execution = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&source])
+				.unwrap();
+			let ctx = execution.test_context();
+			let executor = adr0778_reader(&source, ctx);
+			let mut scan = decompose_streaming_scan_probe_input(&plan).unwrap();
+			scan.filter_predicate = Some(&pred);
+			scan.exchange = exchange;
+			let result = executor
+				.load_or_estimate_streaming_scan_inner_build(
+					scan,
+					None,
+					&[ColumnOrdinal(0)],
+					false,
+					None,
+					u64::MAX,
+				)
+				.await;
+			let Err(error) = result else {
+				panic!("required copy bypassed the limit")
+			};
+			refusal(error, "filter", limit);
+			assert_eq!(ctx.memory().0.unwrap().snapshot().0, 0);
+		}
+	}
+
+	fn adr0778_exchange_peak(
+		source: &RecordBatch,
+		filtered: &RecordBatch,
+		key: &BoundExprProgram,
+	) -> (u64, u64) {
+		use crate::exec::expr::adr0778::bytes;
+		let server = Executor::new(Arc::new(crate::storage::InMemoryStorageScan {
+			table_data: source.clone(),
+		}));
+		let routed = server.repartition_exchange_batch(filtered, 1, key).unwrap();
+		assert_eq!(&routed[0].1, filtered);
+		// One builder with exactly 32 indices. The evaluated key aliases k.
+		assert_eq!(filtered.num_rows(), 32);
+		let selections = size_of::<Vec<u32>>() + 32 * size_of::<u32>();
+		(
+			bytes(&[filtered, &routed[0].1]) + selections as u64,
+			bytes(&[&routed[0].1]),
+		)
+	}
+
+	#[tokio::test]
+	async fn adr0778_filtered_input_and_exchange_copy_overlap() {
+		use crate::exec::expr::adr0778::*;
+		let batch = input();
+		let plan = test_scan_plan_with_first_field_key(TableId(1), batch.schema(), 1);
+		let pred = predicate(1);
+		let (expected, _) = reference(&batch, &pred);
+		let key = bound_column_root("k", ColumnOrdinal(0), DataType::Int64, false);
+		let (peak, routed_bytes) = adr0778_exchange_peak(&batch, &expected, &key);
+		for limit in [peak, peak - 1] {
+			let mut execution = local::LocalExecution::test_limit(limit)
+				.with_registered_batches([&batch])
+				.unwrap();
+			let ctx = execution.test_context();
+			let executor = adr0778_reader(&batch, ctx);
+			let ledger = ctx.memory().0.unwrap();
+			let mut scan = decompose_streaming_scan_probe_input(&plan).unwrap();
+			scan.filter_predicate = Some(&pred);
+			scan.exchange = Some(StreamingScanProbeExchange {
+				partition_count: 1,
+				key: &key,
+			});
+			let result = executor
+				.load_or_estimate_streaming_scan_inner_build(
+					scan,
+					None,
+					&[ColumnOrdinal(0)],
+					false,
+					None,
+					u64::MAX,
+				)
+				.await;
+			match result {
+				Ok((_, Some(out))) => {
+					assert_eq!(limit, peak);
+					assert_eq!(out[0], expected);
+					assert_eq!(ledger.snapshot().0, routed_bytes);
+					assert_eq!(ledger.snapshot().1, peak);
+				}
+				Ok((_, None)) => panic!("required exchange used optional fallback"),
+				Err(error) => {
+					assert_eq!(limit, peak - 1);
+					refusal(error, "exchange column", limit);
+				}
+			}
+			assert_eq!(ledger.snapshot().0, 0);
+			assert!(ledger.snapshot().1 <= limit);
+		}
+	}
+
+	#[tokio::test]
+	async fn adr0778_spilled_join_visitors_receive_paid_selective_copies() {
+		use crate::exec::expr::adr0778::*;
+		let root = std::env::temp_dir().join(format!(
+			"adr0778_visitors_{}_{}",
+			std::process::id(),
+			NEXT_CHAIN_SEMI_TEST_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+		));
+		let source = input();
+		let build = RecordBatch::try_from_iter([("build", source.column(0).clone())]).unwrap();
+		let schema = concat_test_schema(&build.schema(), &source.schema());
+		// Build key (0) < probe first (2) selects even keys only.
+		let pred = predicate(2);
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new())
+				.with_registered_batches([&source])
+				.unwrap();
+		let ctx = execution.test_context();
+		spill_io::prepare(ctx).await.unwrap();
+		let executor = adr0778_reader(&source, ctx);
+		let ledger = ctx.memory().0.unwrap();
+		let budget = ctx.task_budget;
+		let keys = [ColumnOrdinal(0)];
+		let mut spilled = SpilledInnerJoinBuild::create(
+			budget,
+			ctx.join_spill_file_ops.clone(),
+			ctx.join_spill_dir.clone(),
+		)
+		.await
+		.unwrap();
+		spilled
+			.write_batch_chunks(&build, JoinKeyPlan::Int64, &keys, false, budget)
+			.await
+			.unwrap();
+		spilled.finish(budget).await.unwrap();
+		let mut observations = Vec::new();
+		let mut visit = |batch: RecordBatch| {
+			// A second holder of the same buffers must add no bytes. The page,
+			// key table and gather cannot pay for a selective copy.
+			let before = ledger.snapshot().0;
+			let _consumer = ctx.memory().batch(&batch, "spill consumer")?;
+			observations.push((batch.num_rows(), ledger.snapshot().0 - before));
+			Ok(())
+		};
+		let direct = visit_streamed_spilled_inner_join_filtered_chunks(
+			&executor,
+			&mut spilled,
+			std::slice::from_ref(&source),
+			&keys,
+			JoinKeyPlan::Int64,
+			false,
+			&schema,
+			&pred,
+			budget.memory.get(),
+			&mut visit,
+			ctx.cancel(),
+		)
+		.await;
+		let scan = executor
+			.visit_streaming_spilled_inner_probe_batch(
+				&mut spilled,
+				&source,
+				&keys,
+				JoinKeyPlan::Int64,
+				false,
+				&schema,
+				&schema,
+				Some(&pred),
+				false,
+				1,
+				None,
+				None,
+				None,
+				&mut visit,
+			)
+			.await;
+		spilled.cleanup().await;
+		std::fs::remove_dir_all(root).unwrap();
+		direct.unwrap();
+		scan.unwrap();
+		assert_eq!(observations, [(32, 0), (32, 0)]);
+		assert_eq!(ledger.snapshot().0, 0);
+	}
+
+	#[tokio::test]
+	async fn adr0778_scan_copy_survives_awaited_spill_probe_and_early_stop() {
+		use crate::exec::expr::adr0778::*;
+		let root = std::env::temp_dir().join(format!(
+			"adr0778_probe_{}_{}",
+			std::process::id(),
+			NEXT_CHAIN_SEMI_TEST_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+		));
+		let source = input();
+		let plan = test_scan_plan_with_first_field_key(TableId(1), source.schema(), 1);
+		let page = RecordBatch::try_from_iter([(
+			"build",
+			Arc::new(Int64Array::from(vec![4])) as ArrayRef,
+		)])
+		.unwrap();
+		let schema = concat_test_schema(&page.schema(), &source.schema());
+		let first = predicate(1);
+		let second = predicate(2);
+		let (mid, _) = reference(&source, &first);
+		let (probe, _) = reference(&mid, &second);
+		let expected = bytes(&[&probe]);
+		let mut execution =
+			local::LocalExecution::fixture(root.clone(), 32 << 20, local::LocalCancel::new())
+				.with_registered_batches([&source])
+				.unwrap();
+		let ctx = execution.test_context();
+		spill_io::prepare(ctx).await.unwrap();
+		let executor = adr0778_reader(&source, ctx);
+		let ledger = ctx.memory().0.unwrap();
+		let budget = ctx.task_budget;
+		let keys = [ColumnOrdinal(0)];
+		let mut spilled = SpilledInnerJoinBuild::create(
+			budget,
+			ctx.join_spill_file_ops.clone(),
+			ctx.join_spill_dir.clone(),
+		)
+		.await
+		.unwrap();
+		spilled
+			.write_batch_chunks(&page, JoinKeyPlan::Int64, &keys, false, budget)
+			.await
+			.unwrap();
+		spilled.finish(budget).await.unwrap();
+		spilled.disable_page_cache();
+		// Reject preloading once so the probe must actually await its page read.
+		let memory = ctx.memory();
+		let pressure = memory
+			.reserve::<u8>(memory.remaining(0) as usize, "preload pressure")
+			.unwrap();
+		let preload = spilled
+			.try_pin_decoded_pages(budget.memory.get())
+			.await
+			.unwrap();
+		drop(pressure);
+		assert!(!preload.is_admitted());
+		let mut scan = decompose_streaming_scan_probe_input(&plan).unwrap();
+		scan.filter_predicate = Some(&first);
+		let baseline = ledger.snapshot().0;
+		let mut live = None;
+		let result = executor
+			.visit_streaming_spilled_inner_scan_probe_chunks(
+				&mut spilled,
+				scan,
+				&keys,
+				JoinKeyPlan::Int64,
+				false,
+				&schema,
+				&schema,
+				Some(&second),
+				None,
+				false,
+				1,
+				None,
+				None,
+				&mut |output| {
+					assert_eq!(output.num_rows(), 1);
+					assert_eq!(
+						output
+							.column(1)
+							.as_any()
+							.downcast_ref::<Int64Array>()
+							.unwrap()
+							.value(0),
+						4
+					);
+					live = Some(ledger.snapshot().0);
+					ctx.cancel().unwrap().cancel();
+					ctx.check()
+				},
+			)
+			.await;
+		let after = ledger.snapshot().0;
+		spilled.cleanup().await;
+		assert!(
+			std::fs::read_dir(&ctx.join_spill_dir)
+				.unwrap()
+				.next()
+				.is_none()
+		);
+		std::fs::remove_dir_all(root).unwrap();
+		assert!(matches!(
+			result,
+			Err(ExecutionError::Storage(StorageError::Cancelled))
+		));
+		assert_eq!(ledger.snapshot().0, 0);
+		assert_eq!(after, baseline);
+		assert!(
+			live.unwrap() >= baseline + expected,
+			"probe copy dropped before the visitor"
+		);
+	}
+
+	#[tokio::test]
+	async fn adr0778_membership_refuses_before_counting() {
+		membership_boundary(|admission, _| admission - 1).await;
+	}
+
+	#[tokio::test]
+	async fn adr0778_membership_exact_filter_fit_reaches_exchange() {
+		membership_boundary(|admission, _| admission).await;
+	}
+
+	#[tokio::test]
+	async fn adr0778_membership_exchange_one_short_cannot_fold() {
+		membership_boundary(|_, exchange| exchange - 1).await;
+	}
+
+	#[tokio::test]
+	async fn adr0778_membership_exact_exchange_fit_folds_selected_keys() {
+		membership_boundary(|_, exchange| exchange).await;
+	}
+
+	async fn membership_boundary(budget: impl FnOnce(u64, u64) -> u64) {
+		use crate::exec::aggregate::GroupValue;
+		use crate::exec::expr::adr0778::*;
+		// Make the exchange overlap larger than the later initial
+		// grouped hash table, even with all 32 distinct keys folded.
+		let source = input_with_width(8192);
+		let (expected, _) = reference(&source, &predicate(1));
+		let keys = RecordBatch::try_from_iter([("k", expected.column(0).clone())]).unwrap();
+		let presence = Int64PresenceSet::from_batches(None, &[keys], ColumnOrdinal(0), 1 << 20)
+			.unwrap()
+			.unwrap();
+		let values = source
+			.column(0)
+			.as_any()
+			.downcast_ref::<Int64Array>()
+			.unwrap();
+		let mut matches = Vec::with_capacity(source.num_rows());
+		for k in values.values().iter() {
+			matches.push(presence.contains(*k).unwrap());
+		}
+		let bitmap = BooleanArray::from(matches);
+		let admission = bytes(&[&expected]) + bitmap.values().inner().capacity() as u64;
+		let key = bound_column_root("k", ColumnOrdinal(0), DataType::Int64, false);
+		let (exchange, _) = adr0778_exchange_peak(&source, &expected, &key);
+		// The bitmap dies after admission. The exchange then needs the
+		// filtered input, another full copy and its own selection storage.
+		let limit = budget(admission, exchange);
+		let mut execution = local::LocalExecution::test_limit(limit)
+			.with_registered_batches([&source])
+			.unwrap();
+		let ctx = execution.test_context();
+		let executor = adr0778_reader(&source, ctx);
+		let ledger = ctx.memory().0.unwrap();
+		let mut groups = BoundGroupedAggregateGroups::new();
+		let mut types = Vec::new();
+		let (mut input_rows, mut output_rows) = (0, 0);
+		let mut sink = ReorientedChainOutputSink::MembershipFilteredGroupedFold {
+			presence: &presence,
+			left_key: ColumnOrdinal(0),
+			partition_count: 1,
+			exchange_key: &key,
+			group_expr: &key,
+			aggr_expr: &[],
+			groups: &mut groups,
+			group_types: &mut types,
+			input_rows: &mut input_rows,
+			output_rows: &mut output_rows,
+			profile: None,
+		};
+		let result = executor
+			.emit_reoriented_chain_output(&mut sink, source.clone())
+			.await;
+		assert_eq!(
+			(input_rows, output_rows),
+			(64, if limit < admission { 0 } else { 32 })
+		);
+		if limit < admission {
+			refusal(result.unwrap_err(), "filter", limit);
+		} else if limit == admission {
+			assert_eq!(ledger.snapshot().1, admission);
+			assert!(
+				matches!(result,Err(ExecutionError::BudgetExhausted{dimension:BudgetDimension::Memory,producer,requested,available,..})
+                    if producer.starts_with("exchange ") && requested.get()>limit && available.get()==limit)
+			);
+		} else if limit < exchange {
+			let Err(error) = result else {
+				panic!("exchange should be one byte short")
+			};
+			refusal(error, "exchange column", limit);
+		} else {
+			result.unwrap();
+			assert_eq!(groups.len(), 32);
+			for k in 0..64 {
+				assert_eq!(
+					groups
+						.lookup_for_test(&[GroupValue::Int64(k)])
+						.unwrap()
+						.is_some(),
+					k % 2 == 0
+				);
+			}
+		}
+		if limit == exchange {
+			assert_eq!(ledger.snapshot().1, exchange);
+		} else {
+			assert_eq!(groups.len(), 0);
+		}
+		drop(groups);
+		assert_eq!(ledger.snapshot().0, 0);
+		assert!(ledger.snapshot().1 <= limit);
+	}
 
 	#[tokio::test]
 	async fn adr0777_optional_build_rescans_for_spill_or_declines_once() {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::expr::FilteredBatch;
 
 // A one-batch input aliases its backing. A local multi-batch build
 // retains the original inputs through a second copy of the payload.
@@ -1244,7 +1245,7 @@ pub(in crate::exec) async fn probe_streamed_spilled_inner_join(
 		null_safe_keys,
 		output_schema,
 		memory_cap,
-		|batch| {
+		|batch, _| {
 			if batch.num_rows() > 0 {
 				output.push(batch, memory, "join output")?;
 			}
@@ -1302,14 +1303,12 @@ where
 		null_safe_keys,
 		join_output_schema,
 		memory_cap,
-		|batch| {
-			let batch = executor.filter_batch_with_bound_predicate(
-				filter_predicate,
-				batch,
-				"filter predicate",
-			)?;
+		|batch, gathered| {
+			let batch = executor.filter_bound_batch(filter_predicate, batch, "filter predicate")?;
+			gathered.clear();
 
 			if batch.num_rows() > 0 {
+				let (batch, _filtered) = batch.into_filter_parts();
 				visit_filtered_batch(batch)?;
 			}
 
@@ -1355,11 +1354,13 @@ pub(in crate::exec) async fn fold_streamed_spilled_inner_join_into_global_aggreg
 		null_safe_keys,
 		join_output_schema,
 		memory_cap,
-		|batch| {
+		|batch, gathered| {
 			let batch = if let Some(predicate) = filter_predicate {
-				executor.filter_batch_with_bound_predicate(predicate, batch, "filter predicate")?
+				let filtered = executor.filter_bound_batch(predicate, batch, "filter predicate")?;
+				gathered.clear();
+				filtered
 			} else {
-				batch
+				FilteredBatch::from(batch)
 			};
 
 			executor.fold_global_aggregate_state(aggregate_state, aggr_expr, &batch)?;
