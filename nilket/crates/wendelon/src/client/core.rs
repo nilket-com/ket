@@ -1713,6 +1713,7 @@ impl WendelonClient {
 	/// One catalog read from the Control Ring leader: `None` when it has no such record. ADR
 	/// 0159: a silent node is left for the leader of a refreshed topology, or for a Control
 	/// peer whose answer or hint is then used.
+	/// ADR 0197: so is a node that does not lead and names itself.
 	async fn catalog_read<T, F>(
 		&self,
 		request_name: &'static str,
@@ -1730,6 +1731,10 @@ impl WendelonClient {
 				Asked::Answered(answer) => answer?,
 				Asked::Moved { .. } => continue,
 			};
+			if answer.reason_code == CONTROL_REASON_NOT_LEADER && answer.leader_hint.id == target.id
+			{
+				call.set_aside(target);
+			}
 			self.observe_read_leader(&call, answer.leader_hint);
 			match answer.reason_code {
 				code if answer.accepted == 1 && code == CONTROL_REASON_GRANTED => {

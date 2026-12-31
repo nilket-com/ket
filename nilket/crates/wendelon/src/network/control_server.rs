@@ -13,10 +13,10 @@ use crate::audit::{
 };
 use crate::client::topology::{ClusterPeerWire, ClusterStatusWire};
 use crate::consensus::{
-	AdvanceEpochRecord, CreateTenant, EpochConfig, EpochPeer, MigrationLedgerEntry, MigrationState,
-	RevokeActorKey, SeedMigration, TableDropLogicalFinalizeRequest, TableDropPrepareRequest,
-	TenantLifecycleState, TenantRecord, UpdateTenantQuota, WendelonRaft, WendelonRequest,
-	WendelonResponse,
+	AdvanceEpochRecord, ConsensusTiming, CreateTenant, EpochConfig, EpochPeer,
+	MigrationLedgerEntry, MigrationState, RevokeActorKey, SeedMigration,
+	TableDropLogicalFinalizeRequest, TableDropPrepareRequest, TenantLifecycleState, TenantRecord,
+	UpdateTenantQuota, WendelonRaft, WendelonRequest, WendelonResponse,
 };
 use crate::crypto::{CryptoManager, RetireTenantKekVersion};
 use crate::governance::{AdministrativeAction, require_administrative_action};
@@ -877,6 +877,9 @@ pub struct RevocationAdminResponseWire {
 #[cfg(feature = "test-support")]
 pub mod join_test_support;
 
+/// Wendelon ADR 0197: the pause between two attempts at that confirmation.
+const LEADER_CONFIRMATION_PAUSE: Duration = Duration::from_millis(50);
+
 pub struct WendelonControlServer {
 	/// A joiner on another decision authority is refused before it is a learner.
 	decision_mode: crate::consensus::decision_mode::DecisionMode,
@@ -1385,12 +1388,12 @@ impl WendelonControlServer {
 				},
 			);
 		}
-		if !self.is_leader().await {
+		if let Err(leader) = self.confirmed_leader().await {
 			return self.build_ctas_saga_frame(
 				frame.header.stream_id,
 				&CtasSagaResponseWire {
 					response: CtasSagaResponse::Rejected(CtasSagaReject::StaleOwner),
-					leader_hint: self.leader_hint().await,
+					leader_hint: leader.map(|leader| leader.id),
 				},
 			);
 		}
@@ -2269,14 +2272,12 @@ impl WendelonControlServer {
 			));
 		}
 		let request: RevocationAdminRequestWire = wire::decode(&frame.meta)?;
-		if !self.is_leader().await {
+		if let Err(leader) = self.confirmed_leader().await {
 			return self.revocation_admin_rejection(
 				&frame,
 				CONTROL_REASON_NOT_LEADER,
 				"revocation admin requests must be sent to the current leader",
-				self.leader_hint()
-					.await
-					.map(|id| NodeId { id, _reserved: 0 }),
+				leader,
 			);
 		}
 		match request {
@@ -2412,14 +2413,12 @@ impl WendelonControlServer {
 				);
 			}
 		}
-		if !self.is_leader().await {
+		if let Err(leader) = self.confirmed_leader().await {
 			return self.schema_update_rejection(
 				&frame,
 				CONTROL_REASON_NOT_LEADER,
 				"schema updates must be sent to the current leader",
-				self.leader_hint()
-					.await
-					.map(|id| NodeId { id, _reserved: 0 }),
+				leader,
 			);
 		}
 		// Wendelon ADR 0156 D7: under ParentDecisions, a schema update that would make a
@@ -2855,16 +2854,14 @@ impl WendelonControlServer {
 				);
 			}
 		}
-		if !self.is_leader().await {
+		if let Err(leader) = self.confirmed_leader().await {
 			return self.schema_drop_rejection(
 				&frame,
 				CONTROL_REASON_NOT_LEADER,
 				WendelonAdminError::Transport {
 					message: "schema drops must be sent to the current leader".to_string(),
 				},
-				self.leader_hint()
-					.await
-					.map(|id| NodeId { id, _reserved: 0 }),
+				leader,
 			);
 		}
 
@@ -2999,14 +2996,8 @@ impl WendelonControlServer {
 				);
 			}
 		};
-		if !self.is_leader().await {
-			return self.table_descriptor_get_rejection(
-				&frame,
-				CONTROL_REASON_NOT_LEADER,
-				self.leader_hint()
-					.await
-					.map(|id| NodeId { id, _reserved: 0 }),
-			);
+		if let Err(leader) = self.confirmed_leader().await {
+			return self.table_descriptor_get_rejection(&frame, CONTROL_REASON_NOT_LEADER, leader);
 		}
 
 		let snapshot = self.state_machine.state_snapshot().await;
@@ -3071,14 +3062,8 @@ impl WendelonControlServer {
 				None,
 			);
 		}
-		if !self.is_leader().await {
-			return self.table_descriptor_list_rejection(
-				&frame,
-				CONTROL_REASON_NOT_LEADER,
-				self.leader_hint()
-					.await
-					.map(|id| NodeId { id, _reserved: 0 }),
-			);
+		if let Err(leader) = self.confirmed_leader().await {
+			return self.table_descriptor_list_rejection(&frame, CONTROL_REASON_NOT_LEADER, leader);
 		}
 
 		let snapshot = self.state_machine.state_snapshot().await;
@@ -3272,14 +3257,8 @@ impl WendelonControlServer {
 				);
 			}
 		};
-		if !self.is_leader().await {
-			return self.logical_type_get_rejection(
-				&frame,
-				CONTROL_REASON_NOT_LEADER,
-				self.leader_hint()
-					.await
-					.map(|id| NodeId { id, _reserved: 0 }),
-			);
+		if let Err(leader) = self.confirmed_leader().await {
+			return self.logical_type_get_rejection(&frame, CONTROL_REASON_NOT_LEADER, leader);
 		}
 
 		let snapshot = self.state_machine.state_snapshot().await;
@@ -3333,14 +3312,8 @@ impl WendelonControlServer {
 				None,
 			);
 		}
-		if !self.is_leader().await {
-			return self.logical_type_list_rejection(
-				&frame,
-				CONTROL_REASON_NOT_LEADER,
-				self.leader_hint()
-					.await
-					.map(|id| NodeId { id, _reserved: 0 }),
-			);
+		if let Err(leader) = self.confirmed_leader().await {
+			return self.logical_type_list_rejection(&frame, CONTROL_REASON_NOT_LEADER, leader);
 		}
 
 		let snapshot = self.state_machine.state_snapshot().await;
@@ -4184,14 +4157,12 @@ impl WendelonControlServer {
 			);
 		}
 
-		if !self.is_leader().await {
+		if let Err(leader) = self.confirmed_leader().await {
 			return self.tenant_admin_rejection(
 				&frame,
 				CONTROL_REASON_NOT_LEADER,
 				"tenant admin requests must be sent to the current leader",
-				self.leader_hint()
-					.await
-					.map(|id| NodeId { id, _reserved: 0 }),
+				leader,
 			);
 		}
 
@@ -5620,6 +5591,35 @@ impl WendelonControlServer {
 
 	async fn leader_hint(&self) -> Option<u32> {
 		self.leader_slot().await
+	}
+
+	/// Wendelon ADR 0197: this node leads, and its applied state holds all that was committed
+	/// before the call, so that "not there" and every other final answer from that state is true.
+	/// `Err` names the leader this node knows, for a NOT_LEADER answer.
+	///
+	/// [`Self::is_leader`] is only this node's belief. While a majority does not confirm it, this
+	/// asks again within [`ConsensusTiming::leader_confirmation_bound`], so that a caller's few
+	/// attempts outlast a change of leader. Called before any lock is taken.
+	async fn confirmed_leader(&self) -> Result<(), Option<NodeId>> {
+		let bound = tokio::time::Instant::now()
+			+ ConsensusTiming::leader_confirmation_bound(self.raft.config());
+		while self.is_leader().await {
+			match tokio::time::timeout_at(bound, self.raft.ensure_linearizable()).await {
+				Ok(Ok(_)) => return Ok(()),
+				Ok(Err(_)) => {
+					let again = tokio::time::Instant::now() + LEADER_CONFIRMATION_PAUSE;
+					if again >= bound {
+						break;
+					}
+					tokio::time::sleep_until(again).await;
+				}
+				Err(_) => break,
+			}
+		}
+		Err(self
+			.leader_hint()
+			.await
+			.map(|id| NodeId { id, _reserved: 0 }))
 	}
 
 	async fn is_leader(&self) -> bool {

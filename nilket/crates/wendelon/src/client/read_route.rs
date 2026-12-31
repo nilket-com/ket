@@ -128,6 +128,12 @@ impl ReadCall {
 		query_failure_error(ReadStatus::NODE_DRAINING)
 	}
 
+	/// Wendelon ADR 0197: `node` takes itself for the leader and no majority confirmed it. This
+	/// call asks it no more, neither for the read nor for the topology, for it would name itself.
+	pub(super) fn set_aside(&mut self, node: NodeId) {
+		add(&mut self.silent, node);
+	}
+
 	pub(super) fn is_silent(&self, node: NodeId) -> bool {
 		holds(&self.silent, node) || holds(&self.refresh_silent, node)
 	}

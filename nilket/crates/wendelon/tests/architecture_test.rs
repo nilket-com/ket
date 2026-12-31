@@ -7527,10 +7527,13 @@ fn adr072_descriptor_get_enforces_tenant_isolation() {
 fn adr072_descriptor_get_is_leader_only_with_leader_hint() {
 	let control = read_workspace("crates/wendelon/src/network/control_server.rs");
 	let handler = adr072_control_descriptor_get_handler_region(&control);
-	assert!(handler.contains("!self.is_leader().await"));
+	assert!(handler.contains("if let Err(leader) = self.confirmed_leader().await"));
 	assert!(handler.contains("CONTROL_REASON_NOT_LEADER"));
-	assert!(handler.contains("self.leader_hint()"));
 	assert!(handler.contains("leader_hint"));
+	let confirmed = source_region(&control, "async fn confirmed_leader", "async fn is_leader(");
+	assert!(confirmed.contains("while self.is_leader().await"));
+	assert!(confirmed.contains("self.raft.ensure_linearizable()"));
+	assert!(confirmed.contains(".leader_hint()"));
 }
 
 #[test]

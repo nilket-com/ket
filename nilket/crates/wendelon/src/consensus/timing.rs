@@ -11,6 +11,7 @@
 
 use openraft::Config;
 use serde_json::{Map, Value};
+use std::time::Duration;
 
 /// A validated timing base and the openraft values derived from it, in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +63,16 @@ impl ConsensusTiming {
 			install_snapshot_timeout: self.snapshot_chunk,
 			..config
 		}
+	}
+
+	/// Wendelon ADR 0197: how long a node that takes itself for the leader seeks a majority's
+	/// confirmation before it answers that it does not lead. A caller that waits has to outlast
+	/// an election and the new leader's first round: four of the longest election timeouts in
+	/// `effective`, and never less than 5 s.
+	pub(crate) fn leader_confirmation_bound(effective: &Config) -> Duration {
+		Duration::from_millis(effective.election_timeout_max)
+			.saturating_mul(4)
+			.max(Duration::from_secs(5))
 	}
 
 	/// What a node reports: its declared base beside the values in `effective`, the
@@ -126,6 +137,18 @@ mod tests {
 			config.election_timeout_max,
 			config.install_snapshot_timeout,
 		]
+	}
+
+	/// ADR 0197: 5 s at the default timing, and longer than an election at the slowest.
+	#[test]
+	fn the_confirmation_of_a_leader_outlasts_an_election_at_every_timing() {
+		let bound_at = |base| {
+			let timing = ConsensusTiming::from_base_millis(base).unwrap();
+			ConsensusTiming::leader_confirmation_bound(&timing.apply(Config::default()))
+		};
+		assert_eq!(bound_at(10), Duration::from_secs(5));
+		assert_eq!(bound_at(50), Duration::from_secs(5));
+		assert_eq!(bound_at(1000), Duration::from_secs(24));
 	}
 
 	/// The default profile is the dependency's own defaults, read from the dependency: if
