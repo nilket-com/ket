@@ -171,7 +171,7 @@ async fn index_then_alter(
 	altered
 }
 
-fn row_identity(
+pub(super) fn row_identity(
 	cluster: &Cluster,
 	leader: u32,
 	descriptor: &TableSchemaDescriptor,
