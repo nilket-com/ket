@@ -2423,7 +2423,7 @@ async fn run_clock_probe(
 		tokio::select! {
 			biased;
 			_ = stop.wait_for(|stopping| *stopping) => break,
-			_ = ticker.tick() => {},
+			_ = ticker.tick(), if pass_ticker_enabled(&wake) => {},
 			_ = pass_requested(&wake) => {},
 		}
 		step.select(Step::ClockProbe);

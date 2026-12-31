@@ -13,7 +13,8 @@ use super::*;
 use crate::consensus::read_confirmation_witness::{
 	self as witness, Attempt, Attempts, Attribution, ClientOutcome, Join, Typed,
 };
-use crate::network::decision_proposals::CutResponse;
+use crate::network::decision_proposals::{CLOCK_PROBE_TIMEOUT, CutResponse};
+use crate::node::test_time::TestTime;
 use crate::simulator::network::{
 	InjectedSimulatedTransportFault as Fault, SimulatedTransportFaultAction as Action,
 	SimulatedTransportFaultOp as Op,
@@ -71,6 +72,37 @@ fn attributed(attempt: &Attempt, report: &str) -> witness::Group {
 	}
 }
 
+/// DC-387: ends the nodes' clock probes. A follower that was silent toward the leader for a while
+/// sends it a cut of its own (ADR 0700), and such a cut inside an attempt's bracket makes the
+/// attempt's confirmation ambiguous and takes the faults meant for it. A pass asked for after the
+/// ticker's end and completed is the last that can start a probe, and a probe is bounded.
+async fn without_clock_probes(time: &TestTime) {
+	let by = tokio::time::Instant::now() + BOUND;
+	for node in NODES {
+		let probe = time.wakes(node).probe.clone();
+		probe.suppress_ticker_for_test(true);
+		let last = probe.request();
+		probe.completed(last, by).await.expect("the last pass ends");
+	}
+	tokio::time::sleep(CLOCK_PROBE_TIMEOUT).await;
+}
+
+/// An ordinary cut, asked again until it is one. A loaded leader can miss its majority in one
+/// round; that is a right answer and not what this test is about.
+async fn until_cut(
+	ask: impl AsyncFn(&Attempts) -> (Option<u32>, CutResponse),
+) -> (Attempts, Option<u32>, CutResponse) {
+	let by = tokio::time::Instant::now() + BOUND;
+	loop {
+		let attempts = Attempts::default();
+		let (to, response) = ask(&attempts).await;
+		let missed = matches!(response, CutResponse::Indeterminate(_));
+		if !missed || tokio::time::Instant::now() > by {
+			return (attempts, to, response);
+		}
+	}
+}
+
 /// (1) An ordinary directed CUT is joined to its own handler: typed Granted, decoded as the
 /// handler's reply, one read confirmation on the serving core whose voters are the followers.
 /// A successful majority can return before the other voter's task is polled, so only the votes
@@ -94,7 +126,14 @@ async fn a_directed_cut_is_joined_to_its_own_read_confirmation() {
 		return;
 	}
 	witness::install().expect("the observer installs before the cluster");
-	let (cluster, leader, _descriptor) = ready().await;
+	let time = TestTime::new();
+	let (cluster, _, _descriptor) = ready_with(Cluster::start_with(|_, cfg| {
+		cfg.test_time = Some(time.clone());
+		None
+	}))
+	.await;
+	without_clock_probes(&time).await;
+	let leader = cluster.leader().await;
 	let followers: Vec<u32> = NODES.iter().copied().filter(|n| *n != leader).collect();
 	let (x, y) = (followers[0], followers[1]);
 	let proposals = |node: u32| cluster.node(node).data_server.decision_proposals_for_test();
@@ -107,8 +146,9 @@ async fn a_directed_cut_is_joined_to_its_own_read_confirmation() {
 	};
 
 	// (1) An ordinary success.
-	let attempts = Attempts::default();
-	let (to, response) = witnessed_attempt(proposals(x), x, leader, 1, &attempts).await;
+	let (attempts, to, response) =
+		until_cut(async |attempts| witnessed_attempt(proposals(x), x, leader, 1, attempts).await)
+			.await;
 	assert_eq!(to, Some(leader));
 	assert!(matches!(response, CutResponse::Cut(_)), "{response:?}");
 	let first = attempts.lock().unwrap()[0].clone();
@@ -295,14 +335,10 @@ async fn a_directed_cut_is_joined_to_its_own_read_confirmation() {
 	);
 
 	// (4) A token naming another destination: routed elsewhere, no handler bracket, UNKNOWN.
-	let attempts = Attempts::default();
-	let (to, response) = witness::attempt(
-		&attempts,
-		1,
-		x,
-		y,
-		proposals(x).test_directed_sample_routed(),
-	)
+	let (attempts, to, response) = until_cut(async |attempts| {
+		let from = proposals(x);
+		witness::attempt(attempts, 1, x, y, from.test_directed_sample_routed()).await
+	})
 	.await;
 	assert_eq!(to, Some(leader));
 	assert!(matches!(response, CutResponse::Cut(_)), "{response:?}");
