@@ -55,10 +55,10 @@ fn now_ms() -> u64 {
 		.as_millis() as u64
 }
 
-/// The frames the entries of `node`'s active base lie in.
-async fn frames_of_the_base(cluster: &Cluster, node: u32) -> u64 {
-	let slab = &cluster.node(node).slab;
+/// The frames that the entries of the store's active base lie in, and the entries' copies.
+async fn frames_of_the_base(slab: &crate::storage::SlabManager) -> (u64, u64) {
 	let index = slab.persistent_index().unwrap();
+	let mut copies = 0;
 	let mut frames = std::collections::BTreeSet::new();
 	for entry in index.base_entries(false).await.unwrap() {
 		let key = crate::schema::Identity::new(entry.key_identity);
@@ -67,9 +67,10 @@ async fn frames_of_the_base(cluster: &Cluster, node: u32) -> u64 {
 			.unwrap()
 		{
 			frames.insert((location.slab_id, location.offset));
+			copies += 1;
 		}
 	}
-	frames.len() as u64
+	(frames.len() as u64, copies)
 }
 
 /// After an unclean stop the validation of the active base reads each frame of the base once,
@@ -83,7 +84,7 @@ async fn an_unclean_start_reads_each_frame_of_the_base_once() {
 	until_active(&cluster, 1).await;
 	let follower = NODES.into_iter().find(|node| *node != leader).unwrap();
 	let store = cluster.configs[&follower].data_dir.clone();
-	let frames = frames_of_the_base(&cluster, follower).await;
+	let (frames, _) = frames_of_the_base(&cluster.node(follower).slab).await;
 	assert!(frames * 10 <= ROWS as u64, "frames of many rows: {frames}");
 	for crashed in [false, true] {
 		cluster.stop(follower, crashed).await;
@@ -138,14 +139,16 @@ async fn a_replacement_reads_each_frame_of_its_base_once() {
 	assert_eq!(whole, (0, 0), "no whole frame for one row");
 	assert_eq!(check.chunks_one_by_one, 0);
 	assert!(check.chunks >= 1);
-	// Its own store's frames are the pages it was sent, not the source's statements.
-	assert!(
-		check.frames_read * 10 <= ROWS as u64,
-		"frames of many rows, each read once: {check:?}"
-	);
+	// Its own store's frames are the pages it was sent, not the source's statements. A page
+	// that no source answered in time starts the fetch over (DC-403), and the pages before it
+	// are then stored twice: the store says what there was to read.
+	let (frames, copies) = frames_of_the_base(&control.recovery_storage().await.unwrap()).await;
+	assert!(copies >= ROWS as u64);
+	assert!(frames * 10 <= ROWS as u64, "frames of many rows: {frames}");
+	assert_eq!(check.frames_read, check.chunks * frames, "each frame once");
 	assert_eq!(
 		check.frames_read + check.copies_reused,
-		check.chunks * ROWS as u64
+		check.chunks * copies
 	);
 	drop(control);
 }
