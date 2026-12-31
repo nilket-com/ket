@@ -607,6 +607,334 @@ async fn a_following_owner_serves_with_a_removal_only_reserved() {
 	node.gc.close().await;
 }
 
+/// On every voter, the slab's claim is another job's: a Complete of its own job is refused.
+async fn claimed_by_another_job(node: &Following, slab: SlabId) {
+	let slab = node.gc.mgr.owner_ref().unwrap().slab(slab);
+	for sm in &node.gc.cluster.state_machines {
+		let mut state = sm.state_snapshot().await;
+		let claimed = &mut state.slab_terminal.get_mut(&slab.owner()).unwrap().claimed;
+		let held = claimed.insert(slab.local_id(), CompactionJobId::new(0x398));
+		assert!(held.is_some(), "premise: the slab is claimed");
+		sm.seed_complete_snapshot_state_for_test(state).await;
+	}
+}
+
+/// The removal's Complete as its row holds it, sent while node 1 leads and its store does not run.
+async fn complete_decided_elsewhere(node: &Following) -> crate::storage::sweeper::VerifiedReceipt {
+	use crate::storage::TierCommitter;
+	let rows = node.gc.rows().await;
+	let [LoadedOp::Submittable(ticket)] = rows.as_slice() else {
+		panic!("premise: one removal, marked for its submission: {rows:?}");
+	};
+	node.gc.cluster.elect(1).await;
+	let receipt = node.gc.plain.submit_op(ticket).await.unwrap();
+	node.gc.cluster.elect(2).await;
+	receipt
+}
+
+/// DC-398: a dropped run that this open confirmed stopped holding the reopen fence while its
+/// Complete was undecided. Refused after that, it holds the fence again, as it does on a store
+/// that never followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_removal_whose_complete_is_refused_holds_the_reopen_fence_again() {
+	use crate::storage::sweeper::VerifiedReceipt;
+	let node = Following::new(in_new_logs(reopen_gc_at(GcStop::CompleteUnsent)).await).await;
+	node.serves("the removal undecided").await;
+	assert!(!node.gc.mgr.raw_op_fence(), "premise: the fence was lifted");
+	claimed_by_another_job(&node, node.gc.slab_id).await;
+	let receipt = complete_decided_elsewhere(&node).await;
+	assert!(
+		matches!(receipt, VerifiedReceipt::Rejected { .. }),
+		"premise: the Complete is refused: {receipt:?}"
+	);
+	let sent = node.ring.completes_sent();
+	for attempt in 0..3 {
+		let pass = node.driver.drive_once().await;
+		assert!(pass.is_err(), "pass {attempt}: the refusal is reported");
+		assert!(
+			node.gc.mgr.raw_op_fence(),
+			"pass {attempt}: the reopen fence stands again: {pass:?}"
+		);
+	}
+	let stops = stops(&node.gc.mgr, 1_000).await;
+	assert!(
+		stops.iter().any(|stop| stop.starts_with("readiness: ")),
+		"the store is not ready: {stops:?}"
+	);
+	assert_eq!(node.gc.rows().await.len(), 1, "the row stays");
+	assert!(node.gc.entry().exists(), "and the quarantined file");
+	assert_eq!(
+		node.ring.completes_sent(),
+		sent,
+		"the follower sent nothing"
+	);
+	node.gc.close().await;
+}
+
+/// DC-398, the other order: the refusal is read before the fence was lifted past the removal, and
+/// it is not lifted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_removal_refused_before_the_fence_is_lifted_keeps_it() {
+	let node = Following::new(in_new_logs(reopen_gc_at(GcStop::CompleteUnsent)).await).await;
+	let mgr = &node.gc.mgr;
+	mgr.recover_abandoned_removals(node.gc.plain.as_ref())
+		.await
+		.unwrap();
+	let seq = node.gc.rows().await[0].key().op_seq;
+	assert!(
+		mgr.tier_authority.dropped_run_is_confirmed(seq) && mgr.raw_op_fence(),
+		"premise: confirmed, and the fence not lifted yet"
+	);
+	claimed_by_another_job(&node, node.gc.slab_id).await;
+	complete_decided_elsewhere(&node).await;
+	for attempt in 0..3 {
+		let pass = node.driver.drive_once().await;
+		assert!(pass.is_err(), "pass {attempt}: the refusal is reported");
+		assert!(mgr.raw_op_fence(), "pass {attempt}: {pass:?}");
+	}
+	node.gc.close().await;
+}
+
+/// DC-398: the node leads again and its own send of the Complete is refused, of an output cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_cleanup_refused_when_the_lead_returns_holds_the_reopen_fence_again() {
+	let (node, slab) = cleanup_at_its_run_drop().await;
+	node.serves("the cleanup undecided").await;
+	assert!(!node.gc.mgr.raw_op_fence(), "premise: the fence was lifted");
+	claimed_by_another_job(&node, slab).await;
+	node.gc.cluster.elect(1).await;
+	for attempt in 0..3 {
+		let pass = node.driver.drive_once().await;
+		assert!(pass.is_err(), "pass {attempt}: the refusal is reported");
+		assert!(node.gc.mgr.raw_op_fence(), "pass {attempt}: {pass:?}");
+	}
+	assert_eq!(node.ring.completes_sent(), 1, "it was sent once");
+	assert!(!no_cleanup_entries(&node.gc.dir), "its file is kept");
+	node.gc.close().await;
+}
+
+/// DC-398: a removal that was never sent. While the node follows, its confirmed row is not read
+/// again. Leading again it finds the claim gone, and the fence stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_removal_never_sent_whose_claim_is_gone_holds_the_reopen_fence_again() {
+	let node = Following::new(in_new_logs(reopen_gc_at(GcStop::RunDroppedReserved)).await).await;
+	node.serves("the removal undecided").await;
+	assert!(!node.gc.mgr.raw_op_fence(), "premise: the fence was lifted");
+	claimed_by_another_job(&node, node.gc.slab_id).await;
+	let rows = node.gc.rows().await;
+	assert!(
+		matches!(rows.as_slice(), [LoadedOp::Reserved(_)]),
+		"premise: never sent: {rows:?}"
+	);
+	node.gc.cluster.elect(1).await;
+	for attempt in 0..3 {
+		let pass = node.driver.drive_once().await;
+		assert!(pass.is_err(), "pass {attempt}: the lost claim is reported");
+		assert!(node.gc.mgr.raw_op_fence(), "pass {attempt}: {pass:?}");
+	}
+	assert_eq!(node.ring.completes_sent(), 0, "nothing was sent");
+	assert!(node.gc.entry().exists(), "the quarantined file is kept");
+	node.gc.close().await;
+}
+
+/// What happens to a quarantined file after a follower confirmed its row.
+#[derive(Clone, Copy, Debug)]
+enum FileLoss {
+	Gone,
+	/// The same length, other bytes.
+	Altered,
+}
+
+fn lose(entry: &Path, loss: FileLoss) {
+	match loss {
+		FileLoss::Gone => std::fs::remove_file(entry).unwrap(),
+		FileLoss::Altered => {
+			let mut bytes = std::fs::read(entry).unwrap();
+			bytes[0] ^= 0xff;
+			std::fs::write(entry, &bytes).unwrap();
+		}
+	}
+}
+
+/// DC-398: a confirmation speaks for its moment. The node leads again, and the file it was made
+/// for is lost: nothing is sent, and the fence stands as on a store that led all along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_row_whose_file_is_lost_when_the_lead_returns_holds_the_reopen_fence_again() {
+	for loss in [FileLoss::Gone, FileLoss::Altered] {
+		let gc = in_new_logs(reopen_gc_at(GcStop::RunDroppedReserved)).await;
+		let entry = gc.entry();
+		let removal = (Following::new(gc).await, entry, "a removal");
+		let (node, _) = cleanup_at_its_run_drop().await;
+		let entry = std::fs::read_dir(&*node.gc.dir)
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.find(|path| {
+				let name = path.file_name().unwrap().to_string_lossy();
+				name.starts_with("gc-quarantine-")
+			})
+			.expect("premise: its entry");
+		for (node, entry, label) in [removal, (node, entry, "an output cleanup")] {
+			let label = format!("{label}, {loss:?}");
+			node.serves(&label).await;
+			assert!(
+				!node.gc.mgr.raw_op_fence(),
+				"{label}: premise: the fence was lifted"
+			);
+			lose(&entry, loss);
+			node.gc.cluster.elect(1).await;
+			for attempt in 0..3 {
+				let pass = node.driver.drive_once().await;
+				assert!(pass.is_err(), "{label}, pass {attempt}: it is reported");
+				assert!(
+					node.gc.mgr.raw_op_fence(),
+					"{label}, pass {attempt}: {pass:?}"
+				);
+			}
+			assert_eq!(node.ring.completes_sent(), 0, "{label}: nothing was sent");
+			node.gc.close().await;
+		}
+	}
+}
+
+/// DC-398: the file cannot be found for a while. The fence stands meanwhile, and falls again once
+/// the file is back, whether the node still leads or follows again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_is_back_lifts_the_reopen_fence_again() {
+	for leads_on in [true, false] {
+		let label = format!("leads on: {leads_on}");
+		let stop = GcStop::RunDroppedReserved;
+		let node = Following::new(in_new_logs(reopen_gc_at(stop)).await).await;
+		node.serves(&label).await;
+		assert!(
+			!node.gc.mgr.raw_op_fence(),
+			"{label}: premise: the fence was lifted"
+		);
+		let (entry, aside) = (node.gc.entry(), node.gc.dir.join("aside"));
+		std::fs::rename(&entry, &aside).unwrap();
+		node.gc.cluster.elect(1).await;
+		let pass = node.driver.drive_once().await;
+		assert!(pass.is_err(), "{label}: it is reported");
+		assert!(node.gc.mgr.raw_op_fence(), "{label}: {pass:?}");
+		std::fs::rename(&aside, &entry).unwrap();
+		if leads_on {
+			for _ in 0..PASSES {
+				if node.driver.drive_once().await.is_ok() && node.gc.rows().await.is_empty() {
+					break;
+				}
+			}
+			node.gc.assert_finished(stop).await;
+			assert_eq!(node.ring.completes_sent(), 1, "{label}: sent once");
+		} else {
+			node.gc.cluster.elect(2).await;
+			node.serves(&label).await;
+			assert_eq!(node.ring.completes_sent(), 0, "{label}: nothing was sent");
+			assert!(entry.exists(), "{label}: the file is kept");
+		}
+		assert!(!node.gc.mgr.raw_op_fence(), "{label}: the fence fell again");
+		node.gc.close().await;
+	}
+}
+
+/// DC-398: the file is read whole and is gone when its name is compared, just before the send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_lost_just_before_the_send_holds_the_reopen_fence_again() {
+	let stop = GcStop::RunDroppedReserved;
+	let node = Following::new(in_new_logs(reopen_gc_at(stop)).await).await;
+	node.serves("the removal undecided").await;
+	assert!(!node.gc.mgr.raw_op_fence(), "premise: the fence was lifted");
+	node.gc.cluster.elect(1).await;
+	let (entered, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+	*node
+		.gc
+		.mgr
+		.continuity_test_holds
+		.cleanup_validated_hold
+		.lock()
+		.unwrap() = Some((5, entered.clone(), release.clone()));
+	let lost = async {
+		let permit = tokio::time::timeout(Duration::from_secs(60), entered.acquire()).await;
+		permit
+			.expect("premise: it reached the send")
+			.unwrap()
+			.forget();
+		std::fs::remove_file(node.gc.entry()).unwrap();
+		release.close();
+	};
+	let (pass, ()) = tokio::join!(node.driver.drive_once(), lost);
+	assert!(pass.is_err(), "it is reported");
+	assert!(node.gc.mgr.raw_op_fence(), "{pass:?}");
+	assert_eq!(node.ring.completes_sent(), 0, "nothing was sent");
+	node.gc.close().await;
+}
+
+/// DC-398: from the send on, the removal is no longer one that nothing can have decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_sent_by_the_returned_lead_is_no_longer_confirmed() {
+	let node = Following::new(in_new_logs(reopen_gc_at(GcStop::RunDroppedReserved)).await).await;
+	node.serves("the removal undecided").await;
+	let mgr = &node.gc.mgr;
+	let seq = node.gc.rows().await[0].key().op_seq;
+	assert!(
+		mgr.tier_authority.dropped_run_is_confirmed(seq),
+		"premise: the follower confirmed it"
+	);
+	node.gc.cluster.elect(1).await;
+	let deposed = crate::storage::RaftCommitter::new(node.gc.cluster.nodes[0].clone())
+		.with_state_machine(node.gc.cluster.state_machines[0].clone())
+		.with_role_lost_after_preflight();
+	mgr.recover_abandoned_removals(&deposed)
+		.await
+		.expect_err("premise: its answer is not known");
+	let rows = node.gc.rows().await;
+	assert!(
+		matches!(rows.as_slice(), [LoadedOp::Submittable(_)]),
+		"premise: marked for its submission: {rows:?}"
+	);
+	assert!(!mgr.tier_authority.dropped_run_is_confirmed(seq));
+	node.gc.close().await;
+}
+
+/// A store that was not reopened holds no reopen fence for a contradicted removal, whether it
+/// followed or not. A control: it holds without the change too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_contradicted_removal_of_a_store_that_was_not_reopened_raises_no_reopen_fence() {
+	let node = Following::new(in_new_logs(gc_cut_before_it_recorded()).await).await;
+	node.serves("the removal undecided").await;
+	assert!(!node.gc.mgr.raw_op_fence(), "premise: no open raised it");
+	claimed_by_another_job(&node, node.gc.slab_id).await;
+	node.gc.cluster.elect(1).await;
+	let pass = node.driver.drive_once().await;
+	assert!(pass.is_err(), "the contradiction is reported");
+	assert!(!node.gc.mgr.raw_op_fence(), "{pass:?}");
+	node.gc.close().await;
+}
+
+/// The other answer, as late: the Complete is applied after the follower confirmed the removal,
+/// and the follower ends it. A control: it holds without the change too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_removal_whose_complete_is_applied_late_is_finished_by_the_follower() {
+	use crate::storage::sweeper::VerifiedReceipt;
+	let node = Following::new(in_new_logs(reopen_gc_at(GcStop::CompleteUnsent)).await).await;
+	node.serves("the removal undecided").await;
+	let receipt = complete_decided_elsewhere(&node).await;
+	assert!(
+		matches!(receipt, VerifiedReceipt::Applied { .. }),
+		"premise: the Complete is applied: {receipt:?}"
+	);
+	let sent = node.ring.completes_sent();
+	node.serves("the removal applied late").await;
+	node.gc
+		.assert_finished(GcStop::CompleteAppliedAnswerLost)
+		.await;
+	assert_eq!(
+		node.ring.completes_sent(),
+		sent,
+		"the follower sent nothing"
+	);
+	assert!(!node.gc.mgr.raw_op_fence());
+	node.gc.close().await;
+}
+
 /// T11: at the run drop, a quarantined file that is not the recorded one, or is gone, keeps the
 /// reopen fence. A control: it holds without the change too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -967,6 +1295,61 @@ async fn cleanup_at_its_run_drop() -> (Following, SlabId) {
 	let open = gc.mgr.startup_op_fence_witness_for_test().unwrap();
 	assert!(open.fenced, "premise: the open fenced on it: {open:?}");
 	(Following::new(gc).await, slab)
+}
+
+/// DC-398: a cleanup's Complete that the ring holds as Cancelled, while its row says that the
+/// disposal began. No workflow leaves that, so the row and its Cancel are made by hand here. A
+/// follower reports it, as the lead does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_following_owner_reports_a_begun_cleanup_whose_complete_is_cancelled() {
+	use crate::consensus::slab_ops::SlabRejection;
+	use crate::storage::TierCommitter;
+	use crate::storage::index::{OpPhase, OpTxnCut};
+	use crate::storage::sweeper::VerifiedReceipt;
+	let gc = in_new_logs(store_with_retired_run("dc398-cancelled")).await;
+	let driver = gc.driver(gc.plain.clone());
+	abandoned_output_for_cleanup(&gc.dir, &gc.mgr, &driver, true).await;
+	let index = gc.mgr.require_op_index().unwrap();
+	// Past `QuarantineRecorded`, the run drop's own commit lost.
+	index.cut_nth_op_txn(2, OpTxnCut::BeforeCommit);
+	let _ = driver.drive_once().await;
+	drop(driver);
+	let begun = |row: &&LoadedOp| {
+		matches!(row.command(), SlabCommand::Complete(_))
+			&& matches!(row.progress(), Some(OpProgress::QuarantineRecorded(_)))
+	};
+	let rows = gc.rows().await;
+	let seq = rows.iter().find(begun).expect("premise: it began").key();
+	index
+		.force_op_row_for_test(seq.op_seq, |row| row.phase = OpPhase::MayBeSubmitted)
+		.await
+		.unwrap();
+	let rows = gc.rows().await;
+	let Some(LoadedOp::Submittable(complete)) = rows.iter().find(begun) else {
+		panic!("premise: marked for its submission: {rows:?}");
+	};
+	let receipt = gc.plain.cancel_op(complete).await.unwrap();
+	assert!(
+		matches!(
+			receipt,
+			VerifiedReceipt::Rejected {
+				reason: SlabRejection::Cancelled,
+				..
+			}
+		),
+		"premise: {receipt:?}"
+	);
+	let node = Following::new(gc).await;
+	for attempt in 0..3 {
+		let pass = format!("{:?}", node.driver.drive_once().await);
+		assert!(
+			pass.contains("Complete was rejected Cancelled"),
+			"pass {attempt}: {pass}"
+		);
+		assert!(!node.gc.mgr.raw_op_fence(), "pass {attempt}: {pass}");
+	}
+	assert_eq!(node.ring.completes_sent(), 0);
+	node.gc.close().await;
 }
 
 /// T7: the cleanup of an abandoned output, stopped at its run drop, raises the reopen fence too.
