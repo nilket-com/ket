@@ -4604,37 +4604,240 @@ pub(in crate::exec) fn update_max_state(
 	}
 }
 
+/// One fixed-width allocation moves into Arrow. The first NULL adds one
+/// one-bit-per-row bitmap. Neither buffer is copied or resized during publication.
+enum WindowValues {
+	Int32(Vec<i32>),
+	Int64(Vec<i64>),
+	Float32(Vec<f32>),
+	Float64(Vec<f64>),
+	Decimal128(Vec<i128>),
+}
+
+pub(super) struct WindowBuilder<'a> {
+	values: WindowValues,
+	validity: Option<Vec<u8>>,
+	charge: local::memory::Charge,
+	rows: usize,
+	output_type: &'a DataType,
+	cancel: Option<&'a local::LocalCancel>,
+}
+
+pub(super) fn window_buffer<T>(
+	memory: Memory<'_>,
+	count: usize,
+	site: &'static str,
+) -> Result<(Vec<T>, local::memory::Charge), ExecutionError> {
+	let mut charge = memory.reserve::<T>(count, site)?;
+	let mut data = Vec::<T>::new();
+	data.try_reserve_exact(count)
+		.map_err(|error| ExecutionError::Kernel {
+			message: error.to_string(),
+		})?;
+	if data.capacity() != count {
+		// A Vec's actual allocation fits in isize::MAX bytes.
+		charge.resize(data.capacity() * std::mem::size_of::<T>(), site)?;
+	}
+	Ok((data, charge))
+}
+
+/// Start all rows valid. IPC includes the final byte, so clear unused bits.
+pub(super) fn window_validity(
+	memory: Memory<'_>,
+	rows: usize,
+	charge: &mut local::memory::Charge,
+	site: &'static str,
+) -> Result<Vec<u8>, ExecutionError> {
+	let (mut bits, held) = window_buffer(memory, rows.div_ceil(8), site)?;
+	bits.resize(rows.div_ceil(8), u8::MAX);
+	let tail = rows % 8;
+	if tail != 0 {
+		bits[rows / 8] = (1u8 << tail) - 1;
+	}
+	charge.merge(held);
+	Ok(bits)
+}
+
+impl<'a> WindowBuilder<'a> {
+	pub(super) fn new(
+		rows: usize,
+		output_type: &'a DataType,
+		cancel: Option<&'a local::LocalCancel>,
+	) -> Result<Self, ExecutionError> {
+		let owner = local::ledger(cancel);
+		let memory = Memory(owner.as_ref());
+		fn allocate<T>(
+			memory: Memory<'_>,
+			rows: usize,
+			wrap: fn(Vec<T>) -> WindowValues,
+		) -> Result<(WindowValues, local::memory::Charge), ExecutionError> {
+			let (v, charge) = window_buffer(memory, rows, "window values")?;
+			Ok((wrap(v), charge))
+		}
+		let (values, charge) = match output_type {
+			DataType::Int32 => allocate(memory, rows, WindowValues::Int32)?,
+			DataType::Int64 => allocate(memory, rows, WindowValues::Int64)?,
+			DataType::Float32 => allocate(memory, rows, WindowValues::Float32)?,
+			DataType::Float64 => allocate(memory, rows, WindowValues::Float64)?,
+			DataType::Decimal128(..) => allocate(memory, rows, WindowValues::Decimal128)?,
+			other => {
+				return Err(ExecutionError::InvalidExpression {
+					message: format!("unsupported window aggregate output {other:?}"),
+				});
+			}
+		};
+		Ok(Self {
+			values,
+			validity: None,
+			charge,
+			rows,
+			output_type,
+			cancel,
+		})
+	}
+
+	pub(super) fn append(
+		&mut self,
+		function: &AggregateFunction,
+		state: Option<&AggState>,
+		count: i64,
+		mut repeat: usize,
+	) -> Result<(), ExecutionError> {
+		let value = match function {
+			AggregateFunction::CountAll | AggregateFunction::Count => {
+				ScalarValue::Int64(Some(count))
+			}
+			AggregateFunction::Sum => {
+				sum_state_scalar(state.expect("sum window state"), self.output_type)?
+			}
+			AggregateFunction::Avg => {
+				avg_state_scalar(state.expect("avg window state"), self.output_type)?
+			}
+			AggregateFunction::Min | AggregateFunction::Max => {
+				min_max_state_scalar(state.expect("min/max window state"), self.output_type)?
+			}
+			AggregateFunction::LinearRegress
+			| AggregateFunction::ApproxQuantile(_)
+			| AggregateFunction::VarPop
+			| AggregateFunction::VarSamp
+			| AggregateFunction::StddevPop
+			| AggregateFunction::StddevSamp
+			| AggregateFunction::StringAgg(_)
+			| AggregateFunction::ScalarSubqueryValue => return Err(non_window_aggregate_error(function)),
+		};
+		while repeat != 0 {
+			let n = repeat.min(local::CHECK_INTERVAL);
+			let (end, is_null) = match (&mut self.values, &value) {
+				(WindowValues::Int32(v), ScalarValue::Int32(x)) => repeat_value(v, *x, n),
+				(WindowValues::Int64(v), ScalarValue::Int64(x)) => repeat_value(v, *x, n),
+				(WindowValues::Float32(v), ScalarValue::Float32(x)) => repeat_value(v, *x, n),
+				(WindowValues::Float64(v), ScalarValue::Float64(x)) => repeat_value(v, *x, n),
+				(WindowValues::Decimal128(v), ScalarValue::Decimal128 { value, .. }) => {
+					repeat_value(v, *value, n)
+				}
+				_ => {
+					return Err(ExecutionError::InvalidExpression {
+						message: format!(
+							"unexpected window result {value:?} for {:?}",
+							self.output_type
+						),
+					});
+				}
+			};
+			if is_null {
+				if self.validity.is_none() {
+					let owner = local::ledger(self.cancel);
+					self.validity = Some(window_validity(
+						Memory(owner.as_ref()),
+						self.rows,
+						&mut self.charge,
+						"window validity",
+					)?);
+				}
+				let bits = self.validity.as_mut().expect("nullable window");
+				for row in end - n..end {
+					bits[row / 8] &= !(1 << (row % 8));
+				}
+			}
+			#[cfg(test)]
+			adr0779::after_append(n);
+			repeat -= n;
+			if repeat != 0 {
+				local::check(self.cancel)?;
+			}
+		}
+		Ok(())
+	}
+
+	pub(super) fn finish(self) -> Result<WindowAggregate, ExecutionError> {
+		use arrow::buffer::{BooleanBuffer, NullBuffer};
+		let nulls = self
+			.validity
+			.map(|bits| NullBuffer::new(BooleanBuffer::new(bits.into(), 0, self.rows)));
+		let array: ArrayRef = match self.values {
+			WindowValues::Int32(v) => Arc::new(Int32Array::new(v.into(), nulls)),
+			WindowValues::Int64(v) => Arc::new(Int64Array::new(v.into(), nulls)),
+			WindowValues::Float32(v) => Arc::new(Float32Array::new(v.into(), nulls)),
+			WindowValues::Float64(v) => Arc::new(Float64Array::new(v.into(), nulls)),
+			WindowValues::Decimal128(v) => {
+				let DataType::Decimal128(p, s) = self.output_type else {
+					unreachable!()
+				};
+				Arc::new(
+					Decimal128Array::new(v.into(), nulls)
+						.with_precision_and_scale(*p, *s)
+						.map_err(|error| ExecutionError::Kernel {
+							message: error.to_string(),
+						})?,
+				)
+			}
+		};
+		Ok(WindowColumn {
+			array,
+			held: self.charge,
+		})
+	}
+}
+
+fn repeat_value<T: Copy + Default>(
+	values: &mut Vec<T>,
+	value: Option<T>,
+	n: usize,
+) -> (usize, bool) {
+	let end = values.len() + n;
+	debug_assert!(end <= values.capacity());
+	values.resize(end, value.unwrap_or_default());
+	(end, value.is_none())
+}
+
 pub(in crate::exec) fn min_max_state_array(
 	state: &AggState,
 	output_type: &DataType,
 ) -> Result<ArrayRef, ExecutionError> {
+	expr::literal_array(&min_max_state_scalar(state, output_type)?, 1)
+}
+
+fn min_max_state_scalar(
+	state: &AggState,
+	output_type: &DataType,
+) -> Result<ScalarValue, ExecutionError> {
 	match (state, output_type) {
 		(AggState::MinInt32 { value }, DataType::Int32)
-		| (AggState::MaxInt32 { value }, DataType::Int32) => {
-			Ok(Arc::new(Int32Array::from(vec![*value])) as ArrayRef)
-		}
+		| (AggState::MaxInt32 { value }, DataType::Int32) => Ok(ScalarValue::Int32(*value)),
 		(AggState::MinInt64 { value }, DataType::Int64)
-		| (AggState::MaxInt64 { value }, DataType::Int64) => {
-			Ok(Arc::new(Int64Array::from(vec![*value])) as ArrayRef)
-		}
+		| (AggState::MaxInt64 { value }, DataType::Int64) => Ok(ScalarValue::Int64(*value)),
 		(AggState::MinFloat32 { value }, DataType::Float32)
-		| (AggState::MaxFloat32 { value }, DataType::Float32) => {
-			Ok(Arc::new(Float32Array::from(vec![*value])) as ArrayRef)
-		}
+		| (AggState::MaxFloat32 { value }, DataType::Float32) => Ok(ScalarValue::Float32(*value)),
 		(AggState::MinFloat64 { value }, DataType::Float64)
-		| (AggState::MaxFloat64 { value }, DataType::Float64) => {
-			Ok(Arc::new(Float64Array::from(vec![*value])) as ArrayRef)
-		}
+		| (AggState::MaxFloat64 { value }, DataType::Float64) => Ok(ScalarValue::Float64(*value)),
 		(
 			AggState::MinDecimal128 { value } | AggState::MaxDecimal128 { value },
 			DataType::Decimal128(precision, scale),
-		) => Ok(Arc::new(
-			Decimal128Array::from(vec![*value])
-				.with_precision_and_scale(*precision, *scale)
-				.map_err(|error| ExecutionError::Kernel {
-					message: error.to_string(),
-				})?,
-		) as ArrayRef),
+		) => Ok(ScalarValue::Decimal128 {
+			value: *value,
+			precision: *precision,
+			scale: *scale,
+		}),
 		(other, data_type) => Err(ExecutionError::InvalidExpression {
 			message: format!("cannot materialize {other:?} as MIN/MAX output {data_type:?}"),
 		}),
@@ -4645,6 +4848,10 @@ pub(in crate::exec) fn sum_state_array(
 	state: &AggState,
 	data_type: &DataType,
 ) -> Result<ArrayRef, ExecutionError> {
+	expr::literal_array(&sum_state_scalar(state, data_type)?, 1)
+}
+
+fn sum_state_scalar(state: &AggState, data_type: &DataType) -> Result<ScalarValue, ExecutionError> {
 	match (state, data_type) {
 		(AggState::SumInt { total, seen }, DataType::Int64) => {
 			let value = if *seen {
@@ -4654,24 +4861,23 @@ pub(in crate::exec) fn sum_state_array(
 			} else {
 				None
 			};
-			Ok(Arc::new(Int64Array::from(vec![value])) as ArrayRef)
+			Ok(ScalarValue::Int64(value))
 		}
 		(AggState::SumFloat { total, seen }, DataType::Float64) => {
-			Ok(Arc::new(Float64Array::from(vec![seen.then_some(*total)])) as ArrayRef)
+			Ok(ScalarValue::Float64(seen.then_some(*total)))
 		}
 		(AggState::SumInt { total, seen }, DataType::Float64) => {
-			Ok(Arc::new(Float64Array::from(vec![seen.then_some(*total as f64)])) as ArrayRef)
+			Ok(ScalarValue::Float64(seen.then_some(*total as f64)))
 		}
 		// ADR 263: SUM(Decimal128) finalizes the i128 accumulator back to the column's (precision,
 		// scale) (scalar global aggregate, no GROUP BY).
-		(AggState::SumInt { total, seen }, DataType::Decimal128(precision, scale)) => Ok(Arc::new(
-			Decimal128Array::from(vec![seen.then_some(*total)])
-				.with_precision_and_scale(*precision, *scale)
-				.map_err(|error| ExecutionError::Kernel {
-					message: error.to_string(),
-				})?,
-		)
-			as ArrayRef),
+		(AggState::SumInt { total, seen }, DataType::Decimal128(precision, scale)) => {
+			Ok(ScalarValue::Decimal128 {
+				value: seen.then_some(*total),
+				precision: *precision,
+				scale: *scale,
+			})
+		}
 		(other, data_type) => Err(ExecutionError::InvalidExpression {
 			message: format!("cannot materialize {other:?} as SUM output {data_type:?}"),
 		}),
@@ -4930,18 +5136,23 @@ pub(in crate::exec) fn avg_state_array(
 	state: &AggState,
 	output_type: &DataType,
 ) -> Result<ArrayRef, ExecutionError> {
+	expr::literal_array(&avg_state_scalar(state, output_type)?, 1)
+}
+
+fn avg_state_scalar(
+	state: &AggState,
+	output_type: &DataType,
+) -> Result<ScalarValue, ExecutionError> {
 	match output_type {
 		DataType::Decimal128(precision, scale) => {
 			let value = avg_decimal_finalize(state, *precision, *scale)?;
-			Ok(Arc::new(
-				Decimal128Array::from(vec![value])
-					.with_precision_and_scale(*precision, *scale)
-					.map_err(|error| ExecutionError::Kernel {
-						message: error.to_string(),
-					})?,
-			) as ArrayRef)
+			Ok(ScalarValue::Decimal128 {
+				value,
+				precision: *precision,
+				scale: *scale,
+			})
 		}
-		_ => Ok(Arc::new(Float64Array::from(vec![avg_finalize(state)?])) as ArrayRef),
+		_ => Ok(ScalarValue::Float64(avg_finalize(state)?)),
 	}
 }
 
@@ -8045,5 +8256,1789 @@ mod adr611_eligibility_tests {
 		Executor::new(Arc::new(InMemoryStorageScan {
 			table_data: RecordBatch::new_empty(Arc::new(Schema::empty())),
 		}))
+	}
+}
+
+#[cfg(test)]
+pub(super) mod adr0779 {
+	use super::*;
+	use crate::exec::local::{LocalCancel, memory::QueryMemory};
+	use WindowFrameBound::{CurrentRow, Following, Preceding};
+	use WindowFrameUnit::{Groups, Range, Rows};
+	use std::mem::size_of;
+
+	type Step = (usize, &'static str);
+	type Slice = Option<(usize, usize)>;
+	// Unrelated live state forces the refusal to name the combined request.
+	const OTHER: usize = 73;
+
+	fn refusal(err: ExecutionError, step: Step, limit: usize) {
+		match err {
+			ExecutionError::BudgetExhausted {
+				dimension: BudgetDimension::Memory,
+				producer,
+				requested,
+				available,
+				..
+			} => {
+				assert_eq!(producer, step.1);
+				assert_eq!(
+					(requested.get(), available.get()),
+					((OTHER + step.0) as u64, limit as u64)
+				);
+			}
+			err => panic!("expected memory refusal at {step:?}, got {err:?}"),
+		}
+	}
+
+	// Each entry describes a simultaneous set of allocations, independently
+	// of the production ledger. A limit can observe each new high-water mark.
+	// At exact fit for an intermediate step, execution must reach the next one.
+	fn check<T>(
+		steps: &[Step],
+		live: usize,
+		run: impl Fn(&LocalCancel) -> Result<T, ExecutionError>,
+		inspect: impl Fn(&T),
+	) {
+		let mut records = Vec::new();
+		for &step in steps {
+			if records.last().is_none_or(|prior: &Step| prior.0 < step.0) {
+				records.push(step);
+			}
+		}
+		assert!(!records.is_empty());
+		for (i, &step) in records.iter().enumerate().rev() {
+			for short in [1, 0] {
+				let limit = OTHER + step.0 - short;
+				let owner = QueryMemory::new(limit as u64);
+				let cancel = LocalCancel::with_memory(&owner);
+				let other = Memory(Some(&owner)).reserve::<u8>(OTHER, "other").unwrap();
+				let expected = records.get(i + 1 - short);
+				let result = run(&cancel);
+				match (result, expected) {
+					(Ok(_), Some(next)) => {
+						panic!("missing refusal for {next:?}, combined limit {limit}")
+					}
+					(Err(error), Some(&next)) => refusal(error, next, limit),
+					(Err(error), None) => panic!("exact fit refused at {step:?}: {error:?}"),
+					(Ok(output), None) => {
+						inspect(&output);
+						assert_eq!(
+							owner.snapshot().0,
+							(OTHER + live) as u64,
+							"wrong surviving owner"
+						);
+						drop(output);
+					}
+				}
+				let (used, peak, leases) = owner.snapshot();
+				assert_eq!((used, leases), (OTHER as u64, 0));
+				assert!(peak <= limit as u64);
+				if short == 0 {
+					assert_eq!(peak, limit as u64, "never held {step:?}");
+				}
+				drop(other);
+				assert_eq!(owner.snapshot().0, 0);
+			}
+		}
+	}
+
+	fn bytes(arrays: &[&dyn Array]) -> usize {
+		let mut seen = std::collections::HashSet::new();
+		for a in arrays {
+			let data = a.to_data();
+			for b in data.buffers().iter().chain(a.nulls().map(|n| n.buffer())) {
+				seen.insert((b.data_ptr(), b.capacity()));
+			}
+		}
+		seen.into_iter().map(|(_, n)| n).sum()
+	}
+
+	struct Partition {
+		n: usize,
+		first: Vec<bool>,
+		edges: Vec<bool>,
+		start: Vec<usize>,
+		end: Vec<usize>,
+		lo: Vec<usize>,
+		hi: Vec<usize>,
+	}
+	impl Partition {
+		fn new(n: usize, peers: usize) -> Self {
+			Self {
+				n,
+				first: (0..n).map(|i| i == 0).collect(),
+				edges: (0..n).map(|i| i + 1 == n || (i + 1) % peers == 0).collect(),
+				start: vec![0; n],
+				end: vec![n - 1; n],
+				lo: (0..n).map(|i| i / peers * peers).collect(),
+				hi: (0..n)
+					.map(|i| ((i / peers + 1) * peers).min(n) - 1)
+					.collect(),
+			}
+		}
+		fn range<'a>(&'a self, key: Option<&'a ArrayRef>) -> RangeWindowInputs<'a> {
+			RangeWindowInputs {
+				sorted_key: key,
+				descending: false,
+				nulls_first: false,
+				peer_start: &self.lo,
+				peer_end: &self.hi,
+			}
+		}
+	}
+	fn frame(unit: WindowFrameUnit) -> WindowFrame {
+		WindowFrame {
+			unit,
+			start: CurrentRow,
+			end: CurrentRow,
+		}
+	}
+
+	fn aggregate(
+		p: &Partition,
+		fun: AggregateFunction,
+		input: Option<ArrayRef>,
+		frame: Option<WindowFrame>,
+		expected: ArrayRef,
+		mut steps: Vec<Step>,
+		retained: usize,
+	) {
+		// The fixed-width output moves a Vec<T>. Validity uses a compact
+		// byte vector allocated on the first NULL, with no all-valid slack.
+		let n = p.n;
+		let width = expected.data_type().primitive_width().unwrap();
+		let valid = if expected.null_count() > 0 {
+			n.div_ceil(8)
+		} else {
+			0
+		};
+		steps.push((retained + n * width, "window values"));
+		if valid != 0 {
+			steps.push((retained + n * width + valid, "window validity"));
+		}
+		let execute = |token: Option<&LocalCancel>| {
+			execute_window_aggregate(
+				&fun,
+				input.as_ref(),
+				frame.as_ref(),
+				Some(&p.range(None)),
+				&p.first,
+				&p.edges,
+				&p.start,
+				&p.end,
+				n,
+				expected.data_type(),
+				token,
+			)
+		};
+		let server = execute(None).unwrap();
+		assert_eq!(server.to_data(), expected.to_data());
+		check(
+			&steps,
+			n * width + valid,
+			|c| execute(Some(c)),
+			|column| {
+				assert_eq!(column.to_data(), expected.to_data());
+				assert_eq!(bytes(&[column.as_ref()]), n * width + valid);
+			},
+		);
+	}
+
+	#[test]
+	fn one_large_peer_run() {
+		let n = 65537;
+		aggregate(
+			&Partition::new(n, n),
+			AggregateFunction::CountAll,
+			None,
+			None,
+			Arc::new(Int64Array::from(vec![n as i64; n])),
+			vec![],
+			0,
+		);
+	}
+	#[test]
+	fn singleton_peers() {
+		let n = 4097;
+		aggregate(
+			&Partition::new(n, 1),
+			AggregateFunction::CountAll,
+			None,
+			None,
+			Arc::new(Int64Array::from_iter_values(1..=n as i64)),
+			vec![],
+			0,
+		);
+	}
+	#[test]
+	fn ties_share_nullable_running_max() {
+		let a = vec![None, None, Some(3.0f32), None, Some(2.0)];
+		aggregate(
+			&Partition::new(5, 2),
+			AggregateFunction::Max,
+			Some(Arc::new(Float32Array::from(a))),
+			None,
+			Arc::new(Float32Array::from(vec![
+				None,
+				None,
+				Some(3.0),
+				Some(3.0),
+				Some(3.0),
+			])),
+			vec![],
+			0,
+		);
+	}
+	#[test]
+	fn rows_first_null_in_second_bitmap_byte() {
+		let n = 17;
+		let values = Int32Array::from_iter((0..n).map(|i| (i != 9).then_some(i as i32)));
+		aggregate(
+			&Partition::new(n, 1),
+			AggregateFunction::Min,
+			Some(Arc::new(values.clone())),
+			Some(frame(Rows)),
+			Arc::new(values),
+			vec![],
+			0,
+		);
+	}
+	#[test]
+	fn empty_rows_sum_is_null() {
+		let n = 13;
+		let f = WindowFrame {
+			unit: Rows,
+			start: Following(WindowFrameDelta::Rows(1)),
+			end: Following(WindowFrameDelta::Rows(1)),
+		};
+		let expected = Int64Array::from_iter((0..n).map(|i| (i + 1 < n).then_some((i + 1) as i64)));
+		aggregate(
+			&Partition::new(n, 1),
+			AggregateFunction::Sum,
+			Some(Arc::new(Int64Array::from_iter_values(0..n as i64))),
+			Some(f),
+			Arc::new(expected),
+			vec![],
+			0,
+		);
+	}
+	#[test]
+	fn empty_rows_count_is_zero() {
+		let n = 13;
+		let f = WindowFrame {
+			unit: Rows,
+			start: Preceding(WindowFrameDelta::Rows(1)),
+			end: Preceding(WindowFrameDelta::Rows(1)),
+		};
+		aggregate(
+			&Partition::new(n, 1),
+			AggregateFunction::CountAll,
+			None,
+			Some(f),
+			Arc::new(Int64Array::from_iter_values(
+				(0..n).map(|i| i64::from(i > 0)),
+			)),
+			vec![],
+			0,
+		);
+	}
+	#[test]
+	fn decimal_peer_average_rounds_away_from_zero() {
+		let decimal = |v: Vec<i128>| {
+			Arc::new(
+				Decimal128Array::from(v)
+					.with_precision_and_scale(15, 2)
+					.unwrap(),
+			) as ArrayRef
+		};
+		let n = 4;
+		aggregate(
+			&Partition::new(n, 2),
+			AggregateFunction::Avg,
+			Some(decimal(vec![1, 2, -1, -2])),
+			Some(frame(Range)),
+			decimal(vec![2, 2, -2, -2]),
+			vec![(n * size_of::<Slice>(), "window slices")],
+			n * size_of::<Slice>(),
+		);
+	}
+	#[test]
+	fn integer_sum_overflow_releases_unfinished_column() {
+		let p = Partition::new(2, 1);
+		let input = Arc::new(Int64Array::from(vec![i64::MAX, 1])) as ArrayRef;
+		let owner = QueryMemory::new(16);
+		let c = LocalCancel::with_memory(&owner);
+		let result = execute_window_aggregate(
+			&AggregateFunction::Sum,
+			Some(&input),
+			None,
+			None,
+			&p.first,
+			&p.edges,
+			&p.start,
+			&p.end,
+			2,
+			&DataType::Int64,
+			Some(&c),
+		);
+		assert!(
+			matches!(result,Err(ExecutionError::Kernel{ref message}) if message=="integer SUM result does not fit Int64")
+		);
+		assert_eq!(owner.snapshot(), (0, 16, 0));
+	}
+
+	// The repeat loop calls after_append once per block under cfg(test).
+	// Count rows even after cancellation to catch a check only after the run.
+	#[derive(Default)]
+	struct Repeat {
+		token: Option<LocalCancel>,
+		appended: usize,
+		fired_at: Option<usize>,
+	}
+	thread_local! {static REPEAT:std::cell::RefCell<Repeat>=Default::default();}
+	struct Armed;
+	impl Armed {
+		fn new(token: &LocalCancel) -> Self {
+			REPEAT.with_borrow_mut(|r| {
+				assert!(r.token.is_none());
+				r.token = Some(token.clone());
+			});
+			Self
+		}
+	}
+	impl Drop for Armed {
+		fn drop(&mut self) {
+			REPEAT.with_borrow_mut(|r| *r = Repeat::default());
+		}
+	}
+	pub(in crate::exec) fn after_append(n: usize) {
+		REPEAT.with_borrow_mut(|r| {
+			let Some(token) = &r.token else { return };
+			r.appended += n;
+			if r.fired_at.is_none() && r.appended > local::CHECK_INTERVAL {
+				r.fired_at = Some(r.appended);
+				token.cancel();
+			}
+		});
+	}
+
+	#[test]
+	fn cancel_inside_one_repeat() {
+		let n = local::CHECK_INTERVAL * 8;
+		let p = Partition::new(n, n);
+		let owner = QueryMemory::new((OTHER + 8 * n) as u64);
+		let other = Memory(Some(&owner)).reserve::<u8>(OTHER, "other").unwrap();
+		let token = LocalCancel::with_memory(&owner);
+		let guard = Armed::new(&token);
+		let result = execute_window_aggregate(
+			&AggregateFunction::CountAll,
+			None,
+			None,
+			None,
+			&p.first,
+			&p.edges,
+			&p.start,
+			&p.end,
+			n,
+			&DataType::Int64,
+			Some(&token),
+		);
+		let (fired, appended) = REPEAT.with_borrow(|r| (r.fired_at, r.appended));
+		drop(guard);
+		assert_eq!(owner.snapshot().0, OTHER as u64);
+		let at = fired.expect("repeat trigger never fired");
+		assert!(at > local::CHECK_INTERVAL && at <= 2 * local::CHECK_INTERVAL);
+		assert!(
+			appended - at <= local::CHECK_INTERVAL,
+			"too many rows appended after cancellation"
+		);
+		assert!(matches!(
+			result,
+			Err(ExecutionError::Storage(
+				crate::error::StorageError::Cancelled
+			))
+		));
+		drop(other);
+		assert_eq!(owner.snapshot().0, 0);
+	}
+
+	#[test]
+	fn trigger_is_disarmed_on_unwind() {
+		let c = LocalCancel::new();
+		// Drop the probe after Armed on the same unwinding thread.
+		struct Probe<'a>(&'a mut bool);
+		impl Drop for Probe<'_> {
+			fn drop(&mut self) {
+				after_append(local::CHECK_INTERVAL + 1);
+				*self.0 = REPEAT.with_borrow(|r| r.token.is_none() && r.appended == 0);
+			}
+		}
+		let mut reset = false;
+		std::thread::scope(|scope| {
+			let worker = scope.spawn(|| {
+				let _probe = Probe(&mut reset);
+				let _guard = Armed::new(&c);
+				panic!("guard test")
+			});
+			assert!(worker.join().is_err());
+		});
+		assert!(reset && !c.is_cancelled());
+	}
+
+	// Both edge vectors start at four slots and double. During growth
+	// the old vector stays live beside the full replacement.
+	fn groups(p: &Partition) -> Vec<Step> {
+		let word = size_of::<usize>();
+		let ids = p.n * word;
+		let mut steps = vec![(ids, "window group ids")];
+		let mut capacity = 0;
+		for group in 0..p.edges.iter().filter(|&&x| x).count() {
+			if group == capacity {
+				let next = (capacity * 2).max(4);
+				steps.push((ids + (capacity * 2 + next) * word, "window group starts"));
+				steps.push((ids + (capacity + 2 * next) * word, "window group ends"));
+				capacity = next;
+			}
+		}
+		steps.push((
+			ids + 2 * capacity * word + p.n * size_of::<Slice>(),
+			"window slices",
+		));
+		steps
+	}
+	#[test]
+	fn groups_edge_growth_and_returned_slices() {
+		let p = Partition::new(35, 2);
+		let f = WindowFrame {
+			unit: Groups,
+			start: Preceding(WindowFrameDelta::Groups(1)),
+			end: CurrentRow,
+		};
+		check(
+			&groups(&p),
+			p.n * size_of::<Slice>(),
+			|c| groups_frame_slices(&f, &p.edges, &p.start, &p.end, p.n, Some(c)),
+			|slices| {
+				for i in 0..p.n {
+					assert_eq!(slices[i], Some((p.lo[i].saturating_sub(2), p.hi[i])));
+				}
+			},
+		);
+	}
+	#[test]
+	fn groups_singletons_and_float_min() {
+		let p = Partition::new(33, 1);
+		let a: ArrayRef = Arc::new(Float64Array::from_iter_values(
+			(0..p.n).map(|i| i as f64 - 5.5),
+		));
+		aggregate(
+			&p,
+			AggregateFunction::Min,
+			Some(a.clone()),
+			Some(frame(Groups)),
+			a,
+			groups(&p),
+			p.n * size_of::<Slice>(),
+		);
+	}
+
+	fn encoding(a: &ArrayRef) -> usize {
+		let converter =
+			arrow::row::RowConverter::new(vec![arrow::row::SortField::new(a.data_type().clone())])
+				.unwrap();
+		converter
+			.convert_columns(std::slice::from_ref(a))
+			.unwrap()
+			.size()
+	}
+	fn offsets(v: ScalarValue) -> WindowFrame {
+		WindowFrame {
+			unit: Range,
+			start: Preceding(WindowFrameDelta::Range(v.clone())),
+			end: Following(WindowFrameDelta::Range(v)),
+		}
+	}
+
+	fn range_offsets(temporal: bool, nulls: Option<bool>) {
+		let n = 257;
+		let mut p = Partition::new(n, 1);
+		let start = if nulls == Some(true) { 2 } else { 0 };
+		let end = if nulls == Some(false) { n - 2 } else { n };
+		if let Some(first) = nulls {
+			let i = if first { 0 } else { n - 2 };
+			p.lo[i + 1] = i;
+			p.hi[i] = i + 1;
+		}
+		let (key, delta): (ArrayRef, ScalarValue) = if temporal {
+			(
+				Arc::new(Date32Array::from_iter_values(1..=n as i32)),
+				ScalarValue::Interval(Some(86_400_000_000_000)),
+			)
+		} else {
+			(
+				Arc::new(Int64Array::from_iter(
+					(0..n).map(|i| (start..end).contains(&i).then_some(i as i64)),
+				)),
+				ScalarValue::Int32(Some(1)),
+			)
+		};
+		let literal = expr::literal_array(&delta, n).unwrap();
+		let encoded = encoding(&key);
+		let mut steps = vec![(encoded, "window range key")];
+		for (i, (op, site)) in [
+			(expr::ArithmeticOp::Sub, "window range lower"),
+			(expr::ArithmeticOp::Add, "window range upper"),
+		]
+		.into_iter()
+		.enumerate()
+		{
+			let prior = (i + 1) * encoded;
+			let base = prior + bytes(&[literal.as_ref()]);
+			steps.push((base, "window range offset"));
+			let cast_bytes = if temporal {
+				0
+			} else {
+				let cast = evaluate_cast(&literal, &DataType::Int64).unwrap();
+				let cost = bytes(&[cast.as_ref()]);
+				steps.push((base + cost, "window range right cast"));
+				cost
+			};
+			let value =
+				expr::evaluate_unbound_arithmetic(op, key.clone(), literal.clone()).unwrap();
+			assert_eq!(encoding(&value), encoded);
+			assert_eq!(value.null_count(), key.null_count());
+			let values = bytes(&[value.as_ref()]);
+			steps.push((base + cast_bytes + values, "window range arithmetic"));
+			// Casts are dead after arithmetic. The offset and bound die after encoding.
+			steps.push((base + values + encoded, site));
+		}
+		let slices = n * size_of::<Slice>();
+		steps.push((3 * encoded + slices, "window slices"));
+		let f = offsets(delta);
+		let mut range = p.range(Some(&key));
+		range.nulls_first = nulls.unwrap_or(false);
+		let execute = |token: Option<&LocalCancel>| {
+			range_frame_slices(&f, &range, &p.start, &p.end, n, token)
+		};
+		let inspect = |s: &[Slice]| {
+			for i in 0..n {
+				let expected = if key.is_null(i) {
+					(p.lo[i], p.hi[i])
+				} else {
+					(i.saturating_sub(1).max(start), (i + 1).min(end - 1))
+				};
+				assert_eq!(s[i], Some(expected));
+			}
+		};
+		inspect(&execute(None).unwrap());
+		check(&steps, slices, |c| execute(Some(c)), |s| inspect(s));
+	}
+
+	#[test]
+	fn range_both_bounds_and_mixed_integer_offset() {
+		range_offsets(false, None);
+	}
+	#[test]
+	fn range_date_plus_and_minus_one_day() {
+		range_offsets(true, None);
+	}
+	#[test]
+	fn range_nulls_first_peers() {
+		range_offsets(false, Some(true));
+	}
+	#[test]
+	fn range_nulls_last_peers() {
+		range_offsets(false, Some(false));
+	}
+
+	#[test]
+	fn two_range_casts_overlap_arithmetic_before_encoding_error() {
+		let n = 129;
+		let p = Partition::new(n, 1);
+		let key = Arc::new(Int32Array::from_iter_values(0..n as i32)) as ArrayRef;
+		let delta = ScalarValue::Float32(Some(1.0));
+		let literal = expr::literal_array(&delta, n).unwrap();
+		let left = evaluate_cast(&key, &DataType::Float64).unwrap();
+		let right = evaluate_cast(&literal, &DataType::Float64).unwrap();
+		let value = expr::evaluate_unbound_arithmetic(
+			expr::ArithmeticOp::Sub,
+			key.clone(),
+			literal.clone(),
+		)
+		.unwrap();
+		let base = encoding(&key) + bytes(&[literal.as_ref()]);
+		let a = base + bytes(&[left.as_ref()]);
+		let b = a + bytes(&[right.as_ref()]);
+		let peak = b + bytes(&[value.as_ref()]);
+		let f = offsets(delta);
+		// The converter still expects the Int32 key type. Only the exact
+		// arithmetic budget reaches that error. No slices can escape.
+		check(
+			&[
+				(a, "window range left cast"),
+				(b, "window range right cast"),
+				(peak, "window range arithmetic"),
+			],
+			0,
+			|c| match range_frame_slices(&f, &p.range(Some(&key)), &p.start, &p.end, n, Some(c)) {
+				Err(ExecutionError::Compute(err))
+					if err.to_string().contains("column schema mismatch") =>
+				{
+					Ok(())
+				}
+				Err(e) => Err(e),
+				Ok(_) => panic!("wrong bound type accepted"),
+			},
+			|_| {},
+		);
+	}
+
+	#[test]
+	fn range_overflow_releases_key_offset_and_cast() {
+		let n = 9;
+		let p = Partition::new(n, 1);
+		let key = Arc::new(Int64Array::from(vec![i64::MIN; n])) as ArrayRef;
+		let delta = ScalarValue::Int32(Some(1));
+		let lit = expr::literal_array(&delta, n).unwrap();
+		let cast = evaluate_cast(&lit, &DataType::Int64).unwrap();
+		let peak = encoding(&key) + bytes(&[lit.as_ref(), cast.as_ref()]);
+		let f = offsets(delta);
+		check(
+			&[(peak, "window range right cast")],
+			0,
+			|c| match range_frame_slices(&f, &p.range(Some(&key)), &p.start, &p.end, n, Some(c)) {
+				Err(ExecutionError::Kernel { message }) if message.contains("overflow") => Ok(()),
+				Err(e) => Err(e),
+				Ok(_) => panic!("overflow accepted"),
+			},
+			|_| {},
+		);
+	}
+
+	#[test]
+	fn default_value_positions_survive_peer_resolution() {
+		let p = Partition::new(35, 3);
+		let values = Arc::new(Int64Array::from_iter_values(0..35)) as ArrayRef;
+		let end = (0..35)
+			.map(|i| Some((i / 3 * 3 + 2).min(34)))
+			.collect::<Vec<_>>();
+		value_in(
+			&p,
+			ValueFunction::FirstValue,
+			values.clone(),
+			None,
+			false,
+			&[Some(0); 35],
+		);
+		value_in(&p, ValueFunction::LastValue, values, None, false, &end);
+	}
+
+	#[test]
+	fn rows_value_positions_preserve_empty_edges() {
+		let p = Partition::new(17, 1);
+		let f = WindowFrame {
+			unit: Rows,
+			start: Following(WindowFrameDelta::Rows(1)),
+			end: Following(WindowFrameDelta::Rows(2)),
+		};
+		let values = Arc::new(Int64Array::from_iter_values(0..17)) as ArrayRef;
+		let first = (0..17)
+			.map(|i| (i < 16).then_some(i + 1))
+			.collect::<Vec<_>>();
+		let last = (0..17)
+			.map(|i| (i < 16).then_some((i + 2).min(16)))
+			.collect::<Vec<_>>();
+		value_in(
+			&p,
+			ValueFunction::FirstValue,
+			values.clone(),
+			Some(f.clone()),
+			false,
+			&first,
+		);
+		value_in(&p, ValueFunction::LastValue, values, Some(f), false, &last);
+	}
+
+	#[test]
+	fn range_value_positions_hold_slices_with_index() {
+		value(
+			ValueFunction::FirstValue,
+			nullable(),
+			Some(frame(Range)),
+			false,
+			&[Some(0), Some(0), Some(2), Some(2), Some(4), Some(4)],
+		);
+	}
+
+	#[test]
+	fn lag_zero_offset_has_no_edge_bits() {
+		value(
+			ValueFunction::Lag {
+				offset: 0,
+				default: Some(ScalarValue::Int64(Some(37))),
+			},
+			nullable(),
+			None,
+			false,
+			&[Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)],
+		);
+	}
+	#[test]
+	fn lag_take_shares_prepaid_validity_after_index_drop() {
+		let n = 65;
+		let input = Arc::new(Int64Array::from_iter_values(1..=n as i64)) as ArrayRef;
+		let fun = ValueFunction::Lag {
+			offset: 1,
+			default: None,
+		};
+		let targets = (0..n)
+			.map(|row: usize| row.checked_sub(1))
+			.collect::<Vec<_>>();
+		value(fun, input, None, false, &targets);
+	}
+
+	#[test]
+	fn unzipped_value_bytes_match_source3() {
+		use arrow::buffer::NullBuffer;
+		let p = Partition::new(11, 2);
+		let plain = Arc::new(Int64Array::from_iter_values(1..=11)) as ArrayRef;
+		let nullable = Arc::new(Int64Array::new(
+			(1..=11).collect::<Vec<_>>().into(),
+			Some(NullBuffer::from(
+				(0..11).map(|i| i % 4 != 1).collect::<Vec<_>>(),
+			)),
+		)) as ArrayRef;
+		let lag = ValueFunction::Lag {
+			offset: 1,
+			default: None,
+		};
+		let rows = WindowFrame {
+			unit: Rows,
+			start: Following(WindowFrameDelta::Rows(1)),
+			end: Following(WindowFrameDelta::Rows(2)),
+		};
+		// A missing position stores index zero. Even though the result is
+		// NULL, take copies the first value into the physical slot.
+		let shifted = [1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+		let following = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1];
+		let owner = QueryMemory::new(1 << 20);
+		let cancel = LocalCancel::with_memory(&owner);
+		for (fun, a, frame, bits, values) in [
+			(&lag, &plain, None, [0xfe, 0x07], shifted),
+			(&lag, &nullable, None, [0xba, 0x03], shifted),
+			(
+				&ValueFunction::FirstValue,
+				&plain,
+				Some(&rows),
+				[0xff, 0x03],
+				following,
+			),
+		] {
+			for token in [None, Some(&cancel)] {
+				let out = execute_window_value(
+					fun,
+					a,
+					frame,
+					&p.range(None),
+					&p.edges,
+					&p.start,
+					&p.end,
+					p.n,
+					a.data_type(),
+					false,
+					token,
+				)
+				.unwrap();
+				assert_eq!(out.nulls().unwrap().inner().values(), &bits);
+				let data = out.as_any().downcast_ref::<Int64Array>().unwrap();
+				assert_eq!(data.values().as_ref(), &values);
+				drop(out);
+				let (used, _, leases) = owner.snapshot();
+				assert_eq!((used, leases), (0, 0));
+			}
+		}
+	}
+
+	#[test]
+	fn lag_value_bytes_match_source3() {
+		use arrow::buffer::NullBuffer;
+		let p = Partition::new(11, 2);
+		let run = |input: ArrayRef, default| {
+			execute_window_value(
+				&ValueFunction::Lag {
+					offset: 1,
+					default: Some(default),
+				},
+				&input,
+				None,
+				&p.range(None),
+				&p.edges,
+				&p.start,
+				&p.end,
+				p.n,
+				input.data_type(),
+				false,
+				None,
+			)
+			.unwrap()
+			.array
+		};
+		// The slots behind NULLs deliberately hold nonzero values. Arrow take
+		// copies those slots, and ordered IPC includes them and the validity tail.
+		let valid = || {
+			Some(NullBuffer::from(
+				(0..11).map(|i| i % 4 != 1).collect::<Vec<_>>(),
+			))
+		};
+		let ints = || {
+			Arc::new(Int64Array::new(
+				(1..=11).collect::<Vec<_>>().into(),
+				valid(),
+			)) as ArrayRef
+		};
+		let scalar = run(ints(), ScalarValue::Int32(Some(-7)));
+		assert_eq!(scalar.nulls().unwrap().inner().values(), &[0xbb, 0x03]);
+		assert_eq!(
+			scalar
+				.as_any()
+				.downcast_ref::<Int64Array>()
+				.unwrap()
+				.values()
+				.as_ref(),
+			&[-7, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+		);
+		let null = run(ints(), ScalarValue::Int64(None));
+		assert_eq!(null.nulls().unwrap().inner().values(), &[0xba, 0x03]);
+		assert_eq!(
+			null.as_any()
+				.downcast_ref::<Int64Array>()
+				.unwrap()
+				.values()
+				.as_ref(),
+			&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+		);
+		let decimal = run(
+			Arc::new(
+				Decimal128Array::new((1..=11).collect::<Vec<_>>().into(), valid())
+					.with_precision_and_scale(15, 2)
+					.unwrap(),
+			),
+			ScalarValue::Decimal128 {
+				value: Some(-139),
+				precision: 15,
+				scale: 2,
+			},
+		);
+		assert_eq!(decimal.nulls().unwrap().inner().values(), &[0xbb, 0x03]);
+		assert_eq!(
+			decimal
+				.as_any()
+				.downcast_ref::<Decimal128Array>()
+				.unwrap()
+				.values()
+				.as_ref(),
+			&[-139, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+		);
+		let text = run(
+			Arc::new(StringArray::from(vec![
+				Some("a"),
+				None,
+				Some("β"),
+				Some(""),
+				Some("a"),
+				None,
+				Some("β"),
+				Some(""),
+				Some("a"),
+				None,
+				Some("β"),
+			])),
+			ScalarValue::Utf8(Some("z".into())),
+		);
+		let text = text.as_any().downcast_ref::<StringArray>().unwrap();
+		assert_eq!(text.nulls().unwrap().inner().values(), &[0xbb, 0x03]);
+		assert_eq!(text.value_offsets(), &[0, 1, 2, 2, 4, 4, 5, 5, 7, 7, 8, 8]);
+		assert_eq!(text.value_data(), "zaβaβa".as_bytes());
+	}
+
+	#[test]
+	fn invalid_default_cast_even_with_zero_offset() {
+		let input = nullable();
+		let p = Partition::new(input.len(), 2);
+		for offset in [0, 1] {
+			let fun = ValueFunction::Lag {
+				offset,
+				default: Some(ScalarValue::Utf8(Some("not an integer".to_owned()))),
+			};
+			let owner = QueryMemory::new(1 << 20);
+			let cancel = LocalCancel::with_memory(&owner);
+			for token in [None, Some(&cancel)] {
+				let err = execute_window_value(
+					&fun,
+					&input,
+					None,
+					&p.range(None),
+					&p.edges,
+					&p.start,
+					&p.end,
+					p.n,
+					input.data_type(),
+					false,
+					token,
+				)
+				.err()
+				.expect("a supplied default must be cast even if every target is in range");
+				let ExecutionError::InvalidExpression { message } = err else {
+					panic!("wrong cast error {err:?}")
+				};
+				assert_eq!(
+					message,
+					r#"CAST to Int64: "not an integer" is not a valid Int64"#
+				);
+				let (used, _, leases) = owner.snapshot();
+				assert_eq!((used, leases), (0, 0));
+			}
+		}
+	}
+	#[test]
+	fn null_default_keeps_null_targets() {
+		value(
+			ValueFunction::Lag {
+				offset: 1,
+				default: Some(ScalarValue::Int32(None)),
+			},
+			nullable(),
+			None,
+			false,
+			&[None, Some(0), Some(1), Some(2), Some(3), Some(4)],
+		);
+	}
+
+	fn value(
+		fun: ValueFunction,
+		source: ArrayRef,
+		f: Option<WindowFrame>,
+		ignore: bool,
+		expected_targets: &[Option<usize>],
+	) {
+		let p = Partition::new(source.len(), 2);
+		value_in(&p, fun, source, f, ignore, expected_targets);
+	}
+	fn value_in(
+		p: &Partition,
+		fun: ValueFunction,
+		source: ArrayRef,
+		f: Option<WindowFrame>,
+		ignore: bool,
+		expected_targets: &[Option<usize>],
+	) {
+		let n = source.len();
+		let data = n * size_of::<u32>();
+		let mut steps = vec![(data, "window index")];
+		let default = match &fun {
+			ValueFunction::Lag { default, .. } | ValueFunction::Lead { default, .. } => {
+				default.as_ref()
+			}
+			_ => {
+				match f.as_ref().map(|frame| &frame.unit) {
+					Some(Groups) => steps.extend(
+						groups(p)
+							.into_iter()
+							.map(|(size, site)| (data + size, site)),
+					),
+					Some(Range) => steps.push((data + n * size_of::<Slice>(), "window slices")),
+					Some(Rows) | None => {}
+				}
+				None
+			}
+		};
+		let index_bytes = if expected_targets.contains(&None) {
+			let bytes = data + n.div_ceil(8);
+			let slices = if matches!(f.as_ref().map(|frame| &frame.unit), Some(Groups | Range)) {
+				n * size_of::<Slice>()
+			} else {
+				0
+			};
+			steps.push((bytes + slices, "window index validity"));
+			bytes
+		} else {
+			data
+		};
+		assert_eq!(expected_targets.len(), n);
+		// Build independent reference arrays from hand-enumerated targets.
+		// Count physical capacity including validity, shared buffers only once.
+		// Unlike Arrow's iterator collect, the direct builder owns exact-size
+		// values and validity bits. A non-null primitive take may share these bits.
+		let indices = expected_targets
+			.iter()
+			.map(|v| v.unwrap_or(0) as u32)
+			.collect::<Vec<_>>();
+		let nulls = (data != index_bytes).then(|| {
+			let mut bits = vec![0u8; n.div_ceil(8)];
+			for (row, target) in expected_targets.iter().enumerate() {
+				if target.is_some() {
+					bits[row / 8] |= 1 << (row % 8);
+				}
+			}
+			arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(bits.into(), 0, n))
+		});
+		let idx = UInt32Array::new(indices.into(), nulls);
+		assert_eq!(bytes(&[&idx]), index_bytes);
+		let taken = take(&source, &idx, None).unwrap();
+		if source.data_type() == &DataType::Int64
+			&& source.null_count() == 0
+			&& idx.null_count() > 0
+		{
+			assert_eq!(
+				idx.nulls().unwrap().buffer().data_ptr(),
+				taken.nulls().unwrap().buffer().data_ptr()
+			);
+		}
+		steps.push((bytes(&[&idx, taken.as_ref()]), "window take"));
+		let expected = if let Some(v) = default {
+			let literal = expr::literal_array(v, n).unwrap();
+			steps.push((
+				bytes(&[&idx, taken.as_ref(), literal.as_ref()]),
+				"window default",
+			));
+			let fill = if literal.data_type() != source.data_type() {
+				let cast = evaluate_cast(&literal, source.data_type()).unwrap();
+				steps.push((
+					bytes(&[&idx, taken.as_ref(), literal.as_ref(), cast.as_ref()]),
+					"window default cast",
+				));
+				cast
+			} else {
+				literal
+			};
+			// Arrow inverts validity in whole u64 words. Without nulls the
+			// all-false mask uses Arrow's zeroed allocation instead.
+			let mask_bytes = if data == index_bytes {
+				arrow::buffer::BooleanBuffer::new_unset(n)
+					.inner()
+					.capacity()
+			} else {
+				n.div_ceil(64) * size_of::<u64>()
+			};
+			let mask: BooleanArray = expected_targets.iter().map(|i| Some(i.is_none())).collect();
+			steps.push((
+				bytes(&[&idx, taken.as_ref(), fill.as_ref()]) + mask_bytes,
+				"window edge mask",
+			));
+			let zipped =
+				arrow::compute::kernels::zip::zip(&mask, &fill.as_ref(), &taken.as_ref()).unwrap();
+			steps.push((
+				bytes(&[taken.as_ref(), fill.as_ref(), zipped.as_ref()]) + mask_bytes,
+				"window zip",
+			));
+			zipped
+		} else {
+			taken
+		};
+		let execute = |token: Option<&LocalCancel>| {
+			execute_window_value(
+				&fun,
+				&source,
+				f.as_ref(),
+				&p.range(None),
+				&p.edges,
+				&p.start,
+				&p.end,
+				n,
+				source.data_type(),
+				ignore,
+				token,
+			)
+		};
+		assert_eq!(execute(None).unwrap().to_data(), expected.to_data());
+		check(
+			&steps,
+			bytes(&[expected.as_ref()]),
+			|c| execute(Some(c)),
+			|result| {
+				assert_eq!(result.to_data(), expected.to_data());
+			},
+		);
+	}
+	fn nullable() -> ArrayRef {
+		Arc::new(Int64Array::from(vec![
+			None,
+			Some(10),
+			Some(20),
+			None,
+			Some(40),
+			Some(50),
+		]))
+	}
+
+	#[test]
+	fn first_default_frame_skips_initial_null() {
+		value(
+			ValueFunction::FirstValue,
+			nullable(),
+			None,
+			true,
+			&[Some(1); 6],
+		);
+	}
+	#[test]
+	fn last_groups_ties_ignore_nulls() {
+		value(
+			ValueFunction::LastValue,
+			nullable(),
+			Some(frame(Groups)),
+			true,
+			&[Some(1), Some(1), Some(2), Some(2), Some(5), Some(5)],
+		);
+	}
+	#[test]
+	fn nth_rows_empty_and_short_frames() {
+		let f = WindowFrame {
+			unit: Rows,
+			start: Following(WindowFrameDelta::Rows(1)),
+			end: Following(WindowFrameDelta::Rows(3)),
+		};
+		value(
+			ValueFunction::NthValue { n: 2 },
+			nullable(),
+			Some(f),
+			true,
+			&[Some(2), Some(4), Some(5), Some(5), None, None],
+		);
+	}
+	#[test]
+	fn lead_cast_default_only_fills_edges() {
+		value(
+			ValueFunction::Lead {
+				offset: 2,
+				default: Some(ScalarValue::Int32(Some(-1))),
+			},
+			nullable(),
+			None,
+			false,
+			&[Some(2), Some(3), Some(4), Some(5), None, None],
+		);
+	}
+	#[test]
+	fn lag_nullable_index_no_default() {
+		value(
+			ValueFunction::Lag {
+				offset: 2,
+				default: None,
+			},
+			nullable(),
+			None,
+			true,
+			&[None, None, None, Some(1), Some(1), Some(2)],
+		);
+	}
+	fn strings() -> ArrayRef {
+		let s = "a".repeat(1024);
+		Arc::new(StringArray::from(vec![
+			Some(s.as_str()),
+			None,
+			Some("b"),
+			Some("c"),
+			Some("d"),
+			None,
+		]))
+	}
+	#[test]
+	fn lead_wide_take_holds_nullable_index() {
+		let s = "d".repeat(1024);
+		value(
+			ValueFunction::Lead {
+				offset: 1,
+				default: None,
+			},
+			Arc::new(StringArray::from(vec![
+				None,
+				Some(s.as_str()),
+				Some("e"),
+				None,
+			])),
+			None,
+			false,
+			&[Some(1), Some(2), Some(3), None],
+		);
+	}
+	#[test]
+	fn lag_literal_mask_zip_and_copied_validity() {
+		value(
+			ValueFunction::Lag {
+				offset: 1,
+				default: Some(ScalarValue::Utf8(Some("z".repeat(80)))),
+			},
+			strings(),
+			None,
+			false,
+			&[None, Some(0), Some(1), Some(2), Some(3), Some(4)],
+		);
+	}
+	#[test]
+	fn default_literal_and_cast_live_together() {
+		// The cast must be large enough to set its own peak even with
+		// a nullable index and the later mask.
+		let n = 257usize;
+		let expected = (0..n).map(|i| i.checked_sub(2)).collect::<Vec<_>>();
+		value(
+			ValueFunction::Lag {
+				offset: 2,
+				default: Some(ScalarValue::Int32(Some(-7))),
+			},
+			Arc::new(Int64Array::from_iter_values(0..n as i64)),
+			None,
+			false,
+			&expected,
+		);
+	}
+
+	#[test]
+	fn multiple_columns_transfer_once_and_early_drop() {
+		use crate::ir::{BoundExprProgramBuilder, ColumnName, ResolvedColumn};
+		use arrow::datatypes::Field;
+		let n = 65usize;
+		let source = Arc::new(Int64Array::from_iter_values((0..n as i64).rev())) as ArrayRef;
+		let input = RecordBatch::try_from_iter([("v", source.clone())]).unwrap();
+		let alias = input.slice(0, n);
+		let mut b = BoundExprProgramBuilder::new();
+		let root = b.append_column(ResolvedColumn {
+			name: ColumnName("v".into()),
+			ordinal: ColumnOrdinal(0),
+			data_type: DataType::Int64,
+			nullable: false,
+			pbc_eligible: false,
+		});
+		b.push_root(root);
+		let prior = Preceding(WindowFrameDelta::Rows(1));
+		let calls = [
+			BoundWindowCall {
+				function: WindowFunction::Rank,
+				arg: None,
+				frame: None,
+				ignore_nulls: false,
+			},
+			BoundWindowCall {
+				function: WindowFunction::Aggregate(AggregateFunction::CountAll),
+				arg: None,
+				frame: None,
+				ignore_nulls: false,
+			},
+			BoundWindowCall {
+				function: WindowFunction::Aggregate(AggregateFunction::Sum),
+				arg: Some(b.build()),
+				frame: Some(WindowFrame {
+					unit: Rows,
+					start: prior.clone(),
+					end: prior,
+				}),
+				ignore_nulls: false,
+			},
+		];
+		let schema = Arc::new(Schema::new(
+			["v", "rank", "count", "prior"]
+				.map(|name| Field::new(name, DataType::Int64, name == "prior"))
+				.to_vec(),
+		));
+		let index = lexsort_to_indices(
+			&[SortColumn {
+				values: source,
+				options: Some(SortOptions {
+					descending: false,
+					nulls_first: false,
+				}),
+			}],
+			None,
+		)
+		.unwrap();
+		let sorted = take(input.column(0), &index, None).unwrap();
+		let arg = take(input.column(0), &index, None).unwrap();
+		let fixed = n * (3 * size_of::<bool>() + 4 * size_of::<usize>() + 3 * size_of::<i64>());
+		let live = bytes(&[sorted.as_ref()]) + 3 * n * 8 + n.div_ceil(8);
+		let peak = OTHER
+			+ bytes(&[&index, sorted.as_ref(), arg.as_ref()])
+			+ fixed
+			+ 3 * n * 8
+			+ n.div_ceil(8);
+		for limit in [peak, peak - 1] {
+			let mut execution = local::LocalExecution::test_limit(limit as u64)
+				.with_registered_batches([&input])
+				.unwrap();
+			let ctx = execution.test_context();
+			let memory = ctx.memory();
+			let owner = memory.0.unwrap();
+			let other = memory.reserve::<u8>(OTHER, "other").unwrap();
+			let result = execute_window(
+				input.schema(),
+				std::slice::from_ref(&alias),
+				&BoundExprProgram::empty(),
+				&[],
+				&calls,
+				&schema,
+				ctx.task_budget,
+				ctx.cancel(),
+				memory,
+			);
+			if limit == peak {
+				let result = result.expect("exact output capacity must admit all columns");
+				assert_eq!(result.len(), 1);
+				assert_eq!(result[0].column(0), &sorted);
+				for (ordinal, value) in [(1, 1), (2, n as i64)] {
+					let a = result[0]
+						.column(ordinal)
+						.as_any()
+						.downcast_ref::<Int64Array>()
+						.unwrap();
+					assert!(a.iter().all(|v| v == Some(value)));
+				}
+				let sums = result[0]
+					.column(3)
+					.as_any()
+					.downcast_ref::<Int64Array>()
+					.unwrap();
+				assert_eq!(sums.null_count(), 1);
+				assert!(
+					sums.iter()
+						.eq((0..n).map(|i| i.checked_sub(1).map(|j| j as i64)))
+				);
+				assert_eq!(owner.snapshot().0, (OTHER + live) as u64);
+				assert_eq!(owner.snapshot().1, peak as u64);
+				let mut cursor = result.consume();
+				let (batch, held) = cursor.next().unwrap();
+				drop(cursor);
+				assert_eq!(owner.snapshot().0, (OTHER + live) as u64);
+				let extra = memory.batch(&batch, "downstream").unwrap();
+				drop(held);
+				assert_eq!(owner.snapshot().0, (OTHER + live) as u64);
+				drop((batch, extra));
+			} else {
+				let Err(err) = result else {
+					panic!("published partial window")
+				};
+				refusal(err, (peak - OTHER, "window validity"), limit);
+				assert!(owner.snapshot().1 <= limit as u64);
+			}
+			assert_eq!(owner.snapshot().0, OTHER as u64);
+			drop(other);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+
+	#[test]
+	fn failed_second_edge_growth_keeps_old_capacity_in_request() {
+		// Group five expands starts and then ends, both from four to eight.
+		// Stop on the latter while starts has eight, ends still has four,
+		// and the replacement asks for eight more. Earlier IDs remain live.
+		let p = Partition::new(5, 1);
+		let amount = (5 + 8 + 4 + 8) * size_of::<usize>();
+		let f = frame(Groups);
+		for short in [1, 0] {
+			let limit = OTHER + amount - short;
+			let owner = QueryMemory::new(limit as u64);
+			let cancel = LocalCancel::with_memory(&owner);
+			let other = Memory(Some(&owner)).reserve::<u8>(OTHER, "other").unwrap();
+			let Err(err) = groups_frame_slices(&f, &p.edges, &p.start, &p.end, p.n, Some(&cancel))
+			else {
+				panic!("GROUPS grew both edge vectors without paying for the replacement")
+			};
+			if short == 1 {
+				refusal(err, (amount, "window group ends"), limit);
+			} else {
+				let next = (5 + 8 + 8) * size_of::<usize>() + 5 * size_of::<Slice>();
+				refusal(err, (next, "window slices"), limit);
+				assert_eq!(owner.snapshot().1, limit as u64);
+			}
+			assert_eq!(owner.snapshot().0, OTHER as u64);
+			drop(other);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+	fn column_program(a: &ArrayRef) -> BoundExprProgram {
+		use crate::ir::{BoundExprProgramBuilder, ColumnName, ResolvedColumn};
+		let mut b = BoundExprProgramBuilder::new();
+		let root = b.append_column(ResolvedColumn {
+			name: ColumnName("v".into()),
+			ordinal: ColumnOrdinal(0),
+			data_type: a.data_type().clone(),
+			nullable: true,
+			pbc_eligible: false,
+		});
+		b.push_root(root);
+		b.build()
+	}
+
+	fn compare_peer(a: &ArrayRef, fun: AggregateFunction, out: DataType, error: Option<&str>) {
+		let batch = RecordBatch::try_from_iter([("v", a.clone())]).unwrap();
+		let executor = Executor::new(Arc::new(crate::storage::InMemoryStorageScan {
+			table_data: batch.clone(),
+		}));
+		let args = if matches!(fun, AggregateFunction::CountAll) {
+			BoundExprProgram::empty()
+		} else {
+			column_program(a)
+		};
+		let call = BoundAggregateCall {
+			function: fun.clone(),
+			args,
+		};
+		let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+			"out",
+			out.clone(),
+			true,
+		)]));
+		let one = executor.bound_global_aggregate(&[batch], &[call], &schema);
+		let p = Partition::new(a.len(), a.len());
+		let peer = execute_window_aggregate(
+			&fun,
+			Some(a),
+			None,
+			None,
+			&p.first,
+			&p.edges,
+			&p.start,
+			&p.end,
+			p.n,
+			&out,
+			None,
+		);
+		if let Some(expected) = error {
+			for e in [one.err().unwrap(), peer.err().unwrap()] {
+				match e {
+					ExecutionError::Kernel { message }
+					| ExecutionError::InvalidExpression { message } => assert_eq!(message, expected),
+					other => panic!("unexpected error {other:?}"),
+				}
+			}
+			return;
+		}
+		let one = one.unwrap();
+		let expected = take(one[0].column(0), &UInt32Array::from(vec![0u32; p.n]), None).unwrap();
+		let peer = peer.unwrap();
+		assert_eq!(
+			peer.to_data(),
+			expected.to_data(),
+			"{fun:?} {:?}",
+			a.data_type()
+		);
+		if a.len() == 2 && matches!(fun, AggregateFunction::Min | AggregateFunction::Max) {
+			// The sole non-null input must survive, including NaN payload and -0.0.
+			let width = out.primitive_width().unwrap();
+			assert_eq!(
+				&peer.to_data().buffers()[0].as_slice()[..width],
+				&a.to_data().buffers()[0].as_slice()[width..]
+			);
+		}
+		if matches!(a.data_type(), DataType::Decimal128(..)) && a.null_count() != a.len() {
+			let values = peer.as_any().downcast_ref::<Decimal128Array>();
+			match fun {
+				AggregateFunction::Sum => {
+					assert_eq!(peer.data_type(), &DataType::Decimal128(2, 1));
+					assert_eq!(values.unwrap().value(0), -197);
+				}
+				AggregateFunction::Avg => {
+					assert_eq!(peer.data_type(), &DataType::Decimal128(6, 5));
+					assert_eq!(values.unwrap().value(0), -985000);
+				}
+				_ => {}
+			}
+		}
+		// Check the bit pattern even for NaN payloads and signed zeros.
+		if matches!(out, DataType::Float32 | DataType::Float64) && expected.null_count() == 0 {
+			assert_eq!(
+				peer.to_data().buffers()[0].as_slice(),
+				expected.to_data().buffers()[0].as_slice()
+			);
+		}
+	}
+
+	#[test]
+	fn explicit_frame_rejects_unsupported_input_before_output() {
+		let p = Partition::new(2, 1);
+		let a = Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef;
+		for (fun, expected) in [
+			(
+				AggregateFunction::Min,
+				"MIN does not support input type Utf8",
+			),
+			(
+				AggregateFunction::Avg,
+				"AVG does not support input type Utf8",
+			),
+		] {
+			for unit in [Rows, Range, Groups] {
+				let result = execute_window_aggregate(
+					&fun,
+					Some(&a),
+					Some(&frame(unit)),
+					Some(&p.range(None)),
+					&p.first,
+					&p.edges,
+					&p.start,
+					&p.end,
+					p.n,
+					&DataType::Utf8,
+					None,
+				);
+				let Err(ExecutionError::InvalidExpression { message }) = result else {
+					panic!("expected invalid input")
+				};
+				assert_eq!(message, expected);
+			}
+		}
+	}
+	#[test]
+	fn peer_conversions_match_global_aggregate() {
+		use AggregateFunction::{Avg, Count, CountAll, Max, Min, Sum};
+		let decimal = Arc::new(
+			Decimal128Array::from(vec![Some(-99), None, Some(-98)])
+				.with_precision_and_scale(2, 1)
+				.unwrap(),
+		) as ArrayRef;
+		let inputs: [ArrayRef; 5] = [
+			Arc::new(Int32Array::from(vec![None, Some(7), Some(-4)])),
+			Arc::new(Int64Array::from(vec![None, Some(7), Some(-4)])),
+			Arc::new(Float32Array::from(vec![None, Some(7.25), Some(-4.5)])),
+			Arc::new(Float64Array::from(vec![None, Some(7.25), Some(-4.5)])),
+			decimal.clone(),
+		];
+		for a in &inputs {
+			let nulls = arrow::array::new_null_array(a.data_type(), 3);
+			for fun in [CountAll, Count, Sum, Avg, Min, Max] {
+				let out =
+					aggregate_kernel::stable_output_data_type(&fun, Some(a.data_type())).unwrap();
+				for input in [a, &nulls] {
+					compare_peer(input, fun.clone(), out.clone(), None);
+				}
+			}
+		}
+		for v in [f64::from_bits(0x7ff8000000000007), -0.0] {
+			for a in [
+				Arc::new(Float32Array::from(vec![None, Some(v as f32)])) as ArrayRef,
+				Arc::new(Float64Array::from(vec![None, Some(v)])),
+			] {
+				for fun in [Min, Max] {
+					compare_peer(&a, fun, a.data_type().clone(), None);
+				}
+			}
+		}
+		// SUM above keeps -197 in Decimal128(2,1), while AVG checks precision.
+		compare_peer(
+			&decimal,
+			Avg,
+			DataType::Decimal128(1, 1),
+			Some("AVG decimal result does not fit output precision"),
+		);
+		compare_peer(&inputs[0], Sum, DataType::Float64, None);
+		compare_peer(
+			&inputs[0],
+			Sum,
+			DataType::Int32,
+			Some("cannot materialize SumInt { total: 3, seen: true } as SUM output Int32"),
+		);
+	}
+
+	fn two_partitions() -> Partition {
+		let mut p = Partition::new(10, 2);
+		p.first[4] = true;
+		p.start[4..].fill(4);
+		p.end[..4].fill(3);
+		p
+	}
+	#[test]
+	fn peer_reset_across_partitions() {
+		let p = two_partitions();
+		let a = Arc::new(Int32Array::from(vec![1; 10])) as ArrayRef;
+		aggregate(
+			&p,
+			AggregateFunction::Sum,
+			Some(a),
+			None,
+			Arc::new(Int64Array::from(vec![2, 2, 4, 4, 2, 2, 4, 4, 6, 6])),
+			vec![],
+			0,
+		);
+	}
+	#[test]
+	fn group_ids_across_partitions() {
+		let p = two_partitions();
+		let f = WindowFrame {
+			unit: Groups,
+			start: Preceding(WindowFrameDelta::Groups(1)),
+			end: CurrentRow,
+		};
+		check(
+			&groups(&p),
+			p.n * size_of::<Slice>(),
+			|c| groups_frame_slices(&f, &p.edges, &p.start, &p.end, p.n, Some(c)),
+			|s| {
+				for i in 0..p.n {
+					assert_eq!(
+						s[i],
+						Some((p.lo[i].saturating_sub(2).max(p.start[i]), p.hi[i]))
+					);
+				}
+			},
+		);
+	}
+
+	#[test]
+	fn aggregate_then_lag_and_first_transfer_value_columns() {
+		transfer_value_columns(WindowFunction::Aggregate(AggregateFunction::CountAll));
+	}
+
+	#[test]
+	fn rank_and_values_without_aggregate_keep_batch_lease() {
+		transfer_value_columns(WindowFunction::Rank);
+	}
+
+	fn transfer_value_columns(first_call: WindowFunction) {
+		use arrow::datatypes::Field;
+		let n = 257usize;
+		let source = Arc::new(Int64Array::from_iter_values((0..n as i64).rev())) as ArrayRef;
+		let input = RecordBatch::try_from_iter([("v", source.clone())]).unwrap();
+		let calls = [
+			BoundWindowCall {
+				function: first_call,
+				arg: None,
+				frame: None,
+				ignore_nulls: false,
+			},
+			BoundWindowCall {
+				function: WindowFunction::Value(ValueFunction::Lag {
+					offset: 1,
+					default: None,
+				}),
+				arg: Some(column_program(&source)),
+				frame: None,
+				ignore_nulls: false,
+			},
+			BoundWindowCall {
+				function: WindowFunction::Value(ValueFunction::FirstValue),
+				arg: Some(column_program(&source)),
+				frame: None,
+				ignore_nulls: false,
+			},
+		];
+		let schema = Arc::new(Schema::new(
+			["v", "prior", "lag", "first"]
+				.map(|name| Field::new(name, DataType::Int64, true))
+				.to_vec(),
+		));
+		let index = lexsort_to_indices(
+			&[SortColumn {
+				values: source,
+				options: Some(SortOptions {
+					descending: false,
+					nulls_first: false,
+				}),
+			}],
+			None,
+		)
+		.unwrap();
+		let sorted = take(input.column(0), &index, None).unwrap();
+		let arg = take(input.column(0), &index, None).unwrap();
+		let mut valid = vec![0xffu8; n.div_ceil(8)];
+		valid[0] = 0xfe;
+		valid[n / 8] = 1;
+		let lag_index = UInt32Array::new(
+			(0..n as u32)
+				.map(|i| i.saturating_sub(1))
+				.collect::<Vec<_>>()
+				.into(),
+			Some(arrow::buffer::NullBuffer::new(
+				arrow::buffer::BooleanBuffer::new(valid.into(), 0, n),
+			)),
+		);
+		let lag = take(&arg, &lag_index, None).unwrap();
+		let first = take(&arg, &UInt32Array::from(vec![0u32; n]), None).unwrap();
+		let fixed = n * (3 * size_of::<bool>() + 4 * size_of::<usize>() + 3 * size_of::<i64>());
+		let live = bytes(&[sorted.as_ref(), lag.as_ref(), first.as_ref()]) + n * 8;
+		let peak = OTHER
+			+ bytes(&[
+				&index,
+				sorted.as_ref(),
+				arg.as_ref(),
+				lag.as_ref(),
+				first.as_ref(),
+			])
+			+ fixed
+			+ n * (8 + size_of::<u32>());
+		for limit in [peak, peak - 1] {
+			let mut execution = local::LocalExecution::test_limit(limit as u64)
+				.with_registered_batches([&input])
+				.unwrap();
+			let ctx = execution.test_context();
+			let memory = ctx.memory();
+			let owner = memory.0.unwrap();
+			let other = memory.reserve::<u8>(OTHER, "other").unwrap();
+			let result = execute_window(
+				input.schema(),
+				std::slice::from_ref(&input),
+				&BoundExprProgram::empty(),
+				&[],
+				&calls,
+				&schema,
+				ctx.task_budget,
+				ctx.cancel(),
+				memory,
+			);
+			if limit == peak {
+				let result = result.unwrap();
+				assert_eq!(result[0].column(2), &lag);
+				assert_eq!(result[0].column(3), &first);
+				assert_eq!(owner.snapshot().0, (OTHER + live) as u64);
+				assert_eq!(owner.snapshot().1, peak as u64);
+			} else {
+				let Err(err) = result else {
+					panic!("published partial value columns")
+				};
+				refusal(err, (peak - OTHER, "window take"), limit);
+			}
+			assert_eq!(owner.snapshot().0, OTHER as u64);
+			drop(other);
+			assert_eq!(owner.snapshot().0, 0);
+		}
+	}
+	#[test]
+	fn nullable_decimal_preserves_ordered_ipc_and_padding() {
+		use crate::distributed::determinism::{SortPolicy, canonical_arrow_ipc_digest};
+		let p = Partition::new(11, 1);
+		let a = Arc::new(
+			Decimal128Array::from_iter(
+				(0..p.n).map(|i| (i != 3 && i != 9).then_some(i as i128 - 5)),
+			)
+			.with_precision_and_scale(15, 2)
+			.unwrap(),
+		) as ArrayRef;
+		let result = execute_window_aggregate(
+			&AggregateFunction::Sum,
+			Some(&a),
+			Some(&frame(Rows)),
+			None,
+			&p.first,
+			&p.edges,
+			&p.start,
+			&p.end,
+			p.n,
+			a.data_type(),
+			None,
+		)
+		.unwrap();
+		assert_eq!(result.to_data(), a.to_data());
+		let batch = RecordBatch::try_from_iter([("s", ArrayRef::clone(&result))]).unwrap();
+		let digest = canonical_arrow_ipc_digest(&[batch], SortPolicy::None).unwrap();
+		let bits = result.nulls().unwrap().validity();
+		// Server ROWS output on the 0778 base, before replacing concat.
+		assert_eq!(
+			(bits, digest.0),
+			(
+				&[0xf7, 0x05][..],
+				[
+					129, 149, 106, 25, 251, 214, 182, 205, 67, 193, 99, 7, 166, 101, 119, 91, 235,
+					29, 127, 178, 62, 136, 37, 251, 56, 247, 28, 204, 152, 157, 89, 46
+				]
+			)
+		);
 	}
 }

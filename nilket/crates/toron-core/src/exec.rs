@@ -139,14 +139,14 @@ pub mod node_attribution;
 mod phase_receipt;
 mod scan_open;
 pub(in crate::exec) use self::aggregate::{
-	AggState, BoundGroupedAggregateGroups, add_avg_value, add_sum_value, avg_state_array,
+	AggState, BoundGroupedAggregateGroups, add_avg_value, add_sum_value,
 	finalize_global_aggregate_state, fresh_window_agg_state, init_global_aggregate_state,
-	min_max_state_array, numeric_value, sum_state_array, update_max_state, update_min_state,
+	numeric_value, update_max_state, update_min_state,
 };
 #[cfg(test)]
 pub(in crate::exec) use self::aggregate::{
-	aggregate_state_keyword, aggregate_state_output_name, avg_state_for_data_type,
-	max_state_for_data_type, min_state_for_data_type,
+	aggregate_state_keyword, aggregate_state_output_name, avg_state_array, avg_state_for_data_type,
+	max_state_for_data_type, min_max_state_array, min_state_for_data_type, sum_state_array,
 };
 pub use self::expr::evaluate_cast;
 pub use self::join::partition_bucket;
@@ -1838,6 +1838,7 @@ fn execute_window(
 	cancel: Option<&local::LocalCancel>,
 	memory: Memory<'_>,
 ) -> Result<Batches, ExecutionError> {
+	let mut moved = local::memory::Charge::default();
 	let mut leases = Vec::new();
 	local::check(cancel)?;
 	let batch = concat_or_empty(input_schema, input_batches)?;
@@ -2107,8 +2108,8 @@ fn execute_window(
 					output_type,
 					cancel,
 				)?;
-				memory.keep(&mut leases, &column, "window column")?;
-				columns.push(column);
+				moved.merge(column.held);
+				columns.push(column.array);
 			}
 			WindowFunction::Value(value) => {
 				// ADR 246: evaluate the value expression over the sorted partition layout.
@@ -2146,8 +2147,10 @@ fn execute_window(
 					call.ignore_nulls,
 					cancel,
 				)?;
-				memory.keep(&mut leases, &column, "window column")?;
-				columns.push(column);
+				if column.held.is_some() {
+					leases.push(column.held);
+				}
+				columns.push(column.array);
 			}
 		}
 		if !matches!(
@@ -2162,11 +2165,31 @@ fn execute_window(
 		}
 	}
 
-	memory.single(
-		RecordBatch::try_new(output_schema.clone(), columns)?,
-		"window output",
-	)
+	let output = RecordBatch::try_new(output_schema.clone(), columns)?;
+	if moved.active() {
+		moved.into_batch(output, "window output")
+	} else {
+		// With only rank and value calls no builder supplied a ledger.
+		memory.single(output, "window output")
+	}
 }
+
+struct WindowColumn<H> {
+	array: ArrayRef,
+	held: H,
+}
+
+#[cfg(test)]
+impl<H> std::ops::Deref for WindowColumn<H> {
+	type Target = ArrayRef;
+	fn deref(&self) -> &ArrayRef {
+		&self.array
+	}
+}
+
+type WindowAggregate = WindowColumn<local::memory::Charge>;
+type WindowValue = WindowColumn<Option<Arc<local::memory::Lease>>>;
+type FrameSlices = local::memory::RetainedVec<Option<(usize, usize)>>;
 
 /// Compute one aggregate-window column. With no explicit frame (`None`), the 242 default frame
 /// (`RANGE UNBOUNDED PRECEDING AND CURRENT ROW` — peer-aware cumulative); with an explicit `ROWS` frame
@@ -2183,7 +2206,7 @@ fn execute_window_aggregate(
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<ArrayRef, ExecutionError> {
+) -> Result<WindowAggregate, ExecutionError> {
 	local::check(cancel)?;
 	match frame {
 		None => execute_window_aggregate_default(
@@ -2247,12 +2270,12 @@ fn execute_window_aggregate_default(
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<ArrayRef, ExecutionError> {
+) -> Result<WindowAggregate, ExecutionError> {
 	local::check(cancel)?;
 	let arg_type = sorted_arg.map(|array| array.data_type().clone());
 	let mut count: i64 = 0;
 	let mut state = fresh_window_agg_state(function, arg_type.as_ref())?;
-	let mut group_arrays: Vec<ArrayRef> = Vec::new();
+	let mut output = aggregate::WindowBuilder::new(rows, output_type, cancel)?;
 	let mut group_len: usize = 0;
 	for row in 0..rows {
 		local::check_row(cancel, row)?;
@@ -2264,13 +2287,11 @@ fn execute_window_aggregate_default(
 		window_agg_add(function, &mut state, &mut count, sorted_arg, row)?;
 		group_len += 1;
 		if is_peer_group_end[row] {
-			let value = window_agg_finalize(function, &state, count, output_type)?;
-			let repeat = UInt32Array::from(vec![0_u32; group_len]);
-			group_arrays.push(take(&value, &repeat, None)?);
+			output.append(function, state.as_ref(), count, group_len)?;
 			group_len = 0;
 		}
 	}
-	concat_window_columns(&group_arrays)
+	output.finish()
 }
 
 /// ADR 243 explicit `ROWS` frame: for each row, re-aggregate a fresh accumulator over the physical
@@ -2284,32 +2305,42 @@ fn execute_window_aggregate_rows(
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<ArrayRef, ExecutionError> {
+) -> Result<WindowAggregate, ExecutionError> {
 	local::check(cancel)?;
+	aggregate_slices(function, sorted_arg, rows, output_type, cancel, |row| {
+		window_frame_slice(frame, row, partition_start[row], partition_end[row])
+	})
+}
+
+fn aggregate_slices(
+	function: &AggregateFunction,
+	sorted_arg: Option<&ArrayRef>,
+	rows: usize,
+	output_type: &DataType,
+	cancel: Option<&local::LocalCancel>,
+	slice: impl Fn(usize) -> Option<(usize, usize)>,
+) -> Result<WindowAggregate, ExecutionError> {
 	let arg_type = sorted_arg.map(|array| array.data_type().clone());
-	let mut row_arrays: Vec<ArrayRef> = Vec::with_capacity(rows);
+	// Reject an unsupported input before inspecting the output type.
+	let mut state = fresh_window_agg_state(function, arg_type.as_ref())?;
+	let mut output = aggregate::WindowBuilder::new(rows, output_type, cancel)?;
 	for row in 0..rows {
 		local::check_row(cancel, row)?;
 
 		let mut count: i64 = 0;
-		let mut state = fresh_window_agg_state(function, arg_type.as_ref())?;
-		if let Some((lo, hi)) =
-			window_frame_slice(frame, row, partition_start[row], partition_end[row])
-		{
+		if row != 0 {
+			state = fresh_window_agg_state(function, arg_type.as_ref())?;
+		}
+		if let Some((lo, hi)) = slice(row) {
 			for slot in lo..=hi {
 				local::check_row(cancel, slot)?;
 
 				window_agg_add(function, &mut state, &mut count, sorted_arg, slot)?;
 			}
 		}
-		row_arrays.push(window_agg_finalize(function, &state, count, output_type)?);
+		output.append(function, state.as_ref(), count, 1)?;
 	}
-	concat_window_columns(&row_arrays)
-}
-
-fn concat_window_columns(columns: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
-	let refs: Vec<&dyn arrow::array::Array> = columns.iter().map(|array| array.as_ref()).collect();
-	Ok(arrow::compute::concat(&refs)?)
+	output.finish()
 }
 
 /// ADR 244: the sorted single ORDER BY key + its direction/nulls placement + peer-group bounds that a
@@ -2335,26 +2366,12 @@ fn execute_window_aggregate_range(
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<ArrayRef, ExecutionError> {
+) -> Result<WindowAggregate, ExecutionError> {
 	local::check(cancel)?;
-	let arg_type = sorted_arg.map(|array| array.data_type().clone());
 	let slices = range_frame_slices(frame, range, partition_start, partition_end, rows, cancel)?;
-	let mut row_arrays: Vec<ArrayRef> = Vec::with_capacity(rows);
-	for row in 0..rows {
-		local::check_row(cancel, row)?;
-
-		let mut count: i64 = 0;
-		let mut state = fresh_window_agg_state(function, arg_type.as_ref())?;
-		if let Some((lo, hi)) = slices[row] {
-			for slot in lo..=hi {
-				local::check_row(cancel, slot)?;
-
-				window_agg_add(function, &mut state, &mut count, sorted_arg, slot)?;
-			}
-		}
-		row_arrays.push(window_agg_finalize(function, &state, count, output_type)?);
-	}
-	concat_window_columns(&row_arrays)
+	aggregate_slices(function, sorted_arg, rows, output_type, cancel, |row| {
+		slices[row]
+	})
 }
 
 /// ADR 244/246: per-row `[lo, hi]` slice (inclusive) of a `RANGE` frame, shared by the aggregate executor
@@ -2368,7 +2385,7 @@ fn range_frame_slices(
 	partition_end: &[usize],
 	rows: usize,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<Option<(usize, usize)>>, ExecutionError> {
+) -> Result<FrameSlices, ExecutionError> {
 	local::check(cancel)?;
 	// One RowConverter (direction + nulls matching the partition sort) encodes both the key and the
 	// computed bound values, so comparisons reduce to byte-ordered row comparisons and the encoded key is
@@ -2387,15 +2404,21 @@ fn range_frame_slices(
 					nulls_first: range.nulls_first,
 				},
 			)])?;
+		let owner = local::ledger(cancel);
+		let memory = Memory(owner.as_ref());
 		let key_rows = converter.convert_columns(std::slice::from_ref(key))?;
-		let start_rows = range_bound_value_rows(&frame.start, key, range.descending, &converter)?;
-		let end_rows = range_bound_value_rows(&frame.end, key, range.descending, &converter)?;
+		let key_charge = memory.reserve::<u8>(key_rows.size(), "window range key")?;
+		let bound =
+			|b, site| range_bound_value_rows(b, key, range.descending, &converter, memory, site);
+		let start_rows = bound(&frame.start, "window range lower")?;
+		let end_rows = bound(&frame.end, "window range upper")?;
+		let key_rows = (key_rows, key_charge);
 		Some((key, key_rows, start_rows, end_rows))
 	} else {
 		None
 	};
 
-	let mut slices: Vec<Option<(usize, usize)>> = Vec::with_capacity(rows);
+	let mut slices = FrameSlices::with_capacity(rows, cancel, "window slices")?;
 	for row in 0..rows {
 		local::check_row(cancel, row)?;
 
@@ -2416,7 +2439,13 @@ fn range_frame_slices(
 				} else {
 					let (_, key_rows, start_rows, _) =
 						key_encoding.as_ref().expect("value offset needs key");
-					range_lower_index(key_rows, start_rows.as_ref(), row, p_start, p_end)
+					range_lower_index(
+						&key_rows.0,
+						start_rows.as_ref().map(|(r, _)| r),
+						row,
+						p_start,
+						p_end,
+					)
 				}
 			}
 		};
@@ -2431,14 +2460,20 @@ fn range_frame_slices(
 				} else {
 					let (_, key_rows, _, end_rows) =
 						key_encoding.as_ref().expect("value offset needs key");
-					range_upper_index(key_rows, end_rows.as_ref(), row, p_start, p_end)
+					range_upper_index(
+						&key_rows.0,
+						end_rows.as_ref().map(|(r, _)| r),
+						row,
+						p_start,
+						p_end,
+					)
 				}
 			}
 		};
 		slices.push(match (lo, hi) {
 			(Some(lo), Some(hi)) if lo <= hi => Some((lo, hi)),
 			_ => None,
-		});
+		})?;
 	}
 	Ok(slices)
 }
@@ -2462,7 +2497,9 @@ fn range_bound_value_rows(
 	key: &ArrayRef,
 	descending: bool,
 	converter: &arrow::row::RowConverter,
-) -> Result<Option<arrow::row::Rows>, ExecutionError> {
+	memory: Memory<'_>,
+	site: &'static str,
+) -> Result<Option<(arrow::row::Rows, local::memory::Charge)>, ExecutionError> {
 	let (offset, is_following) = match bound {
 		WindowFrameBound::Preceding(WindowFrameDelta::Range(offset)) => (offset, false),
 		WindowFrameBound::Following(WindowFrameDelta::Range(offset)) => (offset, true),
@@ -2474,10 +2511,11 @@ fn range_bound_value_rows(
 		expr::ArithmeticOp::Sub
 	};
 	let offset_array = expr::literal_array(offset, key.len())?;
-	let bound_values = expr::evaluate_unbound_arithmetic(op, key.clone(), offset_array)?;
-	Ok(Some(
-		converter.convert_columns(std::slice::from_ref(&bound_values))?,
-	))
+	let _offset = memory.array(offset_array.as_ref(), "window range offset")?;
+	let bound = expr::evaluate_unbound_arithmetic_retained(op, key.clone(), offset_array, memory)?;
+	let rows = converter.convert_columns(std::slice::from_ref(&bound.array))?;
+	let charge = memory.reserve::<u8>(rows.size(), site)?;
+	Ok(Some((rows, charge)))
 }
 
 /// First row index in `[p_start, p_end]` whose encoded key ≥ the row's encoded lower bound (the contiguous
@@ -2563,39 +2601,6 @@ fn window_agg_add(
 	Ok(())
 }
 
-/// Finalize a window accumulator into a one-element array (NULL/0 for an empty frame).
-fn window_agg_finalize(
-	function: &AggregateFunction,
-	state: &Option<AggState>,
-	count: i64,
-	output_type: &arrow::datatypes::DataType,
-) -> Result<ArrayRef, ExecutionError> {
-	Ok(match function {
-		AggregateFunction::CountAll | AggregateFunction::Count => {
-			Arc::new(Int64Array::from(vec![count])) as ArrayRef
-		}
-		AggregateFunction::Sum => {
-			sum_state_array(state.as_ref().expect("sum window state"), output_type)?
-		}
-		AggregateFunction::Avg => {
-			avg_state_array(state.as_ref().expect("avg window state"), output_type)?
-		}
-		AggregateFunction::Min | AggregateFunction::Max => {
-			min_max_state_array(state.as_ref().expect("min/max window state"), output_type)?
-		}
-		AggregateFunction::LinearRegress
-		| AggregateFunction::ApproxQuantile(_)
-		| AggregateFunction::VarPop
-		| AggregateFunction::VarSamp
-		| AggregateFunction::StddevPop
-		| AggregateFunction::StddevSamp
-		| AggregateFunction::StringAgg(_)
-		| AggregateFunction::ScalarSubqueryValue => {
-			return Err(crate::exec::aggregate::non_window_aggregate_error(function));
-		}
-	})
-}
-
 /// ADR 243: the physical `[lo, hi]` (inclusive) slice of a `ROWS` frame for `row`, clamped to the
 /// partition `[partition_start, partition_end]`. `None` when the frame is empty (lands outside).
 fn window_frame_slice(
@@ -2646,9 +2651,8 @@ fn execute_window_aggregate_groups(
 	rows: usize,
 	output_type: &arrow::datatypes::DataType,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<ArrayRef, ExecutionError> {
+) -> Result<WindowAggregate, ExecutionError> {
 	local::check(cancel)?;
-	let arg_type = sorted_arg.map(|array| array.data_type().clone());
 	let slices = groups_frame_slices(
 		frame,
 		is_peer_group_end,
@@ -2657,22 +2661,9 @@ fn execute_window_aggregate_groups(
 		rows,
 		cancel,
 	)?;
-	let mut row_arrays: Vec<ArrayRef> = Vec::with_capacity(rows);
-	for row in 0..rows {
-		local::check_row(cancel, row)?;
-
-		let mut count: i64 = 0;
-		let mut state = fresh_window_agg_state(function, arg_type.as_ref())?;
-		if let Some((lo, hi)) = slices[row] {
-			for slot in lo..=hi {
-				local::check_row(cancel, slot)?;
-
-				window_agg_add(function, &mut state, &mut count, sorted_arg, slot)?;
-			}
-		}
-		row_arrays.push(window_agg_finalize(function, &state, count, output_type)?);
-	}
-	concat_window_columns(&row_arrays)
+	aggregate_slices(function, sorted_arg, rows, output_type, cancel, |row| {
+		slices[row]
+	})
 }
 
 /// ADR 245/246: per-row `[lo, hi]` slice (inclusive) of a `GROUPS` frame, shared by the aggregate executor
@@ -2686,24 +2677,24 @@ fn groups_frame_slices(
 	partition_end: &[usize],
 	rows: usize,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<Option<(usize, usize)>>, ExecutionError> {
+) -> Result<FrameSlices, ExecutionError> {
 	// A new group starts at row 0 or right after a peer-group end (a partition boundary, also a peer-group
 	// end, starts a fresh group), so group ids are partition-aligned.
-	let mut group_id = vec![0_usize; rows];
-	let mut group_start_row: Vec<usize> = Vec::new();
-	let mut group_end_row: Vec<usize> = Vec::new();
+	let mut group_id = local::memory::RetainedVec::with_capacity(rows, cancel, "window group ids")?;
+	let mut group_start_row = local::memory::RetainedVec::new(cancel, "window group starts");
+	let mut group_end_row = local::memory::RetainedVec::new(cancel, "window group ends");
 	for row in 0..rows {
 		local::check_row(cancel, row)?;
 		if row == 0 || is_peer_group_end[row - 1] {
-			group_start_row.push(row);
-			group_end_row.push(row);
+			group_start_row.push(row)?;
+			group_end_row.push(row)?;
 		}
 		let current = group_start_row.len() - 1;
-		group_id[row] = current;
+		group_id.push(current)?;
 		group_end_row[current] = row;
 	}
 
-	let mut slices: Vec<Option<(usize, usize)>> = Vec::with_capacity(rows);
+	let mut slices = FrameSlices::with_capacity(rows, cancel, "window slices")?;
 	for row in 0..rows {
 		local::check_row(cancel, row)?;
 		let g = group_id[row] as i64;
@@ -2719,7 +2710,7 @@ fn groups_frame_slices(
 		} else {
 			None
 		};
-		slices.push(slice);
+		slices.push(slice)?;
 	}
 	Ok(slices)
 }
@@ -2744,46 +2735,6 @@ fn groups_count(delta: &WindowFrameDelta) -> i64 {
 	}
 }
 
-/// ADR 246: per-row frame slice `[lo, hi]` for the frame-aware value functions, dispatching to the SAME
-/// slice logic the aggregate executors use (so `FIRST_VALUE`/… frame identically to `SUM`/…). The absent
-/// frame is the 242 default (`[partition start, current peer-group end]`).
-fn value_frame_slices(
-	frame: Option<&WindowFrame>,
-	range: &RangeWindowInputs<'_>,
-	is_peer_group_end: &[bool],
-	partition_start: &[usize],
-	partition_end: &[usize],
-	rows: usize,
-	cancel: Option<&local::LocalCancel>,
-) -> Result<Vec<Option<(usize, usize)>>, ExecutionError> {
-	local::check(cancel)?;
-	Ok(match frame {
-		None => (0..rows)
-			.map(|row| Some((partition_start[row], range.peer_end[row])))
-			.collect(),
-		Some(frame) => match frame.unit {
-			WindowFrameUnit::Rows => (0..rows)
-				.map(|row| window_frame_slice(frame, row, partition_start[row], partition_end[row]))
-				.collect(),
-			WindowFrameUnit::Range => {
-				range_frame_slices(frame, range, partition_start, partition_end, rows, cancel)?
-			}
-			WindowFrameUnit::Groups => groups_frame_slices(
-				frame,
-				is_peer_group_end,
-				partition_start,
-				partition_end,
-				rows,
-				cancel,
-			)?,
-		},
-	})
-}
-
-/// ADR 246: compute one value-function column. `Lag`/`Lead` take the value at a positional offset
-/// (partition-clamped; out of partition → the constant default, else NULL); `FirstValue`/`LastValue`/
-/// `NthValue` take the value at the first/last/nth row of the per-row frame slice (NULL for an empty frame
-/// or an out-of-range `NthValue`). Assembled by a single `take` over a per-row target index.
 /// ADR 252: step `offset` NON-NULL rows from `row` toward the partition edge (back if `backward`),
 /// staying within `[lo, hi]`. Returns the offset-th non-NULL row, or `None` if fewer exist. Offset 0
 /// is the current row (the LAG/LEAD offset-0 case).
@@ -2821,6 +2772,41 @@ fn nth_non_null_step(
 	}
 }
 
+fn value_frame_slices(
+	frame: Option<&WindowFrame>,
+	range: &RangeWindowInputs<'_>,
+	is_peer_group_end: &[bool],
+	partition_start: &[usize],
+	partition_end: &[usize],
+	rows: usize,
+	cancel: Option<&local::LocalCancel>,
+) -> Result<Option<FrameSlices>, ExecutionError> {
+	// Only RANGE and GROUPS need retained per-row slices.
+	Ok(match frame {
+		Some(f) if f.unit == WindowFrameUnit::Range => Some(range_frame_slices(
+			f,
+			range,
+			partition_start,
+			partition_end,
+			rows,
+			cancel,
+		)?),
+		Some(f) if f.unit == WindowFrameUnit::Groups => Some(groups_frame_slices(
+			f,
+			is_peer_group_end,
+			partition_start,
+			partition_end,
+			rows,
+			cancel,
+		)?),
+		_ => None,
+	})
+}
+
+/// ADR 246: compute one value-function column. `Lag`/`Lead` take the value at a positional offset
+/// (partition-clamped; out of partition → the constant default, else NULL); `FirstValue`/`LastValue`/
+/// `NthValue` take the value at the first/last/nth row of the per-row frame slice (NULL for an empty frame
+/// or an out-of-range `NthValue`). Assembled by a single `take` over a per-row target index.
 fn execute_window_value(
 	value_fn: &ValueFunction,
 	sorted_value: &ArrayRef,
@@ -2833,9 +2819,30 @@ fn execute_window_value(
 	output_type: &arrow::datatypes::DataType,
 	ignore_nulls: bool,
 	cancel: Option<&local::LocalCancel>,
-) -> Result<ArrayRef, ExecutionError> {
+) -> Result<WindowValue, ExecutionError> {
 	local::check(cancel)?;
-	let mut targets: Vec<Option<usize>> = Vec::with_capacity(rows);
+	let owner = local::ledger(cancel);
+	let memory = Memory(owner.as_ref());
+	let (mut indices, mut charge) = aggregate::window_buffer::<u32>(memory, rows, "window index")?;
+	let mut validity = None;
+	let mut append = |target: Option<usize>| -> Result<(), ExecutionError> {
+		if let Some(i) = target {
+			indices.push(u32::try_from(i).unwrap_or(u32::MAX));
+		} else {
+			if validity.is_none() {
+				validity = Some(aggregate::window_validity(
+					memory,
+					rows,
+					&mut charge,
+					"window index validity",
+				)?);
+			}
+			let row = indices.len();
+			validity.as_mut().expect("missing target")[row / 8] &= !(1 << (row % 8));
+			indices.push(0);
+		}
+		Ok(())
+	};
 	match value_fn {
 		ValueFunction::Lag { offset, .. } | ValueFunction::Lead { offset, .. } => {
 			let is_lag = matches!(value_fn, ValueFunction::Lag { .. });
@@ -2865,7 +2872,7 @@ fn execute_window_value(
 					})
 					.map(|t| t as usize)
 				};
-				targets.push(target);
+				append(target)?;
 			}
 		}
 		ValueFunction::FirstValue | ValueFunction::LastValue | ValueFunction::NthValue { .. } => {
@@ -2878,10 +2885,16 @@ fn execute_window_value(
 				rows,
 				cancel,
 			)?;
-			for (checked_rows, slice) in slices.iter().enumerate() {
-				local::check_row(cancel, checked_rows)?;
-
-				targets.push(slice.and_then(|(lo, hi)| {
+			for row in 0..rows {
+				local::check_row(cancel, row)?;
+				let slice = match (&slices, frame) {
+					(Some(s), _) => s[row],
+					(None, Some(f)) => {
+						window_frame_slice(f, row, partition_start[row], partition_end[row])
+					}
+					(None, None) => Some((partition_start[row], range.peer_end[row])),
+				};
+				append(slice.and_then(|(lo, hi)| {
 					if ignore_nulls {
 						// ADR 252: first / last / n-th NON-NULL row in the frame slice.
 						match value_fn {
@@ -2907,45 +2920,53 @@ fn execute_window_value(
 							_ => None,
 						}
 					}
-				}));
+				}))?;
 			}
 		}
 	}
 
-	// Take the value at each target; a `None` target (edge / empty frame / out-of-range) yields NULL.
-	let index: UInt32Array = targets
-		.iter()
-		.map(|target| target.map(|i| u32::try_from(i).unwrap_or(u32::MAX)))
-		.collect();
-	let taken = take(sorted_value, &index, None)?;
-
-	// LAG/LEAD with an explicit (non-NULL) default: fill the out-of-partition positions with it.
+	// A primitive take may retain the very same validity buffer.
+	// Transfer both allocations before admitting the result.
+	let nulls = validity.map(|bits| {
+		arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(bits.into(), 0, rows))
+	});
+	let index = UInt32Array::new(indices.into(), nulls);
+	let index_lease = charge.into_array(&index, "window index")?;
 	let default = match value_fn {
 		ValueFunction::Lag { default, .. } | ValueFunction::Lead { default, .. } => {
 			default.as_ref()
 		}
 		_ => None,
 	};
-	match default {
-		Some(default) => {
-			let default_array = expr::literal_array(default, rows)?;
-			let default_array = if default_array.data_type() == output_type {
-				default_array
-			} else {
-				evaluate_cast(&default_array, output_type)?
-			};
-			let edge_mask: BooleanArray = targets
-				.iter()
-				.map(|target| Some(target.is_none()))
-				.collect();
-			Ok(arrow::compute::kernels::zip::zip(
-				&edge_mask,
-				&default_array.as_ref(),
-				&taken.as_ref(),
-			)?)
-		}
-		None => Ok(taken),
+	let array = take(sorted_value, &index, None)?;
+	let held = memory.array(array.as_ref(), "window take")?;
+	let Some(default) = default else {
+		return Ok(WindowColumn { array, held });
+	};
+
+	// Fill only out-of-partition positions, preserving NULLs at in-range targets.
+	let mut literal = expr::literal_array(default, rows)?;
+	let mut literal_lease = memory.array(literal.as_ref(), "window default")?;
+	if literal.data_type() != output_type {
+		let cast = evaluate_cast(&literal, output_type)?;
+		let cast_lease = memory.array(cast.as_ref(), "window default cast")?;
+		literal = cast;
+		literal_lease = cast_lease;
 	}
+	let edges = match index.nulls() {
+		Some(nulls) => !nulls.inner(),
+		None => arrow::buffer::BooleanBuffer::new_unset(rows),
+	};
+	let edge_mask = BooleanArray::new(edges, None);
+	let _mask = memory.array(&edge_mask, "window edge mask")?;
+	drop((index, index_lease));
+	let zipped = arrow::compute::kernels::zip::zip(&edge_mask, &literal.as_ref(), &array.as_ref())?;
+	let result = memory.array(zipped.as_ref(), "window zip")?;
+	drop((array, held, literal, literal_lease));
+	Ok(WindowColumn {
+		array: zipped,
+		held: result,
+	})
 }
 
 fn take_all(

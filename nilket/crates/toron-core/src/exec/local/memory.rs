@@ -283,21 +283,36 @@ impl Charge {
 			}
 		}
 	}
-	pub(in crate::exec) fn into_batch(mut self, batch: RecordBatch, site: Site) -> Result<Batches> {
+	fn transfer<'a>(
+		mut self,
+		arrays: impl IntoIterator<Item = &'a dyn Array>,
+		site: Site,
+	) -> Result<Option<Arc<Lease>>> {
 		let Some(owner) = self.owner.clone() else {
-			return Memory(None).single(batch, site);
+			return Ok(None);
 		};
-		let lease = owner.hold_transferring(
-			batch.columns().iter().map(|a| a.as_ref()),
-			site,
-			&mut self,
-			owner.limit,
-		)?;
+		owner.hold_transferring(arrays, site, &mut self, owner.limit)
+	}
+
+	pub(in crate::exec) fn into_array(
+		self,
+		array: &dyn Array,
+		site: Site,
+	) -> Result<Option<Arc<Lease>>> {
+		self.transfer([array], site)
+	}
+
+	pub(in crate::exec) fn into_batch(self, batch: RecordBatch, site: Site) -> Result<Batches> {
+		if !self.active() {
+			return Memory(None).single(batch, site);
+		}
+		let lease = self.transfer(batch.columns().iter().map(|a| a.as_ref()), site)?;
 		Ok(Batches {
 			batches: vec![batch],
 			leases: vec![lease],
 		})
 	}
+
 	pub(in crate::exec) fn release(&mut self, bytes: usize) {
 		if bytes != 0
 			&& let Some(owner) = &self.owner
@@ -802,6 +817,45 @@ mod adr0774 {
 		assert!(optional(memory.cache_batch(&batch)).unwrap().is_none());
 		drop((cache, required));
 		assert_eq!(owner.snapshot(), (0, 1024, 0));
+	}
+
+	#[test]
+	fn prepaid_array_transfer_is_atomic_and_keeps_shared_buffers() {
+		let array = Int64Array::from(vec![1; 32]);
+		assert!(
+			Charge::default()
+				.into_array(&array, "transfer")
+				.unwrap()
+				.is_none()
+		);
+		for (limit, shared) in [(256, false), (287, false), (512, true)] {
+			let owner = QueryMemory::new(limit);
+			let memory = Memory(Some(&owner));
+			let prior = if shared {
+				memory.array(&array, "prior").unwrap()
+			} else {
+				None
+			};
+			let paid = memory
+				.reserve::<u8>(if shared { 256 } else { limit as usize }, "prepaid")
+				.unwrap();
+			assert_eq!(owner.snapshot().0, limit);
+			let held = paid.into_array(&array, "transfer").unwrap().unwrap();
+			assert_eq!(owner.snapshot(), (256, limit, if shared { 2 } else { 1 }));
+			drop(prior);
+			assert_eq!(owner.snapshot(), (256, limit, 1));
+			drop(held);
+			assert_eq!(owner.snapshot(), (0, limit, 0));
+		}
+		let owner = QueryMemory::new(255);
+		let paid = Memory(Some(&owner)).reserve::<u8>(255, "prepaid").unwrap();
+		budget(
+			paid.into_array(&array, "transfer").unwrap_err(),
+			"transfer",
+			256,
+			255,
+		);
+		assert_eq!(owner.snapshot(), (0, 255, 0));
 	}
 
 	#[test]

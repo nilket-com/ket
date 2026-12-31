@@ -3304,13 +3304,27 @@ fn evaluate_decimal_division(
 	))
 }
 
+#[cfg(test)]
 pub(in crate::exec) fn evaluate_unbound_arithmetic(
 	op: ArithmeticOp,
 	left: ArrayRef,
 	right: ArrayRef,
 ) -> Result<ArrayRef, ExecutionError> {
+	Ok(evaluate_unbound_arithmetic_retained(op, left, right, Memory(None))?.array)
+}
+
+pub(super) fn evaluate_unbound_arithmetic_retained(
+	op: ArithmeticOp,
+	left: ArrayRef,
+	right: ArrayRef,
+	memory: Memory<'_>,
+) -> Result<WindowValue, ExecutionError> {
+	let retain = |array: ArrayRef| {
+		let held = memory.array(array.as_ref(), "window range arithmetic")?;
+		Ok(WindowColumn { array, held })
+	};
 	if let Some(result) = evaluate_temporal_arithmetic(op, &left, &right)? {
-		return Ok(result);
+		return retain(result);
 	}
 	let output_type =
 		arithmetic_output_type(left.data_type(), right.data_type()).ok_or_else(|| {
@@ -3322,17 +3336,22 @@ pub(in crate::exec) fn evaluate_unbound_arithmetic(
 				),
 			}
 		})?;
-	let left = if left.data_type() == &output_type {
-		left
-	} else {
-		evaluate_cast(&left, &output_type)?
+	let cast = |array: ArrayRef, site| -> Result<WindowValue, ExecutionError> {
+		if array.data_type() == &output_type {
+			return Ok(WindowColumn { array, held: None });
+		}
+		let array = evaluate_cast(&array, &output_type)?;
+		let held = memory.array(array.as_ref(), site)?;
+		Ok(WindowColumn { array, held })
 	};
-	let right = if right.data_type() == &output_type {
-		right
-	} else {
-		evaluate_cast(&right, &output_type)?
-	};
-	evaluate_arithmetic(op, &left, &right, &output_type)
+	let left = cast(left, "window range left cast")?;
+	let right = cast(right, "window range right cast")?;
+	retain(evaluate_arithmetic(
+		op,
+		&left.array,
+		&right.array,
+		&output_type,
+	)?)
 }
 
 /// ADR 564: text parses to a numeric per row, sharing ADR 558's per-element
