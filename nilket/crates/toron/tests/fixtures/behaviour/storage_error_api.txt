@@ -61,6 +61,12 @@ Unavailable.display	ok	storage unavailable
 UnsupportedUnderParentDecisions.chain	ok	StorageError: unsupported under the ParentDecisions decision authority -> ClientError: admin operation rejected: UnsupportedUnderParentDecisions
 UnsupportedUnderParentDecisions.class	ok	unsupported_under_parent_decisions
 UnsupportedUnderParentDecisions.display	ok	unsupported under the ParentDecisions decision authority
+UpdateNotBegun.chain	ok	StorageError: the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
+UpdateNotBegun.class	ok	update_not_begun
+UpdateNotBegun.display	ok	the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
+UpdateNotBegunInTime.chain	ok	StorageError: statement timeout: the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
+UpdateNotBegunInTime.class	ok	update_not_begun_in_time
+UpdateNotBegunInTime.display	ok	statement timeout: the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
 UpdateTableChanged.chain	ok	StorageError: the table changed while the statement ran
 UpdateTableChanged.class	ok	update_table_changed
 UpdateTableChanged.display	ok	the table changed while the statement ran

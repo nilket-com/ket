@@ -1560,7 +1560,7 @@ pub(crate) fn adr063_coordinator_update_uses_storage_write_not_delete() {
 
 	// ADR 0063 D16 still applies to Today. ParentDecisions takes K before any scan.
 	let begin = update_arm
-		.find("writer.begin_update(target).await?")
+		.find("writer.begin_update(target).await;")
 		.unwrap();
 	let today = update_arm
 		.find("UpdateAuthority::Today => source_executor.execute_read_plan(source)")
@@ -1591,6 +1591,32 @@ pub(crate) fn adr063_coordinator_update_uses_storage_write_not_delete() {
 	assert!(update_arm.contains("affected_count_batch(outcome.rows)"));
 	assert!(!update_arm.contains("delete_rows"));
 	assert!(!update_arm.contains("StorageDeleteRows"));
+}
+
+/// DC-395: only the first barrier of an UPDATE comes before anything was sent. The adapter does
+/// not know which barrier it is asked for, and it asks the same question for a write that may be
+/// out, so it never says "did not begin"; the coordinator says it, at that one place.
+#[test]
+pub(crate) fn only_the_first_barrier_of_an_update_says_that_it_did_not_begin() {
+	let read = |file: &str| std::fs::read_to_string(toron_src(file)).expect("read source");
+	let storage = read("src/wendelon_storage.rs");
+	assert!(!storage.contains("UpdateNotBegun"));
+	assert!(storage.contains(".map_err(|_| StorageError::MutationUnknown)"));
+
+	let coordinator = read("src/coordinator.rs");
+	assert_eq!(
+		coordinator.matches("before_the_update_began").count(),
+		2,
+		"the mapping and its one use"
+	);
+	assert!(coordinator.contains(
+		"let begun = writer.begin_update(target).await;\n\t\t\tlet authority = begun.map_err(before_the_update_began)?;"
+	));
+	assert_eq!(
+		coordinator.matches("StorageError::UpdateNotBegun").count(),
+		2,
+		"both kinds are made in the mapping only"
+	);
 }
 
 #[test]

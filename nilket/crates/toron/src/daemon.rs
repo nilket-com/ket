@@ -2532,9 +2532,10 @@ fn map_sql_query_error(error: QueryError) -> (SqlErrorCode, String) {
 		QueryError::Storage(crate::error::StorageError::UpdateTableChanged) => {
 			(SqlErrorCode::CatalogError, None)
 		}
-		QueryError::Storage(crate::error::StorageError::MutationTimeout) => {
-			(SqlErrorCode::StatementTimeout, None)
-		}
+		QueryError::Storage(
+			crate::error::StorageError::MutationTimeout
+			| crate::error::StorageError::UpdateNotBegunInTime,
+		) => (SqlErrorCode::StatementTimeout, None),
 		QueryError::Storage(crate::error::StorageError::Cancelled)
 		| QueryError::Execution(crate::error::ExecutionError::Storage(
 			crate::error::StorageError::Cancelled,
@@ -4009,6 +4010,8 @@ mod storage_error_sql_mapping_tests {
 			("UpdateTableChanged", StorageError::UpdateTableChanged),
 			("MutationUnknown", StorageError::MutationUnknown),
 			("MutationTimeout", StorageError::MutationTimeout),
+			("UpdateNotBegun", StorageError::UpdateNotBegun),
+			("UpdateNotBegunInTime", StorageError::UpdateNotBegunInTime),
 			("Cancelled", StorageError::Cancelled),
 			(
 				"ReadBoundUnavailable",

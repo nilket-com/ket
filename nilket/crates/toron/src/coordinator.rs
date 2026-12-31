@@ -3722,7 +3722,8 @@ async fn execute_write_plan_with_source(
 				operation_id,
 				deadline: context.deadline,
 			};
-			let authority = writer.begin_update(target).await?;
+			let begun = writer.begin_update(target).await;
+			let authority = begun.map_err(before_the_update_began)?;
 			let source_batches = match authority {
 				UpdateAuthority::Today => source_executor.execute_read_plan(source).await?,
 				UpdateAuthority::Conditional(fence) => {
@@ -4369,6 +4370,16 @@ fn pd_ctas_judge_binding(
 		table: query_table_name(table),
 	}
 	.into())
+}
+
+/// The error of an UPDATE's first barrier. Nothing was read or sent before it, so an unknown
+/// answer there says nothing of a write by this attempt; an earlier one may have used the id.
+fn before_the_update_began(error: StorageError) -> StorageError {
+	match error {
+		StorageError::MutationUnknown => StorageError::UpdateNotBegun,
+		StorageError::MutationTimeout => StorageError::UpdateNotBegunInTime,
+		error => error,
+	}
 }
 
 fn mutation_operation_id(

@@ -19,6 +19,8 @@ catalog.TableReferenceIntegrity	ok	CatalogError | storage table reference integr
 catalog.TableWriteRejected	ok	CatalogError | table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)
 catalog.Unavailable	ok	CatalogError | storage unavailable
 catalog.UnsupportedUnderParentDecisions	ok	CatalogError | unsupported under the ParentDecisions decision authority
+catalog.UpdateNotBegun	ok	CatalogError | the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
+catalog.UpdateNotBegunInTime	ok	CatalogError | statement timeout: the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
 catalog.UpdateTableChanged	ok	CatalogError | the table changed while the statement ran
 catalog.WriteConflict	ok	CatalogError | write_conflict (P2: a row changed since the read). Nothing was written. The statement may be sent again with a new operation id.
 execution.Arrow	ok	Internal | storage arrow error: Compute error: fixed arrow failure
@@ -42,6 +44,8 @@ execution.TableReferenceIntegrity	ok	Internal | storage table reference integrit
 execution.TableWriteRejected	ok	Internal | table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)
 execution.Unavailable	ok	Internal | storage unavailable
 execution.UnsupportedUnderParentDecisions	ok	Internal | unsupported under the ParentDecisions decision authority
+execution.UpdateNotBegun	ok	Internal | the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
+execution.UpdateNotBegunInTime	ok	Internal | statement timeout: the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
 execution.UpdateTableChanged	ok	Internal | the table changed while the statement ran
 execution.WriteConflict	ok	Internal | write_conflict (P2: a row changed since the read). Nothing was written. The statement may be sent again with a new operation id.
 query.Arrow	ok	StorageError | storage arrow error: Compute error: fixed arrow failure
@@ -65,5 +69,7 @@ query.TableReferenceIntegrity	ok	StorageError | storage table reference integrit
 query.TableWriteRejected	ok	StorageError | table write rejected: PBC_REJECT_SCHEMA_STALE (0x3701)
 query.Unavailable	ok	StorageError | storage unavailable
 query.UnsupportedUnderParentDecisions	ok	StorageError | unsupported under the ParentDecisions decision authority
+query.UpdateNotBegun	ok	StorageError | the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
+query.UpdateNotBegunInTime	ok	StatementTimeout | statement timeout: the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again.
 query.UpdateTableChanged	ok	CatalogError | the table changed while the statement ran
 query.WriteConflict	ok	WriteConflict | write_conflict (P2: a row changed since the read). Nothing was written. The statement may be sent again with a new operation id.

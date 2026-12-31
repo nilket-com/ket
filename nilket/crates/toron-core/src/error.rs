@@ -45,6 +45,17 @@ pub enum StorageError {
 	MutationTimeout,
 	#[error("mutation outcome unknown. Resolve the original operation id.")]
 	MutationUnknown,
+	/// The first barrier of an UPDATE gave no usable answer. Nothing was read or sent, but the
+	/// caller may have used the operation id before.
+	#[error(
+		"the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again."
+	)]
+	UpdateNotBegun,
+	/// The same, at the statement's deadline.
+	#[error(
+		"statement timeout: the UPDATE did not begin: storage did not confirm the state of its operation. This attempt sent no write. If this operation id was used before, resolve that operation; otherwise the statement may be sent again."
+	)]
+	UpdateNotBegunInTime,
 	#[error("table not found: {table:?}")]
 	TableNotFound { table: TableId },
 	#[error("table was already dropped by a different durable operation: {table:?}")]
@@ -417,6 +428,8 @@ pub fn storage_error_class(error: &StorageError) -> &'static str {
 		StorageError::UpdateTableChanged => "update_table_changed",
 		StorageError::MutationTimeout => "mutation_timeout",
 		StorageError::MutationUnknown => "mutation_unknown",
+		StorageError::UpdateNotBegun => "update_not_begun",
+		StorageError::UpdateNotBegunInTime => "update_not_begun_in_time",
 		StorageError::Internal { .. } => "internal",
 	}
 }
