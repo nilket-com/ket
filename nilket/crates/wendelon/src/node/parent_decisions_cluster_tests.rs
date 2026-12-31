@@ -7850,6 +7850,9 @@ mod delete_update_across_generations;
 mod drop_exclusion;
 #[path = "parent_decisions_cluster_tests/drop_prepare.rs"]
 mod drop_prepare;
+/// DC-402: a node whose Raft core has ended on a storage error.
+#[path = "parent_decisions_cluster_tests/ended_core.rs"]
+mod ended_core;
 #[path = "parent_decisions_cluster_tests/fresh_write_order.rs"]
 mod fresh_write_order;
 #[path = "parent_decisions_cluster_tests/holder_retirement_wait_tests.rs"]
