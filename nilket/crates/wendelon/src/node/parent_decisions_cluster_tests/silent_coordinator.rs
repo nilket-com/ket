@@ -32,10 +32,12 @@ const CALLER: Duration = Duration::from_secs(120);
 /// The client's way to the cluster. While a node is mute, every new stream to it takes what is
 /// sent and answers nothing; the streams that were open go on.
 #[derive(Default)]
-struct Mute {
+pub(super) struct Mute {
 	node: AtomicU32,
 	/// Streams opened to the other nodes since.
 	elsewhere: AtomicUsize,
+	/// Every node a stream was opened to, in order.
+	pub(super) asked: std::sync::Mutex<Vec<u32>>,
 }
 
 struct MuteProvider {
@@ -76,6 +78,7 @@ struct MuteConnection {
 #[async_trait::async_trait]
 impl TransportConnection for MuteConnection {
 	async fn open_bi(&self) -> std::io::Result<Box<dyn TransportStream>> {
+		self.mute.asked.lock().unwrap().push(self.target);
 		let mute = self.mute.node.load(Ordering::SeqCst);
 		if mute == self.target {
 			return Ok(Box::new(MuteStream));
@@ -149,7 +152,7 @@ impl TransportStream for MuteStream {
 }
 
 /// A client whose leader is `first`, so that every mutation is sent there first.
-fn client_at(cluster: &Cluster, first: u32) -> (Arc<WendelonClient>, Arc<Mute>) {
+pub(super) fn client_at(cluster: &Cluster, first: u32) -> (Arc<WendelonClient>, Arc<Mute>) {
 	let roles = NodeRoleSet::empty()
 		.with(NodeRole::Data)
 		.with(NodeRole::Control);

@@ -9193,6 +9193,9 @@ mod stored_check_reads;
 #[path = "parent_decisions_cluster_tests/silent_holder.rs"]
 mod silent_holder;
 
+#[path = "parent_decisions_cluster_tests/writes_ask_on.rs"]
+mod writes_ask_on;
+
 #[path = "parent_decisions_cluster_tests/update_fence.rs"]
 mod update_fence;
 
