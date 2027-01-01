@@ -19,10 +19,12 @@ use openraft::{Entry, EntryPayload, Vote};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod candidacy;
 #[path = "append_limits/history_tests.rs"]
 mod history;
 mod late;
 mod one_guard;
+mod read_bounds;
 mod stale;
 mod wire;
 

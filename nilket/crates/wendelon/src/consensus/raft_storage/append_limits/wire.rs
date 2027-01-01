@@ -27,6 +27,10 @@ pub(super) struct Trace {
 	pub(super) higher: Vec<(Vote<u32>, Vote<u32>)>,
 	/// Appends with entries that the real network was given and has answered.
 	pub(super) answered: usize,
+	/// Vote requests that were answered: the vote asked for, and whether it was granted.
+	pub(super) votes: Vec<(Vote<u32>, bool)>,
+	/// While set, a vote request to this node is lost on its way.
+	pub(super) deaf_to_votes: bool,
 }
 
 pub(super) type Peers = Arc<[Mutex<Trace>; 4]>;
@@ -95,7 +99,21 @@ impl RaftNetwork<Config> for Peer {
 		rpc: VoteRequest<u32>,
 		option: RPCOption,
 	) -> Result<VoteResponse<u32>, RPCError<u32, BasicNode, RaftError<u32>>> {
-		self.0.vote(rpc, option).await
+		if self.1[self.2].lock().unwrap().deaf_to_votes {
+			return Err(RPCError::Network(openraft::error::NetworkError::new(
+				&io::Error::other("the vote request is lost"),
+			)));
+		}
+		let asked = rpc.vote;
+		let answer = self.0.vote(rpc, option).await;
+		if let Ok(answer) = &answer {
+			self.1[self.2]
+				.lock()
+				.unwrap()
+				.votes
+				.push((asked, answer.vote_granted));
+		}
+		answer
 	}
 	async fn install_snapshot(
 		&mut self,

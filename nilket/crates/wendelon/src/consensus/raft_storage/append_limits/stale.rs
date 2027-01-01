@@ -37,6 +37,98 @@ pub(super) struct Pause {
 	release: Semaphore,
 }
 
+impl Pause {
+	/// One that parks nothing: for a ring that only wants this fixture's history and its silence
+	/// between appends (no heartbeats, so that a lease can run out).
+	pub(super) fn open() -> Arc<Self> {
+		Arc::new(Self {
+			seen: Mutex::default(),
+			release: Semaphore::new(64),
+		})
+	}
+}
+
+/// Node 2 stands once, and its vote requests are lost: it saves a vote of its own that nobody
+/// hears of. Returns that vote. The requests stay lost until `hear`.
+pub(super) async fn stand(ring: &Ring) -> Vote<u32> {
+	for i in FOLLOWERS {
+		ring.peers[i].lock().unwrap().deaf_to_votes = true;
+	}
+	let node = ring.leader();
+	let before = node.metrics().borrow().vote;
+	let stood = Vote::new(before.leader_id.term + 1, 2);
+	node.trigger().elect().await.unwrap();
+	ring.wait(|| node.metrics().borrow().vote == stood).await;
+	let mut store = ring.voters[1].log.clone();
+	assert_eq!(
+		store.read_vote().await.unwrap(),
+		Some(stood),
+		"premise: node 2 has saved a vote of its own that is not committed"
+	);
+	stood
+}
+
+/// Vote requests arrive again.
+pub(super) fn hear(ring: &Ring) {
+	for i in FOLLOWERS {
+		ring.peers[i].lock().unwrap().deaf_to_votes = false;
+	}
+}
+
+/// The ring goes on: under whoever comes to lead, a write is applied by all three.
+pub(super) async fn goes_on(ring: &Ring) -> LogId<u32> {
+	let at = || -> Vec<(Vote<u32>, Option<u32>)> {
+		ring.voters[..3]
+			.iter()
+			.map(|v| {
+				let metrics = v.raft.metrics();
+				let m = metrics.borrow();
+				(m.vote, m.current_leader)
+			})
+			.collect()
+	};
+	let applied = |id: LogId<u32>| {
+		ring.voters[..3]
+			.iter()
+			.all(|v| v.raft.metrics().borrow().last_applied == Some(id))
+	};
+	tokio::time::timeout(WATCHDOG, async {
+		loop {
+			let now = at();
+			match now[0].1 {
+				// Only while node 1 knows no leader: an election on a sitting leader unseats it.
+				None => {
+					let _ = ring.voters[0].raft.trigger().elect().await;
+				}
+				Some(leader) => {
+					let raft = &ring.voters[leader as usize - 1].raft;
+					let write = raft.client_write(ring.next.clone());
+					if let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(5), write).await
+						&& tokio::time::timeout(Duration::from_secs(5), async {
+							while !applied(reply.log_id) {
+								tokio::time::sleep(Duration::from_millis(5)).await;
+							}
+						})
+						.await
+						.is_ok()
+					{
+						break reply.log_id;
+					}
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(250)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| {
+		panic!(
+			"no write applied by all three: {:?}, peers {:?}",
+			at(),
+			ring.peers
+		)
+	})
+}
+
 pub(super) struct Store(pub(super) WendelonLogStore, pub(super) Arc<Pause>);
 pub(super) struct Reader {
 	inner: <WendelonLogStore as RaftLogStorage<Config>>::LogReader,
@@ -137,7 +229,10 @@ impl Drop for Reader {
 	}
 }
 
-async fn replace_tail(refill: bool) {
+/// With `candidacy`, node 2 stands again after the cut and before its old reads go on (ADR 0190,
+/// owed). Its saved vote is then an uncommitted one of its own, above the new leader's: only the
+/// latest committed vote that the store has kept says that the old streams are over.
+async fn replace_tail(refill: bool, candidacy: bool) {
 	let pause = Arc::new(Pause {
 		seen: Mutex::default(),
 		release: Semaphore::new(0),
@@ -204,6 +299,10 @@ async fn replace_tail(refill: bool) {
 		})
 		.await;
 	}
+	if candidacy {
+		let stood = stand(&ring).await;
+		assert!(stood.leader_id > new.leader_id && !stood.is_committed());
+	}
 	ring.network.clear_events();
 	pause.release.add_permits(2);
 	ring.wait(|| pause.seen.lock().unwrap().exited == 2).await;
@@ -224,6 +323,15 @@ async fn replace_tail(refill: bool) {
 	for i in FOLLOWERS {
 		assert_eq!(ring.peers[i].lock().unwrap().higher, vec![(old, new)]);
 	}
+	if candidacy {
+		// Node 2 takes nothing more from a leader below its own vote, and that leader steps down
+		// when it hears of it. With the vote requests arriving again the ring finds a leader.
+		hear(&ring);
+		let id = goes_on(&ring).await;
+		assert!(id.index > if refill { 128 } else { 65 }, "{id:?}");
+		ring.close().await;
+		return;
+	}
 	let id = write().await;
 	assert_eq!(id.index, if refill { 129 } else { 66 });
 	ring.wait(|| {
@@ -237,12 +345,22 @@ async fn replace_tail(refill: bool) {
 
 #[tokio::test]
 async fn old_read_after_truncation_keeps_the_core_alive() {
-	replace_tail(false).await;
+	replace_tail(false, false).await;
 }
 
 #[tokio::test]
 async fn old_read_must_not_send_a_replacement_entry() {
-	replace_tail(true).await;
+	replace_tail(true, false).await;
+}
+
+#[tokio::test]
+async fn old_read_after_a_cut_and_another_candidacy_ends_with_the_one_notice() {
+	replace_tail(false, true).await;
+}
+
+#[tokio::test]
+async fn old_read_after_a_cut_a_refill_and_another_candidacy_sends_no_replacement_entry() {
+	replace_tail(true, true).await;
 }
 
 /// DC-401. Node 4 is a learner with the old leader's tail up to 127 and has no vote, so the two
