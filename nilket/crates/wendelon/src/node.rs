@@ -1950,8 +1950,9 @@ impl TcpTlsServerHandle {
 	}
 }
 
-/// ADR 0160: waits for the work in flight, at most `bound`. After half of it `end_reads` ends
-/// the table reads that still run and says how many. Names what is left when the bound is over.
+/// ADR 0160: waits for the work in flight, at most `bound`. After half of it the requests that
+/// have not arrived whole are given up, and `end_reads` ends the table reads that still run and
+/// says how many. Names what is left when the bound is over.
 async fn quiesce_within(
 	lifecycle: &ServerLifecycle,
 	bound: Duration,
@@ -1964,6 +1965,7 @@ async fn quiesce_within(
 	{
 		return Ok(());
 	}
+	lifecycle.end_unread_requests();
 	let reads = end_reads();
 	if reads > 0 {
 		tracing::info!(

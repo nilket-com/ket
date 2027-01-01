@@ -54,7 +54,9 @@
 
 use crate::consensus::raft_storage::RevocationSnapshot;
 use crate::metrics::global as metrics;
-use crate::network::core::{HrftFrame, read_frame, read_frame_from_header, write_frame};
+use crate::network::core::{
+	HrftFrame, read_frame, read_frame_from_header, read_frame_header, write_frame,
+};
 use crate::network::pool::BufPool;
 use crate::network::quic_transport::QuicTransportConnection;
 use crate::network::tcp_tls_transport::InboundTcpTlsConnection;
@@ -71,8 +73,11 @@ use quinn::Endpoint;
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
@@ -118,6 +123,8 @@ impl RequestContext {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LifecycleState {
 	draining: bool,
+	/// DC-416: requests that have not arrived whole are not waited for any more.
+	unread_ended: bool,
 	in_flight: usize,
 }
 
@@ -152,47 +159,141 @@ pub(crate) fn note_stream_msg_type(msg_type: u8) {
 	});
 }
 
-/// DC-415: how long the next part of a request may take once the node has begun to drain.
-pub(crate) const REQUEST_PART_AFTER_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
+/// DC-415: how long a request may stay without a further byte once the node has begun to drain.
+pub(crate) const SILENCE_IN_A_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Reads a part of the request of the stream that this task serves. A peer can go silent in the
-/// middle of it, and the connection would say so only after minutes: once the drain has begun,
-/// the part is waited for no longer than [`REQUEST_PART_AFTER_DRAIN`]. Nothing of it has begun.
-pub(crate) async fn read_request<T>(
-	part: impl Future<Output = std::io::Result<T>>,
-) -> std::io::Result<T> {
-	let Ok(mut lifecycle) = STREAM_WORK.try_with(|work| work.lifecycle.clone()) else {
-		return part.await;
-	};
-	until_drained(part, &mut lifecycle, REQUEST_PART_AFTER_DRAIN).await
+/// The stream of a request that is being read, with the time of its last byte.
+struct Arriving<'a> {
+	stream: &'a mut dyn TransportStream,
+	last_byte: &'a Mutex<tokio::time::Instant>,
 }
 
-/// The rest of a request whose header has been read, under [`read_request`]'s bound.
+impl AsyncRead for Arriving<'_> {
+	fn poll_read(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &mut ReadBuf<'_>,
+	) -> Poll<std::io::Result<()>> {
+		let before = buf.filled().len();
+		let polled = Pin::new(&mut *self.stream).poll_read(cx, buf);
+		if buf.filled().len() > before {
+			*lock_last(self.last_byte) = tokio::time::Instant::now();
+		}
+		polled
+	}
+}
+
+fn lock_last(
+	last_byte: &Mutex<tokio::time::Instant>,
+) -> std::sync::MutexGuard<'_, tokio::time::Instant> {
+	last_byte
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The header of a request, under [`while_it_arrives`]'s bound.
+pub(crate) async fn read_request_header(
+	stream: &mut dyn TransportStream,
+) -> std::io::Result<FrameHeader> {
+	let last_byte = Mutex::new(tokio::time::Instant::now());
+	let mut arriving = Arriving {
+		stream,
+		last_byte: &last_byte,
+	};
+	while_it_arrives(read_frame_header(&mut arriving), &last_byte).await
+}
+
+/// The rest of a request whose header has been read, under the same bound.
 pub(crate) async fn read_request_frame(
 	stream: &mut dyn TransportStream,
 	pool: &Arc<BufPool>,
 	header: FrameHeader,
 ) -> std::io::Result<HrftFrame> {
-	read_request(read_frame_from_header(stream, pool, header)).await
+	let last_byte = Mutex::new(tokio::time::Instant::now());
+	let mut arriving = Arriving {
+		stream,
+		last_byte: &last_byte,
+	};
+	while_it_arrives(
+		read_frame_from_header(&mut arriving, pool, header),
+		&last_byte,
+	)
+	.await
 }
 
-/// `work`, but no longer than `more` once the drain has begun.
-async fn until_drained<T>(
-	work: impl Future<Output = std::io::Result<T>>,
-	lifecycle: &mut watch::Receiver<LifecycleState>,
-	more: std::time::Duration,
-) -> std::io::Result<T> {
-	let over = async {
-		// An error says that the lifecycle is gone, and the server with it.
-		let _ = lifecycle.wait_for(|state| state.draining).await;
-		tokio::time::sleep(more).await;
+/// A whole request, or the next one of its stream, under the same bound.
+pub(crate) async fn read_whole_request(
+	stream: &mut dyn TransportStream,
+	pool: &Arc<BufPool>,
+) -> std::io::Result<HrftFrame> {
+	let last_byte = Mutex::new(tokio::time::Instant::now());
+	let mut arriving = Arriving {
+		stream,
+		last_byte: &last_byte,
 	};
+	while_it_arrives(read_frame(&mut arriving, pool), &last_byte).await
+}
+
+/// Reads a part of the request of the stream that this task serves. A peer can go silent in the
+/// middle of it, and the connection would say so only after minutes. So once the drain has
+/// begun, the part is given up [`SILENCE_IN_A_DRAIN`] after its last byte, and in any case when
+/// [`ServerLifecycle::end_unread_requests`] is called (DC-416). Nothing of it has begun.
+async fn while_it_arrives<T>(
+	part: impl Future<Output = std::io::Result<T>>,
+	last_byte: &Mutex<tokio::time::Instant>,
+) -> std::io::Result<T> {
+	let Ok(mut lifecycle) = STREAM_WORK.try_with(|work| work.lifecycle.clone()) else {
+		return part.await;
+	};
+	let mut unread = lifecycle.clone();
+	let silent = async {
+		drain_begun(&mut lifecycle).await;
+		let begun = tokio::time::Instant::now();
+		loop {
+			let until = (*lock_last(last_byte)).max(begun) + SILENCE_IN_A_DRAIN;
+			if tokio::time::Instant::now() >= until {
+				break;
+			}
+			tokio::time::sleep_until(until).await;
+		}
+	};
+	let gave_up = |why| Err(Error::new(ErrorKind::ConnectionAborted, why));
+	tokio::select! {
+		// First, so that a stream whose next request is always there already ends too.
+		biased;
+		() = unread_ended(&mut unread) => {
+			gave_up("the server is draining and the request did not arrive in time")
+		}
+		done = part => done,
+		() = silent => {
+			gave_up("the server is draining and nothing more of the request arrived")
+		}
+	}
+}
+
+/// Returns once the drain has begun. An error would say that the lifecycle is gone, and the
+/// server with it.
+async fn drain_begun(lifecycle: &mut watch::Receiver<LifecycleState>) {
+	let _ = lifecycle.wait_for(|state| state.draining).await;
+}
+
+/// As [`drain_begun`], for [`ServerLifecycle::end_unread_requests`].
+async fn unread_ended(lifecycle: &mut watch::Receiver<LifecycleState>) {
+	let _ = lifecycle.wait_for(|state| state.unread_ended).await;
+}
+
+/// DC-415: a peer can go silent in the middle of its handshake. A connection that is made after
+/// the drain began is not served, so nothing is lost when its handshake ends with it.
+async fn handshake_until_drained<T>(
+	handshake: impl Future<Output = std::io::Result<T>>,
+	lifecycle: &ServerLifecycle,
+) -> std::io::Result<T> {
 	tokio::select! {
 		biased;
-		done = work => done,
-		() = over => Err(Error::new(
+		done = handshake => done,
+		() = async { drain_begun(&mut lifecycle.subscribe()).await } => Err(Error::new(
 			ErrorKind::ConnectionAborted,
-			"the server is draining and the peer did not go on",
+			"the server is draining and the handshake was not complete",
 		)),
 	}
 }
@@ -227,6 +328,14 @@ impl ServerLifecycle {
 
 	pub fn begin_drain(&self) {
 		self.inner.state.send_modify(|state| state.draining = true);
+	}
+
+	/// DC-416: gives up every request that is still arriving, in a drain that has lasted long
+	/// enough. Those that were read go on.
+	pub(crate) fn end_unread_requests(&self) {
+		self.inner
+			.state
+			.send_modify(|state| state.unread_ended = true);
 	}
 
 	pub fn is_draining(&self) -> bool {
@@ -643,7 +752,7 @@ pub trait HrftService: Send + Sync + 'static {
 		pool: Arc<BufPool>,
 		context: RequestContext,
 	) -> std::io::Result<()> {
-		let frame = read_request(read_frame(&mut *stream, &pool)).await?;
+		let frame = read_whole_request(&mut *stream, &pool).await?;
 
 		match self.handle_frame(context, frame).await? {
 			Some(resp) => {
@@ -903,20 +1012,13 @@ async fn serve_quic_connection<S: HrftService>(
 	revocations: Option<watch::Receiver<Arc<RevocationSnapshot>>>,
 	trust_roots: Option<Arc<ActorTrustRoots>>,
 ) -> std::io::Result<()> {
-	// DC-415: a peer can go silent in the middle of the handshake. A connection that is made after
-	// the drain began is not served, so nothing is lost when its handshake ends with it.
 	let handshake = async {
 		incoming.await.map_err(|e| {
 			metrics().quic_handshake_failures_transport_total.inc();
 			Error::new(ErrorKind::ConnectionAborted, e)
 		})
 	};
-	let connection = until_drained(
-		handshake,
-		&mut lifecycle.subscribe(),
-		std::time::Duration::ZERO,
-	)
-	.await?;
+	let connection = handshake_until_drained(handshake, &lifecycle).await?;
 	let revocation_snapshot = revocations.as_ref().map(|rx| rx.borrow().clone());
 	let actor = if let Some(trust_roots) = trust_roots.as_deref() {
 		verified_peer_actor_identity_with_trust_roots_and_revocations(
@@ -973,12 +1075,7 @@ async fn serve_tcp_tls_connection<S: HrftService>(
 			.await
 			.map_err(|e| Error::new(ErrorKind::ConnectionAborted, e))
 	};
-	let stream = until_drained(
-		handshake,
-		&mut lifecycle.subscribe(),
-		std::time::Duration::ZERO,
-	)
-	.await?;
+	let stream = handshake_until_drained(handshake, &lifecycle).await?;
 	let certs = stream.get_ref().1.peer_certificates().ok_or_else(|| {
 		Error::new(
 			ErrorKind::PermissionDenied,
@@ -1734,6 +1831,28 @@ mod tests {
 		let (read, after) = read_bytes_that_come(&lifecycle, 10, vec![900; 3]).await;
 		assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionAborted);
 		assert_eq!(hundredths(after), 370, "a second after the last byte");
+	}
+
+	/// DC-416: late in a drain a request that still arrives is given up, and no other is read,
+	/// also when it is there already.
+	#[tokio::test(start_paused = true)]
+	async fn unread_requests_end_late_in_a_drain() {
+		let lifecycle = ServerLifecycle::new();
+		let _stream = lifecycle.try_track_open("data_node 1".to_owned()).unwrap();
+		lifecycle.begin_drain();
+		let (read, _) = read_bytes_that_come(&lifecycle, 0, vec![]).await;
+		assert_eq!(read.expect("premise: nothing of it is missing"), 0);
+		let end = async {
+			tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+			lifecycle.end_unread_requests();
+		};
+		let ((read, after), ()) =
+			tokio::join!(read_bytes_that_come(&lifecycle, 20, vec![900; 20]), end);
+		assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+		assert_eq!(after.as_millis() / 10, 500);
+		let (read, after) = read_bytes_that_come(&lifecycle, 0, vec![]).await;
+		assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+		assert_eq!(after.as_millis(), 0);
 	}
 
 	fn material() -> crate::network::tls::TlsMaterial {

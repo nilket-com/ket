@@ -38,9 +38,11 @@
 //! right metadata struct. Making the trait per-RPC would push that
 //! decode into the router and defeat the isolation.
 
-use crate::network::core::{HrftFrame, read_frame_header, write_frame};
+use crate::network::core::{HrftFrame, write_frame};
 use crate::network::pool::BufPool;
-use crate::network::server::{HrftService, RequestContext, read_request, read_request_frame};
+use crate::network::server::{
+	HrftService, RequestContext, read_request_frame, read_request_header,
+};
 use crate::network::transport::TransportStream;
 use crate::schema::{FrameHeader, MsgType};
 use async_trait::async_trait;
@@ -235,7 +237,7 @@ impl HrftService for MsgRouter {
 		pool: Arc<BufPool>,
 		context: RequestContext,
 	) -> std::io::Result<()> {
-		let header = read_request(read_frame_header(&mut *stream)).await?;
+		let header = read_request_header(&mut *stream).await?;
 		crate::network::server::note_stream_msg_type(header.msg_type);
 		enforce_ingress(&context, MsgType(header.msg_type))?;
 		if header.msg_type == MsgType::BULK_WRITE_REQ.0
