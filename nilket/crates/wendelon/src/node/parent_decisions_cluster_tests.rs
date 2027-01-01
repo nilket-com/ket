@@ -7918,6 +7918,9 @@ mod lease_renewal;
 mod moved_after_proof;
 #[path = "parent_decisions_cluster_tests/query_tails.rs"]
 mod query_tails;
+/// Wendelon ADR 0201: queries that name their keys.
+#[path = "parent_decisions_cluster_tests/reads_by_key.rs"]
+mod reads_by_key;
 /// Wendelon ADR 0177: the frames a source decodes to serve a child.
 #[path = "parent_decisions_cluster_tests/repair_serving.rs"]
 mod repair_serving;
