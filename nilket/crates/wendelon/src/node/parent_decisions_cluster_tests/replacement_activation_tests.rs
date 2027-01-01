@@ -1102,3 +1102,6 @@ async fn dst_pilot(
 	// The whole judged scenario, observed within its one deadline.
 	within(deadline, "the pilot", async {}).await
 }
+
+#[path = "before_the_first_write.rs"]
+mod before_the_first_write;
