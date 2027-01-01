@@ -1,5 +1,7 @@
 # ADR 0780 — Account for operator state and temporary keys
 
+**2027-01-01 amendment superseding the earlier order and closing rules below.** The three reviewers cleared closing without a preceding allocator change, using the original three settings and the sole default-glibc `value_calls` exception in ADR 0781, with the primitive-only build reserved for separate four-arm diagnosis of failed or undecided sessions that leaves the original verdict intact.
+
 Draft 7 for review, 2026-12-31. Target the accepted head of 0779. Line references use the 0774 tree at `90817714c4d4afd737d32f0ff6269a26c80c145b`, identical in Toron to the audit at `e09e5b21`. Apply 0777, 0778, 0779 and 0780 in order, all before 0775 enables local collect.
 
 ## Decision
