@@ -9862,6 +9862,9 @@ fn adr077_data_server_source_concatenates_submodules() {
 			// keeps ratcheting down rather than absorbing each new one.
 			"query_clocks.rs",
 			"query_encode.rs",
+			// Wendelon ADR 0201: the rows of a query that names its keys
+			// (`reader/named_keys.rs`, which sorts ahead of its parent's file).
+			"named_keys.rs",
 			// Wendelon ADR 0174: the reader's proof reads, each stored frame once
 			// (`reader/proof_reads.rs`, which sorts ahead of its parent's file).
 			"proof_reads.rs",

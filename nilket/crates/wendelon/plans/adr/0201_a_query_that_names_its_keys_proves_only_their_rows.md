@@ -83,6 +83,18 @@ RED first, on main:
 Mutations, each to be caught: a key of an IN list dropped (V2); OR read as AND (V4); the position test also under ColumnProjection (V2, with a
 changed clustering column); the base not asked (V2); the limit as on main (V1).
 
+## As built
+- **Fewer key types.** Int32, Int64, Utf8 and LargeUtf8. The filter does not evaluate Int8, Int16 and the unsigned integers at all (such a query
+  ends with an error today, and still does), and an integer column against a float literal goes through f64, where two large numbers can be equal.
+- **No limit of 64 keys.** A program's literals stand on its stack at once, and that holds 64 entries: a list has at most 63, a longer one does not load.
+- **A retention floor does not meet a key.** It governs AppendOnly tables alone (`retention_governed`), and those have no primary key. V2 goes without.
+- **V2 needs no switch in the product.** It asks `P` and `P OR P`: the same question, and the second names no key.
+- **Terms that no key meets** (`id = 1 AND id = 2`) list nothing and read nothing.
+- **Said at the plan vote:** if another term of the filter cannot be evaluated for a row, the query by key meets that only if the named row is there; the
+  whole table's proof meets it with any row. And two parents at one full HLC stay unseen in a table that is only ever read by key.
+- The mutation "the position also under ColumnProjection" cannot be made in one place, for `delete_row_position` has no answer there. In its stead: only the
+  first place of several is listed, and versions of other keys are proved too.
+
 ## Open Questions
 - Steps 4 and 5 both read the rows of a whole-table query. Reading them once could save much of the 1.84 s. Its own unit.
 - Ranges of keys where the locality follows the columns: step 1 could be cut to the ranges of the query. Its own unit.

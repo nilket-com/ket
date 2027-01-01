@@ -30,10 +30,13 @@ use crate::network::decision_proposals::CutResponse;
 use crate::storage::index::parent_intents::{ManifestProof, OwnedVersion};
 use crate::storage::manager::QueryTails;
 
+/// Wendelon ADR 0201: the keys a query names.
+mod named_keys;
 /// Wendelon ADR 0174: the proof's reads, each stored frame once.
 mod proof_reads;
 /// Wendelon ADR 0181: the execution proves rows that moved again.
 mod proved_again;
+use named_keys::{NamedKeys, named_keys};
 #[cfg(test)]
 pub(crate) use proof_reads::ProofObserved;
 pub(super) use proved_again::{listed_location_left, projected_or_unserved, prove_again};
@@ -53,7 +56,7 @@ pub(super) enum ScanSource<'a> {
 
 /// How long a reader waits for its cut to be applied here.
 const CUT_BOUND: Duration = Duration::from_secs(5);
-/// The inventory bound when the request's own row budget is unbounded.
+/// The most versions a statement lists, where no budget of its caller's says less.
 const CHECKPOINT_MAX_VERSIONS: u64 = 1 << 20;
 
 /// Why a statement is not answered.
@@ -582,11 +585,13 @@ pub(super) struct AcceptedChild {
 }
 
 /// Every child of every parent Accepted at `k` for the table, checked to name
-/// this store in its plan and bounded by `max_versions`.
+/// this store in its plan and bounded by `max_versions`. With `positions`, only the children
+/// whose range covers one of them.
 fn accepted_children(
 	state: &SmState,
 	tenant: TenantId,
 	table: TableObjectId,
+	positions: Option<&[u64]>,
 	k: u64,
 	local: Signer,
 	max_versions: u64,
@@ -595,7 +600,7 @@ fn accepted_children(
 		state,
 		tenant,
 		ParentNamespace::Table(table),
-		None,
+		positions,
 		k,
 		local,
 		max_versions,
@@ -603,12 +608,12 @@ fn accepted_children(
 }
 
 /// The inventory of a namespace at `k`, optionally only the children whose
-/// range covers one position (a KV point read).
+/// range covers one of `positions` (a point read, a query that names its keys).
 fn accepted_children_in(
 	state: &SmState,
 	tenant: TenantId,
 	namespace: ParentNamespace,
-	position: Option<u64>,
+	positions: Option<&[u64]>,
 	k: u64,
 	local: Signer,
 	max_versions: u64,
@@ -627,9 +632,11 @@ fn accepted_children_in(
 			continue;
 		}
 		for (ordinal, child) in body.claim.children.iter().enumerate() {
-			if position
-				.is_some_and(|position| position < child.range_start || child.range_end < position)
-			{
+			if positions.is_some_and(|positions| {
+				!positions
+					.iter()
+					.any(|position| child.range_start <= *position && *position <= child.range_end)
+			}) {
 				continue;
 			}
 			// Wendelon ADR 0108: a child counts for this store when its plan names
@@ -1110,11 +1117,16 @@ impl WendelonDataServer {
 	/// K with the inventory. No second table-sized collection is built here. After an
 	/// error, the winners already given to `each` are not an answer: the caller
 	/// discards them.
+	///
+	/// With `named` (wendelon ADR 0201), the same of those keys alone: every version of a key
+	/// lies in a child that covers the key's position, so the children listed for the named
+	/// positions are a complete inventory of them.
 	#[allow(clippy::too_many_arguments)]
 	async fn proved_winners(
 		&self,
 		tenant: TenantId,
 		descriptor: &TableSchemaDescriptor,
+		named: Option<&NamedKeys>,
 		k: u64,
 		local: Signer,
 		max_versions: u64,
@@ -1125,10 +1137,13 @@ impl WendelonDataServer {
 		let table = descriptor.table_object_id;
 		// Wendelon ADR 0156 D1: the table's retained generations, cloned with the
 		// inventory in one state read; each winner resolves among them.
+		let positions = named.and_then(NamedKeys::positions).map(<[u64]>::to_vec);
 		let (children, generations) = self
 			.state_machine
 			.read_state(move |state| {
-				let children = accepted_children(state, tenant, table, k, local, max_versions)?;
+				let positions = positions.as_deref();
+				let children =
+					accepted_children(state, tenant, table, positions, k, local, max_versions)?;
 				let generations =
 					recorded_table_generations(state, tenant, table).ok_or_else(|| {
 						ReadRefusal::Transient("the table's generations are unknown".into())
@@ -1146,6 +1161,10 @@ impl WendelonDataServer {
 				.proved_manifest(&index, table, tenant, descriptor.schema_generation, child)
 				.await?;
 			for version in manifest {
+				let key = Identity::new(version.key_identity);
+				if named.is_some_and(|named| !named.contains(&key)) {
+					continue;
+				}
 				let candidate = Winner {
 					hlc: version.hlc,
 					row_digest: version.row_digest,
@@ -1153,7 +1172,7 @@ impl WendelonDataServer {
 					conflict: false,
 				};
 				winners
-					.entry(Identity::new(version.key_identity))
+					.entry(key)
 					.and_modify(|current| {
 						if candidate.hlc > current.hlc {
 							*current = candidate;
@@ -1165,10 +1184,25 @@ impl WendelonDataServer {
 			}
 		}
 		// The certified base: one entry per key, below every retained parent.
-		for entry in index
-			.base_entries(false)
-			.await
-			.map_err(|error| ReadRefusal::Transient(error.to_string()))?
+		let base = match named {
+			Some(named) => {
+				let mut base = Vec::new();
+				for key in named.keys() {
+					base.extend(
+						index
+							.base_entry(tenant, table, *key.as_bytes())
+							.await
+							.map_err(|error| ReadRefusal::Transient(error.to_string()))?,
+					);
+				}
+				base
+			}
+			None => index
+				.base_entries(false)
+				.await
+				.map_err(|error| ReadRefusal::Transient(error.to_string()))?,
+		};
+		for entry in base
 			.into_iter()
 			.filter(|entry| entry.tenant == tenant && entry.table == table)
 		{
@@ -1263,6 +1297,7 @@ impl WendelonDataServer {
 		&self,
 		tenant: TenantId,
 		descriptor: &TableSchemaDescriptor,
+		named: Option<&NamedKeys>,
 		ranges: &[QueryScanRange],
 		k: u64,
 		local: Signer,
@@ -1275,6 +1310,7 @@ impl WendelonDataServer {
 			.proved_winners(
 				tenant,
 				descriptor,
+				named,
 				k,
 				local,
 				max_versions,
@@ -1598,11 +1634,15 @@ impl WendelonDataServer {
 
 		// The answer set, proved, then executed under the same authority and the
 		// same deadline.
-		let max_versions = if budget.max_rows == u64::MAX {
-			CHECKPOINT_MAX_VERSIONS
-		} else {
+		// Only a caller's own budget caps a total (toron ADR 0541): the server's default
+		// does not say how large a table may be read.
+		let max_versions = if budget.caller_totals {
 			budget.max_rows.min(CHECKPOINT_MAX_VERSIONS)
+		} else {
+			CHECKPOINT_MAX_VERSIONS
 		};
+		// Wendelon ADR 0201: a program that names its keys is answered from their versions.
+		let named = named_keys(tenant, &descriptor, &program);
 		// One holder for this statement, in this frame: the proof and the
 		// execution below borrow it, nothing else receives it, and it is
 		// dropped when this function returns or its future is dropped.
@@ -1611,6 +1651,7 @@ impl WendelonDataServer {
 			.run(self.prove_rows(
 				tenant,
 				&descriptor,
+				named.as_ref(),
 				&ranges,
 				k,
 				signer.signer,
@@ -1748,7 +1789,7 @@ impl WendelonDataServer {
 					state,
 					tenant,
 					ParentNamespace::Table(table),
-					Some(position),
+					Some(&[position]),
 					k,
 					local,
 					CHECKPOINT_MAX_VERSIONS,
@@ -1968,7 +2009,7 @@ impl WendelonDataServer {
 					state,
 					tenant,
 					ParentNamespace::Kv,
-					Some(position),
+					Some(&[position]),
 					k,
 					local_signer,
 					CHECKPOINT_MAX_VERSIONS,
@@ -2117,7 +2158,7 @@ pub(crate) fn inventory_within_for_test(
 ) -> bool {
 	let k = state.last_applied_log_id.map_or(0, |id| id.index);
 	!matches!(
-		accepted_children(state, tenant, table, k, local, max_versions),
+		accepted_children(state, tenant, table, None, k, local, max_versions),
 		Err(ReadRefusal::Budget)
 	)
 }
@@ -2194,6 +2235,11 @@ pub(crate) struct ProvedWinnerForTest {
 
 #[cfg(test)]
 impl WendelonDataServer {
+	/// Test-only (wendelon ADR 0201): the rows of the budget a query has that sent none.
+	pub(crate) fn default_row_budget_for_test(&self) -> u64 {
+		QueryExecutionBudget::server_default(self.query_stall_bound).max_rows
+	}
+
 	/// Test-only (wendelon ADR 0156 S3): every key's winner over `table`'s complete
 	/// inventory at a fresh cut applied here, proved stored here by the read's own
 	/// proof ([`Self::proved_winners`]). It bypasses both of the read's schema
@@ -2246,6 +2292,7 @@ impl WendelonDataServer {
 			.proved_winners(
 				tenant,
 				generations.latest(),
+				None,
 				k,
 				signer.signer,
 				CHECKPOINT_MAX_VERSIONS,
