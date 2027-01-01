@@ -896,7 +896,14 @@ async fn pd25_matrix(sites: &[&'static str], modes: &[FaultMode], force_rebind: 
 				last_site: Arc::default(),
 				bound_tcp: Arc::default(),
 			};
-			let mut cfg = NodeBootstrapConfig::dev(1, dir.to_path_buf(), "127.0.0.1:0".into());
+			// DC-413: the address that is bound again is on a loopback address that no other
+			// test uses; a port of 127.0.0.1 can be given to one of them in between.
+			let address = if force_rebind {
+				"127.0.0.25:0"
+			} else {
+				"127.0.0.1:0"
+			};
+			let mut cfg = NodeBootstrapConfig::dev(1, dir.to_path_buf(), address.into());
 			cfg.transport_tls = Some(TransportTlsConfig {
 				cert_path: pki.server_cert.clone(),
 				key_path: pki.server_key.clone(),
