@@ -637,8 +637,9 @@ async fn a_handler_that_is_left_writes_nothing_after_the_storage_close() {
 	assert_eq!(after.len(), closed.len(), "and nothing went away");
 }
 
-/// DC-415: what a peer that went silent in the middle of its request leaves at a node.
-async fn stop_beside_a_half_request(kind: Option<crate::schema::MsgType>) {
+/// DC-415: what a peer that went silent in the middle of its request leaves at a node. With
+/// `trickles` a byte of it still comes every 100 ms, for longer than the stop can wait.
+async fn stop_beside_a_half_request(kind: Option<crate::schema::MsgType>, trickles: bool) {
 	use super::write_deadline::{QueuedConnection, pipe_pair, sender_to};
 	use crate::network::server::{
 		LifecycleService, ServedConnectionForTest, ServerAdmissionConfig,
@@ -699,9 +700,16 @@ async fn stop_beside_a_half_request(kind: Option<crate::schema::MsgType>) {
 		);
 		tokio::time::sleep(Duration::from_millis(5)).await;
 	}
+	let peer = tokio::spawn(async move {
+		while trickles && client.write_all(&[0]).await.is_ok() {
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+		std::future::pending::<()>().await;
+		drop(client);
+	});
 	let stop = Stopping::start(&mut cluster, id);
 	let (stopped, took) = stop.finished().await;
-	println!("DC415 {named}: {stopped:?} after {took:?}");
+	println!("DC415 {named} trickles {trickles}: {stopped:?} after {took:?}");
 	stopped.expect("a clean stop");
 	assert!(
 		cluster.configs[&id]
@@ -709,20 +717,27 @@ async fn stop_beside_a_half_request(kind: Option<crate::schema::MsgType>) {
 			.join("CLEAN_SHUTDOWN")
 			.exists()
 	);
-	drop((client, queue));
+	peer.abort();
+	drop(queue);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_half_sent_raft_request_does_not_make_the_stop_unclean() {
-	stop_beside_a_half_request(Some(crate::schema::MsgType::APPEND_ENTRIES_REQ)).await;
+	stop_beside_a_half_request(Some(crate::schema::MsgType::APPEND_ENTRIES_REQ), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_half_sent_table_write_does_not_make_the_stop_unclean() {
-	stop_beside_a_half_request(Some(crate::schema::MsgType::TABLE_WRITE_REQ)).await;
+	stop_beside_a_half_request(Some(crate::schema::MsgType::TABLE_WRITE_REQ), false).await;
+}
+
+/// DC-416: a request that arrives too slowly to be complete in time does not hold the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_table_write_that_trickles_does_not_make_the_stop_unclean() {
+	stop_beside_a_half_request(Some(crate::schema::MsgType::TABLE_WRITE_REQ), true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_stream_without_a_request_does_not_make_the_stop_unclean() {
-	stop_beside_a_half_request(None).await;
+	stop_beside_a_half_request(None, false).await;
 }

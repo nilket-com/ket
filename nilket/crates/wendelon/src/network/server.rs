@@ -1621,43 +1621,119 @@ mod tests {
 		assert!(seen.draining && seen.in_flight == 0, "{seen:?}");
 	}
 
-	/// DC-415: a request's next part is waited for without a limit until the drain begins, and
-	/// for a second from then on, also when its reading begins later.
-	#[tokio::test(start_paused = true)]
-	async fn a_drain_bounds_the_wait_for_the_rest_of_a_request() {
-		use super::{REQUEST_PART_AFTER_DRAIN, STREAM_WORK, read_request};
-		use std::time::Duration;
-		let lifecycle = ServerLifecycle::new();
-		let stream = lifecycle.try_track_open("data_node 1".to_owned()).unwrap();
-		let after = |wait: Duration| async move {
-			tokio::time::sleep(wait).await;
-			Ok(())
+	/// One end of an in-memory stream.
+	struct Pipe(tokio::io::DuplexStream);
+
+	impl AsyncRead for Pipe {
+		fn poll_read(
+			mut self: Pin<&mut Self>,
+			cx: &mut Context<'_>,
+			buf: &mut ReadBuf<'_>,
+		) -> Poll<std::io::Result<()>> {
+			Pin::new(&mut self.0).poll_read(cx, buf)
+		}
+	}
+
+	impl AsyncWrite for Pipe {
+		fn poll_write(
+			mut self: Pin<&mut Self>,
+			cx: &mut Context<'_>,
+			bytes: &[u8],
+		) -> Poll<std::io::Result<usize>> {
+			Pin::new(&mut self.0).poll_write(cx, bytes)
+		}
+
+		fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+			Pin::new(&mut self.0).poll_flush(cx)
+		}
+
+		fn poll_shutdown(
+			mut self: Pin<&mut Self>,
+			cx: &mut Context<'_>,
+		) -> Poll<std::io::Result<()>> {
+			Pin::new(&mut self.0).poll_shutdown(cx)
+		}
+	}
+
+	#[async_trait]
+	impl TransportStream for Pipe {
+		fn stream_id(&self) -> u64 {
+			0
+		}
+
+		async fn finish(&mut self) -> std::io::Result<()> {
+			tokio::io::AsyncWriteExt::shutdown(&mut self.0).await
+		}
+	}
+
+	/// Reads a request of `length` bytes of which one comes after each of `gaps`, and no other
+	/// ever, in a stream's task of `lifecycle`. Returns what came of it and when.
+	async fn read_bytes_that_come(
+		lifecycle: &ServerLifecycle,
+		length: u32,
+		gaps: Vec<u64>,
+	) -> (std::io::Result<usize>, std::time::Duration) {
+		let (mut peer, served) = tokio::io::duplex(64);
+		let sending = tokio::spawn(async move {
+			for gap in gaps {
+				tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+				let _ = tokio::io::AsyncWriteExt::write_all(&mut peer, &[7]).await;
+			}
+			std::future::pending::<()>().await;
+		});
+		let header = crate::schema::FrameHeader {
+			magic: crate::network::core::HRFT_MAGIC,
+			version: 1,
+			msg_type: 0,
+			flags: 0,
+			stream_id: 0,
+			meta_len: length,
+			arrow_len: 0,
+			trailing_len: 0,
 		};
-		let silent = || std::future::pending::<std::io::Result<()>>();
-		let begins = tokio::time::Instant::now();
-		STREAM_WORK
-			.scope(stream.work.clone(), async {
-				read_request(after(Duration::from_secs(200))).await.unwrap();
-				let drain = async {
-					tokio::time::sleep(Duration::from_secs(50)).await;
-					lifecycle.begin_drain();
-				};
-				let (read, ()) = tokio::join!(read_request(silent()), drain);
-				assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionAborted);
-				assert_eq!(
-					begins.elapsed(),
-					Duration::from_secs(250) + REQUEST_PART_AFTER_DRAIN
-				);
-				read_request(after(REQUEST_PART_AFTER_DRAIN / 2))
-					.await
-					.expect("a part that still comes is taken");
-				let asked = tokio::time::Instant::now();
-				read_request(silent()).await.unwrap_err();
-				assert_eq!(asked.elapsed(), REQUEST_PART_AFTER_DRAIN);
-			})
+		let work = lifecycle
+			.inner
+			.open
+			.lock()
+			.unwrap()
+			.values()
+			.next()
+			.cloned();
+		let (pool, mut stream) = (BufPool::new(8, 1024), Pipe(served));
+		let asked = tokio::time::Instant::now();
+		let read = super::STREAM_WORK
+			.scope(
+				work.expect("a stream is open"),
+				super::read_request_frame(&mut stream, &pool, header),
+			)
 			.await;
-		// Not a stream of a server: no drain concerns it.
-		read_request(after(Duration::from_secs(200))).await.unwrap();
+		sending.abort();
+		(read.map(|frame| frame.meta.len()), asked.elapsed())
+	}
+
+	/// DC-415 and DC-416: until the drain begins a request is waited for without a limit. From
+	/// then on it is given up a second after its last byte, and not while it still arrives.
+	#[tokio::test(start_paused = true)]
+	async fn a_drain_ends_a_request_that_stopped_arriving_and_not_a_slow_one() {
+		let hundredths = |elapsed: std::time::Duration| elapsed.as_millis() / 10;
+		let lifecycle = ServerLifecycle::new();
+		let _stream = lifecycle.try_track_open("data_node 1".to_owned()).unwrap();
+		let (read, after) = read_bytes_that_come(&lifecycle, 1, vec![200_000]).await;
+		assert_eq!((read.unwrap(), hundredths(after)), (1, 20_000));
+		let drain = async {
+			tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+			lifecycle.begin_drain();
+		};
+		let ((read, after), ()) =
+			tokio::join!(read_bytes_that_come(&lifecycle, 2, vec![100]), drain);
+		assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+		assert_eq!(hundredths(after), 5_100, "a second after the drain began");
+		let (read, after) = read_bytes_that_come(&lifecycle, 10, vec![900; 10]).await;
+		assert_eq!(read.expect("a request that still arrives is taken"), 10);
+		assert_eq!(hundredths(after), 900);
+		let (read, after) = read_bytes_that_come(&lifecycle, 10, vec![900; 3]).await;
+		assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+		assert_eq!(hundredths(after), 370, "a second after the last byte");
 	}
 
 	fn material() -> crate::network::tls::TlsMaterial {
