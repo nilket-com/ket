@@ -1304,24 +1304,39 @@ mod tests {
 	/// Endpoints this test owns, discovered by binding ephemeral ports and releasing
 	/// them. Never the production ports: whether a local deployment happens to be
 	/// running must not decide the outcome of a unit test.
+	///
+	/// All are bound before any is released: a port released at once can be handed out
+	/// again for the next endpoint, and the preflight then conflicts with itself.
 	fn ephemeral_requirements() -> Vec<EndpointRequirement> {
-		ENDPOINT_REQUIREMENTS
+		let bound: Vec<(Box<dyn std::any::Any>, EndpointRequirement)> = ENDPOINT_REQUIREMENTS
 			.iter()
 			.map(|requirement| {
-				let endpoint = match requirement.transport {
-					EndpointTransport::Udp => UdpSocket::bind("127.0.0.1:0")
-						.and_then(|socket| socket.local_addr())
-						.expect("bind ephemeral udp endpoint"),
-					EndpointTransport::Tcp => TcpListener::bind("127.0.0.1:0")
-						.and_then(|listener| listener.local_addr())
-						.expect("bind ephemeral tcp endpoint"),
-				};
-				EndpointRequirement {
-					endpoint: Box::leak(endpoint.to_string().into_boxed_str()),
-					..*requirement
-				}
+				let (socket, endpoint): (Box<dyn std::any::Any>, SocketAddr) =
+					match requirement.transport {
+						EndpointTransport::Udp => {
+							let socket = UdpSocket::bind("127.0.0.1:0")
+								.expect("bind ephemeral udp endpoint");
+							let endpoint = socket.local_addr().expect("ephemeral udp address");
+							(Box::new(socket), endpoint)
+						}
+						EndpointTransport::Tcp => {
+							let listener = TcpListener::bind("127.0.0.1:0")
+								.expect("bind ephemeral tcp endpoint");
+							let endpoint = listener.local_addr().expect("ephemeral tcp address");
+							(Box::new(listener), endpoint)
+						}
+					};
+				let endpoint = Box::leak(endpoint.to_string().into_boxed_str());
+				(
+					socket,
+					EndpointRequirement {
+						endpoint,
+						..*requirement
+					},
+				)
 			})
-			.collect()
+			.collect();
+		bound.iter().map(|(_, requirement)| *requirement).collect()
 	}
 
 	fn fresh_root(tag: &str) -> PathBuf {
@@ -1567,6 +1582,8 @@ mod tests {
 
 	#[test]
 	fn successful_preflight_allows_identity_and_pki_generation() {
+		// A child forked beside this test would briefly hold the endpoints it releases.
+		let _process = lock_serial(&PROCESS_AND_LOCK_TEST_LOCK);
 		let _serial = lock_serial(&PREFLIGHT_TEST_LOCK);
 		// Free endpoints this test owns, not the production ports: the subject here is
 		// that a *satisfied* preflight allows identity and PKI, not which ports the
