@@ -1909,6 +1909,48 @@ mod table_error_mapping_tests {
 		));
 	}
 
+	/// ADR 0636: a write that was ended before it was decided says that nothing was written. One
+	/// whose table is gone, or that belongs to a CTAS, does not ask for the statement again.
+	#[test]
+	fn a_write_that_lost_its_place_says_that_nothing_was_written() {
+		use wendelon_client::{RefusalCause as Cause, WriteRefusal::Recorded};
+		let said = |cause, knowledge| {
+			let error = super::map_wendelon_client_error_to_storage(
+				TableId(1),
+				ClientError::MutationStopped {
+					operation_id: ClientWriteId {
+						client_uuid: [7; 16],
+						sequence_no: 0,
+						idempotency_ttl_ms: 60_000,
+						_pad: 0,
+					},
+					status: WriteStatus::WRITE_REFUSED,
+					reason: MutationStopReason::NONE,
+					knowledge,
+					refusal: Some(Recorded(cause)),
+				},
+			);
+			(
+				toron_core::error::storage_error_class(&error),
+				error.to_string(),
+			)
+		};
+		for cause in [Cause::LineageClosed, Cause::GraceElapsed, Cause::Aborted] {
+			let (class, text) = said(cause, MutationCommitKnowledge::KNOWN_NOT_COMMITTED);
+			assert_eq!(class, "write_conflict", "{cause:?}: {text}");
+			assert!(
+				text.contains("(place lost: ") && text.contains("Nothing was written."),
+				"{cause:?}: {text}"
+			);
+			let (class, text) = said(cause, MutationCommitKnowledge::INDETERMINATE);
+			assert_ne!(class, "write_conflict", "{cause:?}: {text}");
+		}
+		for cause in [Cause::TableDropped, Cause::CtasAbandoned] {
+			let (class, text) = said(cause, MutationCommitKnowledge::KNOWN_NOT_COMMITTED);
+			assert_ne!(class, "write_conflict", "{cause:?}: {text}");
+		}
+	}
+
 	/// Wendelon ADR 0156 D6: a write or DELETE refused because its table's retained schema
 	/// generations are unservable surfaces named: its message and its audit class say
 	/// `table_schema_unservable`, its source keeps the operation, the write status and the

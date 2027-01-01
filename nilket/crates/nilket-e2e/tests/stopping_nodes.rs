@@ -662,4 +662,22 @@ async fn each_node_stops_clean_while_rows_are_written() {
 		"{} acknowledged rows are lost: {lost:?}",
 		lost.len()
 	);
+	// Toron ADR 0636: and one whose INSERT was told so was not written.
+	let told = |attempt: &&Attempt| {
+		let failure = attempt.failure.as_deref();
+		failure.is_some_and(|why| why.contains("Nothing was written"))
+	};
+	let refused: Vec<_> = attempts.iter().filter(told).map(|at| at.id).collect();
+	let there: Vec<_> = refused
+		.iter()
+		.filter(|id| ids.binary_search(id).is_ok())
+		.collect();
+	println!(
+		"REFUSED {} INSERTs that said so wrote nothing",
+		refused.len()
+	);
+	assert!(
+		there.is_empty(),
+		"written after \"Nothing was written\": {there:?}"
+	);
 }

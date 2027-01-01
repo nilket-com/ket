@@ -239,3 +239,111 @@ async fn all_increments_are_conserved_during_failover() {
 	}
 	finish(cluster, true);
 }
+
+/// Wide INSERTs of six writers, two at each Toron, until `over`. Each has keys of its own.
+async fn wide_writes(
+	sessions: &[Session; 3],
+	table: &str,
+	over: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<(QueryId, i64, Result<QueryResult, ClientError>)> {
+	use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+	let next = std::sync::Arc::new(AtomicI64::new(0));
+	let mut writers = tokio::task::JoinSet::new();
+	for client in sessions.iter().chain(sessions) {
+		let (client, next, over) = (client.clone(), next.clone(), over.clone());
+		let table = table.to_owned();
+		writers.spawn(async move {
+			let mut answers = Vec::new();
+			while !over.load(SeqCst) {
+				let (q, from) = (QueryId::new(), next.fetch_add(WIDE, SeqCst));
+				match dispatch(&client, q, &insert_wide(&table, from)).await {
+					// Not begun: the tenant has as many statements there as it may.
+					Err(ClientError::Remote {
+						code: SqlErrorCode::ResourceExhausted,
+						..
+					}) => tokio::time::sleep(Duration::from_millis(20)).await,
+					answer => answers.push((q, from, answer)),
+				}
+			}
+			answers
+		});
+	}
+	writers.join_all().await.into_iter().flatten().collect()
+}
+
+const WIDE: i64 = 64;
+
+fn insert_wide(table: &str, from: i64) -> String {
+	insert_range(from, WIDE, 1).replace("INTO tally ", &format!("INTO {table} "))
+}
+
+/// Toron ADR 0636: writes of rows in every range are under way when a node that holds some of
+/// them dies. One that was reserved is ended by the takeover. Its caller is told that nothing
+/// was written, that is true, and the statement can be sent again. A kill can find no write in
+/// that state, so there are up to eight, each with a table of its own: a table of more than
+/// 65,536 rows cannot be read (DC-389).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "kills a holder beside wide writes"]
+async fn a_write_whose_range_is_taken_over_says_that_nothing_was_written() {
+	use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+	let (mut cluster, sessions) = start("lost-place", true);
+	let [a, b, w] = &sessions;
+	let mut refused = 0;
+	for kill in 1..=8 {
+		let table = format!("wide{kill}");
+		let columns = "(id BIGINT NOT NULL PRIMARY KEY, n BIGINT NOT NULL)";
+		a.execute(&format!("CREATE TABLE {table} {columns}"))
+			.await
+			.unwrap();
+		let leader = agreed(&mut cluster);
+		// By turns, for one of them may hold no range that is written.
+		let others: Vec<_> = NODES.into_iter().filter(|id| *id != leader).collect();
+		let victim = others[kill % others.len()];
+		let over = std::sync::Arc::new(AtomicBool::new(false));
+		let (answers, ()) = tokio::join!(wide_writes(&sessions, &table, &over), async {
+			tokio::time::sleep(Duration::from_secs(2)).await;
+			cluster.sigkill_wendelon_node(victim);
+			// A lease lasts 6 s at the most.
+			tokio::time::sleep(Duration::from_secs(8)).await;
+			over.store(true, SeqCst);
+		});
+		// What became of a write is only answered when every member can be asked.
+		rejoin(&mut cluster, victim);
+		for (q, from, answer) in &answers {
+			let error = match answer {
+				Ok(done) => {
+					assert_eq!(done.row_count, WIDE as u64);
+					continue;
+				}
+				Err(error) => error.to_string(),
+			};
+			let ResolvedOperationOutcome::Mutation(record) = w.resolve_mutation(*q).await.unwrap()
+			else {
+				panic!("wrong operation")
+			};
+			eprintln!("ENDED {error} {record:?}");
+			if record.write_status != 26 {
+				continue;
+			}
+			refused += 1;
+			assert_eq!(record.commit_knowledge, Knowledge::KnownNotCommitted);
+			assert!(
+				error.contains("(place lost: ") && error.contains("Nothing was written."),
+				"{error}"
+			);
+			assert_eq!(format!("{:?}", record.refusal_cause), "Some(PlaceLost)");
+			let to = from + WIDE;
+			let rows = format!("SELECT n FROM {table} WHERE id >= {from} AND id < {to}");
+			assert_eq!(read(w, &rows).await.len(), 0);
+			let again = commit(b, &insert_wide(&table, *from)).await;
+			assert_eq!(again.row_count, WIDE as u64);
+			assert_eq!(read(w, &rows).await.len(), WIDE as usize);
+		}
+		eprintln!("KILL {kill}: {} writes, refused {refused}", answers.len());
+		if refused > 0 {
+			break;
+		}
+	}
+	assert!(refused > 0, "premise: a reserved write met a takeover");
+	finish(cluster, true);
+}
