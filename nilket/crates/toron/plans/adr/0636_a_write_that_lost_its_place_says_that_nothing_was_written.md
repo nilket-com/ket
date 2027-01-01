@@ -1,7 +1,8 @@
 # ADR 0636 - A write that lost its place says that nothing was written
 
 ## Status
-Plan. It is Toron's answer to DC-394 and extends decisions 7 and 10 of ADR 0632. Nothing changes in Wendelon. Names are of main
+Plan accepted, 3 of 3 (Claude wrote it; Fable, chatd 72417; Gemini, chatd 72420). Built, see "As built". It is Toron's answer to
+DC-394 and extends decisions 7 and 10 of ADR 0632. Nothing changes in Wendelon. Names are of main
 ff0bb061, under `nilket/crates`.
 
 ## Context
@@ -68,3 +69,16 @@ Mutations, each to be caught: one of the three causes left out (T1); the knowled
 
 Files: toron-core/src/storage.rs; toron/src/wendelon_storage.rs and daemon.rs; toron-client/src/protocol.rs; the tests, nilket-e2e's among
 them. wendelon none.
+
+## As built
+The decision is built as written. Three things about the tests:
+- **T3** stages a takeover, so only `LineageClosed` is shown live. `GraceElapsed` and `Aborted` are shown by T1 alone. Six writers send
+  INSERTs of 64 rows, one node that does not lead is killed, and the next round kills the other one. It takes up to eight kills until
+  a reserved write is caught, and fails on its premise if none is.
+- **T4** is a hard check. Most rounds refuse no INSERT, and then it has nothing to check: in 76 of its 81 rounds. In the other five 16
+  INSERTs ended with the new error, and none of their rows was there after the restart.
+- The fixtures did not change.
+
+Uncounted, on bigfoot: T1 and T3 fail on main's code (T3 in 3 of 3 runs, "storage client error"); with the change T3 passed 8 of 8 and the 81
+rounds of stops ended clean, without "storage client error". The five mutations were each caught: those of T1 by T1, those of T2
+by T2. That the public cause is also checked by T3 was not shown by a mutation.
