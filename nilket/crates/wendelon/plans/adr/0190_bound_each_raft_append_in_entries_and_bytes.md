@@ -113,7 +113,10 @@ window more often.
 * **Why committed.** An explicit election on a sitting leader can leave it leading with its old vote
   while it also has a newer uncommitted self-vote. Followers within their lease may refuse that election.
   The vote handler keeps the old leader, and `Engine::leader_handler` still accepts writes under its
-  committed vote. Killing both streams could strand those writes. A membership change in this window
+  committed vote. It takes such a write and sends it, but does not commit it while the candidacy
+  lasts, so the write returns only when the candidacy has ended (seen in the test ring with every
+  vote request lost: the entry reached both others under the old vote and stayed uncommitted).
+  Killing both streams could strand those writes. A membership change in this window
   can even rebuild streams for the older leader under the newer self-vote. Thus the creation ID is an
   upper bound on the RPC leader ID for that same node. Winning the new election joins and rebuilds
   streams before the new blank. Losing to another leader requires a higher committed ID before a cut.
