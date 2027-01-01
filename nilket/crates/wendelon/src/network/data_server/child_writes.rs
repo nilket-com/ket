@@ -3435,7 +3435,7 @@ impl WendelonDataServer {
 	}
 
 	/// Waits, bounded, until the applied state includes reservation `rsv`.
-	pub(super) async fn await_applied(&self, rsv: u64) -> Result<(), ChildRefusal> {
+	pub(crate) async fn await_applied(&self, rsv: u64) -> Result<(), ChildRefusal> {
 		let deadline = tokio::time::Instant::now() + CATCH_UP;
 		loop {
 			let applied = self

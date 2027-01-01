@@ -116,3 +116,47 @@ async fn a_core_that_was_stopped_on_purpose_is_no_fault() {
 	assert!(told.is_err(), "{told:?}");
 	assert_ne!(reason(&cluster, id).await.as_deref(), Some("RaftCoreEnded"));
 }
+
+/// DC-414: a stopping node ends its Raft and then waits for the requests in flight. One that still
+/// needs a reservation this node has not applied is refused at once: it can never be met here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_request_does_not_wait_for_an_ended_core_to_catch_up() {
+	let (cluster, leader, _descriptor) = ready().await;
+	let id = *NODES.iter().find(|id| **id != leader).unwrap();
+	let server = cluster.node(id).data_server.clone();
+	let applied = cluster
+		.node(id)
+		.raft
+		.metrics()
+		.borrow()
+		.last_applied
+		.expect("premise: the node has applied the cluster's formation")
+		.index;
+	let never = applied + 1_000_000;
+	let asked = tokio::time::Instant::now();
+	assert!(server.await_applied(never).await.is_err());
+	assert!(
+		asked.elapsed() >= Duration::from_secs(2),
+		"a node that can still catch up is given its time: {:?}",
+		asked.elapsed()
+	);
+
+	let waits = tokio::spawn({
+		let server = server.clone();
+		async move { server.await_applied(never).await.is_err() }
+	});
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	assert!(!waits.is_finished(), "premise: the request waits");
+	cluster.node(id).raft.shutdown().await.unwrap();
+	let ended = tokio::time::Instant::now();
+	assert!(waits.await.unwrap(), "it is refused");
+	assert!(
+		ended.elapsed() < Duration::from_millis(500),
+		"the request held the stop for {:?}",
+		ended.elapsed()
+	);
+	assert!(
+		server.await_applied(applied).await.is_ok(),
+		"what was applied before the end is still there"
+	);
+}
