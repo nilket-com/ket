@@ -366,6 +366,9 @@ pub enum MutationRefusalCause {
 	NewerVersion,
 	RowChanged,
 	CutExpired,
+	/// ADR 0636, appended: the write was ended before it was decided. A decoder without it
+	/// rejects the answer.
+	PlaceLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -953,7 +956,7 @@ mod pd_ctas_outcome_boundary_tests {
 	#[test]
 	fn only_the_new_tag_carries_a_mutation_cause() {
 		use MutationRefusalCause::*;
-		for cause in [NewerVersion, RowChanged, CutExpired] {
+		for cause in [NewerVersion, RowChanged, CutExpired, PlaceLost] {
 			let outcome = MutationOutcomeResponse {
 				operation_query_id: id(),
 				refusal_cause: Some(cause),
@@ -971,6 +974,58 @@ mod pd_ctas_outcome_boundary_tests {
 			assert!(postcard::to_stdvec(&SqlMessage::MutationOutcome(outcome)).is_err());
 		}
 	}
+
+	/// ADR 0636: the causes keep their bytes, and a decoder that knows three of them refuses the
+	/// fourth.
+	#[test]
+	fn a_new_cause_is_refused_by_an_older_decoder() {
+		#[derive(Debug, Deserialize)]
+		enum CauseBefore0636 {
+			NewerVersion,
+			RowChanged,
+			CutExpired,
+		}
+		type Before0636 = (
+			Option<CauseBefore0636>,
+			QueryId,
+			MutationResolution,
+			u8,
+			MutationStopReason,
+			MutationCommitKnowledge,
+			Option<[u32; 3]>,
+		);
+		use MutationRefusalCause::*;
+		for (byte, cause) in [NewerVersion, RowChanged, CutExpired, PlaceLost]
+			.into_iter()
+			.enumerate()
+		{
+			let bytes =
+				postcard::to_stdvec(&SqlMessage::mutation_outcome(MutationOutcomeResponse {
+					operation_query_id: id(),
+					refusal_cause: Some(cause),
+					resolution: MutationResolution::Present,
+					write_status: 26,
+					stop_reason: MutationStopReason::None,
+					commit_knowledge: MutationCommitKnowledge::KnownNotCommitted,
+					delete_counts: None,
+				}))
+				.unwrap();
+			assert_eq!(bytes[..3], [14, 1, byte as u8], "{cause:?}");
+			let hex: String = bytes[3..].iter().map(|b| format!("{b:02x}")).collect();
+			assert_eq!(hex, REFUSAL_REST_GOLDEN);
+			let old = postcard::from_bytes::<Before0636>(&bytes[1..]);
+			let same = matches!(
+				(&old, cause),
+				(Ok((Some(CauseBefore0636::NewerVersion), ..)), NewerVersion)
+					| (Ok((Some(CauseBefore0636::RowChanged), ..)), RowChanged)
+					| (Ok((Some(CauseBefore0636::CutExpired), ..)), CutExpired)
+					| (Err(_), PlaceLost)
+			);
+			assert!(same, "{cause:?}: {old:?}");
+		}
+	}
+
+	const REFUSAL_REST_GOLDEN: &str = "1001200000000070008000000000000001001a000200";
 
 	const PD_OUTCOME_GOLDEN: &str =
 		"0d1001200000000070008000000000000001c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7020302030a0103010200";

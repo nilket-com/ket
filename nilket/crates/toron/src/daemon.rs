@@ -2194,6 +2194,7 @@ fn public_mutation_outcome(
 				Cause::NewerVersion => Public::NewerVersion,
 				Cause::RowChanged => Public::RowChanged,
 				Cause::CutExpired => Public::CutExpired,
+				Cause::PlaceLost => Public::PlaceLost,
 			}
 		}),
 	}
@@ -3552,6 +3553,30 @@ mod resolve_outcome_tests {
 	use wendelon_client::{ChunkDecl, CtasAbandonCause, CtasChain, CtasPhase};
 
 	type Answer<T> = Option<Result<T, QueryError>>;
+
+	/// ADR 0632 and ADR 0636: each cause keeps its name on the way out.
+	#[test]
+	fn a_mutation_outcome_names_the_cause_of_its_refusal() {
+		use crate::storage::WriteConflictCause as Cause;
+		use toron_client::MutationRefusalCause as Public;
+		for (cause, public) in [
+			(Cause::NewerVersion, Public::NewerVersion),
+			(Cause::RowChanged, Public::RowChanged),
+			(Cause::CutExpired, Public::CutExpired),
+			(Cause::PlaceLost, Public::PlaceLost),
+		] {
+			let outcome = crate::storage::ResolvedMutationOutcome {
+				resolution: crate::storage::MutationResolution::Present,
+				write_status: 26,
+				stop_reason: 0,
+				commit_knowledge: 2,
+				delete_counts: None,
+				refusal_cause: Some(cause),
+			};
+			let answer = public_mutation_outcome(toron_client::QueryId::new(), &outcome);
+			assert_eq!(answer.refusal_cause, Some(public));
+		}
+	}
 
 	/// Scripted reads: `None` stalls for good; every call is recorded.
 	struct Scripted {

@@ -29,6 +29,7 @@ cause. Nobody can tell from it that the statement may be sent again.
 2. **The error is the one of ADR 0632:** `StorageError::WriteConflict`, `SqlErrorCode::WriteConflict`, class `write_conflict`. No new
    code. The text is "write_conflict (place lost: the write was ended before it was decided). Nothing was written. The statement
    may be sent again with a new operation id."
+   **Who writes plain SQL sends the statement again as it is;** Toron's client gives each statement a new id by itself.
 3. **Only with KNOWN_NOT_COMMITTED,** as for the other causes. Without it the outcome stays as today.
 4. **`ResolveMutation` names it:** `MutationRefusalCause::PlaceLost`, appended after `CutExpired`. It travels only under message tag 14.
    A client built before it cannot decode that one answer and reports a protocol error; it does not misread it. ADR 0632 chose

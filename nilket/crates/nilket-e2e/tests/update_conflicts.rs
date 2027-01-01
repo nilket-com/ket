@@ -143,6 +143,8 @@ fn conflict(error: &ClientError) -> Option<Cause> {
 		Some(Cause::RowChanged)
 	} else if message.contains("expired cut:") {
 		Some(Cause::CutExpired)
+	} else if message.contains("place lost:") {
+		Some(Cause::PlaceLost)
 	} else {
 		panic!("missing cause {message}")
 	}

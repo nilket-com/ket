@@ -507,6 +507,9 @@ fn conflict_cause(reason: wendelon_client::WriteRefusal) -> Option<WriteConflict
 		Recorded(Cause::RowChanged) => Some(WriteConflictCause::RowChanged),
 		Recorded(Cause::NewerVersion) => Some(WriteConflictCause::NewerVersion),
 		Recorded(Cause::CutExpired) | ReserveCutExpired => Some(WriteConflictCause::CutExpired),
+		Recorded(Cause::LineageClosed | Cause::GraceElapsed | Cause::Aborted) => {
+			Some(WriteConflictCause::PlaceLost)
+		}
 		_ => None,
 	}
 }

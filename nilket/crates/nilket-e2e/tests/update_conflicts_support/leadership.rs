@@ -94,7 +94,9 @@ impl Ledger {
 			}
 			Ok(done) => assert_eq!(done.row_count, 1024),
 			Err(e) => match conflict(&e) {
-				Some(c @ (Cause::RowChanged | Cause::NewerVersion)) => self.refused.push((q, c)),
+				Some(c @ (Cause::RowChanged | Cause::NewerVersion | Cause::PlaceLost)) => {
+					self.refused.push((q, c));
+				}
 				Some(Cause::CutExpired) => panic!("unexpected cut expiry"),
 				None => {
 					assert!(!matches!(
@@ -331,7 +333,7 @@ async fn a_write_whose_range_is_taken_over_says_that_nothing_was_written() {
 				error.contains("(place lost: ") && error.contains("Nothing was written."),
 				"{error}"
 			);
-			assert_eq!(format!("{:?}", record.refusal_cause), "Some(PlaceLost)");
+			assert_eq!(record.refusal_cause, Some(Cause::PlaceLost));
 			let to = from + WIDE;
 			let rows = format!("SELECT n FROM {table} WHERE id >= {from} AND id < {to}");
 			assert_eq!(read(w, &rows).await.len(), 0);

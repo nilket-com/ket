@@ -179,6 +179,9 @@ pub enum WriteConflictCause {
 	NewerVersion,
 	RowChanged,
 	CutExpired,
+	/// ADR 0636: ended before it was decided, by a takeover of a range, by its coordinator, or
+	/// because its time was up. Nothing conflicts with it.
+	PlaceLost,
 }
 
 impl std::fmt::Display for WriteConflictCause {
@@ -187,6 +190,7 @@ impl std::fmt::Display for WriteConflictCause {
 			Self::NewerVersion => "P1: a newer version came first",
 			Self::RowChanged => "P2: a row changed since the read",
 			Self::CutExpired => "expired cut: the read is too old",
+			Self::PlaceLost => "place lost: the write was ended before it was decided",
 		})
 	}
 }
