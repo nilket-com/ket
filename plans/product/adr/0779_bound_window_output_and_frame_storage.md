@@ -1,5 +1,7 @@
 # ADR 0779 — Bound window output and frame storage
 
+**2027-01-01 amendment superseding the earlier order and closing rules below.** All three reviewers accepted the reported failure without a preceding allocator change, required the ADR 0775 library guide to disclose the slowdown and host control of settings, and retained the closing exception only for `value_calls` under unchanged glibc, subject to the two review thresholds in ADR 0781.
+
 Draft 12 for review, 2026-12-31. Target the accepted head of 0778. Line references use the 0774 tree at `90817714c4d4afd737d32f0ff6269a26c80c145b`, identical in Toron to the audit at `e09e5b21`. Apply 0777, 0778, 0779 and 0780 in order, all before 0775 enables local collect.
 
 **The default value_calls timing gate failed.** In a fresh process running only this query on 196,609 rows, source4 took about 30% longer than 0778 with glibc defaults. The paired median-time ratio was 1.304196 (95% interval 1.223059 to 1.390716). The mean paired cost was 2.95 ms per execution. Taking the median of the process medians separately for each build gave 8.52 ms for 0778 and 13.54 ms for source4. These summaries differ because the paired comparison matches each process to its counterpart before averaging. The fastest-run ratio was 1.051973 (0.965830 to 1.145798). Both estimates exceed 1.02.
