@@ -58,9 +58,7 @@ use crate::network::cdc::{
 	CdcSubscriptionRegistry, SubscriptionHandle, cdc_emit_checkpoint, cdc_emit_empty_frame,
 	cdc_emit_frame, cdc_emit_reject,
 };
-use crate::network::core::{
-	HRFT_MAGIC, MAX_SECTION_BYTES, read_frame, read_frame_from_header, write_frame,
-};
+use crate::network::core::{HRFT_MAGIC, MAX_SECTION_BYTES, read_frame, write_frame};
 use crate::network::drop_reclaim_progress::{
 	DropReclaimPhase, DropReclaimProgressLoad, DropReclaimProgressStore, drop_reclaim_progress_path,
 };
@@ -80,7 +78,7 @@ use crate::network::pending_finalizations::{
 use crate::network::pool::BufPool;
 use crate::network::ring::{RingRouter, RingState};
 use crate::network::router::DataRingServer;
-use crate::network::server::RequestContext;
+use crate::network::server::{RequestContext, read_request_frame};
 use crate::network::tls::{ActorIdentity, ActorRole};
 use crate::network::transport::{MembershipEpoch, NodeCapability, NodeRole, TransportStream};
 use crate::network::wire;
@@ -6838,7 +6836,7 @@ impl DataRingServer for WendelonDataServer {
 		if self.decision_mode.refuses_service() && !self.decisions.opens(first_header.msg_type) {
 			return Err(self.decision_mode.service_refusal());
 		}
-		let frame = read_frame_from_header(&mut *stream, &self.pool, first_header).await?;
+		let frame = read_request_frame(&mut *stream, &self.pool, first_header).await?;
 		match MsgType(first_header.msg_type) {
 			MsgType::BULK_WRITE_REQ => {
 				if frame.meta.len() < std::mem::size_of::<WriteRequestMeta>() {

@@ -38,9 +38,9 @@
 //! right metadata struct. Making the trait per-RPC would push that
 //! decode into the router and defeat the isolation.
 
-use crate::network::core::{HrftFrame, read_frame_from_header, read_frame_header, write_frame};
+use crate::network::core::{HrftFrame, read_frame_header, write_frame};
 use crate::network::pool::BufPool;
-use crate::network::server::{HrftService, RequestContext};
+use crate::network::server::{HrftService, RequestContext, read_request, read_request_frame};
 use crate::network::transport::TransportStream;
 use crate::schema::{FrameHeader, MsgType};
 use async_trait::async_trait;
@@ -71,7 +71,7 @@ pub trait DataRingServer: Send + Sync + 'static {
 		mut stream: Box<dyn TransportStream>,
 		pool: Arc<BufPool>,
 	) -> std::io::Result<()> {
-		let frame = read_frame_from_header(&mut *stream, &pool, first_header).await?;
+		let frame = read_request_frame(&mut *stream, &pool, first_header).await?;
 		match self.handle_data_frame(context, frame).await? {
 			Some(resp) => {
 				let is_table_query_response = resp.header.msg_type == MsgType::TABLE_QUERY_RESP.0;
@@ -235,7 +235,7 @@ impl HrftService for MsgRouter {
 		pool: Arc<BufPool>,
 		context: RequestContext,
 	) -> std::io::Result<()> {
-		let header = read_frame_header(&mut *stream).await?;
+		let header = read_request(read_frame_header(&mut *stream)).await?;
 		crate::network::server::note_stream_msg_type(header.msg_type);
 		enforce_ingress(&context, MsgType(header.msg_type))?;
 		if header.msg_type == MsgType::BULK_WRITE_REQ.0
@@ -256,7 +256,7 @@ impl HrftService for MsgRouter {
 			};
 		}
 
-		let frame = read_frame_from_header(&mut *stream, &pool, header).await?;
+		let frame = read_request_frame(&mut *stream, &pool, header).await?;
 		match self.handle_frame(context, frame).await? {
 			Some(resp) => {
 				let is_table_query_response = resp.header.msg_type == MsgType::TABLE_QUERY_RESP.0;

@@ -47,7 +47,9 @@ impl WendelonDataServer {
 			let frame = if let Some(frame) = next_frame.take() {
 				frame
 			} else {
-				match read_frame(&mut *stream, &self.pool).await {
+				match crate::network::server::read_request(read_frame(&mut *stream, &self.pool))
+					.await
+				{
 					Ok(frame) => frame,
 					Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
 					Err(e) => return Err(e),
