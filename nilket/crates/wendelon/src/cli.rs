@@ -662,8 +662,14 @@ fn verify_audit(audit_path: &str, trust_path: Option<&str>) -> ExitCode {
 /// file too; `eprintln!` panics when it cannot write, and the daemon would die of its own words.
 macro_rules! say {
 	($($word:tt)*) => {
-		let _ = writeln!(io::stderr(), $($word)*);
+		let _ = say_to(&mut io::stderr(), format_args!($($word)*));
 	};
+}
+
+/// DC-412: one line in one write. stderr is not buffered, and `writeln!` with an argument writes
+/// each piece by itself, so that what another thread or process writes can fall into the line.
+fn say_to(out: &mut impl Write, line: std::fmt::Arguments<'_>) -> io::Result<()> {
+	out.write_all(format!("{line}\n").as_bytes())
 }
 
 fn run_daemon(config_path: PathBuf) -> ExitCode {
@@ -1119,6 +1125,31 @@ mod tests {
 			assert_ne!(i32::from(RAFT_CORE_FAULT_EXIT), other);
 		}
 		assert_ne!(RAFT_CORE_FAULT_EXIT, ACTIVATION_RESTART_EXIT);
+	}
+
+	/// DC-412: a line with arguments reaches the writer whole.
+	#[test]
+	fn a_stopping_daemon_says_each_line_in_one_write() {
+		struct Writes(Vec<Vec<u8>>);
+		impl Write for Writes {
+			fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+				self.0.push(bytes.to_vec());
+				Ok(bytes.len())
+			}
+			fn flush(&mut self) -> io::Result<()> {
+				Ok(())
+			}
+		}
+		let fault = "panicked";
+		let mut plain = Writes(Vec::new());
+		writeln!(plain, "ended on a fault: {fault}").unwrap();
+		assert!(
+			plain.0.len() > 1,
+			"the control: `writeln!` writes in pieces"
+		);
+		let mut said = Writes(Vec::new());
+		say_to(&mut said, format_args!("ended on a fault: {fault}")).unwrap();
+		assert_eq!(said.0, [b"ended on a fault: panicked\n".to_vec()]);
 	}
 
 	/// DC-402: a core's faulty end stops the daemon, with its own status; a stop stays a stop,
