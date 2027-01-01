@@ -1556,6 +1556,85 @@ mod tests {
 		assert!(seen.draining && seen.in_flight == 0, "{seen:?}");
 	}
 
+	fn material() -> crate::network::tls::TlsMaterial {
+		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/pki");
+		crate::network::tls::TlsMaterial::load(
+			root.join("server.crt"),
+			root.join("server.key"),
+			root.join("ca.crt"),
+		)
+		.unwrap()
+	}
+
+	/// The work in flight while a handshake is stuck, and how long the drain waits for it.
+	async fn drains_beside_a_stuck_handshake(lifecycle: ServerLifecycle) {
+		use std::time::Duration;
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while lifecycle.in_flight() == 0 {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("premise: the handshake has begun");
+		tokio::time::sleep(Duration::from_millis(300)).await;
+		let open = lifecycle.open_work();
+		assert!(
+			open.len() == 1 && open[0].starts_with("no request read, connection 127.0.0.1:"),
+			"premise: it is stuck: {open:?}"
+		);
+		lifecycle.begin_drain();
+		tokio::time::timeout(Duration::from_secs(1), lifecycle.wait_for_quiescence())
+			.await
+			.unwrap_or_else(|_| panic!("held by {:?}", lifecycle.open_work()));
+	}
+
+	/// DC-415: the client's first datagram arrives and no other ever does.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_stuck_quic_handshake_does_not_hold_the_drain() {
+		let bound = "127.0.0.1:0".parse().unwrap();
+		let server = crate::network::quic_transport::endpoint_from_tls(&material(), bound).unwrap();
+		let address = server.local_addr().unwrap();
+		let lifecycle = ServerLifecycle::new();
+		let _serving = tokio::spawn(super::serve_with_admission(
+			server,
+			Arc::new(super::UnroutedService),
+			BufPool::new(8, 1024),
+			lifecycle.clone(),
+			ServerAdmissionConfig::default(),
+			"cluster.local",
+			None,
+			None,
+		));
+		let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let client = crate::network::quic_transport::endpoint_from_tls(&material(), bound).unwrap();
+		let _connecting = client
+			.connect(relay.local_addr().unwrap(), "node-1.cluster.local")
+			.unwrap();
+		let mut datagram = [0; 2048];
+		let length = relay.recv(&mut datagram).await.unwrap();
+		relay.send_to(&datagram[..length], address).await.unwrap();
+		drains_beside_a_stuck_handshake(lifecycle).await;
+	}
+
+	/// DC-415: a peer that connects and says nothing.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_stuck_tls_handshake_does_not_hold_the_drain() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let config = crate::network::tls::rustls_server_config(&material()).unwrap();
+		let lifecycle = ServerLifecycle::new();
+		let _serving = tokio::spawn(super::serve_tcp_tls(
+			listener,
+			tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+			Arc::new(super::UnroutedService),
+			BufPool::new(8, 1024),
+			lifecycle.clone(),
+			"cluster.local",
+		));
+		let _peer = tokio::net::TcpStream::connect(address).await.unwrap();
+		drains_beside_a_stuck_handshake(lifecycle).await;
+	}
+
 	/// ADR 0160: once the drain has begun the count only falls.
 	#[test]
 	fn nothing_is_admitted_once_the_drain_has_begun() {

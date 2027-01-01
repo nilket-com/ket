@@ -636,3 +636,93 @@ async fn a_handler_that_is_left_writes_nothing_after_the_storage_close() {
 	assert!(changed.is_empty(), "{changed:?}");
 	assert_eq!(after.len(), closed.len(), "and nothing went away");
 }
+
+/// DC-415: what a peer that went silent in the middle of its request leaves at a node.
+async fn stop_beside_a_half_request(kind: Option<crate::schema::MsgType>) {
+	use super::write_deadline::{QueuedConnection, pipe_pair, sender_to};
+	use crate::network::server::{
+		LifecycleService, ServedConnectionForTest, ServerAdmissionConfig,
+	};
+	use tokio::io::AsyncWriteExt;
+	let (mut cluster, id, _, _) = cluster_with_rows().await;
+	let node = cluster.node(id);
+	let (lifecycle, context) = (node.lifecycle.clone(), sender_to(id));
+	let (queue, streams) = tokio::sync::mpsc::unbounded_channel();
+	let _served = ServedConnectionForTest::serve(
+		Arc::new(QueuedConnection {
+			remote: context.remote.unwrap(),
+			actor: context.actor,
+			streams: tokio::sync::Mutex::new(streams),
+		}),
+		Arc::new(LifecycleService::new(
+			node.router.clone(),
+			lifecycle.clone(),
+		)),
+		node.pool.clone(),
+		lifecycle.clone(),
+		ServerAdmissionConfig::default(),
+	);
+	let (mut client, server) = pipe_pair();
+	assert!(queue.send(Box::new(server) as Box<_>).is_ok());
+	let named = match kind {
+		None => "no request read".to_owned(),
+		Some(kind) => {
+			let header = crate::schema::FrameHeader {
+				magic: crate::network::core::HRFT_MAGIC,
+				version: if kind == crate::schema::MsgType::APPEND_ENTRIES_REQ {
+					crate::consensus::decision_mode::RAFT_FRAME_VERSION_PARENT_DECISIONS
+				} else {
+					1
+				},
+				msg_type: kind.0,
+				flags: 0,
+				stream_id: 0,
+				meta_len: 1_000,
+				arrow_len: 0,
+				trailing_len: 0,
+			};
+			client.write_all(bytemuck::bytes_of(&header)).await.unwrap();
+			client.write_all(&[0; 10]).await.unwrap();
+			format!("msg_type 0x{:02x}", kind.0)
+		}
+	};
+	let deadline = tokio::time::Instant::now() + BOUND;
+	while !lifecycle
+		.open_work()
+		.iter()
+		.any(|open| open.starts_with(&named))
+	{
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"premise: the node reads the request: {:?}",
+			lifecycle.open_work()
+		);
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	let stop = Stopping::start(&mut cluster, id);
+	let (stopped, took) = stop.finished().await;
+	println!("DC415 {named}: {stopped:?} after {took:?}");
+	stopped.expect("a clean stop");
+	assert!(
+		cluster.configs[&id]
+			.data_dir
+			.join("CLEAN_SHUTDOWN")
+			.exists()
+	);
+	drop((client, queue));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_half_sent_raft_request_does_not_make_the_stop_unclean() {
+	stop_beside_a_half_request(Some(crate::schema::MsgType::APPEND_ENTRIES_REQ)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_half_sent_table_write_does_not_make_the_stop_unclean() {
+	stop_beside_a_half_request(Some(crate::schema::MsgType::TABLE_WRITE_REQ)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stream_without_a_request_does_not_make_the_stop_unclean() {
+	stop_beside_a_half_request(None).await;
+}

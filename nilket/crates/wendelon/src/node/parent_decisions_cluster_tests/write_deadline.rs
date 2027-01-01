@@ -138,7 +138,7 @@ async fn request_stream(
 }
 
 /// A node other than `node`, as the authenticated sender of a request.
-fn sender_to(node: u32) -> crate::network::server::RequestContext {
+pub(super) fn sender_to(node: u32) -> crate::network::server::RequestContext {
 	let sender = crate::schema::NodeId {
 		id: NODES.into_iter().find(|other| *other != node).unwrap(),
 		_reserved: 0,
@@ -529,10 +529,11 @@ async fn an_attempt_past_its_deadline_at_a_claim_point_neither_resumes_nor_reser
 }
 
 /// An inbound connection that yields the streams queued on it.
-struct QueuedConnection {
-	remote: crate::schema::NodeId,
-	actor: crate::network::tls::ActorIdentity,
-	streams: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Box<dyn TransportStream>>>,
+pub(super) struct QueuedConnection {
+	pub(super) remote: crate::schema::NodeId,
+	pub(super) actor: crate::network::tls::ActorIdentity,
+	pub(super) streams:
+		tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Box<dyn TransportStream>>>,
 }
 
 #[async_trait::async_trait]
