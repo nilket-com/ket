@@ -3434,10 +3434,12 @@ impl WendelonDataServer {
 		self.handle_child_frame(sender.id, role, frame).await
 	}
 
-	/// Waits, bounded, until the applied state includes reservation `rsv`.
+	/// Waits, bounded, until the applied state includes reservation `rsv`. Once this node's Raft
+	/// has ended nothing more is applied: a stop would be held for the whole bound.
 	pub(crate) async fn await_applied(&self, rsv: u64) -> Result<(), ChildRefusal> {
 		let deadline = tokio::time::Instant::now() + CATCH_UP;
 		loop {
+			let ended = crate::consensus::core_end::has_ended(&self.raft);
 			let applied = self
 				.state_machine
 				.read_state(|state| state.last_applied_log_id.map(|id| id.index))
@@ -3445,7 +3447,7 @@ impl WendelonDataServer {
 			if applied.is_some_and(|applied| applied >= rsv) {
 				return Ok(());
 			}
-			if tokio::time::Instant::now() >= deadline {
+			if ended || tokio::time::Instant::now() >= deadline {
 				return Err(ChildRefusal::NotCaughtUp);
 			}
 			tokio::time::sleep(std::time::Duration::from_millis(10)).await;

@@ -25,6 +25,12 @@ fn fault_in(metrics: &Metrics) -> Option<Fatal<u32>> {
 	}
 }
 
+/// Whether the core has ended, on a fault or by this node's own stop.
+pub(crate) fn has_ended(raft: &WendelonRaft) -> bool {
+	let metrics = raft.metrics();
+	metrics.has_changed().is_err() || metrics.borrow().running_state.is_err()
+}
+
 /// Returns the fault when the core ends on one, and never otherwise.
 pub(crate) async fn ended_on_a_fault(raft: &WendelonRaft) -> Fatal<u32> {
 	watch_for_a_fault(raft.metrics()).await
