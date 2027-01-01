@@ -14,7 +14,7 @@ use super::pki::{ClusterPki, DOMAIN, NODES};
 
 pub const NILKET_E2E_BIN_ENV: &str = "NILKET_E2E_BIN";
 pub const PARENT_DECISIONS_MARKER_FILE: &str = "PARENT_DECISIONS";
-pub const PARENT_DECISIONS_MARKER_BYTES: &[u8] = b"parent-decisions-v30\n";
+pub const PARENT_DECISIONS_MARKER_BYTES: &[u8] = b"parent-decisions-v31\n";
 
 /// Resolves `NILKET_E2E_BIN` from the environment, failing closed (never skipping) when
 /// unset, empty, missing, or non-executable.

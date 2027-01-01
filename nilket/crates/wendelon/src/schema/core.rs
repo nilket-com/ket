@@ -2358,7 +2358,10 @@ pub const SNAPSHOT_FORMAT_VERSION: u8 = 21;
 /// (37 was wendelon ADR 0739 to ADR 0156's).
 ///
 /// Wendelon ADR 0171 adds cluster identity and the conditional write protocol.
-pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 40;
+///
+/// Wendelon ADR 0199: 41. No body moved; the log beside it may hold a takeover before the first
+/// admitted write, which an earlier build refuses on replay (40 was wendelon ADR 0173's).
+pub const SNAPSHOT_FORMAT_VERSION_PARENT_DECISIONS: u8 = 41;
 
 /// Shape of the Control Ring WAL record bodies this build writes, including the
 /// `postcard(Entry<..>)` payload of a log record. ADR 0697 version 6 carries
@@ -2443,7 +2446,10 @@ pub const WAL_FORMAT_VERSION: u8 = 21;
 /// earlier log is refused whole (37 was wendelon ADR 0739 to ADR 0156's).
 ///
 /// Wendelon ADR 0171 adds cluster identity and the conditional write protocol.
-pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 40;
+///
+/// Wendelon ADR 0199: 41. No entry's body moved, but a takeover before the first admitted write
+/// is applied now and was refused (40 was wendelon ADR 0173's).
+pub const WAL_FORMAT_VERSION_PARENT_DECISIONS: u8 = 41;
 
 // Static assertions to ensure all our size calculations remain exactly correct
 const _: () = assert!(std::mem::size_of::<HybridTimestamp>() == 16);

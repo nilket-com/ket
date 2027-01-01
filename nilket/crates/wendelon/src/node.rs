@@ -6314,7 +6314,7 @@ mod tests {
 			}
 			files
 		}
-		std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v29\n").unwrap();
+		std::fs::write(dir.join("PARENT_DECISIONS"), b"parent-decisions-v30\n").unwrap();
 		let before = inventory(&dir);
 		let error = WendelonNode::bootstrap_single_node(cfg.clone())
 			.await
@@ -6322,7 +6322,7 @@ mod tests {
 			.unwrap()
 			.to_string();
 		assert!(
-			error.contains("v29") && error.contains("v30") && !error.contains("reset"),
+			error.contains("v30") && error.contains("v31") && !error.contains("reset"),
 			"{error}"
 		);
 		assert_eq!(inventory(&dir), before);

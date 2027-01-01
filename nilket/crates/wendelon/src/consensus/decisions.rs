@@ -2427,9 +2427,6 @@ pub(crate) fn takeover_candidates(
 	let Some((_, config)) = state.epoch_history.last_key_value() else {
 		return Vec::new();
 	};
-	if decisions.placement.is_none() {
-		return Vec::new();
-	}
 	let Ok(ring) = placement_replicas(state, decisions) else {
 		return Vec::new();
 	};
@@ -2487,11 +2484,14 @@ fn take_over(
 	if lineage.holder.id == body.successor.node {
 		return Err(TakeoverIneligible);
 	}
-	// The sealed placement, in effect: a takeover moves authority, never data.
-	let sealed = decisions.placement.as_ref().ok_or(FormationIncomplete)?;
-	if placement_under(state, Some(&*decisions)).as_ref() != Some(&sealed.placement) {
+	// The sealed placement, in effect: a takeover moves authority, never data. Before the first
+	// admitted write none is sealed, and the formed membership is judged (Wendelon ADR 0199).
+	if let Some(sealed) = &decisions.placement
+		&& placement_under(state, Some(&*decisions)).as_ref() != Some(&sealed.placement)
+	{
 		return Err(MembershipSealed);
 	}
+	let ring = placement_replicas(state, decisions)?;
 	if state.migrations.values().any(|migration| {
 		migration.state != crate::consensus::MigrationState::Completed
 			&& migration.range_start <= lineage.range_end
@@ -2502,7 +2502,6 @@ fn take_over(
 	if current_incarnation(state, body.successor.node) != Some(body.successor.incarnation) {
 		return Err(SignerNotCurrent);
 	}
-	let ring = placement_replicas(state, decisions)?;
 	let mut intersecting = 0usize;
 	for segment in ring.replica_segments() {
 		if segment.end < body.range_start || lineage.range_end < segment.start {

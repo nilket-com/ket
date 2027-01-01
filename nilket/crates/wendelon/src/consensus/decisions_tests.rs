@@ -4203,6 +4203,228 @@ fn sealed_with_a_live_lease() -> (SmState, Claim, u64, (u64, u64), u32) {
 
 const LAPSED: u64 = T0 + 10_000 + TAKEOVER_GRACE_MS + 1;
 
+/// A formed store that never admitted a write, the claim a first write would make of it, and the
+/// range of that claim's child with its generation, its holder and another node.
+fn never_written() -> (SmState, Claim, (u64, u64), u64, u32, u32) {
+	let mut state = base(3);
+	grant_all(&mut state);
+	assert!(decisions(&state).placement().is_none());
+	let first = claim(key(T0, 1), children(&state, 1), 0);
+	let start = first.children[0].lineage.range_start;
+	let lineage = decisions(&state).lineages[&start];
+	let successor = (1..=3).find(|id| *id != lineage.holder.id).unwrap();
+	(
+		state,
+		first,
+		(start, lineage.range_end),
+		lineage.generation,
+		lineage.holder.id,
+		successor,
+	)
+}
+
+/// Wendelon ADR 0199: without a recorded placement the formed membership is judged. The takeover
+/// changes the lineage, its lease, the next generation and the clock, and records no placement.
+#[test]
+fn a_takeover_before_the_first_write_changes_the_range_and_nothing_else() {
+	let (mut state, first, range, generation, _, successor) = never_written();
+	let before = state.clone();
+	let next = decisions(&before).next_generation;
+	assert_eq!(
+		takeover(&mut state, range.0, generation, successor, LAPSED),
+		DecisionResult::TookOver {
+			range_start: range.0,
+			generation: next
+		}
+	);
+	let lineage = decisions(&state).lineages[&range.0];
+	assert_eq!(
+		(lineage.holder, lineage.generation),
+		(node(successor), next)
+	);
+	assert!(lineage.first_grant_pending);
+	let mut expected = decisions(&before).clone();
+	expected.lineages.insert(range.0, lineage);
+	expected.next_generation = next + 1;
+	expected.clock_ms = LAPSED;
+	assert_eq!(decisions(&state), &expected);
+	let mut leases = before.leases.clone();
+	leases.remove(&range.0);
+	assert_eq!(state.leases, leases);
+	decisions(&state).validate().unwrap();
+	decisions(&state).validate_placement(&state).unwrap();
+
+	// The first write: one that names the closed generation is refused, one under the new one is
+	// admitted and records the placement.
+	let mut stale = first;
+	stale.commit_hlc = hts(lineage.floor_ms + 1);
+	assert_eq!(
+		reserve(&mut state, &stale, LAPSED + 1),
+		refused(DecisionRefusal::LineageClosed)
+	);
+	assert!(decisions(&state).placement().is_none());
+	let mut write = claim(key(T0, 2), children(&state, 1), 0);
+	write.commit_hlc = hts(lineage.floor_ms + 1);
+	assert_eq!(write.children[0].lineage.generation, next);
+	assert!(matches!(
+		reserve(&mut state, &write, LAPSED + 1),
+		DecisionResult::Reserved { .. }
+	));
+	assert_eq!(
+		sealed_placement(&state),
+		Some(vec![(1, true), (2, true), (3, true)])
+	);
+}
+
+/// Wendelon ADR 0199: no formed membership, no takeover; and every other condition holds without a
+/// recorded placement as it does with one.
+#[test]
+fn a_takeover_before_the_first_write_needs_a_formed_membership_and_every_other_condition() {
+	let (state, _, range, generation, holder, successor) = never_written();
+	let wide = (1..=17).collect::<Vec<u32>>();
+	let wide_epoch = epoch_with(EPOCH, &wide.iter().map(|id| (*id, 1)).collect::<Vec<_>>());
+	let bound = DecisionRefusal::PlacementBound {
+		requested: 17,
+		available: 16,
+	};
+	let incomplete = DecisionRefusal::FormationIncomplete;
+	for (what, membership, epoch, refusal) in [
+		(
+			"a joint configuration",
+			membership_of(&[&[1, 2, 3], &[1, 2, 3, 4]], &[]),
+			epoch_config(EPOCH),
+			incomplete,
+		),
+		(
+			"a learner",
+			membership_of(&[&[1, 2, 3]], &[4]),
+			epoch_config(EPOCH),
+			incomplete,
+		),
+		(
+			"a voter the epoch does not name",
+			formed_membership(&[1, 2, 3, 4]),
+			epoch_config(EPOCH),
+			incomplete,
+		),
+		(
+			"an epoch peer that is not a voter",
+			formed_membership(&[1, 2]),
+			epoch_config(EPOCH),
+			incomplete,
+		),
+		(
+			"more members than a plan can name",
+			formed_membership(&wide),
+			wide_epoch,
+			bound,
+		),
+	] {
+		let mut unformed = state.clone();
+		unformed.last_membership = membership;
+		unformed.epoch_history.insert(EPOCH, epoch);
+		// The successor's store is not current either: the formation is judged before it.
+		replace_incarnation(&mut unformed, successor, StoreIncarnation::from_raw(0xDEAD));
+		let before = unformed.clone();
+		assert_eq!(
+			takeover(&mut unformed, range.0, generation, successor, LAPSED),
+			refused(refusal),
+			"{what}"
+		);
+		assert_eq!(decisions(&unformed), decisions(&before), "{what}");
+		assert_eq!(unformed.leases, before.leases, "{what}");
+		assert!(
+			takeover_candidates(&unformed, successor, u64::MAX / 2, 1, 1_000).is_empty(),
+			"{what}"
+		);
+	}
+
+	let refuses = |state: &SmState, generation, successor, stamp, refusal, what: &str| {
+		let mut tried = state.clone();
+		assert_eq!(
+			takeover(&mut tried, range.0, generation, successor, stamp),
+			refused(refusal),
+			"{what}"
+		);
+		assert_eq!(decisions(&tried), decisions(state), "{what}");
+	};
+	refuses(
+		&state,
+		generation + 1_000,
+		successor,
+		LAPSED,
+		DecisionRefusal::TakeoverStale,
+		"another generation",
+	);
+	refuses(
+		&state,
+		generation,
+		holder,
+		LAPSED,
+		DecisionRefusal::TakeoverIneligible,
+		"the holder itself",
+	);
+	let expiry = state.leases[&range.0].lease_expiry.physical_ms;
+	refuses(
+		&state,
+		generation,
+		successor,
+		expiry + TAKEOVER_GRACE_MS,
+		DecisionRefusal::TakeoverNotLapsed,
+		"within the grace",
+	);
+	let mut replaced = state.clone();
+	replace_incarnation(&mut replaced, successor, StoreIncarnation::from_raw(0xDEAD));
+	refuses(
+		&replaced,
+		generation,
+		successor,
+		LAPSED,
+		DecisionRefusal::SignerNotCurrent,
+		"another store",
+	);
+	let mut no_data = state.clone();
+	let roles: Vec<(u32, u8)> = (1..=3)
+		.map(|id| (id, 1 + u8::from(id == successor)))
+		.collect();
+	no_data
+		.epoch_history
+		.insert(EPOCH, epoch_with(EPOCH, &roles));
+	refuses(
+		&no_data,
+		generation,
+		successor,
+		LAPSED,
+		DecisionRefusal::TakeoverIneligible,
+		"a member without the Data role",
+	);
+}
+
+/// Wendelon ADR 0199: a node proposes the same takeovers before the first write as after it.
+#[test]
+fn the_ranges_to_take_over_do_not_depend_on_a_recorded_placement() {
+	let (state, first, ..) = never_written();
+	let mut written = state.clone();
+	assert!(matches!(
+		reserve(&mut written, &first, T0),
+		DecisionResult::Reserved { .. }
+	));
+	assert!(decisions(&written).placement().is_some());
+	let mut named = 0;
+	for id in 1..=3 {
+		for now in [0, T0, LAPSED, LAPSED + 2_000, LAPSED + 60_000] {
+			let without = takeover_candidates(&state, id, now, 2_000, 1_000);
+			assert_eq!(
+				without,
+				takeover_candidates(&written, id, now, 2_000, 1_000),
+				"node {id} at {now}"
+			);
+			named += without.len();
+		}
+	}
+	assert!(named > 0, "some range is named");
+}
+
 #[test]
 fn a_takeover_needs_a_lapsed_lease_the_current_generation_and_an_eligible_successor() {
 	let (mut state, _claim, _rsv, range, holder) = sealed_with_a_live_lease();
@@ -4265,22 +4487,6 @@ fn a_takeover_needs_a_lapsed_lease_the_current_generation_and_an_eligible_succes
 	assert_eq!(
 		takeover(&mut moved, range.0, generation, successor, LAPSED),
 		refused(DecisionRefusal::MembershipSealed)
-	);
-	// No write admitted yet: nothing is sealed, nothing is taken over.
-	let mut unsealed = base(3);
-	grant_all(&mut unsealed);
-	let (first_holder, first_range) = universe()[0];
-	let other = (1..=3).find(|id| *id != first_holder).unwrap();
-	let unsealed_generation = decisions(&unsealed).lineages[&first_range.0].generation;
-	assert_eq!(
-		takeover(
-			&mut unsealed,
-			first_range.0,
-			unsealed_generation,
-			other,
-			LAPSED
-		),
-		refused(DecisionRefusal::FormationIncomplete)
 	);
 
 	// Admitted: the lineage is the successor's at a new generation, with a
