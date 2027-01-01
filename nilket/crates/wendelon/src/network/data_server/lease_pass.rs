@@ -17,6 +17,9 @@
 use super::*;
 use tokio::time::Instant;
 
+// Wendelon ADR 0200: what a holder says when its lease requests are refused.
+pub(crate) mod lease_refusal;
+
 /// One renewal pass's budget.
 pub(crate) struct RenewalPass {
 	deadline: Instant,
@@ -232,6 +235,20 @@ impl WendelonDataServer {
 			unattempted,
 			"lease manager: the renewal pass reached its budget; an unanswered request is not a denial, and the next pass asks again"
 		);
+	}
+
+	/// The same for a pass that reached its budget before it had its targets. Such a pass never
+	/// comes to the end where a batched pass is judged, so it is judged here (Wendelon ADR 0200):
+	/// it settles nothing, and a node that is in a spell of refusals writes how long already.
+	pub(crate) fn renewal_pass_unbegun(
+		&self,
+		pass: &RenewalPass,
+		epoch: u64,
+		waited_on: &str,
+		unattempted: usize,
+	) {
+		self.renewal_pass_expired(pass, epoch, waited_on, unattempted);
+		self.lease_pass_ended(lease_refusal::Pass::Unsettled, None, epoch);
 	}
 
 	/// One range's lease renewal, stamped from the clock when it is requested. Its wait on

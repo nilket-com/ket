@@ -9831,6 +9831,9 @@ fn adr077_data_server_source_concatenates_submodules() {
 			"lease_batch.rs",
 			// Wendelon ADR 0127: what a traced holder lease refusal's own reads saw.
 			"lease_evidence.rs",
+			// Wendelon ADR 0200: what a holder says when its lease requests are refused
+			// (`lease_pass/lease_refusal.rs`, which sorts ahead of its parent's file).
+			"lease_refusal.rs",
 			// ADR 0734: one renewal pass, its budget and its continuation.
 			"lease_pass.rs",
 			// Wendelon ADR 0194: logs an operation whose claims are refused as malformed each time.

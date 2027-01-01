@@ -3192,7 +3192,7 @@ impl WendelonDataServer {
 		let Some(current_leader) = pass.bounded(self.leader_slot()).await else {
 			#[cfg(test)]
 			crate::node::test_time::lease_passes::note(|p| p.stop = "leader read expired");
-			self.renewal_pass_expired(&pass, epoch, "reading the control leader", ranges.len());
+			self.renewal_pass_unbegun(&pass, epoch, "reading the control leader", ranges.len());
 			return 0;
 		};
 		// ADR 0701: ParentDecisions renews a holder's ranges in one bounded entry
@@ -3205,7 +3205,7 @@ impl WendelonDataServer {
 			#[cfg(test)]
 			crate::node::test_time::lease_passes::targets_read(current_leader);
 			let Some(targets) = pass.bounded(self.decision_lease_targets(ranges)).await else {
-				self.renewal_pass_expired(&pass, epoch, "reading the applied lineages", held);
+				self.renewal_pass_unbegun(&pass, epoch, "reading the applied lineages", held);
 				return 0;
 			};
 			return self

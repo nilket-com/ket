@@ -2464,6 +2464,8 @@ pub(crate) struct DecisionPeer {
 	/// so a held certified LSM job is the only work on its slabs.
 	#[cfg(test)]
 	pub(crate) pause_local_cleanup: Arc<std::sync::atomic::AtomicBool>,
+	/// Wendelon ADR 0200: the spell of refused lease requests this node is in, if any.
+	pub(super) lease_refusal: Arc<std::sync::Mutex<lease_pass::lease_refusal::Record>>,
 	/// Test-only (ADR 0729): this store asks for no leases, as a holder that is
 	/// running and cut off from the leader would not get any.
 	#[cfg(test)]
@@ -2829,6 +2831,7 @@ impl Default for DecisionPeer {
 			dc341_fail_tuple_read_once: Default::default(),
 			#[cfg(test)]
 			pause_local_cleanup: Default::default(),
+			lease_refusal: Default::default(),
 			#[cfg(test)]
 			pause_lease_refresh: Default::default(),
 			#[cfg(test)]

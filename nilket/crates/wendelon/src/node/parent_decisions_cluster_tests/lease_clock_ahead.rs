@@ -8,6 +8,10 @@
 use super::*;
 use crate::consensus::monitor::PhysicalClock;
 
+// DC-410, ADR 0200: what the refused holder says.
+#[path = "lease_refusal_said.rs"]
+mod said;
+
 const TTL_MS: u32 = 3_000;
 /// Longer than every wait here, so that a lease granted ahead cannot run out meanwhile.
 const AHEAD_MS: i64 = 600_000;

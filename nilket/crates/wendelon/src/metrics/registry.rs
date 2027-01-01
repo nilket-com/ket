@@ -3209,6 +3209,9 @@ pub struct MetricsRegistry {
 	pub data_ring_lease_grants_total: Counter,
 	pub data_ring_lease_denials_total: Counter,
 	pub data_ring_lease_errors_total: Counter,
+	/// Wendelon ADR 0200.
+	pub data_ring_lease_refusals_total: Counter,
+	pub data_ring_lease_refused_seconds: Gauge,
 	pub data_ring_lease_cache_entries: Gauge,
 	data_ring_lease_gate_waits: LeaseGateWaitCounters,
 	/// Orphan-witness recovery barrier evaluations that could not confirm local
@@ -3597,6 +3600,8 @@ impl Default for MetricsRegistry {
 			data_ring_lease_grants_total: Counter::default(),
 			data_ring_lease_denials_total: Counter::default(),
 			data_ring_lease_errors_total: Counter::default(),
+			data_ring_lease_refusals_total: Counter::default(),
+			data_ring_lease_refused_seconds: Gauge::default(),
 			data_ring_lease_cache_entries: Gauge::default(),
 			data_ring_lease_gate_waits: LeaseGateWaitCounters::default(),
 			data_ring_orphan_witness_recovery_leadership_unconfirmed_total: Counter::default(),
@@ -5784,6 +5789,18 @@ impl MetricsRegistry {
 			"wendelon_data_ring_lease_errors_total",
 			"Lease refresh attempts that failed with an error.",
 			self.data_ring_lease_errors_total.get(),
+		);
+		render_counter(
+			&mut out,
+			"wendelon_data_ring_lease_refusals_total",
+			"Lease requests that the leader refused whole.",
+			self.data_ring_lease_refusals_total.get(),
+		);
+		render_gauge(
+			&mut out,
+			"wendelon_data_ring_lease_refused_seconds",
+			"Seconds since this node's lease requests began to be refused whole; 0 when they are not.",
+			self.data_ring_lease_refused_seconds.get(),
 		);
 		render_gauge(
 			&mut out,
