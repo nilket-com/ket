@@ -27,18 +27,23 @@ async fn streams_of_a_leader_that_stands_again_go_on_and_are_rebuilt_at_its_win(
 		})
 	};
 	let sent = |i: usize| ring.peers[i].lock().unwrap().ranges.clone();
+	let unhurt = |i: usize| {
+		let peer = ring.peers[i].lock().unwrap();
+		assert!(
+			peer.higher.is_empty() && peer.refused.is_empty(),
+			"{peer:?}"
+		);
+	};
 	let write = || async {
-		let reply = tokio::time::timeout(WATCHDOG, leader.client_write(ring.next.clone()))
-			.await
-			.unwrap_or_else(|_| {
-				panic!(
-					"no write: leader {:?}, peers {:?}",
-					leader.metrics().borrow().clone(),
-					ring.peers
-				)
-			})
-			.unwrap();
-		reply.log_id
+		let writing = leader.client_write(ring.next.clone());
+		let Ok(reply) = tokio::time::timeout(WATCHDOG, writing).await else {
+			panic!(
+				"no write: leader {:?}, peers {:?}",
+				leader.metrics().borrow().clone(),
+				ring.peers
+			)
+		};
+		reply.unwrap().log_id
 	};
 	let first = write().await;
 	assert_eq!(first.index, 258, "after node 2's own tail and its blank");
@@ -68,11 +73,7 @@ async fn streams_of_a_leader_that_stands_again_go_on_and_are_rebuilt_at_its_win(
 			(led.leader_id.term, Some(258), 259),
 			"sent under the vote it leads by"
 		);
-		let peer = ring.peers[i].lock().unwrap();
-		assert!(
-			peer.higher.is_empty() && peer.refused.is_empty(),
-			"{peer:?}"
-		);
+		unhurt(i);
 		let mut theirs = ring.voters[i].log.clone();
 		let held = theirs.try_get_log_entries(259..=259).await.unwrap();
 		assert_eq!(held.len(), 1, "node {} has the entry", i + 1);
@@ -125,11 +126,7 @@ async fn streams_of_a_leader_that_stands_again_go_on_and_are_rebuilt_at_its_win(
 				&& terms.last() == Some(&won.leader_id.term),
 			"the rebuilt streams send under a vote of a win, at last the one it leads by, and never the old one: {ranges:?}"
 		);
-		let peer = ring.peers[i].lock().unwrap();
-		assert!(
-			peer.higher.is_empty() && peer.refused.is_empty(),
-			"{peer:?}"
-		);
+		unhurt(i);
 		// The entry of the candidacy is the one every node kept.
 		let mut theirs = ring.voters[i].log.clone();
 		let mut ours = ring.voters[1].log.clone();
@@ -138,11 +135,15 @@ async fn streams_of_a_leader_that_stands_again_go_on_and_are_rebuilt_at_its_win(
 			ours.try_get_log_entries(259..=259).await.unwrap()[0].log_id
 		);
 	}
+	let answer = match answer {
+		Ok(Ok(Ok(reply))) => format!("{:?}", reply.log_id),
+		Ok(Ok(Err(error))) => format!("{error:?}"),
+		Ok(Err(error)) => format!("{error:?}"),
+		Err(_) => "none in time".to_owned(),
+	};
 	eprintln!(
-		"ADR 0190: stood with {stood:?} while leading under {led:?}; while it stood, the write had ended: {}, applied: {:?}; won with {won:?}; the write's answer: {:?}; last write at {last:?}",
-		standing.0,
-		standing.1,
-		answer.map(|joined| joined.map(|reply| reply.map(|r| r.log_id)))
+		"ADR 0190: stood with {stood:?} while leading under {led:?}; while it stood, the write had ended: {}, applied: {:?}; won with {won:?}; the write's answer: {answer}; last write at {last:?}",
+		standing.0, standing.1
 	);
 	ring.close().await;
 }
