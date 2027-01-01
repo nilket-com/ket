@@ -20486,12 +20486,11 @@ async fn only_a_whole_valid_leases_response_is_cached() {
 		&[result(chunk[0], true), result(chunk[1], false)],
 	))
 	.unwrap();
-	assert_eq!(granted, vec![signed(chunk[0])]);
-	// The whole request refused: nothing, and no error.
-	assert!(
-		accept(&response(LeaseStatus::DENIED_NOT_LEADER, &[]))
-			.unwrap()
-			.is_empty()
+	assert_eq!(granted, Ok(vec![signed(chunk[0])]));
+	// The whole request refused: its status, and no error.
+	assert_eq!(
+		accept(&response(LeaseStatus::DENIED_NOT_LEADER, &[])).unwrap(),
+		Err(LeaseStatus::DENIED_NOT_LEADER)
 	);
 	// Each refuses the whole response.
 	let mut tampered = result(chunk[1], true);
@@ -20568,7 +20567,7 @@ async fn only_a_whole_valid_leases_response_is_cached() {
 		LeaseStatus::DENIED_INVALID_TARGET,
 		LeaseStatus::INTERNAL_ERROR,
 	] {
-		assert!(accept(&response(refusal, &[])).unwrap().is_empty());
+		assert_eq!(accept(&response(refusal, &[])).unwrap(), Err(refusal));
 	}
 	let mut cut = response(
 		LeaseStatus::GRANTED,

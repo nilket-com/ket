@@ -102,6 +102,38 @@ impl WendelonDataServer {
 		current_leader: Option<u32>,
 		pass: &lease_pass::RenewalPass,
 	) -> usize {
+		// Wendelon ADR 0200: what the pass came to is judged once, at its end. A pass in which a
+		// request was refused whole is a refused one, whatever its other requests got.
+		let mut refused = None;
+		let granted = self
+			.renew_chunks(
+				ranges,
+				epoch,
+				clock,
+				ttl_ms,
+				current_leader,
+				pass,
+				&mut refused,
+			)
+			.await;
+		let asked = lease_pass::lease_refusal::Asked::of(ranges.iter().map(|target| target.0));
+		let came_to = lease_pass::lease_refusal::Pass::of(refused, asked, granted);
+		self.lease_pass_ended(came_to, current_leader, epoch);
+		granted
+	}
+
+	/// The requests of one pass. `refused` gets the status of the last one refused whole.
+	#[allow(clippy::too_many_arguments)]
+	async fn renew_chunks(
+		&self,
+		ranges: &[LeaseTarget],
+		epoch: u64,
+		clock: &dyn PhysicalClock,
+		ttl_ms: u32,
+		current_leader: Option<u32>,
+		pass: &lease_pass::RenewalPass,
+		refused: &mut Option<LeaseStatus>,
+	) -> usize {
 		#[cfg(test)]
 		lease_passes::note(|p| {
 			p.targets = Some(ranges.len());
@@ -146,6 +178,8 @@ impl WendelonDataServer {
 			// Wendelon ADR 0127 D1: the tickets this chunk's issue took, kept here so that its
 			// outcome is written even when the bounded future is dropped at the budget.
 			let issued: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+			// Wendelon ADR 0200: the status with which the leader refused this chunk whole.
+			let refusal = std::sync::atomic::AtomicU8::new(LeaseStatus::GRANTED.0);
 			// The clock is read after the answer and before anything is cached: an
 			// answer that completes after the deadline is not accepted.
 			#[cfg(test)]
@@ -163,6 +197,7 @@ impl WendelonDataServer {
 					epoch,
 					requested_hlc,
 					ttl_ms,
+					&refusal,
 				))
 				.await
 			};
@@ -201,6 +236,11 @@ impl WendelonDataServer {
 			};
 			match outcome {
 				Ok(leases) => {
+					let status = LeaseStatus(refusal.into_inner());
+					if status != LeaseStatus::GRANTED {
+						metrics().data_ring_lease_refusals_total.inc();
+						*refused = Some(status);
+					}
 					for lease in leases {
 						self.cache_granted_lease(lease);
 						granted += 1;
@@ -379,6 +419,7 @@ impl WendelonDataServer {
 		epoch: u64,
 		requested_hlc: HybridTimestamp,
 		ttl_ms: u32,
+		refusal: &std::sync::atomic::AtomicU8,
 	) -> std::io::Result<Vec<LeaseDescriptor>> {
 		let incarnation = self.slab.owner_ref()?.incarnation();
 		#[cfg(test)]
@@ -441,19 +482,28 @@ impl WendelonDataServer {
 				release.notified().await;
 			}
 		}
-		self.accept_leases_response(&frame.meta, leader, chunk, epoch)
+		// Wendelon ADR 0200: a refusal of the whole request reaches the pass with its status.
+		Ok(
+			match self.accept_leases_response(&frame.meta, leader, chunk, epoch)? {
+				Ok(leases) => leases,
+				Err(status) => {
+					refusal.store(status.0, std::sync::atomic::Ordering::Release);
+					Vec::new()
+				}
+			},
+		)
 	}
 
-	/// The granted leases of a whole, valid LEASES_RESP for `chunk`, or an
-	/// error: a refusal of the whole request returns no lease, and any
-	/// mismatch, truncation or unverifiable lease refuses the whole response.
+	/// The granted leases of a whole, valid LEASES_RESP for `chunk`, or the status with which
+	/// the leader refused the whole request, or an error: any mismatch, truncation or
+	/// unverifiable lease refuses the whole response.
 	pub(super) fn accept_leases_response(
 		&self,
 		meta: &[u8],
 		leader: NodeId,
 		chunk: &[LeaseTarget],
 		epoch: u64,
-	) -> std::io::Result<Vec<LeaseDescriptor>> {
+	) -> std::io::Result<Result<Vec<LeaseDescriptor>, LeaseStatus>> {
 		let invalid = |why: &str| Error::new(ErrorKind::InvalidData, format!("LEASES_RESP {why}"));
 		let header_len = std::mem::size_of::<AcquireLeasesResponseHeader>();
 		if meta.len() == header_len {
@@ -472,7 +522,7 @@ impl WendelonDataServer {
 			}
 			#[cfg(test)]
 			lease_passes::refused(header.status);
-			return Ok(Vec::new());
+			return Ok(Err(header.status));
 		}
 		let (header, results): (AcquireLeasesResponseHeader, Vec<LeaseResultWire>) =
 			decode_lease_batch(meta, |header: &AcquireLeasesResponseHeader| header.count)?;
@@ -511,6 +561,6 @@ impl WendelonDataServer {
 			}
 			granted.push(lease);
 		}
-		Ok(granted)
+		Ok(Ok(granted))
 	}
 }
