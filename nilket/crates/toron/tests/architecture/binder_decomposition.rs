@@ -1,6 +1,6 @@
 use super::support::*;
 
-const BINDER_MODULES: [&str; 18] = [
+const BINDER_MODULES: [&str; 19] = [
 	"aggregate",
 	"aggregate_exchange",
 	"arithmetic",
@@ -17,6 +17,7 @@ const BINDER_MODULES: [&str; 18] = [
 	"runtime_evidence",
 	"scalar_function",
 	"scalar_reduction",
+	"scan_columns",
 	"selectivity",
 	"set_ops",
 ];
@@ -43,6 +44,7 @@ pub(crate) fn adr176_binder_source_concatenates_submodules() {
 		"src/binder/runtime_evidence.rs",
 		"src/binder/scalar_function.rs",
 		"src/binder/scalar_reduction.rs",
+		"src/binder/scan_columns.rs",
 		"src/binder/selectivity.rs",
 		"src/binder/set_ops.rs",
 		"src/binder/test_helpers.rs",

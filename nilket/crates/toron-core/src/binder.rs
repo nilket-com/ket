@@ -72,6 +72,7 @@ mod pushdown;
 mod runtime_evidence;
 mod scalar_function;
 mod scalar_reduction;
+mod scan_columns;
 mod selectivity;
 mod set_ops;
 
@@ -1126,22 +1127,21 @@ impl<'a> Binder<'a> {
 		Box::pin(async move {
 			match plan {
 				LogicalPlan::Scan { table, projection } => {
+					if let Some(columns) = projection {
+						return self
+							.bind_scan_columns(
+								plan,
+								columns,
+								trace,
+								render_trace,
+								join_order_source_capture,
+								recursive_ctx,
+							)
+							.await;
+					}
 					let binding = self.catalog.resolve_table_id(*table).await?;
 					let optimizer_facts = binding.optimizer_facts.clone();
-					let projection = projection
-						.as_ref()
-						.map(|columns| {
-							columns
-								.iter()
-								.map(|column| {
-									resolve_column(column, &binding.schema)
-										.map(|column| column.ordinal)
-								})
-								.collect::<Result<Vec<_>, _>>()
-						})
-						.transpose()?;
-
-					let plan = scan_plan(binding, projection);
+					let plan = scan_plan(binding);
 					let facts = PlanOptimizerFacts::from_table(optimizer_facts)
 						.derive_estimated_byte_size(plan.schema().as_ref());
 					let mut plan = plan;
@@ -1157,30 +1157,24 @@ impl<'a> Binder<'a> {
 						let scope = RelationScope::scan(table.clone(), &plan.schema());
 						return Ok(ScopedExecutionPlan::new(plan, scope));
 					}
+					if let Some(columns) = projection {
+						return self
+							.bind_scan_columns(
+								plan,
+								columns,
+								trace,
+								render_trace,
+								join_order_source_capture,
+								recursive_ctx,
+							)
+							.await;
+					}
 					let binding = self.catalog.resolve_table(table).await?;
 					let optimizer_facts = binding.optimizer_facts.clone();
-					let projection = projection
-						.as_ref()
-						.map(|columns| {
-							columns
-								.iter()
-								.map(|column| {
-									resolve_column(column, &binding.schema)
-										.map(|column| column.ordinal)
-								})
-								.collect::<Result<Vec<_>, _>>()
-						})
-						.transpose()?;
-
 					let join_order_sources = join_order_source_capture.enabled().then(|| {
-						join_order_sources_for_scan(
-							table,
-							&binding.schema,
-							projection.as_deref(),
-							&optimizer_facts,
-						)
+						join_order_sources_for_scan(table, &binding.schema, &optimizer_facts)
 					});
-					let plan = scan_plan(binding, projection);
+					let plan = scan_plan(binding);
 					let facts = PlanOptimizerFacts::from_table(optimizer_facts)
 						.derive_estimated_byte_size(plan.schema().as_ref());
 					let mut plan = plan;
@@ -2647,7 +2641,7 @@ impl<'a> Binder<'a> {
 		};
 		let (bound_predicate, pbc_program, profile_hint) = match bound_predicate {
 			Some(program) => {
-				let scan = scan_plan(binding.clone(), None);
+				let scan = scan_plan(binding.clone());
 				let logical_types = self.catalog.logical_type_registry();
 				let pushdown = predicate_pushdown_plan(program, &scan, &logical_types);
 				(
@@ -2888,7 +2882,7 @@ impl<'a> Binder<'a> {
 			output_names.push(Some(field.name().clone()));
 		}
 
-		let scan = scan_plan(binding.clone(), None);
+		let scan = scan_plan(binding.clone());
 		let (project_input, profile_hint) = match predicate {
 			Some(predicate) => {
 				self.bind_update_source_for_predicate(scan, predicate, &schema, &table_scope)
@@ -4180,7 +4174,7 @@ fn bind_sort_ordinal_literal(
 	))
 }
 
-fn scan_plan(binding: TableBinding, projection: Option<Vec<ColumnOrdinal>>) -> ExecutionPlan {
+fn scan_plan(binding: TableBinding) -> ExecutionPlan {
 	let column_ndv = binding
 		.optimizer_facts
 		.column_ndv
@@ -4222,7 +4216,7 @@ fn scan_plan(binding: TableBinding, projection: Option<Vec<ColumnOrdinal>>) -> E
 		table: binding.table,
 		fingerprint: binding.fingerprint,
 		schema: binding.schema,
-		projection,
+		projection: None,
 		pbc_program: None,
 		row_limit: None,
 		row_identity: crate::storage::RowIdentityProjection::None,

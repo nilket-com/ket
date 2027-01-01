@@ -1511,7 +1511,7 @@ pub(crate) fn adr063_update_source_scan_does_not_request_append_identity() {
 		.expect("bind_update")
 		.1;
 
-	assert!(bind_update.contains("scan_plan(binding.clone(), None)"));
+	assert!(bind_update.contains("scan_plan(binding.clone())"));
 	assert!(!bind_update.contains("RowIdentityProjection::Append"));
 	assert!(!bind_update.contains("TableRowIdentity::AppendOnly"));
 }

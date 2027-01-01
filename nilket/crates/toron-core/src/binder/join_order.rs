@@ -2270,17 +2270,13 @@ pub(super) fn relation_key_label(table: &TableRef) -> String {
 pub(super) fn join_order_sources_for_scan(
 	qualifier: &TableRef,
 	schema: &SchemaRef,
-	projection: Option<&[ColumnOrdinal]>,
 	facts: &TableOptimizerFacts,
 ) -> JoinOrderSourceMap {
 	let mut column_ndv = HashMap::new();
-	for (output_index, field) in schema.fields().iter().enumerate() {
-		let output_ordinal =
-			ColumnOrdinal(u32::try_from(output_index).expect("join order source ordinal overflow"));
-		let descriptor_ordinal = projection
-			.and_then(|columns| columns.get(output_index).copied())
-			.unwrap_or(output_ordinal);
-		if let Some(distinct_count) = facts.column_ndv.get(&descriptor_ordinal) {
+	for (index, field) in schema.fields().iter().enumerate() {
+		let ordinal =
+			ColumnOrdinal(u32::try_from(index).expect("join order source ordinal overflow"));
+		if let Some(distinct_count) = facts.column_ndv.get(&ordinal) {
 			column_ndv.insert(field.name().clone(), *distinct_count);
 		}
 	}

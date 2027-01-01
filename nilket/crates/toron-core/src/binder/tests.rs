@@ -725,7 +725,7 @@ async fn converted_pushdown_rejects_factor_metadata_mismatch() {
 		.resolve_table(&TableRef::new("customers"))
 		.await
 		.expect("resolve customers");
-	let scan = scan_plan(binding, None);
+	let scan = scan_plan(binding);
 	let mut builder = BoundExprProgramBuilder::new();
 	let source = builder.append_column(ResolvedColumn {
 		name: ColumnName("distance_mile".to_string()),
@@ -27926,4 +27926,123 @@ fn ctas_intent_fingerprint_bytes_are_pinned() {
 		"every other intent field changes the fingerprint"
 	);
 	fixture.finish();
+}
+
+/// ADR 0782: the columns a plan names in a scan are the scan's output, in that order. `Scan` and
+/// `ScanNamed` must give what a `Project` over the whole table gives.
+#[tokio::test]
+async fn adr0782_a_scan_returns_the_columns_it_names() {
+	let (catalog, storage) = outer_star_order_execution_fixture().await;
+	let config = PlannerConfig::default();
+	let table = || TableRef::new("orders");
+	let names = |columns: &[&str]| columns.iter().map(|name| name.to_string()).collect();
+	let named = |columns: &[&str]| LogicalPlan::ScanNamed {
+		table: table(),
+		projection: Some(names(columns)),
+	};
+	let by_id = |columns: &[&str]| LogicalPlan::Scan {
+		table: TableId(21),
+		projection: Some(names(columns)),
+	};
+	let project = |columns: &[&str]| LogicalPlan::Project {
+		input: Box::new(LogicalPlan::ScanNamed {
+			table: table(),
+			projection: None,
+		}),
+		exprs: columns.iter().map(|name| Expr::column(*name)).collect(),
+		output_names: vec![None; columns.len()],
+	};
+	type Scan<'a> = &'a dyn Fn(&[&str]) -> LogicalPlan;
+	let filter = |input: LogicalPlan, column: &str| LogicalPlan::Filter {
+		input: Box::new(input),
+		predicate: Expr::Eq(
+			Box::new(Expr::column(column)),
+			Box::new(Expr::Literal(ScalarValue::Int64(Some(10)))),
+		),
+	};
+	let run = |plan: LogicalPlan| {
+		let (catalog, storage, config) = (&catalog, storage.clone(), &config);
+		async move {
+			let bound = bind(&plan, catalog, config)
+				.await
+				.unwrap_or_else(|error| panic!("{plan:?}: {error}"));
+			let batches = Executor::new(storage)
+				.execute_bound(&bound, None)
+				.await
+				.unwrap_or_else(|error| panic!("{plan:?}: {error}"));
+			let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+			for batch in &batches {
+				assert_eq!(field_names(&batch.schema()), field_names(&bound.schema()));
+			}
+			let schema = bound.schema();
+			let names: Vec<String> = field_names(&schema).into_iter().map(Into::into).collect();
+			(names, rows, normalized_i64_rows(&batches))
+		}
+	};
+
+	let shapes: [(&str, &dyn Fn(Scan) -> LogicalPlan); 9] = [
+		("root", &|scan| scan(&["product_id"])),
+		("reordered", &|scan| scan(&["store_id", "id"])),
+		("duplicated", &|scan| scan(&["id", "store_id", "id"])),
+		("no column", &|scan| scan(&[])),
+		("take", &|scan| LogicalPlan::Take {
+			input: Box::new(scan(&["customer_id"])),
+			limit: 2,
+		}),
+		("filter", &|scan| {
+			filter(scan(&["id", "customer_id"]), "customer_id")
+		}),
+		("filter below", &|scan| LogicalPlan::Project {
+			input: Box::new(filter(scan(&["customer_id", "id"]), "customer_id")),
+			exprs: vec![Expr::column("id")],
+			output_names: vec![None],
+		}),
+		("distinct", &|scan| LogicalPlan::Distinct {
+			input: Box::new(scan(&["customer_id"])),
+		}),
+		// Columns pair by position here, so ignoring the order gave wrong rows without an error.
+		("union", &|scan| LogicalPlan::Union {
+			left: Box::new(scan(&["customer_id", "id"])),
+			right: Box::new(scan(&["id", "customer_id"])),
+		}),
+	];
+	let mut wrong = Vec::new();
+	for (shape, build) in shapes {
+		let expected = run(build(&project)).await;
+		for (kind, scan) in [("ScanNamed", &named as Scan), ("Scan", &by_id)] {
+			let found = run(build(scan)).await;
+			if found != expected {
+				wrong.push(format!("{kind}, {shape}: {found:?}, not {expected:?}"));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+	// The table's name still qualifies its columns.
+	let qualified = LogicalPlan::Filter {
+		input: Box::new(named(&["id", "customer_id"])),
+		predicate: Expr::Eq(
+			Box::new(Expr::Column(ColumnRef {
+				qualifier: Some(table()),
+				name: ColumnName("customer_id".to_string()),
+			})),
+			Box::new(Expr::Literal(ScalarValue::Int64(Some(10)))),
+		),
+	};
+	assert_eq!(run(qualified).await.1, 2);
+
+	for plan in [named(&["missing"]), by_id(&["missing"])] {
+		assert!(matches!(
+			bind(&plan, &catalog, &config).await,
+			Err(BindingError::UnknownColumn { .. })
+		));
+	}
+	// A column the scan left out is out of reach above it.
+	for plan in [named(&["id"]), by_id(&["id"])] {
+		assert!(
+			bind(&filter(plan, "customer_id"), &catalog, &config)
+				.await
+				.is_err()
+		);
+	}
 }

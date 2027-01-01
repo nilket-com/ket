@@ -1569,7 +1569,7 @@ pub(crate) fn adr070_update_without_where_scan_uses_no_append_identity() {
 		.expect("scan_plan")
 		.1;
 
-	assert!(bind_update.contains("scan_plan(binding.clone(), None)"));
+	assert!(bind_update.contains("scan_plan(binding.clone())"));
 	assert!(scan_plan.contains("RowIdentityProjection::None"));
 	assert!(!bind_update.contains("RowIdentityProjection::Append"));
 }
