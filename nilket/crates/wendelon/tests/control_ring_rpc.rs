@@ -817,6 +817,19 @@ async fn transfer_leadership_req_routes_to_control_handler() {
 		_pad: [0; 8],
 	});
 
+	// The target leads already, its own cluster of one. It accepts, and holds no election: one
+	// would end the lead it has and be told to the other members as an uncommitted vote (DC-349).
+	support::wait_for_local_leader(&target).await;
+	// Asked of the Raft core itself: its requests are served in order, so an election that was
+	// called for before the second look has raised the vote by then.
+	let vote = async || {
+		target
+			.raft
+			.with_raft_state(|state| *state.vote_ref())
+			.await
+			.unwrap()
+	};
+	let vote_before = vote().await;
 	let resp = support::call_frame(
 		&factory,
 		&pool,
@@ -838,6 +851,11 @@ async fn transfer_leadership_req_routes_to_control_handler() {
 		bytemuck::bytes_of(&token)
 	);
 	support::wait_for_local_leader(&target).await;
+	assert_eq!(
+		vote().await,
+		vote_before,
+		"a node that leads does not stand for election"
+	);
 
 	support::abort_node(&leader);
 	support::abort_node(&target);
