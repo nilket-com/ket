@@ -622,3 +622,241 @@ impl ToronTransport for FailingTransport {
 		})
 	}
 }
+
+/// Toron ADR 0637: a DELETE that is sent again under its operation id is answered from the
+/// operation's record, and never from what the later send happens to read.
+mod sent_again {
+	use super::*;
+	use std::sync::Mutex;
+	use toron::storage::{OperationTarget, StorageWrite, WriteOutcome, WriteRequest};
+
+	/// What the storage says about the statement's operation id.
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Record {
+		None,
+		/// Applied by an earlier send. As Wendelon does, the storage then answers a delete of
+		/// the same rows with that send's counts and deletes nothing.
+		Applied,
+		Refused,
+		LookupFails,
+	}
+
+	/// The in-memory storage, with the record of one operation beside it.
+	struct Recorder {
+		rows: Arc<InMemoryTableStorage>,
+		record: Mutex<Record>,
+		first: Mutex<Option<DeleteRowsOutcome>>,
+		events: Mutex<Vec<&'static str>>,
+	}
+
+	impl Recorder {
+		/// The record from here on; what was seen so far is forgotten.
+		fn say(&self, record: Record) {
+			*self.record.lock().unwrap() = record;
+			self.events.lock().unwrap().clear();
+		}
+
+		fn events(&self) -> Vec<&'static str> {
+			self.events.lock().unwrap().clone()
+		}
+	}
+
+	#[async_trait]
+	impl StorageWrite for Recorder {
+		async fn write(&self, request: WriteRequest) -> Result<WriteOutcome, StorageError> {
+			StorageWrite::write(self.rows.as_ref(), request).await
+		}
+
+		async fn operation_unrecorded(&self, _: OperationTarget) -> Result<(), StorageError> {
+			self.events.lock().unwrap().push("look-up");
+			let record = *self.record.lock().unwrap();
+			match record {
+				Record::None => Ok(()),
+				Record::Applied => Err(StorageError::OperationRecorded("applied".into())),
+				Record::Refused => Err(StorageError::OperationRecorded(
+					"refused (RowChanged)".into(),
+				)),
+				Record::LookupFails => Err(StorageError::MutationUnknown),
+			}
+		}
+	}
+
+	#[async_trait]
+	impl StorageDeleteRows for Recorder {
+		async fn delete_rows(
+			&self,
+			request: DeleteRowsRequest,
+		) -> Result<DeleteRowsOutcome, StorageError> {
+			self.events.lock().unwrap().push("delete");
+			let record = *self.record.lock().unwrap();
+			if record == Record::Applied {
+				let first = *self.first.lock().unwrap();
+				return Ok(first.expect("an applied operation has an outcome"));
+			}
+			let outcome = StorageDeleteRows::delete_rows(self.rows.as_ref(), request).await?;
+			*self.first.lock().unwrap() = Some(outcome);
+			Ok(outcome)
+		}
+	}
+
+	async fn sales() -> (Arc<Recorder>, QueryCoordinator, SqlPlanner) {
+		let rows = Arc::new(InMemoryTableStorage::new());
+		let recorder = Arc::new(Recorder {
+			rows: rows.clone(),
+			record: Mutex::new(Record::None),
+			first: Mutex::default(),
+			events: Mutex::default(),
+		});
+		let coordinator = QueryCoordinator::with_writer_and_deleter(
+			Arc::new(MockCatalog::new()),
+			Executor::new(rows),
+			PlannerConfig::default(),
+			recorder.clone(),
+			recorder.clone(),
+		);
+		let planner = SqlPlanner::new();
+		setup_sales(&coordinator, &planner).await;
+		(recorder, coordinator, planner)
+	}
+
+	async fn send(
+		coordinator: &QueryCoordinator,
+		planner: &SqlPlanner,
+		sql: &str,
+		id: QueryId,
+	) -> Result<Vec<RecordBatch>, Box<QueryError>> {
+		coordinator
+			.execute_mutation_with_query_id(&planner.plan(sql).expect("plan SQL"), id)
+			.await
+			.map_err(Box::new)
+	}
+
+	fn recorded(result: &Result<Vec<RecordBatch>, Box<QueryError>>, answer: &str) -> bool {
+		matches!(
+			result.as_ref().map_err(|error| &**error),
+			Err(QueryError::Storage(StorageError::OperationRecorded(text))) if text == answer
+		)
+	}
+
+	/// DC-365. The rows an applied DELETE removed are gone, so a later send finds no candidate.
+	#[tokio::test]
+	async fn an_applied_delete_that_finds_no_row_now_does_not_answer_zero_deleted() {
+		let (recorder, coordinator, planner) = sales().await;
+		let id = QueryId::new();
+		let sql = "DELETE FROM sales WHERE id = 1";
+		// The case, checked: the first send deletes its row, and asks nothing.
+		let first = send(&coordinator, &planner, sql, id).await;
+		assert_eq!(deleted_count(&first.expect("the first send")), 1);
+		assert_eq!(recorder.events(), ["delete"]);
+
+		recorder.say(Record::Applied);
+		let again = send(&coordinator, &planner, sql, id).await;
+		assert!(
+			recorded(&again, "applied"),
+			"the caller is told what is recorded, got {again:?}"
+		);
+		assert_eq!(recorder.events(), ["look-up"]);
+	}
+
+	/// Rows come only from this send's read, and the storage's counts cannot say whose they are.
+	#[tokio::test]
+	async fn a_delete_with_returning_sent_again_returns_no_row_it_did_not_delete() {
+		let (recorder, coordinator, planner) = sales().await;
+		let id = QueryId::new();
+		let sql = "DELETE FROM sales WHERE id = 1 RETURNING name";
+		let first = send(&coordinator, &planner, sql, id)
+			.await
+			.expect("the first send");
+		assert_eq!(string_column(&first[0], 0).value(0), "a");
+		// Another operation writes the same id again.
+		execute(
+			&coordinator,
+			&planner,
+			"INSERT INTO sales VALUES (1, 11, 'z')",
+		)
+		.await;
+
+		recorder.say(Record::Applied);
+		let again = send(&coordinator, &planner, sql, id).await;
+		assert!(
+			recorded(&again, "applied"),
+			"a row that was not deleted is not returned as deleted, got {again:?}"
+		);
+		assert_eq!(
+			recorder.events(),
+			["look-up"],
+			"the record is asked before anything is sent"
+		);
+		let left = concat_query(
+			&coordinator,
+			&planner,
+			"SELECT name FROM sales WHERE id = 1",
+		)
+		.await;
+		assert_eq!(string_column(&left, 0).value(0), "z");
+	}
+
+	#[tokio::test]
+	async fn a_first_delete_that_matches_nothing_answers_zero_after_one_look_up() {
+		let (recorder, coordinator, planner) = sales().await;
+		let sql = "DELETE FROM sales WHERE id = 100";
+		let answer = send(&coordinator, &planner, sql, QueryId::new()).await;
+		assert_eq!(deleted_count(&answer.expect("no record")), 0);
+		assert_eq!(recorder.events(), ["look-up"]);
+	}
+
+	#[tokio::test]
+	async fn a_look_up_that_fails_is_an_error_and_never_zero_deleted() {
+		let (recorder, coordinator, planner) = sales().await;
+		recorder.say(Record::LookupFails);
+		let sql = "DELETE FROM sales WHERE id = 100";
+		let answer = send(&coordinator, &planner, sql, QueryId::new()).await;
+		assert!(
+			matches!(
+				answer.as_ref().map_err(|error| &**error),
+				Err(QueryError::Storage(StorageError::MutationUnknown))
+			),
+			"got {answer:?}"
+		);
+		assert_eq!(recorder.events(), ["look-up"]);
+	}
+
+	#[tokio::test]
+	async fn a_first_delete_with_returning_asks_the_record_and_returns_what_it_deleted() {
+		let (recorder, coordinator, planner) = sales().await;
+		let sql = "DELETE FROM sales WHERE id = 2 RETURNING name";
+		let rows = send(&coordinator, &planner, sql, QueryId::new())
+			.await
+			.expect("no record");
+		assert_eq!(string_column(&rows[0], 0).value(0), "b");
+		assert_eq!(recorder.events(), ["look-up", "delete"]);
+
+		recorder.say(Record::None);
+		let sql = "DELETE FROM sales WHERE id = 100 RETURNING name";
+		let rows = send(&coordinator, &planner, sql, QueryId::new()).await;
+		assert!(rows.expect("no record, no candidate").is_empty());
+		assert_eq!(
+			recorder.events(),
+			["look-up"],
+			"one look-up, before the read"
+		);
+	}
+
+	/// A recorded refusal is a record too: the statement does not read and delete again.
+	#[tokio::test]
+	async fn a_delete_with_returning_whose_first_send_was_refused_is_told_so() {
+		let (recorder, coordinator, planner) = sales().await;
+		recorder.say(Record::Refused);
+		let sql = "DELETE FROM sales WHERE id = 1 RETURNING name";
+		let answer = send(&coordinator, &planner, sql, QueryId::new()).await;
+		assert!(recorded(&answer, "refused (RowChanged)"), "got {answer:?}");
+		assert_eq!(recorder.events(), ["look-up"]);
+		let left = concat_query(
+			&coordinator,
+			&planner,
+			"SELECT name FROM sales WHERE id = 1",
+		)
+		.await;
+		assert_eq!(string_column(&left, 0).value(0), "a");
+	}
+}

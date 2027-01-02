@@ -1157,6 +1157,75 @@ pub(crate) fn adr036_delete_uses_execute_delete_with_candidates() {
 	assert!(delete_arm.contains("execute_delete_with_candidates"));
 }
 
+/// Toron ADR 0637: a DELETE that finds no candidate says "0 deleted" only of an operation
+/// without a record, and one that answers rows asks for the record before it reads.
+#[test]
+pub(crate) fn a_delete_sent_again_is_answered_from_its_record() {
+	let coordinator =
+		std::fs::read_to_string(toron_src("src/coordinator.rs")).expect("read coordinator source");
+	let arm = coordinator
+		.split("async fn execute_write_plan")
+		.nth(1)
+		.and_then(|rest| rest.split("ExecutionPlan::Delete {").nth(1))
+		.and_then(|rest| rest.split("other => Err").next())
+		.expect("ExecutionPlan::Delete write arm");
+	let at = |text: &str| {
+		arm.find(text)
+			.unwrap_or_else(|| panic!("the arm lacks: {text}"))
+	};
+	let look_up = "writer.operation_unrecorded(operation).await?;";
+	assert_eq!(
+		arm.matches(look_up).count(),
+		2,
+		"one look-up before the read of a statement that answers rows, one before \"0 deleted\""
+	);
+	let before_read = at("if returning.is_some() {");
+	let read = at(".execute_delete_candidate_plan(&candidate_plan)");
+	let empty = at("if row_key_ids.is_empty() {");
+	let unasked = at("if returning.is_none() {");
+	let zero = at("DeleteRowsOutcome::new(0, 0, 0, 0)");
+	let send = at("delete::execute_delete_with_candidates(");
+	assert!(before_read < read && read < empty && empty < unasked && unasked < zero && zero < send);
+	assert!(arm[before_read..read].contains(look_up));
+	assert!(arm[unasked..zero].contains(look_up));
+
+	// The helper sends what it is given. An empty delete is the coordinator's to answer.
+	let helper = std::fs::read_to_string(toron_src("src/coordinator/delete.rs")).expect("read");
+	let body = brace_blocks_after_marker(
+		&helper,
+		"pub(crate) async fn execute_delete_with_candidates",
+	)
+	.into_iter()
+	.next()
+	.expect("the helper's body")
+	.1;
+	assert!(
+		!body.contains("is_empty()") && !body.contains("DeleteRowsOutcome::new"),
+		"the helper answers for no operation: {body}"
+	);
+
+	// The adapter: rows refused for the operation's id are answered from its record.
+	let storage = std::fs::read_to_string(toron_src("src/wendelon_storage.rs")).expect("read");
+	let delete_rows = brace_blocks_after_marker(
+		&storage,
+		"impl StorageDeleteRows for WendelonStorageDeleteRows",
+	)
+	.into_iter()
+	.next()
+	.expect("the adapter's delete")
+	.1;
+	for text in [
+		"Err(refused) if refused_for_its_operation_id(&refused)",
+		"self.lookup_record(operation).await",
+		"after_refused_payload(",
+	] {
+		assert!(
+			delete_rows.contains(text),
+			"the adapter's delete lacks: {text}"
+		);
+	}
+}
+
 #[test]
 pub(crate) fn adr036_delete_result_uses_deleted_only() {
 	let coordinator =
