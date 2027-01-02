@@ -8,8 +8,10 @@ editor engine, and Polariton, a data-exploration and visualization application.
 - `crates/libaryon/` — the headless editor engine, document model, language services, and encrypted-file support.
 - `crates/baryon/` — Baryon's terminal frontend.
 - `crates/polariton/` — Polariton's iced GUI frontend.
+- `nilket/` — the data engine, a Cargo workspace of its own: `toron` (queries), `wendelon` (storage), the
+  `nilket` command and their supporting crates. Its checks and tests run from `nilket/`.
 
-The repository is a single Cargo workspace. Run checks and tests from the root:
+The root is one Cargo workspace. Run its checks and tests from the root:
 
 ```bash
 cargo check --workspace --all-targets
