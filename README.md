@@ -40,6 +40,11 @@ in Baryon, while Polariton owns its GUI, data model, and visualization workflows
 - [Baryon](docs/baryon.md) is the modal terminal editor and the primary reference for the headless engine.
 - [Polariton](crates/polariton/README.md) is the GUI data notebook and visualization application.
 
+The data engine under `nilket/` (Toron for queries, Wendelon for storage) is queried in Rune first
+and in SQL second: Rune is the primary interface, SQL a supported compatibility interface. See
+[the architecture note](docs/architecture.md#the-data-engine-rune-first-sql-second) for what each
+can do today.
+
 Shared development infrastructure lives in `ci/`, and technical plans live in `plans/`.
 The optional Ubuntu user service for a persistent local Toron workspace lives in
 [`packaging/ubuntu/`](packaging/ubuntu/README.md).
