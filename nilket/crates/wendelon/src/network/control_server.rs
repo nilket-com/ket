@@ -70,6 +70,7 @@ use arrow::array::{Array, ListArray, StringArray, UInt32Array};
 use arrow::ipc::reader::StreamReader;
 use async_trait::async_trait;
 use openraft::BasicNode;
+use openraft::error::{CheckIsLeaderError, RaftError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Cursor, Error, ErrorKind};
@@ -6448,6 +6449,28 @@ impl WendelonControlServer {
 	}
 
 	async fn accept_transfer_target(&self, token: &TransferToken) -> std::io::Result<()> {
+		// A node that leads stays the leader it is. `elect` does not ask: it raises the vote of a
+		// leader that goes on sending, and the others then receive an append under a vote that is
+		// not committed (DC-349). So only a node that does not lead stands for election, and a
+		// leader that no majority confirms within the second says so.
+		let confirmed =
+			tokio::time::timeout(Duration::from_secs(1), self.raft.ensure_linearizable()).await;
+		match confirmed {
+			Ok(Ok(_)) => return Ok(()),
+			Ok(Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(_)))) => {}
+			Ok(Err(error)) => {
+				return Err(Error::new(
+					ErrorKind::Other,
+					format!("the transfer's target cannot confirm that it leads: {error}"),
+				));
+			}
+			Err(_) => {
+				return Err(Error::new(
+					ErrorKind::TimedOut,
+					"the transfer's target leads, and no majority confirmed it within 1 s",
+				));
+			}
+		}
 		self.raft
 			.trigger()
 			.elect()
