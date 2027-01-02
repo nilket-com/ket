@@ -4474,6 +4474,10 @@ struct SnapshotRuntime {
 	/// Wendelon ADR 0149: the next lease batch apply this store observes.
 	#[cfg(test)]
 	lease_apply_observed: Arc<std::sync::Mutex<Option<LeaseApplyObservation>>>,
+	/// Test-only (Wendelon ADR 0202): the whole-state copies asked of this state machine, by
+	/// the place that asked.
+	#[cfg(test)]
+	state_copies: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
 }
 
 /// Test-only (Wendelon ADR 0149): one store's next `AcquireLeases` entry granting the range at
@@ -4534,6 +4538,8 @@ impl SnapshotRuntime {
 			fresh_lease_trace: Default::default(),
 			#[cfg(test)]
 			lease_apply_observed: Arc::new(std::sync::Mutex::new(None)),
+			#[cfg(test)]
+			state_copies: Default::default(),
 		}
 	}
 
@@ -5715,8 +5721,26 @@ impl WendelonStateMachine {
 			.await
 	}
 
-	pub async fn state_snapshot(&self) -> SmState {
-		self.read_state(SmState::clone).await
+	#[cfg_attr(test, track_caller)]
+	pub fn state_snapshot(&self) -> impl Future<Output = SmState> + '_ {
+		#[cfg(test)]
+		{
+			let asked_at = std::panic::Location::caller();
+			*self
+				.snapshot_runtime
+				.state_copies
+				.lock()
+				.unwrap()
+				.entry(format!("{}:{}", asked_at.file(), asked_at.line()))
+				.or_default() += 1;
+		}
+		self.read_state(SmState::clone)
+	}
+
+	/// Test-only (Wendelon ADR 0202): the whole-state copies asked for, by the place that asked.
+	#[cfg(test)]
+	pub(crate) fn state_copies_for_test(&self) -> BTreeMap<String, u64> {
+		self.snapshot_runtime.state_copies.lock().unwrap().clone()
 	}
 
 	pub async fn tombstones_snapshot(&self) -> Vec<MigratedRangeTombstone> {

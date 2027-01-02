@@ -15388,3 +15388,218 @@ fn a_pass_with_no_stop_is_named_only_where_this_list_says() {
 		"a pass with no stop is named where the list does not say, or no longer where it says"
 	);
 }
+
+/// Wendelon ADR 0202: who may copy the whole applied state (`state_snapshot`), by file, function
+/// and number of calls. The copy grows with the decisions of the last hour, so it is for a start,
+/// for a control request and for the paths of Today mode; never for what recurs, and never for a
+/// table query of ParentDecisions. Those read what they use, with `read_state`.
+const MAY_COPY_THE_APPLIED_STATE: &[(&str, &[(&str, usize)])] = &[
+	(
+		"consensus/raft_server.rs",
+		&[("confirm_replacement_replay", 1)],
+	),
+	(
+		"network/control_server.rs",
+		&[
+			("accept_join", 1),
+			("commit_epoch_transition_locked", 1),
+			("handle_ctas_saga", 2),
+			("handle_join", 1),
+			("handle_logical_type_get", 1),
+			("handle_logical_type_list", 1),
+			("handle_schema_update", 1),
+			("handle_secondary_index_status", 1),
+			("handle_table_descriptor_get", 1),
+			("handle_table_descriptor_list", 1),
+			("handle_table_optimizer_facts_get", 1),
+			("handle_tenant_admin", 3),
+			("reconcile_pending_epoch_locked", 1),
+			("record_join_observation", 1),
+			("revocation_admin_success_frame", 1),
+			("run_table_schema_drop", 2),
+			("settled_same_operation", 1),
+			("submit_tenant_kek_retirement", 1),
+			("submit_tenant_kek_rotation", 1),
+			("tenant_admin_success_for_target", 1),
+		],
+	),
+	(
+		"network/data_server.rs",
+		&[
+			("cdc_capture_snapshot_hlc", 1),
+			("cdc_catchup_scan_floor_hlc", 1),
+			("cdc_live_retention_reject_code", 1),
+			("cdc_safe_emission_hlc", 1),
+			("prepare_aggregate_execution_context_with_migration", 1),
+			("prepare_query_execution_plan_with_migration", 1),
+			(
+				"prepare_table_query_execution_plan_with_migration_with_cancellation_and_stream",
+				1,
+			),
+			("pull_migration_range", 1),
+			("read", 1),
+			("run_drop_reclaim_slice", 1),
+			("stream_finalization", 1),
+			("table_delete", 2),
+			("table_write_answering", 2),
+			("try_migrate_point_read", 2),
+			("write_table_bifurcated", 1),
+		],
+	),
+	(
+		"network/data_server/descriptor_migration.rs",
+		&[("handle_migrate", 1)],
+	),
+	(
+		"network/data_server/streaming.rs",
+		&[("handle_cdc_subscribe_stream", 1)],
+	),
+	(
+		"network/data_server/write_replication.rs",
+		&[
+			("handle_table_replicate", 1),
+			("readmit_after_lease_gate_wait", 1),
+		],
+	),
+	(
+		"node.rs",
+		&[
+			("construct", 2),
+			("create_tenant", 1),
+			("remove_member_for_replacement", 1),
+			("rotate_tenant_kek", 1),
+			("seed_default_tenant_kek_if_missing", 2),
+		],
+	),
+	("node/control_only_node.rs", &[("hand_over", 1)]),
+];
+
+/// The uses of `state_snapshot` in `source` outside `#[cfg(test)]` items, by the function they
+/// are in. The definition is not a use.
+fn whole_state_copies(file: &str, source: &str) -> std::collections::BTreeMap<String, usize> {
+	fn is_cfg_test(attribute: &TokenTree) -> bool {
+		let TokenTree::Group(group) = attribute else {
+			return false;
+		};
+		group.stream().to_string().replace(' ', "") == "cfg(test)"
+	}
+	fn walk(
+		tokens: TokenStream,
+		function: &str,
+		copies: &mut std::collections::BTreeMap<String, usize>,
+	) {
+		let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+		let mut function = function.to_owned();
+		let mut named = None;
+		let mut at = 0;
+		while at < tokens.len() {
+			match &tokens[at] {
+				TokenTree::Punct(hash)
+					if hash.as_char() == '#' && tokens.get(at + 1).is_some_and(is_cfg_test) =>
+				{
+					// The item it is on: up to its body, or its `;` or `,`.
+					at += 2;
+					while let Some(token) = tokens.get(at) {
+						match token {
+							TokenTree::Group(group)
+								if group.delimiter() == proc_macro2::Delimiter::Brace =>
+							{
+								break;
+							}
+							TokenTree::Punct(end) if matches!(end.as_char(), ';' | ',') => break,
+							_ => at += 1,
+						}
+					}
+				}
+				TokenTree::Ident(ident) if ident == "fn" => {
+					if let Some(TokenTree::Ident(name)) = tokens.get(at + 1) {
+						named = Some(name.to_string());
+						at += 1;
+					}
+				}
+				TokenTree::Ident(ident) if ident == "state_snapshot" => {
+					*copies.entry(function.clone()).or_default() += 1;
+				}
+				TokenTree::Group(group) => {
+					let body = group.delimiter() == proc_macro2::Delimiter::Brace;
+					if body && let Some(name) = named.take() {
+						let outer = std::mem::replace(&mut function, name);
+						walk(group.stream(), &function, copies);
+						function = outer;
+					} else {
+						walk(group.stream(), &function, copies);
+					}
+				}
+				_ => {}
+			}
+			at += 1;
+		}
+	}
+	let mut copies = std::collections::BTreeMap::new();
+	let tokens = TokenStream::from_str(source)
+		.unwrap_or_else(|error| panic!("{file} does not tokenize: {error}"));
+	walk(tokens, "", &mut copies);
+	copies
+}
+
+#[test]
+fn adr0202_only_named_callers_copy_the_whole_applied_state() {
+	// Controls: a made-up pass is found, in a macro too; a test's use is not one.
+	let made_up = r#"
+		async fn a_pass(&self) { let held = self.sm.state_snapshot().await; }
+		async fn another(&self) { tokio::select! { s = self.sm.state_snapshot() => drop(s) } }
+		#[cfg(test)]
+		mod tests { fn t() { sm.state_snapshot(); } }
+		pub fn state_snapshot(&self) {}
+	"#;
+	assert_eq!(
+		whole_state_copies("made-up", made_up),
+		[("a_pass".to_owned(), 1), ("another".to_owned(), 1)].into()
+	);
+
+	let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+	let mut found = std::collections::BTreeMap::new();
+	walk_tree(&src, &mut |path| {
+		let file = path
+			.strip_prefix(&src)
+			.unwrap()
+			.to_str()
+			.unwrap()
+			.replace('\\', "/");
+		// `test_support` is a `#[cfg(test)]` module, in lib.rs.
+		let of_tests = file.contains("tests/")
+			|| file.ends_with("tests.rs")
+			|| file.starts_with("test_support/");
+		if !file.ends_with(".rs") || of_tests {
+			return;
+		}
+		let source = fs::read_to_string(path).unwrap();
+		if !source.contains("state_snapshot") {
+			return;
+		}
+		for (function, calls) in whole_state_copies(&file, &source) {
+			found.insert((file.clone(), function), calls);
+		}
+	});
+	let named: std::collections::BTreeMap<_, _> = MAY_COPY_THE_APPLIED_STATE
+		.iter()
+		.flat_map(|(file, functions)| {
+			functions
+				.iter()
+				.map(|(function, calls)| (((*file).to_owned(), (*function).to_owned()), *calls))
+		})
+		.collect();
+	let not_named: Vec<_> = found
+		.iter()
+		.filter(|(caller, calls)| named.get(*caller) != Some(calls))
+		.collect();
+	let gone: Vec<_> = named
+		.keys()
+		.filter(|caller| !found.contains_key(*caller))
+		.collect();
+	assert!(
+		not_named.is_empty() && gone.is_empty(),
+		"callers that copy the whole applied state and are not named with this number of calls: \
+		 {not_named:#?}; named callers that do not: {gone:#?}"
+	);
+}

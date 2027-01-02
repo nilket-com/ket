@@ -20,7 +20,7 @@ use crate::schema::{
 const INDEX: IndexObjectId = IndexObjectId::new([0x56; 16]);
 
 /// The fixture's index on `v`, at `descriptor`'s generation.
-fn index_on(descriptor: &TableSchemaDescriptor) -> SecondaryIndexDescriptor {
+pub(super) fn index_on(descriptor: &TableSchemaDescriptor) -> SecondaryIndexDescriptor {
 	SecondaryIndexDescriptor::for_table_column(INDEX, "events_v_idx", descriptor, "v").unwrap()
 }
 
@@ -55,7 +55,7 @@ fn index_update(
 	}
 }
 
-fn index_create(index: &SecondaryIndexDescriptor) -> SchemaUpdateEnvelope {
+pub(super) fn index_create(index: &SecondaryIndexDescriptor) -> SchemaUpdateEnvelope {
 	index_update(
 		index,
 		SchemaMutationKind::Create,

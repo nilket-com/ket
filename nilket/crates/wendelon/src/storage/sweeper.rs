@@ -7948,6 +7948,28 @@ mod tests {
 		);
 	}
 
+	/// Wendelon ADR 0202. The tiering sweeper's steps read what they use of the applied state
+	/// and never copy it whole: here over a tiered slab, whose retention rewrite fetches it.
+	#[tokio::test]
+	async fn no_step_of_a_tiering_pass_copies_the_applied_state() {
+		let fixture =
+			retention_pass_fixture("no-state-copies", Some(Duration::from_secs(15))).await;
+		let before = fixture.sm.state_copies_for_test();
+		assert_eq!(fixture.sweeper.sm_tier_pointers().await.unwrap().len(), 1);
+		let report = fixture
+			.sweeper
+			.rewrite_tiered_slabs_for_retention_once(RETENTION_TIERED_REWRITE_MAX_PER_PASS)
+			.await
+			.unwrap();
+		assert_eq!(report.rewritten, 1, "the case: one slab was rewritten");
+		fixture
+			.sweeper
+			.reclaim_tombstoned_ranges_once(1)
+			.await
+			.unwrap();
+		assert_eq!(fixture.sm.state_copies_for_test(), before);
+	}
+
 	/// A table's own window keeps the full pass with the cluster policy disabled: the committed
 	/// catalog names one table with a fixed window, so a floor is possible and every tiered
 	/// slab is read as before. (This slab holds no row of that table; nothing is pruned.)

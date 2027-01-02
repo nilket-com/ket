@@ -9215,6 +9215,9 @@ mod writes_ask_on;
 #[path = "parent_decisions_cluster_tests/update_fence.rs"]
 mod update_fence;
 
+#[path = "parent_decisions_cluster_tests/state_copies.rs"]
+mod state_copies;
+
 /// ADR 0173 R3b/R4/R10. Record the initial router epoch before reconciliation.
 /// The joining epoch changed primaries and never seeded Today migrations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
