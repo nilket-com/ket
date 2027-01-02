@@ -137,3 +137,79 @@ async fn a_table_query_copies_no_applied_state() {
 		);
 	}
 }
+
+/// Nor does a delete, which reads at its cut, or a write and a read of one key. The requests
+/// share functions with Today mode that do copy, so the list of callers cannot say this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_delete_and_a_key_s_write_and_read_copy_no_applied_state() {
+	let (cluster, leader, descriptor) = ready().await;
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_millis() as u64;
+	write_each(&cluster, leader, &descriptor, 1..=2, now).await;
+	let row = cluster
+		.node(leader)
+		.data_server
+		.row_identity_and_locality_for_test(
+			TenantId::ZERO,
+			&descriptor,
+			&named_rows(&descriptor, &[(1, "r")]),
+		)
+		.0;
+
+	let before = NODES.map(|node| copies(&cluster, node));
+	let deleted = delete_through(&cluster, leader, delete_meta(&descriptor), vec![row]).await;
+	assert_eq!(deleted.write.status, WriteStatus::OK, "{deleted:?}");
+	let (meta, payload) = kv_write_meta(b"alpha", b"one");
+	let written = kv_write_through(&cluster, leader, meta, payload).await;
+	assert_eq!(written.status, WriteStatus::OK, "{written:?}");
+	kv_expect_everywhere(&cluster, b"alpha", Some(b"one"), "the key").await;
+	for (node, before) in NODES.iter().zip(&before) {
+		assert_eq!(
+			since(before, copies(&cluster, *node)),
+			BTreeMap::new(),
+			"the whole-state copies at {node}, leader {leader}"
+		);
+	}
+	let expected: Expected = [(2, "r".to_owned())].into();
+	expect_everywhere(&cluster, &descriptor, &expected, "after the delete").await;
+}
+
+/// A query refuses a table with a retention floor of its own. No command sets one in this mode
+/// (ADR 0699), so it is put into one store's applied state; the query reads it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_table_query_refuses_a_retention_floor_in_the_applied_state() {
+	use crate::schema::{MIN_RETENTION_WINDOW_MS, RetentionWindowMillis, TableRetentionPolicy};
+	let (cluster, leader, descriptor) = ready().await;
+	let follower = NODES.into_iter().find(|node| *node != leader).unwrap();
+	expect_everywhere(&cluster, &descriptor, &Expected::new(), "before").await;
+	let (tenant, table) = (TenantId::ZERO, descriptor.table_object_id);
+	let window = RetentionWindowMillis::try_new(MIN_RETENTION_WINDOW_MS).unwrap();
+	cluster
+		.node(follower)
+		.state_machine
+		.edit_state_for_test(|state| {
+			let generation = state.table_lifecycle.current_generation(tenant, table);
+			state
+				.table_lifecycle
+				.set_next_generation(
+					tenant,
+					table,
+					generation,
+					TableRetentionPolicy::FixedWindow(window),
+					bytemuck::Zeroable::zeroed(),
+				)
+				.unwrap();
+		})
+		.await;
+	let refused = read_at(&cluster, follower, &descriptor).await;
+	assert_ne!(refused.status, Some(ReadStatus::OK), "{refused:?}");
+	assert_ne!(
+		refused.status,
+		Some(ReadStatus::BACKPRESSURED),
+		"{refused:?}"
+	);
+	let other = read_at(&cluster, leader, &descriptor).await;
+	assert_eq!(other.status, Some(ReadStatus::OK), "{other:?}");
+}

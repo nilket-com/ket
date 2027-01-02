@@ -5553,50 +5553,54 @@ async fn run_secondary_index_lifecycle_tick(
 	receipts: Option<&IndexReceiptSubmitter>,
 ) -> std::io::Result<()> {
 	use crate::consensus::decisions::IndexReceiptPhase;
-	let work = {
-		let state = state_machine.state_snapshot().await;
-		// Wendelon ADR 0108: whether this store holds its receipt for a phase,
-		// by its incarnation under ParentDecisions, by slot under Today.
-		let has_receipt = |tenant_id: TenantId,
-		                   row: &crate::schema::SecondaryIndexCatalogRow,
-		                   phase: IndexReceiptPhase| match (
-			receipts,
-			state.decisions.as_ref(),
-		) {
-			(Some(receipts), Some(decisions)) => decisions.holds_index_receipt(
-				tenant_id,
-				row.descriptor.index_object_id,
-				phase,
-				receipts.signer.signer,
-			),
-			_ => phase == IndexReceiptPhase::Backfilled && row.has_backfill_completion(local_node),
-		};
-		state
-			.secondary_indexes
-			.rows()
-			.into_iter()
-			.map(|(tenant_id, row)| {
-				let table_indexes = state
-					.secondary_indexes
-					.for_table(tenant_id, row.descriptor.table_object_id)
-					.into_iter()
-					.filter(|candidate| candidate.state != SecondaryIndexState::Dropping)
-					.map(|candidate| candidate.descriptor.clone())
-					.collect::<Vec<_>>();
-				(
+	let work = state_machine
+		.read_state(|state| {
+			// Wendelon ADR 0108: whether this store holds its receipt for a phase,
+			// by its incarnation under ParentDecisions, by slot under Today.
+			let has_receipt = |tenant_id: TenantId,
+			                   row: &crate::schema::SecondaryIndexCatalogRow,
+			                   phase: IndexReceiptPhase| match (
+				receipts,
+				state.decisions.as_ref(),
+			) {
+				(Some(receipts), Some(decisions)) => decisions.holds_index_receipt(
 					tenant_id,
-					row.clone(),
-					state
-						.table_schemas
-						.latest_by_id(tenant_id, row.descriptor.table_object_id)
-						.cloned(),
-					table_indexes,
-					has_receipt(tenant_id, row, IndexReceiptPhase::Backfilled),
-					has_receipt(tenant_id, row, IndexReceiptPhase::DropCollected),
-				)
-			})
-			.collect::<Vec<_>>()
-	};
+					row.descriptor.index_object_id,
+					phase,
+					receipts.signer.signer,
+				),
+				_ => {
+					phase == IndexReceiptPhase::Backfilled
+						&& row.has_backfill_completion(local_node)
+				}
+			};
+			state
+				.secondary_indexes
+				.rows()
+				.into_iter()
+				.map(|(tenant_id, row)| {
+					let table_indexes = state
+						.secondary_indexes
+						.for_table(tenant_id, row.descriptor.table_object_id)
+						.into_iter()
+						.filter(|candidate| candidate.state != SecondaryIndexState::Dropping)
+						.map(|candidate| candidate.descriptor.clone())
+						.collect::<Vec<_>>();
+					(
+						tenant_id,
+						row.clone(),
+						state
+							.table_schemas
+							.latest_by_id(tenant_id, row.descriptor.table_object_id)
+							.cloned(),
+						table_indexes,
+						has_receipt(tenant_id, row, IndexReceiptPhase::Backfilled),
+						has_receipt(tenant_id, row, IndexReceiptPhase::DropCollected),
+					)
+				})
+				.collect::<Vec<_>>()
+		})
+		.await;
 
 	for (tenant_id, row, table, table_indexes, has_receipt, has_drop_receipt) in work {
 		match row.state {
@@ -5824,14 +5828,15 @@ impl LsmCompactionDriver for LeaderGatedLsmCompactionDriver {
 				.certified_lsm_step(worker, now, self.committer.as_ref())
 				.await;
 		}
-		let state = self.state_machine.state_snapshot().await;
+		let (table_schemas, secondary_indexes) =
+			self.state_machine.table_and_index_catalogs().await;
 		self.slab
 			.run_lsm_compaction_tick_via_control_ring_with_catalogs(
 				worker,
 				now,
 				self.committer.as_ref(),
-				&state.table_schemas,
-				&state.secondary_indexes,
+				&table_schemas,
+				&secondary_indexes,
 			)
 			.await
 	}

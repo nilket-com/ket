@@ -131,13 +131,10 @@ impl WendelonDataServer {
 
 impl WendelonDataServer {
 	pub(super) async fn refresh_table_drop_l2_deferral_gauge(&self) -> std::io::Result<()> {
-		let state = self.state_machine.state_snapshot().await;
-		let debts = state
-			.table_drop_reclaim_debts
-			.iter()
-			.cloned()
-			.collect::<Vec<_>>();
-		drop(state);
+		let debts: Vec<_> = self
+			.state_machine
+			.read_state(|state| state.table_drop_reclaim_debts.iter().cloned().collect())
+			.await;
 
 		let active = debts
 			.iter()

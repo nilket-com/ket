@@ -15149,7 +15149,7 @@ fn every_pass_over_the_whole_base_takes_its_rows_through_the_stop() {
 					"one entry for each table of the candidate, not for each row",
 				),
 				(
-					". filter (| (tenant , table) | state . retention_governed (* . collect ()",
+					". filter (| (tenant , table) | { retention_governs (retentio . collect ()",
 					"one entry for each table of the candidate, not for each row",
 				),
 				(
@@ -15558,6 +15558,15 @@ fn adr0202_only_named_callers_copy_the_whole_applied_state() {
 	);
 
 	let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+	// The tenants' policies and the index they were applied at are of ONE applied state: with a
+	// later index, the cache would keep an older policy for the newer one (ADR 0129).
+	let policies = fs::read_to_string(src.join("network/data_server/tenant_policy.rs")).unwrap();
+	let sync = brace_body(
+		&policies,
+		"pub async fn sync_tenant_policy_cache_once(&self) -> usize",
+	);
+	assert_eq!(sync.matches("state_machine").count(), 1, "one read");
+	assert!(sync.contains("state.last_applied_log_id") && sync.contains("state.tenants"));
 	let mut found = std::collections::BTreeMap::new();
 	walk_tree(&src, &mut |path| {
 		let file = path

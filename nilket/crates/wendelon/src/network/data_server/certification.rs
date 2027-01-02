@@ -11,6 +11,7 @@
 use super::*;
 use crate::consensus::decisions::ParentStatus;
 use crate::consensus::decisions::generations::{Pending, ReportBody};
+use crate::consensus::raft_storage::retention_governs;
 use crate::network::decision_proposals::MaintenanceProposals;
 use crate::storage::index::certified_base::{
 	ActivateRefusal, Activation, AgedEvidence, BaseEntry, Pass, PassStop, StageRefusal,
@@ -2317,7 +2318,16 @@ impl StoreCertification<'_> {
 			descriptors,
 		} = captured;
 		// The frozen policy holds for every table in the candidate.
-		let state = self.state_machine.state_snapshot().await;
+		let (retention_window_ms, table_schemas, table_lifecycle) = self
+			.state_machine
+			.read_state(|state| {
+				(
+					state.retention_window_ms(),
+					state.table_schemas.clone(),
+					state.table_lifecycle.clone(),
+				)
+			})
+			.await;
 		let aged = /* ADR0170:helper-12 */ cpu_bound_off_the_runtime_worker(|| -> Result<Vec<BaseEntry>, BuildRefusal> {
 			let mut tables = BTreeSet::new();
 			for key in stop.computed(Pass::BuildCandidate, winners.keys()) {
@@ -2327,7 +2337,7 @@ impl StoreCertification<'_> {
 			for &(tenant, table) in &tables {
 				if crate::storage::retention::effective_table_retention(
 					build.retention(),
-					state.table_lifecycle.retention_policy(tenant, table),
+					table_lifecycle.retention_policy(tenant, table),
 					build.now_ms(),
 				)
 				.floor
@@ -2345,7 +2355,15 @@ impl StoreCertification<'_> {
 				// One entry for each table of the candidate, not for each row.
 				let governed: BTreeSet<(TenantId, TableObjectId)> = tables
 					.into_iter()
-					.filter(|(tenant, table)| state.retention_governed(*tenant, *table))
+					.filter(|(tenant, table)| {
+						retention_governs(
+							retention_window_ms,
+							&table_schemas,
+							&table_lifecycle,
+							*tenant,
+							*table,
+						)
+					})
 					.collect();
 				aged = omit_aged(stop, &mut winners, &governed, floor).map_err(stopped)?;
 			}

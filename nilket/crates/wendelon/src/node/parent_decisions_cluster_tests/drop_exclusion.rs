@@ -1040,6 +1040,13 @@ async fn a_prepared_drop_reaches_logical_finalize_unattended_without_legacy_recl
 		matches!(pass, Ok(false)),
 		"after the roll-forward a reconcile pass has nothing to do: {pass:?}"
 	);
+	// And it reads the outcome: with the debt retired, that alone says the drop is done.
+	let read = cluster
+		.node(leader)
+		.data_server
+		.drop_outcome_read_for_test(drop_id)
+		.await;
+	assert_eq!(read.map(|outcome| outcome.finalize_log_index), Some(f));
 	for node in NODES {
 		assert!(
 			!cluster

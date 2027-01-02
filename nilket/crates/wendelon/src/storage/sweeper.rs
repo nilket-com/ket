@@ -1231,8 +1231,7 @@ impl TierCommitter for RaftCommitter {
 			));
 		};
 		self.barrier("catalog").await?;
-		let state = state_machine.state_snapshot().await;
-		Ok((state.table_schemas, state.secondary_indexes))
+		Ok(state_machine.table_and_index_catalogs().await)
 	}
 }
 
@@ -2284,7 +2283,10 @@ impl SlabSweeper {
 		// reading anything, so the pass visits no slab. Any other combination keeps the
 		// full pass: this skips only what the committed catalog and the node's policy prove
 		// inactive, never what a slab's own metadata suggests.
-		let table_lifecycle = self.state_machine.state_snapshot().await.table_lifecycle;
+		let table_lifecycle = self
+			.state_machine
+			.read_state(|state| state.table_lifecycle.clone())
+			.await;
 		if !crate::storage::retention::any_retention_floor_possible(
 			self.mvcc_retention_policy,
 			&table_lifecycle,
@@ -2350,14 +2352,17 @@ impl SlabSweeper {
 			.await;
 		self.refuse_proposal_over_unpublished_commit(pointer.slab_id, Some(pointer))
 			.await?;
-		let snapshot = self.state_machine.state_snapshot().await;
+		let (table_lifecycle, table_schemas) = self
+			.state_machine
+			.read_state(|state| (state.table_lifecycle.clone(), state.table_schemas.clone()))
+			.await;
 		let Some(prepared) = self
 			.slab
 			.prepare_tiered_table_retention_rewrite(
 				pointer,
 				self.mvcc_retention_policy,
-				&snapshot.table_lifecycle,
-				&snapshot.table_schemas,
+				&table_lifecycle,
+				&table_schemas,
 				now_ms,
 			)
 			.await?
@@ -2713,10 +2718,13 @@ impl SlabSweeper {
 	async fn sm_tier_pointers(&self) -> Option<Vec<TieredSlabPointer>> {
 		// ADR 0697: only this store's own pointers. A view that is not
 		// authoritative for this store yields nothing to reconcile.
-		let state = self.state_machine.state_snapshot().await;
+		let (tiered_slabs, incarnations) = self
+			.state_machine
+			.read_state(|state| (state.tiered_slabs.clone(), state.incarnations.clone()))
+			.await;
 		let mut pointers = self
 			.slab
-			.own_tier_view(state.tiered_slabs.values(), &state.incarnations)?;
+			.own_tier_view(tiered_slabs.values(), &incarnations)?;
 		pointers.sort_by_key(|pointer| pointer.slab_id);
 		Some(pointers)
 	}
@@ -3016,14 +3024,10 @@ impl SlabSweeper {
 	) -> std::io::Result<crate::storage::manager::TombstoneCompactionReport> {
 		let _permit =
 			authorize_autonomous_action(AutonomousActionSurface::MigrationTombstoneReclaim);
-		let state = self.state_machine.state_snapshot().await;
+		let (tombstones, table_schemas, secondary_indexes) =
+			self.state_machine.tombstones_and_catalogs().await;
 		self.slab
-			.reclaim_tombstoned_ranges(
-				&state.tombstones,
-				&state.table_schemas,
-				&state.secondary_indexes,
-				max_slabs,
-			)
+			.reclaim_tombstoned_ranges(&tombstones, &table_schemas, &secondary_indexes, max_slabs)
 			.await
 	}
 

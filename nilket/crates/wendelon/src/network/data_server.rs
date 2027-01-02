@@ -2421,14 +2421,15 @@ impl WendelonDataServer {
 		max_slabs: usize,
 	) -> std::io::Result<crate::storage::manager::RetentionPruningReport> {
 		let retention_floor = self.mvcc_retention_floor_hlc();
-		let snapshot = self.state_machine.state_snapshot().await;
+		let (table_lifecycle, table_schemas, secondary_indexes) =
+			self.state_machine.lifecycle_and_catalogs().await;
 		let report = self
 			.slab
 			.prune_versions_for_retention(
 				self.mvcc_retention_policy,
-				&snapshot.table_lifecycle,
-				&snapshot.table_schemas,
-				&snapshot.secondary_indexes,
+				&table_lifecycle,
+				&table_schemas,
+				&secondary_indexes,
 				self.clock.now_ms(),
 				max_slabs,
 			)
@@ -2706,8 +2707,8 @@ impl WendelonDataServer {
 		if self.leader_slot().await != Some(self.local_node.id) {
 			return Ok(false);
 		}
-		let state = self.state_machine.state_snapshot().await;
-		if self.roll_forward_one_prepared_drop(&state).await? {
+		let drops = self.drop_catalogs().await;
+		if self.roll_forward_one_prepared_drop(&drops).await? {
 			return Ok(true);
 		}
 		// Wendelon ADR 0116: under ParentDecisions the pass ends at the roll-forward:
@@ -2715,13 +2716,8 @@ impl WendelonDataServer {
 		if self.parent_decisions() {
 			return Ok(false);
 		}
-		let mut debts = state
-			.table_drop_reclaim_debts
-			.iter()
-			.cloned()
-			.collect::<Vec<_>>();
+		let mut debts = drops.debts.iter().cloned().collect::<Vec<_>>();
 		debts.sort_by_key(|debt| debt.finalize_log_index);
-		drop(state);
 		let Some(debt) = debts.into_iter().next() else {
 			return Ok(false);
 		};
@@ -3258,16 +3254,18 @@ impl WendelonDataServer {
 	async fn pending_owned_migrations(&self) -> Vec<MigrationLedgerEntry> {
 		let mut entries: Vec<_> = self
 			.state_machine
-			.state_snapshot()
-			.await
-			.migrations
-			.values()
-			.filter(|entry| {
-				entry.logical_owner.id == self.local_node.id
-					&& entry.state != MigrationState::Completed
+			.read_state(|state| {
+				state
+					.migrations
+					.values()
+					.filter(|entry| {
+						entry.logical_owner.id == self.local_node.id
+							&& entry.state != MigrationState::Completed
+					})
+					.cloned()
+					.collect()
 			})
-			.cloned()
-			.collect();
+			.await;
 		entries.sort_by_key(|entry| (entry.to_epoch, entry.range_start, entry.range_end));
 		entries
 	}
@@ -3313,14 +3311,10 @@ impl WendelonDataServer {
 		&self,
 		max_slabs: usize,
 	) -> std::io::Result<crate::storage::manager::TombstoneCompactionReport> {
-		let snapshot = self.state_machine.state_snapshot().await;
+		let (tombstones, table_schemas, secondary_indexes) =
+			self.state_machine.tombstones_and_catalogs().await;
 		self.slab
-			.reclaim_tombstoned_ranges(
-				&snapshot.tombstones,
-				&snapshot.table_schemas,
-				&snapshot.secondary_indexes,
-				max_slabs,
-			)
+			.reclaim_tombstoned_ranges(&tombstones, &table_schemas, &secondary_indexes, max_slabs)
 			.await
 	}
 

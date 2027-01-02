@@ -22,6 +22,13 @@ use crate::storage::manager::certified_cleanup::{ContentEvidence, ReclamationPla
 /// Debt records retired per sweep step, at most.
 const DEBT_SWEEP_BATCH: usize = 64;
 
+/// The tables' drops: prepared, finalized, and what each still owes.
+pub(super) struct DropCatalogs {
+	pub(super) fences: crate::schema::TableDropFenceCatalog,
+	pub(super) outcomes: crate::schema::TableDropOutcomeCatalog,
+	pub(super) debts: crate::schema::TableDropReclaimDebtCatalog,
+}
+
 impl WendelonDataServer {
 	pub(crate) async fn base_reclaim_pending(&self) -> std::io::Result<bool> {
 		match self.slab.persistent_index() {
@@ -40,11 +47,35 @@ impl WendelonDataServer {
 		Ok(false)
 	}
 
+	/// What a drop pass uses of the applied state, of one such state (wendelon ADR 0202).
+	pub(super) async fn drop_catalogs(&self) -> DropCatalogs {
+		self.state_machine
+			.read_state(|state| DropCatalogs {
+				fences: state.table_drop_fences.clone(),
+				outcomes: state.table_drop_outcomes.clone(),
+				debts: state.table_drop_reclaim_debts.clone(),
+			})
+			.await
+	}
+
+	/// The recorded outcome of `operation`'s table, as the drop passes read it.
+	#[cfg(test)]
+	pub(crate) async fn drop_outcome_read_for_test(
+		&self,
+		operation: crate::integration::compute::DropOperationId,
+	) -> Option<crate::schema::TableDropOutcome> {
+		let drops = self.drop_catalogs().await;
+		let outcome = drops
+			.outcomes
+			.get(operation.tenant_id, operation.table_object_id);
+		outcome.copied()
+	}
+
 	pub(super) async fn roll_forward_one_prepared_drop(
 		&self,
-		state: &SmState,
+		drops: &DropCatalogs,
 	) -> std::io::Result<bool> {
-		// The caller has taken its snapshot. A pass that could see the
+		// The caller has read the applied state. A pass that could see the
 		// fixture's Prepare must observe its pre-armed hold here.
 		#[cfg(test)]
 		if self
@@ -54,19 +85,19 @@ impl WendelonDataServer {
 		{
 			return Ok(false);
 		}
-		let mut prepared = state
-			.table_drop_fences
+		let mut prepared = drops
+			.fences
 			.iter()
 			.filter(|fence| {
-				state
-					.table_drop_outcomes
+				drops
+					.outcomes
 					.get(
 						fence.operation_id.tenant_id,
 						fence.operation_id.table_object_id,
 					)
 					.is_none()
-					&& state
-						.table_drop_reclaim_debts
+					&& drops
+						.debts
 						.get(
 							fence.operation_id.tenant_id,
 							fence.operation_id.table_object_id,
@@ -203,10 +234,11 @@ impl WendelonDataServer {
 		self.decisions
 			.pause_at(super::child_writes::PauseStage::CleanupBeforeRewrite)
 			.await;
-		let state = self.state_machine.state_snapshot().await;
+		let (table_schemas, secondary_indexes) =
+			self.state_machine.table_and_index_catalogs().await;
 		Ok(self
 			.slab
-			.finish_certified_cleanup(job, &plan, &state.table_schemas, &state.secondary_indexes)
+			.finish_certified_cleanup(job, &plan, &table_schemas, &secondary_indexes)
 			.await?
 			.unwrap_or(0))
 	}
@@ -461,15 +493,16 @@ impl WendelonDataServer {
 			.decisions
 			.pause_at(super::child_writes::PauseStage::CertifiedLsmStep)
 			.await;
-		let state = self.state_machine.state_snapshot().await;
+		let (table_schemas, secondary_indexes) =
+			self.state_machine.table_and_index_catalogs().await;
 		let result = self
 			.slab
 			.run_certified_lsm_tick(
 				worker,
 				now,
 				committer,
-				&state.table_schemas,
-				&state.secondary_indexes,
+				&table_schemas,
+				&secondary_indexes,
 				self,
 			)
 			.await;

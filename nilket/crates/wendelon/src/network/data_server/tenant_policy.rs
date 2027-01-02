@@ -43,11 +43,18 @@ pub(super) struct TenantPolicyCacheState {
 
 impl WendelonDataServer {
 	pub async fn sync_tenant_policy_cache_once(&self) -> usize {
-		let snapshot = self.state_machine.state_snapshot().await;
-		let applied_index = snapshot.last_applied_log_id.map(|id| id.index);
+		let (applied_index, tenants) = self
+			.state_machine
+			.read_state(|state| {
+				(
+					state.last_applied_log_id.map(|id| id.index),
+					state.tenants.clone(),
+				)
+			})
+			.await;
 		let mut guard = recover_rwlock_write(&self.tenant_policy_cache, "tenant_policy_cache");
-		let mut next = HashMap::with_capacity(snapshot.tenants.len());
-		for (tenant_id, record) in snapshot.tenants {
+		let mut next = HashMap::with_capacity(tenants.len());
+		for (tenant_id, record) in tenants {
 			let mean_write_size_bytes = guard
 				.policies
 				.get(&tenant_id)

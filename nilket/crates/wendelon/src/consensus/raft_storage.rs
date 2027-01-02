@@ -3521,6 +3521,30 @@ pub struct SmState {
 	pub pd_finalize_indices: BTreeSet<u64>,
 }
 
+/// Whether the cluster's retention window governs `table`, by the parts of one applied state
+/// that say so.
+pub(crate) fn retention_governs(
+	window_ms: u64,
+	table_schemas: &TableSchemaCatalog,
+	table_lifecycle: &TableLifecycleCatalog,
+	tenant: crate::schema::TenantId,
+	table: crate::schema::TableObjectId,
+) -> bool {
+	window_ms > 0
+		&& table_schemas
+			.latest_by_id(tenant, table)
+			.is_some_and(|descriptor| {
+				matches!(
+					descriptor.row_identity_policy,
+					RowIdentityPolicy::AppendOnly
+				)
+			})
+		&& matches!(
+			table_lifecycle.retention_policy(tenant, table),
+			None | Some(TableRetentionPolicy::InheritCluster)
+		)
+}
+
 impl SmState {
 	/// Wendelon ADR 0118 D1: the ParentDecisions drop semantics are one replicated
 	/// rule: every ParentDecisions state applies them, with no member-local input.
@@ -3603,22 +3627,20 @@ impl SmState {
 		tenant: crate::schema::TenantId,
 		table: crate::schema::TableObjectId,
 	) -> bool {
+		retention_governs(
+			self.retention_window_ms(),
+			&self.table_schemas,
+			&self.table_lifecycle,
+			tenant,
+			table,
+		)
+	}
+
+	/// The cluster's retention window; zero without one, and in Today mode.
+	pub(crate) fn retention_window_ms(&self) -> u64 {
 		self.decisions
 			.as_ref()
-			.is_some_and(|decisions| decisions.retention_window_ms() > 0)
-			&& self
-				.table_schemas
-				.latest_by_id(tenant, table)
-				.is_some_and(|descriptor| {
-					matches!(
-						descriptor.row_identity_policy,
-						RowIdentityPolicy::AppendOnly
-					)
-				})
-			&& matches!(
-				self.table_lifecycle.retention_policy(tenant, table),
-				None | Some(TableRetentionPolicy::InheritCluster)
-			)
+			.map_or(0, |decisions| decisions.retention_window_ms())
 	}
 
 	/// Wendelon ADR 0121 D2: the floor a statement validated at the current
@@ -5191,7 +5213,13 @@ impl WendelonStateMachine {
 
 	#[cfg(test)]
 	pub(crate) async fn seed_complete_snapshot_state_for_test(&self, state: SmState) {
-		self.inner.write().await.state = state;
+		self.edit_state_for_test(|held| *held = state).await;
+	}
+
+	/// Changes this store's applied state alone, in one step with what it applies.
+	#[cfg(test)]
+	pub(crate) async fn edit_state_for_test(&self, edit: impl FnOnce(&mut SmState)) {
+		edit(&mut self.inner.write().await.state);
 	}
 
 	/// Change one store's applied target between read-only proof and owner consumption.
@@ -5721,6 +5749,11 @@ impl WendelonStateMachine {
 			.await
 	}
 
+	/// A copy of the WHOLE applied state, the decision records of the last hour included: it
+	/// costs more the more was written. For a start, a control request and the paths of Today
+	/// mode. What recurs, and a table query of ParentDecisions, reads the fields it uses with
+	/// [`Self::read_state`] (wendelon ADR 0202; the architecture test
+	/// `adr0202_only_named_callers_copy_the_whole_applied_state` names every caller).
 	#[cfg_attr(test, track_caller)]
 	pub fn state_snapshot(&self) -> impl Future<Output = SmState> + '_ {
 		#[cfg(test)]
@@ -5741,6 +5774,52 @@ impl WendelonStateMachine {
 	#[cfg(test)]
 	pub(crate) fn state_copies_for_test(&self) -> BTreeMap<String, u64> {
 		self.snapshot_runtime.state_copies.lock().unwrap().clone()
+	}
+
+	/// The table and index catalogs, of one applied state.
+	pub(crate) async fn table_and_index_catalogs(
+		&self,
+	) -> (TableSchemaCatalog, SecondaryIndexCatalog) {
+		self.read_state(|state| (state.table_schemas.clone(), state.secondary_indexes.clone()))
+			.await
+	}
+
+	/// The migrated ranges' tombstones with [`Self::table_and_index_catalogs`], of one applied
+	/// state.
+	pub(crate) async fn tombstones_and_catalogs(
+		&self,
+	) -> (
+		Vec<MigratedRangeTombstone>,
+		TableSchemaCatalog,
+		SecondaryIndexCatalog,
+	) {
+		self.read_state(|state| {
+			(
+				state.tombstones.clone(),
+				state.table_schemas.clone(),
+				state.secondary_indexes.clone(),
+			)
+		})
+		.await
+	}
+
+	/// The tables' lifecycle policies with [`Self::table_and_index_catalogs`], of one applied
+	/// state.
+	pub(crate) async fn lifecycle_and_catalogs(
+		&self,
+	) -> (
+		TableLifecycleCatalog,
+		TableSchemaCatalog,
+		SecondaryIndexCatalog,
+	) {
+		self.read_state(|state| {
+			(
+				state.table_lifecycle.clone(),
+				state.table_schemas.clone(),
+				state.secondary_indexes.clone(),
+			)
+		})
+		.await
 	}
 
 	pub async fn tombstones_snapshot(&self) -> Vec<MigratedRangeTombstone> {

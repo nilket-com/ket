@@ -5469,10 +5469,14 @@ impl WendelonControlServer {
 	}
 
 	async fn reconcile_pending_epoch_locked(&self) -> std::io::Result<()> {
-		let snapshot = self.state_machine.state_snapshot().await;
+		// Wendelon ADR 0202: this runs twenty times a second, so the whole state is copied only
+		// when there is an epoch to go to; what follows then reads all of it from that copy.
+		let latest_epoch = self
+			.state_machine
+			.read_state(|state| state.epoch_history.keys().next_back().copied())
+			.await;
 		let visible = self.epoch_rx.borrow().clone();
-		let Some((&latest_epoch, _)) = snapshot.epoch_history.iter().next_back() else {
-			drop(snapshot);
+		let Some(latest_epoch) = latest_epoch else {
 			if !self.is_leader().await {
 				return Ok(());
 			}
@@ -5510,6 +5514,7 @@ impl WendelonControlServer {
 		if latest_epoch <= visible.epoch {
 			return Ok(());
 		}
+		let snapshot = self.state_machine.state_snapshot().await;
 		let next_epoch = visible.epoch.saturating_add(1);
 		let Some(next_cfg) = snapshot.epoch_history.get(&next_epoch) else {
 			return Ok(());

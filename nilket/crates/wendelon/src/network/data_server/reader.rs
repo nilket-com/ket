@@ -1577,8 +1577,15 @@ impl WendelonDataServer {
 				local,
 			));
 		}
-		let state = self.state_machine.state_snapshot().await;
-		let effective_retention = self.table_effective_retention_from_state(&state, tenant, table);
+		let (effective_retention, certified_floor) = self
+			.state_machine
+			.read_state(|state| {
+				(
+					self.table_effective_retention_from_state(state, tenant, table),
+					state.retention_floor_for(tenant, table),
+				)
+			})
+			.await;
 		// ADR 0699 S5a: no node or table window is served in this mode (both are
 		// fenced). Wendelon ADR 0121 D4: the only floor is the certified one, for a
 		// governed table: the current certificate's, which is the one at this
@@ -1587,8 +1594,6 @@ impl WendelonDataServer {
 		if effective_retention.floor.is_some() {
 			return refuse("a retention floor is not served under ParentDecisions");
 		}
-		let certified_floor = state.retention_floor_for(tenant, table);
-		drop(state);
 		let Ok(program) = pbc::Program::compile(bytecode) else {
 			return Ok(query_plan_error(
 				&range_meta,

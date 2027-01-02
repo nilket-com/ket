@@ -18652,6 +18652,9 @@ mod tenant_cache;
 #[path = "tests/pending_tenant/tests.rs"]
 mod pending_tenant;
 
+#[path = "tests/recurring_passes/tests.rs"]
+mod recurring_passes;
+
 #[path = "tests/late_finalizer/tests.rs"]
 mod late_finalizer;
 
