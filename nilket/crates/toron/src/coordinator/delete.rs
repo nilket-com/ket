@@ -133,13 +133,12 @@ pub(crate) fn delete_candidate_user_batches(
 	Ok(user_batches)
 }
 
+/// Sends a delete that has candidates. A delete without any is answered by the coordinator,
+/// which first asks for the operation's record (Toron ADR 0637).
 pub(crate) async fn execute_delete_with_candidates(
 	storage: &dyn StorageDeleteRows,
 	request: DeleteRowsRequest,
 ) -> Result<DeleteRowsOutcome, StorageError> {
-	if request.row_key_ids.is_empty() {
-		return Ok(DeleteRowsOutcome::new(0, 0, 0, 0));
-	}
 	storage.delete_rows(request).await
 }
 
@@ -199,37 +198,6 @@ mod tests {
 			u64::from_be_bytes(row_key_ids[0].as_bytes()[24..32].try_into().unwrap()),
 			1
 		);
-	}
-
-	#[tokio::test]
-	async fn execute_delete_with_candidates_short_circuits_empty_candidates() {
-		let storage = InMemoryTableStorage::new();
-
-		let outcome = execute_delete_with_candidates(
-			&storage,
-			DeleteRowsRequest {
-				session_id: SessionId(1),
-				query_id: QueryId::from_u128(2),
-				tenant_id: TenantId(3),
-				table_id: TableId(4),
-				table_object_id: TableObjectId::new([5; 16]),
-				physical_descriptor_fingerprint: fingerprint([7; 32]),
-				row_key_ids: Vec::new(),
-				profile_hint: None,
-				trace_context: None,
-				operation_id: wendelon::schema::ClientWriteId {
-					client_uuid: [0; 16],
-					sequence_no: 0,
-					idempotency_ttl_ms: 60_000,
-					_pad: 0,
-				},
-				deadline: None,
-			},
-		)
-		.await
-		.expect("empty delete");
-
-		assert_eq!(outcome, DeleteRowsOutcome::new(0, 0, 0, 0));
 	}
 
 	async fn write_rows(storage: &InMemoryTableStorage) {

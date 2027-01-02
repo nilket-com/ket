@@ -650,27 +650,35 @@ fn validate_update_scope(
 	Ok(())
 }
 
+/// One read barrier at the decision leader. It answers the operation's record first, and the
+/// table's state only for an operation that has none.
+async fn read_barrier(
+	client: &wendelon_client::Client,
+	target: OperationTarget,
+	generation: u64,
+) -> Result<wendelon_client::UpdateFenceOutcome, StorageError> {
+	let pending = client.update_fence(
+		nilket_primitives::schema::TenantId::new(target.tenant_id.0),
+		target.table_object_id,
+		generation,
+		target.operation_id,
+	);
+	match target.deadline {
+		Some(end) => tokio::time::timeout_at(end.into(), pending)
+			.await
+			.map_err(|_| StorageError::MutationTimeout)?,
+		None => pending.await,
+	}
+	.map_err(|_| StorageError::MutationUnknown)
+}
+
 impl WendelonStorageWrite {
-	/// One read barrier at the decision leader. It answers the operation's record first, and
-	/// the table's state only for an operation that has none.
 	async fn update_fence(
 		&self,
 		target: OperationTarget,
 		generation: u64,
 	) -> Result<wendelon_client::UpdateFenceOutcome, StorageError> {
-		let pending = self.client.update_fence(
-			nilket_primitives::schema::TenantId::new(target.tenant_id.0),
-			target.table_object_id,
-			generation,
-			target.operation_id,
-		);
-		match target.deadline {
-			Some(end) => tokio::time::timeout_at(end.into(), pending)
-				.await
-				.map_err(|_| StorageError::MutationTimeout)?,
-			None => pending.await,
-		}
-		.map_err(|_| StorageError::MutationUnknown)
+		read_barrier(&self.client, target, generation).await
 	}
 
 	async fn lookup_update(
@@ -972,6 +980,16 @@ impl WendelonStorageDeleteRows {
 			descriptor_registry,
 		}
 	}
+
+	/// `Ok` when the operation has no record, as the write's look-up answers (Toron ADR 0634):
+	/// the table is not compared with a descriptor, and its state in the answer is not judged.
+	async fn lookup_record(&self, target: OperationTarget) -> Result<(), StorageError> {
+		let generation = self
+			.descriptor_registry
+			.descriptor(target.tenant_id, target.table_id)?
+			.schema_generation;
+		unrecorded(read_barrier(&self.client, target, generation).await?).map(drop)
+	}
 }
 
 #[async_trait::async_trait]
@@ -994,8 +1012,18 @@ impl StorageDeleteRows for WendelonStorageDeleteRows {
 			});
 		}
 
+		// Toron ADR 0637: a delete's rows are computed from a read, so a later send of its
+		// operation may name other rows. Rows refused for the operation id are answered from
+		// the operation's record, as a write of derived rows is.
+		let operation = OperationTarget {
+			tenant_id: request.tenant_id,
+			table_id: request.table_id,
+			table_object_id: request.table_object_id,
+			operation_id: request.operation_id,
+			deadline: request.deadline,
+		};
 		let tenant_id = nilket_primitives::schema::TenantId::new(request.tenant_id.0);
-		let receipt = self
+		let sent = self
 			.client
 			.table_delete(
 				tenant_id,
@@ -1009,7 +1037,16 @@ impl StorageDeleteRows for WendelonStorageDeleteRows {
 				},
 			)
 			.await
-			.map_err(|error| map_wendelon_client_error_to_storage(request.table_id, error))?;
+			.map_err(|error| map_wendelon_client_error_to_storage(request.table_id, error));
+		let receipt = match sent {
+			Err(refused) if refused_for_its_operation_id(&refused) => {
+				return Err(after_refused_payload(
+					self.lookup_record(operation).await,
+					refused,
+				));
+			}
+			answer => answer?,
+		};
 
 		Ok(DeleteRowsOutcome::new(
 			receipt.requested,

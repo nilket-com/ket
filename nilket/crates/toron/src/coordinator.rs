@@ -4157,6 +4157,19 @@ async fn execute_write_plan_with_source(
 			returning,
 			..
 		} => {
+			// Toron ADR 0637: what an earlier send of this operation did is in its record,
+			// and a later send is answered with it. Rows come only from this send's read,
+			// so a statement that answers rows asks for the record before it reads.
+			let operation = crate::storage::OperationTarget {
+				tenant_id: context.tenant_id,
+				table_id: *local_table_id,
+				table_object_id: *table,
+				operation_id,
+				deadline: context.deadline,
+			};
+			if returning.is_some() {
+				writer.operation_unrecorded(operation).await?;
+			}
 			let candidate_plan = derive_delete_candidate_plan(bound)?;
 			let candidate_batches = source_executor
 				.execute_delete_candidate_plan(&candidate_plan)
@@ -4174,23 +4187,32 @@ async fn execute_write_plan_with_source(
 				.as_ref()
 				.map(|batches| batch_row_count(batches))
 				.unwrap_or(0);
-			let outcome = delete::execute_delete_with_candidates(
-				deleter,
-				DeleteRowsRequest {
-					session_id: context.session_id,
-					query_id: context.query_id,
-					tenant_id: context.tenant_id,
-					table_id: *local_table_id,
-					table_object_id: *table,
-					physical_descriptor_fingerprint: *fingerprint,
-					row_key_ids,
-					profile_hint: Some(*profile_hint),
-					trace_context: context.trace_context,
-					operation_id,
-					deadline: context.deadline,
-				},
-			)
-			.await?;
+			let outcome = if row_key_ids.is_empty() {
+				// "0 deleted" is said only of an operation that has no record, and never
+				// after a look-up that could not answer. With RETURNING it was asked above.
+				if returning.is_none() {
+					writer.operation_unrecorded(operation).await?;
+				}
+				DeleteRowsOutcome::new(0, 0, 0, 0)
+			} else {
+				delete::execute_delete_with_candidates(
+					deleter,
+					DeleteRowsRequest {
+						session_id: context.session_id,
+						query_id: context.query_id,
+						tenant_id: context.tenant_id,
+						table_id: *local_table_id,
+						table_object_id: *table,
+						physical_descriptor_fingerprint: *fingerprint,
+						row_key_ids,
+						profile_hint: Some(*profile_hint),
+						trace_context: context.trace_context,
+						operation_id,
+						deadline: context.deadline,
+					},
+				)
+				.await?
+			};
 			if let Some(batches) = returning_batches {
 				verify_delete_returning_receipt(&outcome, candidate_count, returning_row_count)?;
 				Ok(batches)
